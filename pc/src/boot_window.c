@@ -1225,6 +1225,11 @@ static int capture_filter(const SDL_Event* e)
         capturing = 0;
     if (!e)
         return capturing || pad_held != PC_PAD_NONE;
+    /* The second gamepad (tails mode) is not the binding capture's. */
+    if (((e->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e->type == SDL_EVENT_GAMEPAD_BUTTON_UP)
+            && pc_controller_is_pad2(e->gbutton.which))
+        || (e->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && pc_controller_is_pad2(e->gaxis.which)))
+        return 0;
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
         last_input_pad = 0;

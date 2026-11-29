@@ -8,6 +8,7 @@ const sprite_item = common.sprite_item;
 const Site = *const fn (c_int, ?*anyopaque, c_int, c_int, ?*anyopaque, ?*anyopaque) callconv(.c) void;
 const Anchor = *const fn (?*const anyopaque, ?*const anyopaque, c_int) callconv(.c) void;
 const StickMenu = *const fn (?*anyopaque, c_int, c_int, c_int) callconv(.c) c_int;
+const TailsUpdate = *const fn () callconv(.c) void;
 
 /// The packet cursor (PC_CLASSIC's first and end).
 fn cursor() ?*anyopaque {
@@ -391,6 +392,9 @@ pub fn battleExec() callconv(.c) void {
                         }
                     }
 
+                    // ROOD_PC: the drop-in second player (pc/src/tails.c), once a logic frame in every mode: before the movement pass,
+                    // the vitals pass and the model draw.
+                    if (psx.weak(TailsUpdate, "pc_tails_update")) |tails| tails();
                     _ = c.vs_event_updateEventPlayback();
                     switch (v.g.D_800F196C().*) {
                         1, 10, 12 => _ = c.vs_field_updateAshleyFollowCamera(),

@@ -593,6 +593,10 @@ suites = ["save_menu_smoke", "ui_data_smoke", "ui_container_smoke", "replace_fil
           "weapon_slots_smoke", "snapshot_equivalence", "input:data-menu*", "ctest"]
 
 [[rule]]
+paths = ["pc/src/tails.c", "pc/tests/tails_smoke.py"]
+suites = ["tails_smoke", "two_model_enemy_smoke", "rpc_smoke", "snapshot_equivalence", "ui_ashley_*"]
+
+[[rule]]
 paths = ["pc/src/weapon_slots.c", "pc/src/weapon_packets.c"]
 suites = ["weapon_slots_smoke", "animation_smoke", "ui_equip_smoke", "ui_ashley_*", "tunables_smoke"]
 

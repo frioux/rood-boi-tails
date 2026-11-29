@@ -255,6 +255,10 @@ def suites(args, mode="egl"):
                    "unchanged, shadow names the wrong field/frame, clean restore and running reload",
               sources=[ROOT / "pc/tools/game_lib.py", ROOT / "game/battle/root.zig",
                        ROOT / "game/common/route.zig", ROOT / "pc/src/game_host.inc"]),
+        Suite("tails_smoke", [PY, str(TESTS / "tails_smoke.py")], 1800,
+              note="tails mode: a virtual second pad brings in a tinted clone beside Ashley that player 2 moves, "
+                   "swings with (an enemy's HP falls, then it dies and goes), that enemy attacks hurt and knock out "
+                   "and that gets up again; a room change, the menu, a rewind and no pad leave the game sound"),
         Suite("rpc_smoke", [PY, str(TESTS / "rpc_smoke.py")], 180),
         Suite("layout_smoke", [PY, str(TESTS / "layout_smoke.py")], 180,
               note="the layout table (memory lane S2): RPC field/symbol_info name state by path, agree with the generator",

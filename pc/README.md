@@ -65,7 +65,9 @@ disconnection clears held buttons and the next connected gamepad takes over. The
 game sees a digital PS1 pad (analog pressure and rumble are not yet
 implemented); the right stick drives the camera (below). To choose a gamepad, set `ROOD_CONTROLLER` to its device path
 (`/dev/input/event*`, or the older `/dev/input/js*` name of the same device) or to
-part of its name; set it to `none` to disable gamepad input. Keys and gamepad
+part of its name; set it to `none` to disable gamepad input. A second connected gamepad is the second player
+([Second player](#second-player-tails-mode)); `ROOD_CONTROLLER2` picks it the same way (`none`: no second gamepad), by
+default it is any other gamepad. Keys and gamepad
 elements can be rebound per PS1 button (settings `bind_key_<button>`,
 `bind_pad_<button>`; see [Button prompts](#button-prompts)), and the buttons the
 game shows follow the device used last and the bindings.
@@ -323,6 +325,7 @@ stick put them. An R3 reset in a menu waits for the field.
 | `qol_map_controls` | 0 | the map screen's right stick and triggers: 0 Modern (the right stick turns and tilts, L2 / R2 alone zoom out / in), 1 Original (the PlayStation's: L2 / R2 with the right stick, the right stick pans) |
 | `qol_fp_invert_y` | 0 | in the first-person view up looks down and down looks up (D-pad and right stick; left and right unchanged) |
 | `analog_move` | 1 | the left stick walks and runs Ashley at any angle (`pc/src/analog_move.c`, BATTLE `vs_actors_updateAshleyMovementInput`); on by default (a gamepad's stick; the keyboard has none); off: the D-pad's eight directions. The D-pad and the keyboard are unchanged either way |
+| `tails_mode` | 1 | a second connected gamepad drops in a helper character beside Ashley ([Second player](#second-player-tails-mode), `pc/src/tails.c`); off: a second gamepad does nothing |
 | `analog_pace` | 1 | 1: the stick's pressure is her speed, continuous (`analog_min_speed` of the run at the dead zone's edge, the run at a full push, along `analog_curve`); 0: the original's two paces (`analog_run`) |
 | `analog_curve` / `analog_min_speed` | 100 / 10 | the pressure curve's exponent in percent (25..400; 100 straight) / the speed at the dead zone's edge, percent of the run (0..50) |
 | `analog_anim_rate` | 100 | percent (0..100): her one stride cycle (the original plays animations 13 and 14 at the walk and the run alike, so the feet slide at the walk) follows her speed, in whole game frames with a carried fraction; 0 the original's fixed rate |
@@ -360,6 +363,29 @@ first-person view, where the zoom also eases back to the game's distance.
 `pc/src/camera_stick.c` explains the game's camera and the design;
 `pc/tests/camera_stick_smoke.py` and the CTest `camera_stick_probe` test it.
 Hands-on stick feel (speeds, curve, dead zone) still needs a playtest.
+
+### Second player (tails mode)
+
+When a second gamepad is connected, a second player controls a helper: a tinted
+clone of Ashley that appears beside her and leaves when the gamepad is
+unplugged. On by default (it does nothing without a second gamepad); the
+settings menu's "Second player (tails mode)", `tails_mode` in
+`pc/user/settings.cfg`. The first gamepad stays player 1; `ROOD_CONTROLLER2`
+(a device path or part of a name, as `ROOD_CONTROLLER`; `none` disables it)
+picks the second. Player 2's gamepad reaches nothing else: not the menus,
+the port's chords (Travel, save states, photo, fast-forward), the button
+prompts, rumble or input recordings.
+
+Player 2 moves with the left stick or the D-pad (relative to the camera, as
+player 1), walks while R2 is held, and attacks with Cross or Circle. The attack is
+real-time on the nearest enemy in reach, for small damage (about 5% of the
+enemy's maximum HP, at most 15, about every 1.5 seconds), with no pause, no
+targeting sphere and no hit effects or sounds of its own. The helper cannot jump. Enemies do not target it, but it
+takes a hit when an enemy's attack goes off while it stands in the area that
+attack covers; three hits knock it out, and after about 5 seconds it gets back up
+beside Ashley with a short invulnerability window. It warps back to Ashley
+when it falls behind or the room changes, and is hidden during cutscenes. The
+camera follows player 1 only, and Ashley cannot target the helper.
 
 ### Weapon slots (optional)
 
@@ -2510,7 +2536,8 @@ redraws at about 60 Hz, and after each request):
 | `pause` | `paused` (default true) | stop or resume at vsync boundaries |
 | `step` | `vsyncs` | run exactly N vsyncs, then pause |
 | `rumble` | `reset` | the game's actuator bytes (`small`, `large`) and the SDL motor values last sent (`low`, `high`, 0..65535) with the number of rumble calls (`pc/src/boot_gamepad.c`) |
-| `input` | `buttons` (name or list), `right_stick` (`[x, y]`, -1..1, down +y), `left_stick` (the same: analog movement), `triggers` (`[l2, r2]`, 0..1 past the press point), `vsyncs` | hold PS1 buttons and/or the right stick (the camera) and/or the triggers' analog travel (the map's zoom; the L2 / R2 bits come from `buttons`); works unfocused |
+| `input` | `player` (1 default, or 2: the second player's buttons and `left_stick` instead; not recorded), `buttons` (name or list), `right_stick` (`[x, y]`, -1..1, down +y), `left_stick` (the same: analog movement), `triggers` (`[l2, r2]`, 0..1 past the press point), `vsyncs` | hold PS1 buttons and/or the right stick (the camera) and/or the triggers' analog travel (the map's zoom; the L2 / R2 bits come from `buttons`); works unfocused |
+| `tails` | `connected` (bool: force a virtual second gamepad on or off), `enabled` (bool: the setting `tails_mode`) | tails mode's helper: its status (position, HP, knocked out, attack timer), the setting and whether a second gamepad is connected; `{"connected": true}` attaches a virtual one for tests |
 | `camera_stick` | the settings without `camera_stick_` (`enabled`, `speed`, ..., `r3_reset`, `idle_reset`, `keys`), `action` (`reset`) | the right-stick camera: settings and state (zoom, distances, collision hit, yaw; the first-person look: `first_person`, `fp_looks`, `fp_step`) |
 | `camera_options` | `map_invert`, `map_controls`, `fp_invert_y` | the optional map panning and first-person up/down inversions and the map's stick controls (settings `qol_map_invert`, `qol_map_controls` 0 Modern / 1 Original, `qol_fp_invert_y`) |
 | `skip_charging` | `mode` (0/1 or `off`/`skip`), `who` (0/1 or `mine`/`all`), `name`, `hold_mine`, `hold_enemy` (seconds), `kinds`, `pump`, `pin`, `reset` | battle charging skip (settings `qol_skip_charging`, `qol_skip_charging_who`; pc/src/dev_rpc.c has the fields): whether this vsync is in a wind-up and skipped or hidden, the counters since the last reset (wind-ups, their vsyncs per phase, skipped, hidden, presented, wall `ms`), the view at the last release, the actions that ended; tests: `kinds` (a mask of spells, enemy arts, Break Arts, items), `pump` (the effect's files a step a frame when false), `pin` (seed the random numbers at each action's end) |

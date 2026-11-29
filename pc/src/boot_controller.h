@@ -116,6 +116,13 @@ float pc_controller_trigger(int which);
 /* The open gamepad's SDL_GamepadType (SDL_GAMEPAD_TYPE_UNKNOWN: none). */
 int pc_controller_type(void);
 int pc_controller_travel(void); /* the Travel slot's pad element is held */
+/* Tails mode's second gamepad (boot_gamepad.c): opened when another gamepad is connected beside the
+ * first (ROOD_CONTROLLER2 picks it, "none" disables it); it feeds nothing else (no pc_controller_buttons,
+ * prompts, port actions, rumble). */
+int pc_controller2_connected(void);          /* 1 while a second gamepad is open */
+unsigned pc_controller2_buttons(void);       /* PS1 button mask (pc_bind_pad bindings), without the stick's D-pad bits */
+int pc_controller2_left_stick(float out[2]); /* -1..1, +y down, as pc_controller_left_stick; 0 and zeroed without one */
+int pc_controller_is_pad2(unsigned id);      /* an SDL gamepad event's instance id is the second gamepad's */
 /* Tests: an SDL virtual gamepad's element pressed or released (attached as the
  * gamepad on first use when none is connected); 0 done, -1 refused. */
 int pc_controller_virtual_set(int element, int down);

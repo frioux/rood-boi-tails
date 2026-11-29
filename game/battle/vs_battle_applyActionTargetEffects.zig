@@ -5,6 +5,8 @@ const psx = common.psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
 
+const TailsApplied = *const fn (c_int) callconv(.c) void;
+
 /// orig: vs_battle_applyActionTargetEffects (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Applies the ability effects aimed at actor `arg0` and runs its reaction; slots of 16 and above run the arg1 hook.
 pub fn vs_battle_applyActionTargetEffects(arg0: c_int, arg1: ?*v.func_8006CE70_t) callconv(.c) void {
@@ -53,6 +55,10 @@ pub fn vs_battle_applyActionTargetEffects(arg0: c_int, arg1: ?*v.func_8006CE70_t
                 c.func_8009DDF4(arg0, psx.cptr(c.SVECTOR, &base.rangeOrigin));
             },
             else => {},
+        }
+        // ROOD_PC: an action's effects landed: the second player may stand in its reach (pc/src/tails.c).
+        if (applied) {
+            if (psx.weak(TailsApplied, "pc_tails_action_applied")) |hook| hook(@as(c_int, temp_s0.primaryTarget.target.targetActor));
         }
         if (applied) {
             effect = 0;

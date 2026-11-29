@@ -13,8 +13,12 @@ const psx = @import("common").psx;
 /// the model's tile (+0x5C) are read through guest RAM as the PS1 does.
 pub fn noHostileNearTarget(state: *ai.vs_battle_aiState, id: c_int) callconv(.c) c_int {
     var node: ?*ai.vs_battle_actor = @ptrCast(@alignCast(v.g.vs_battle_actors()));
+    var head = true;
     while (node) |n| : (node = @ptrCast(n.next)) {
-        const other: c_uint = @bitCast(n.id);
+        // ROOD_PC: slot 1 may hold the second player's actor (pc/src/tails.c), and the head's "id" is that slot: read as the
+        // empty slot reads (0), so the walk is the same with or without it.
+        const other: c_uint = if (head) 0 else @bitCast(n.id);
+        head = false;
         // An id past the list reads PS1 RAM beyond the record (the C's guest_word): never observed, and unimplemented here.
         if (other >= 16) c.pc_unimplemented("actor engagement read outside the actor list");
         const relation: c_uint = psx.fieldAt(u32, &state.tbl.t.targets.bits32, @as(isize, @intCast(other * 4))).*;

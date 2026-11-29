@@ -14,6 +14,9 @@
 #include <string.h>
 
 static SDL_Gamepad* pad;
+static SDL_Gamepad* pad2; /* tails mode's second player: its buttons and left stick only, nothing else */
+static unsigned mask2;
+static float left_stick2[2];
 static int gamepad_inits; /* SDL_InitSubSystem(SDL_INIT_GAMEPAD) calls to undo (pc_controller_shutdown) */
 static unsigned mask;
 static int travel; /* the Travel slot's pad element held (fast travel) */
@@ -35,12 +38,14 @@ static struct {
     unsigned refresh;      /* fields since the last send */
 } rumble;
 
-static const char* requested;
+static const char* requested;  /* ROOD_CONTROLLER (pad 1) */
+static const char* requested2; /* ROOD_CONTROLLER2 (pad 2) */
 static char requested_event[300];
+static char requested2_event[300];
 
 /* ROOD_CONTROLLER=/dev/input/jsN (the old joystick interface) names the same
  * device as its evdev node, which is the path SDL reports. */
-static void resolve_joystick_path(const char* path)
+static void resolve_joystick_path(const char* path, char* event_path, size_t size)
 {
     if (strncmp(path, "/dev/input/js", 13))
         return;
@@ -51,7 +56,7 @@ static void resolve_joystick_path(const char* path)
         return;
     for (struct dirent* entry; (entry = readdir(dir));)
         if (!strncmp(entry->d_name, "event", 5)) {
-            snprintf(requested_event, sizeof requested_event, "/dev/input/%s", entry->d_name);
+            snprintf(event_path, size, "/dev/input/%s", entry->d_name);
             break;
         }
     closedir(dir);
@@ -59,15 +64,24 @@ static void resolve_joystick_path(const char* path)
 
 /* Without ROOD_CONTROLLER any gamepad; with it, one whose device path or
  * name matches. */
-static int wanted(SDL_JoystickID id)
+static int matches(SDL_JoystickID id, const char* request, const char* request_event)
 {
-    if (!requested)
-        return 1;
     const char* path = SDL_GetGamepadPathForID(id);
     const char* name = SDL_GetGamepadNameForID(id);
-    if (path && (!strcmp(path, requested) || (*requested_event && !strcmp(path, requested_event))))
+    if (path && (!strcmp(path, request) || (*request_event && !strcmp(path, request_event))))
         return 1;
-    return name && strstr(name, requested);
+    return name && strstr(name, request);
+}
+static int wanted(SDL_JoystickID id) { return !requested || matches(id, requested, requested_event); }
+/* Pad 2: any other gamepad (never a test's virtual one), or with ROOD_CONTROLLER2 one it names
+ * ("none": no second pad). */
+static int wanted2(SDL_JoystickID id)
+{
+    if (SDL_IsJoystickVirtual(id))
+        return 0;
+    if (!requested2)
+        return 1;
+    return strcmp(requested2, "none") && matches(id, requested2, requested2_event);
 }
 
 /* The button prompts' device (button_prompts.c; weak: the controller probe
@@ -124,6 +138,21 @@ static void open_gamepad(SDL_JoystickID id)
     prompts_device(SDL_GetGamepadType(pad));
 }
 
+static void open_gamepad2(SDL_JoystickID id)
+{
+    pad2 = SDL_OpenGamepad(id);
+    if (!pad2) {
+        fprintf(stderr, "[controller] cannot open second gamepad %u: %s\n", (unsigned)id, SDL_GetError());
+        return;
+    }
+    const char* path = SDL_GetGamepadPath(pad2);
+    fprintf(stderr, "[controller] second gamepad connected %s: %s (tails mode)\n", path ? path : "gamepad",
+        SDL_GetGamepadName(pad2) ? SDL_GetGamepadName(pad2) : "gamepad");
+}
+
+/* Whether `id` is the open second gamepad's instance (boot_window.c's binding capture leaves its events). */
+int pc_controller_is_pad2(unsigned id) { return pad2 && id == (unsigned)SDL_GetGamepadID(pad2); }
+
 int pc_controller_type(void) { return pad ? (int)SDL_GetGamepadType(pad) : SDL_GAMEPAD_TYPE_UNKNOWN; }
 
 static void open_first(SDL_JoystickID except)
@@ -131,8 +160,21 @@ static void open_first(SDL_JoystickID except)
     int count = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&count);
     for (int i = 0; ids && i < count && !pad; i++)
-        if (ids[i] != except && wanted(ids[i]))
+        if (ids[i] != except && !(pad2 && ids[i] == SDL_GetGamepadID(pad2)) && wanted(ids[i]))
             open_gamepad(ids[i]);
+    SDL_free(ids);
+}
+
+/* With pad 1 open and no pad 2: the next connected gamepad that is neither pad 1 nor `except`. */
+static void open_second(SDL_JoystickID except)
+{
+    if (!pad || pad2)
+        return;
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    for (int i = 0; ids && i < count && !pad2; i++)
+        if (ids[i] != except && ids[i] != SDL_GetGamepadID(pad) && wanted2(ids[i]))
+            open_gamepad2(ids[i]);
     SDL_free(ids);
 }
 
@@ -142,7 +184,10 @@ void pc_controller_init(void)
     if (requested && !strcmp(requested, "none"))
         return;
     if (requested)
-        resolve_joystick_path(requested);
+        resolve_joystick_path(requested, requested_event, sizeof requested_event);
+    requested2 = getenv("ROOD_CONTROLLER2");
+    if (requested2)
+        resolve_joystick_path(requested2, requested2_event, sizeof requested2_event);
     /* Keep the state current while unfocused; the window gates input. */
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
@@ -163,12 +208,25 @@ void pc_controller_init(void)
             fprintf(stderr, "[controller] %d mappings from %s\n", added, database);
     }
     open_first(0);
+    open_second(0);
 }
 
 void pc_controller_event(const SDL_Event* event)
 {
-    if (event->type == SDL_EVENT_GAMEPAD_ADDED && !pad && wanted(event->gdevice.which))
-        open_gamepad(event->gdevice.which);
+    if (event->type == SDL_EVENT_GAMEPAD_ADDED) {
+        if (!pad && wanted(event->gdevice.which))
+            open_gamepad(event->gdevice.which);
+        else
+            open_second(0);
+    }
+    if (event->type == SDL_EVENT_GAMEPAD_REMOVED && pad2 && event->gdevice.which == SDL_GetGamepadID(pad2)) {
+        SDL_CloseGamepad(pad2);
+        pad2 = NULL;
+        mask2 = 0;
+        left_stick2[0] = left_stick2[1] = 0;
+        fprintf(stderr, "[controller] second gamepad disconnected\n");
+        open_second(event->gdevice.which);
+    }
     if (event->type == SDL_EVENT_GAMEPAD_REMOVED && pad && event->gdevice.which == SDL_GetGamepadID(pad)) {
         SDL_CloseGamepad(pad);
         pad = NULL;
@@ -177,8 +235,17 @@ void pc_controller_event(const SDL_Event* event)
         right_stick[0] = right_stick[1] = 0;
         fprintf(stderr, "[controller] disconnected\n");
         open_first(event->gdevice.which);
+        if (!pad && pad2) { /* a lone remaining controller always drives player 1 */
+            pad = pad2;
+            pad2 = NULL;
+            mask2 = 0;
+            left_stick2[0] = left_stick2[1] = 0;
+            fprintf(stderr, "[controller] second gamepad is now the first\n");
+            prompts_device(SDL_GetGamepadType(pad));
+        }
         if (!pad)
             prompts_device(-1);
+        open_second(event->gdevice.which);
     }
     /* The last device used decides the button prompts (auto). */
     if (pad && ((event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event->gbutton.which == SDL_GetGamepadID(pad))
@@ -248,6 +315,24 @@ static int action_held(const PcControllerState* state, int slot, unsigned* mask)
 
 void pc_controller_poll(void)
 {
+    if (pad2) {
+        PcControllerState state2;
+        for (int i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
+            state2.buttons[i] = SDL_GetGamepadButton(pad2, (SDL_GamepadButton)i);
+        for (int i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++)
+            state2.axes[i] = SDL_GetGamepadAxis(pad2, (SDL_GamepadAxis)i);
+        /* The bindings' PS1 bits without the stick's D-pad bits (pc_controller_mask has them). */
+        mask2 = pc_controller_mask(&state2);
+        unsigned stick = pc_controller_stick_dpad(&state2);
+        for (int i = 0; i < PC_PAD_BUTTONS; ++i)
+            if ((stick & (1u << i)) && !pc_controller_element(&state2, pc_bind_pad[i]))
+                mask2 &= ~(1u << i);
+        left_stick2[0] = state2.axes[SDL_GAMEPAD_AXIS_LEFTX] / 32767.0f;
+        left_stick2[1] = state2.axes[SDL_GAMEPAD_AXIS_LEFTY] / 32767.0f;
+    } else {
+        mask2 = 0;
+        left_stick2[0] = left_stick2[1] = 0;
+    }
     if (!pad) {
         mask = 0;
         travel = 0;
@@ -371,6 +456,16 @@ void pc_controller_left_stick(float out[2])
     out[0] = left_stick[0] < -1 ? -1 : left_stick[0];
     out[1] = left_stick[1] < -1 ? -1 : left_stick[1];
 }
+int pc_controller2_connected(void) { return pad2 != NULL; }
+unsigned pc_controller2_buttons(void) { return pad2 ? mask2 : 0; }
+int pc_controller2_left_stick(float out[2])
+{
+    out[0] = left_stick2[0] < -1 ? -1 : left_stick2[0];
+    out[1] = left_stick2[1] < -1 ? -1 : left_stick2[1];
+    if (!pad2)
+        out[0] = out[1] = 0;
+    return pad2 != NULL;
+}
 void pc_controller_right_stick(float out[2])
 {
     out[0] = right_stick[0] < -1 ? -1 : right_stick[0];
@@ -430,6 +525,10 @@ void pc_controller_shutdown(void)
         SDL_CloseGamepad(pad);
     pad = NULL;
     mask = 0;
+    if (pad2)
+        SDL_CloseGamepad(pad2);
+    pad2 = NULL;
+    mask2 = 0;
     if (virtual_pad) {
         SDL_CloseJoystick(virtual_pad);
         SDL_DetachVirtualJoystick(virtual_id);

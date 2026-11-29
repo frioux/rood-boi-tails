@@ -69,6 +69,7 @@ void func_800B4B14(void*);
 void vs_render_drawModelGouraudPolygonsWithOverrides(void*, void*, void*, void*);
 void func_8008C458(int, int, void*, void*);
 int vs_gte_rsqrt(int);
+void pc_tails_tint(int slot, unsigned char* rgb); /* tails.c */
 
 static inline void vs_actors_applyLockedBoneTransform(void* actorData, MATRIX* parent, int bone, int saved)
 {
@@ -421,6 +422,7 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
                         actor->unk0.tint.unk2 = 0x80;
                     }
                 }
+                pc_tails_tint(actor->unk0.slot, (unsigned char*)&actor->unk0.tint); /* the second player's colour (tails.c) */
                 if (((((actorFlags*)source)->flags >> 8) & 0xF) < 4) {
                     ((u_char*)&source->unk1864)[0] = value = actor->unk0.tint.unk0;
                     value += (signed char)source->unk6F2 * 4;

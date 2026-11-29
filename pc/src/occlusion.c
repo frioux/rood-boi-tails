@@ -54,6 +54,7 @@ const char* const pc_occlusion_names[4] = { "off", "fade", "fade_silhouette", "s
 
 extern unsigned pc_vsync_count(void) __attribute__((weak));
 extern int pc_battle_event_running(void) __attribute__((weak));
+extern int pc_tails_actor(int slot) __attribute__((weak)); /* tails.c: slot is the second player's clone */
 extern int pc_room_drawn_groups(unsigned char* out, int max, unsigned* facing) __attribute__((weak));
 
 #define SLOTS 17
@@ -275,6 +276,11 @@ void pc_occlusion_frame(int free_camera)
             slot_state* s = &slots[k];
             if (!s->seen || !slots[0].seen)
                 continue;
+            if (&pc_tails_actor && pc_tails_actor(k)) { /* the second player (tails.c): Ashley's subject, never an enemy's */
+                if (pc_occlusion_subjects & 1)
+                    s->wanted = 1;
+                continue;
+            }
             float dx = s->feet[0] - slots[0].feet[0], dz = s->feet[2] - slots[0].feet[2];
             s->distance = sqrtf(dx * dx + dz * dz);
             if (battle && (pc_occlusion_subjects & 8) && s->distance <= pc_occlusion_enemy_range)
@@ -378,7 +384,7 @@ void pc_occlusion_frame(int free_camera)
             pc_occlusion_subject* o = &subjects[subject_count++];
             float scale = scale_of(s, best);
             o->slot = best;
-            o->enemy = best != 0;
+            o->enemy = best != 0 && !(&pc_tails_actor && pc_tails_actor(best)); /* (the second player is Ashley's kind) */
             memcpy(o->center, s->center, sizeof o->center);
             memcpy(o->previous, s->previous, sizeof o->previous);
             o->half_w = (pc_occlusion_radius > 0 ? pc_occlusion_radius : 0) * scale;

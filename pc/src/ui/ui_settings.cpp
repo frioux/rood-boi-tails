@@ -50,6 +50,7 @@ extern int pc_save_states;       /* project_settings.cpp; savestate_slots.c */
 extern int pc_qol_map_invert, pc_qol_fp_invert_y; /* project_settings.cpp; MENU5, BATTLE vs_field_updateFirstPersonCamera */
 extern int pc_analog_move, pc_analog_dead_zone, pc_analog_run, pc_rumble_strength, pc_analog_pace, pc_analog_curve,
     pc_analog_min_speed, pc_analog_anim_rate, pc_analog_hysteresis, pc_enemy_free_angle, pc_anim_blend; /* analog_move.c, boot_gamepad.c */
+extern int pc_tails_mode;         /* project_settings.cpp; tails.c */
 extern int pc_qol_map_controls;                   /* project_settings.cpp; map_pad.h */
 extern int pc_qol_confirm_cross, pc_qol_field_cross_attack; /* project_settings.cpp; button_roles.c */
 extern int pc_ui_menus;          /* project_settings.cpp; ui_shell */
@@ -715,6 +716,8 @@ void build()
         "Ashley walks and runs at any angle by the left stick instead of the D-pad's eight directions. Off: the "
         "original. The D-pad and the keyboard always work as before.",
         &pc_analog_move));
+    c.push_back(toggle("tails_mode", "Second player (tails mode)",
+        "A second gamepad drops in a helper character beside Ashley.", &pc_tails_mode));
     c.push_back(islider("analog_dead_zone", "Analog dead zone", "How far the stick moves before Ashley does.",
         &pc_analog_dead_zone, 0, 60, "%d%%")
                     .grey(need_analog));

@@ -13,6 +13,16 @@ fn word5AC(actor: *v.D_800F4538_t) c_int {
     return psx.bitsAt(c_int, &actor._bits_unk5AC_0, 0).*;
 }
 
+const TailsActor = *const fn (c_int) callconv(.c) c_int;
+
+/// ROOD_PC: the second player's clone (pc/src/tails.c) plays the attack, hit and fall animations without their effects: the hit frame (op 2:
+/// func_8006C84C), the effect tracks (12, 63) and the weapon trail (14, 15) all apply the action state's effects to its targets, which for the clone are
+/// Ashley's last action's, not its own blow.
+fn effectsMuted(id: c_int) bool {
+    if (psx.weak(TailsActor, "pc_tails_actor")) |isClone| return isClone(id) != 0;
+    return false;
+}
+
 /// The vertex word `which` of vertex `index` in the actor's model (`(short*)(vertexOffset + index * 8)`).
 fn vertexWord(actor: *v.D_800F4538_t, index: c_int, which: c_int) *align(1) i16 {
     const model = psx.get(actor.unk0.model).?;
@@ -55,8 +65,8 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
     var sfx0: c_int = undefined;
     var sfx1: c_int = undefined;
     switch (op) {
-        14 => c.func_8006C480(id, s[1]),
-        15 => c.func_8006C4A4(id, s[1]),
+        14 => if (!effectsMuted(id)) c.func_8006C480(id, s[1]),
+        15 => if (!effectsMuted(id)) c.func_8006C4A4(id, s[1]),
         29 => {
             psx.setBits(actor, "unk5AC_21", 1);
             actor.unk1802[0] = 0;
@@ -174,7 +184,7 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             return .reload;
         },
         12 => {
-            if (word5AC(actor) & 0x10000 == 0) _ = c.vs_effects_startEffectTrack(s[1]);
+            if (word5AC(actor) & 0x10000 == 0 and !effectsMuted(id)) _ = c.vs_effects_startEffectTrack(s[1]);
         },
         13 => {
             if (v.g.D_800F1868().* == 1 and word5AC(actor) & 0x40000 == 0) {
@@ -185,7 +195,7 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             psx.setBits(actor, "unk5AC_18", 0);
         },
         2 => {
-            if (c.func_8006C84C(id) == 0) {
+            if (!effectsMuted(id) and c.func_8006C84C(id) == 0) {
                 sfx0 = 1;
                 _ = c.vs_actors_playActorAnimation(id, sfx0, 0, arg.*);
                 return .reload;
@@ -302,7 +312,7 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             }
         },
         63 => {
-            if (word5AC(actor) & 0x10000 == 0) c.func_800CF8BC();
+            if (word5AC(actor) & 0x10000 == 0 and !effectsMuted(id)) c.func_800CF8BC();
         },
         64 => psx.setBits(actor, "unk5AC_20", 0),
         else => {

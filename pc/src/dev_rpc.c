@@ -36,6 +36,12 @@
  *         {triggers: [l2, r2]}   and/or the triggers' analog travel (0..1 past
  *                                the press point; the map's zoom, map_pad.h;
  *                                the L2 / R2 bits still come from buttons)
+ *         {player: 2, ...}       buttons and left_stick for the second player (tails.c)
+ *                                instead: never in the game's pad word or the recordings
+ *   tails {connected, enabled}   the drop-in second player (tails.c): connected forces a virtual
+ *                                second gamepad on or off, enabled sets the setting tails_mode;
+ *                                replies its state (spawned, slot, hp, state absent / active /
+ *                                ko / hidden / menu, position, ko_frames_left, the last attack)
  *   camera_stick {...}           the right-stick camera (camera_stick.c):
  *                                settings (enabled, speed, deadzone, curve,
  *                                invert_x, invert_y, zoom, zoom_speed,
@@ -749,6 +755,12 @@ static float left_hold[2]; /* input {left_stick: [x, y]} (analog_move.c) */
 static long left_vsyncs;
 static float trigger_hold[2]; /* input {triggers: [l2, r2]} */
 static long trigger_vsyncs;
+/* Player 2's input (tails.c, the drop-in second player): input {player: 2, buttons / left_stick}, the same holds as player 1's, and tails
+ * {connected} for the pad that is forced connected. Never in the game's own pad word. */
+static struct hold holds2[16];
+static float left2_hold[2];
+static long left2_vsyncs;
+static int pad2_forced;
 
 /* ---- minimal JSON reading: enough for flat request objects ---- */
 
@@ -1218,6 +1230,67 @@ unsigned pc_rpc_buttons(void)
     return mask;
 }
 
+unsigned pc_rpc_buttons_p2(void)
+{
+    unsigned mask = 0;
+    for (int i = 0; i < 16; i++)
+        if (holds2[i].vsyncs > 0)
+            mask |= holds2[i].mask;
+    return mask;
+}
+int pc_rpc_left_stick_p2(float out[2])
+{
+    if (left2_vsyncs <= 0)
+        return 0;
+    out[0] = left2_hold[0];
+    out[1] = left2_hold[1];
+    return 1;
+}
+int pc_rpc_pad2_connected(void) { return pad2_forced; }
+
+/* input {player: 2, buttons, left_stick, vsyncs}: player 2's holds (replies at once). */
+static void input_player2(int fd, const char* id, const char* params)
+{
+    char result[200];
+    double stick[2];
+    unsigned mask = 0;
+    long long n = 2;
+    number_value(member(params, "vsyncs"), &n);
+    if (n < 1) {
+        fail(fd, id, -32602, "bad vsyncs");
+        return;
+    }
+    int has_stick = pair_value(member(params, "left_stick"), stick);
+    int has_buttons = member(params, "buttons") != NULL;
+    if (!has_stick && !has_buttons) {
+        fail(fd, id, -32602, "input for player 2 needs buttons (name or list of names) or left_stick [x, y]");
+        return;
+    }
+    if (has_stick) {
+        for (int k = 0; k < 2; k++)
+            left2_hold[k] = (float)(stick[k] < -1 ? -1 : stick[k] > 1 ? 1 : stick[k]);
+        left2_vsyncs = (long)n;
+    }
+    if (has_buttons) {
+        if (!parse_buttons(member(params, "buttons"), &mask)) {
+            fail(fd, id, -32602, "unknown button");
+            return;
+        }
+        int slot = 0;
+        while (slot < 16 && holds2[slot].vsyncs > 0)
+            ++slot;
+        if (slot == 16) {
+            fail(fd, id, -32000, "too many held inputs");
+            return;
+        }
+        holds2[slot].mask = mask;
+        holds2[slot].vsyncs = (long)n;
+    }
+    snprintf(result, sizeof result, "{\"player\":2,\"mask\":%u,\"left_stick\":[%g,%g],\"vsyncs\":%lld}", mask,
+        has_stick ? left2_hold[0] : 0.0f, has_stick ? left2_hold[1] : 0.0f, n);
+    reply(fd, id, result);
+}
+
 /* Readable ranges: guest RAM (and its KSEG0 view), scratchpad, host data. */
 #ifdef _WIN32
 #define __data_start __data_start__
@@ -1645,6 +1718,24 @@ static void handle_method(int fd, const char* request)
         paused = 1;
         step_budget = (long)n;
         snprintf(result, sizeof result, "{\"until_vsync\":%u}", pc_vsync_count() + (unsigned)n);
+        reply(fd, id, result);
+    } else if (!strcmp(method, "input") && params && number_value(member(params, "player"), &n) && n == 2) {
+        input_player2(fd, id, params);
+    } else if (!strcmp(method, "tails")) {
+        /* The drop-in second player (tails.c): {connected: true|false} forces a virtual second pad (false: the real pad's own state again);
+         * {enabled} sets tails_mode; the reply is the state. */
+        extern int pc_tails_mode; /* project_settings.cpp */
+        extern void pc_tails_status(char* out, unsigned size) __attribute__((weak));
+        int flag;
+        if (!pc_tails_status) {
+            fail(fd, id, -32000, "tails needs the battle build");
+            return;
+        }
+        if (params && bool_value(member(params, "connected"), &flag))
+            pad2_forced = flag;
+        if (params && bool_value(member(params, "enabled"), &flag))
+            pc_tails_mode = flag;
+        pc_tails_status(result, sizeof result);
         reply(fd, id, result);
     } else if (!strcmp(method, "input")) {
         unsigned mask;
@@ -2194,7 +2285,8 @@ static void handle_method(int fd, const char* request)
         reply(fd, id, result);
     } else if (!strcmp(method, "release")) {
         memset(holds, 0, sizeof holds);
-        stick_vsyncs = trigger_vsyncs = left_vsyncs = 0;
+        memset(holds2, 0, sizeof holds2);
+        stick_vsyncs = trigger_vsyncs = left_vsyncs = left2_vsyncs = 0;
         reply(fd, id, "{}");
     } else if (!strcmp(method, "screenshot")) {
         char path[400];
@@ -5612,7 +5704,8 @@ static void take_mark(void)
         paused = 1;
         step_budget = 0;
         memset(holds, 0, sizeof holds);
-        stick_vsyncs = trigger_vsyncs = left_vsyncs = 0;
+        memset(holds2, 0, sizeof holds2);
+        stick_vsyncs = trigger_vsyncs = left_vsyncs = left2_vsyncs = 0;
         if (c && c->fd >= 0) {
             snprintf(result, sizeof result, "{\"rewound\":true,\"vsync\":%u}", pc_vsync_count());
             rpc_set_blocking(c->fd, 1);
@@ -5692,6 +5785,11 @@ void pc_rpc_poll(void)
     for (int i = 0; i < 16; i++)
         if (holds[i].vsyncs > 0)
             --holds[i].vsyncs;
+    for (int i = 0; i < 16; i++)
+        if (holds2[i].vsyncs > 0)
+            --holds2[i].vsyncs;
+    if (left2_vsyncs > 0)
+        --left2_vsyncs;
     if (stick_vsyncs > 0)
         --stick_vsyncs;
     if (trigger_vsyncs > 0)

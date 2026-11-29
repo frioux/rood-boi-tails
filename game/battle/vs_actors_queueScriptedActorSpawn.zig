@@ -4,12 +4,18 @@ const psx = common.psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
 
+const TailsEvict = *const fn () callconv(.c) void;
+
 /// orig: vs_actors_queueScriptedActorSpawn (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Fills empty battle slot `arg0` with a new actor record and runs its setup, returning 1 plus that setup's result, or 0 if the slot is taken or out of range.
 pub fn vs_actors_queueScriptedActorSpawn(arg0: c_uint, arg1: c_int, arg2: ?*v.vs_battle_objectData_flags) callconv(.c) c_int {
     if (arg0 < 16) {
         const slots = v.g.vs_battle_actors();
         const slot: *?*v.vs_battle_actor = &slots[@as(usize, arg0)];
+        // ROOD_PC: a script that asks for slot 1 has it, though the second player holds it (pc/src/tails.c).
+        if (arg0 == 1 and slot.* != null) {
+            if (psx.weak(TailsEvict, "pc_tails_evict")) |evict| evict();
+        }
         if (slot.* == null) {
             const temp: *v.vs_battle_actor_dat = @ptrCast(@alignCast(c.vs_main_allocHeap(@sizeOf(v.vs_battle_actor_dat)).?));
             const actor: *v.vs_battle_actor = &temp.unk0.unk0.unk0;

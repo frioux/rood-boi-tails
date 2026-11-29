@@ -109,6 +109,9 @@ int pc_analog_move = 1, pc_analog_dead_zone = 20, pc_analog_run = 70;
  * the enemies' free-angle steps carry the step's lost fraction too, so their heading is exact (0 the original's). */
 int pc_analog_pace = 1, pc_analog_curve = 100, pc_analog_min_speed = 10, pc_analog_anim_rate = 100, pc_analog_hysteresis = 15;
 int pc_enemy_free_angle;
+/* tails_mode: 1 (default) a second gamepad that is connected brings a second player into the game, a clone of Ashley beside her that the
+ * second pad moves and fights with (tails.c); 0 never. */
+int pc_tails_mode = 1;
 /* anim_blend: percent; Ashley's slowed stride is drawn at the fraction between its animation ticks (pose_blend.c), so a
  * light push on the stick moves her feet on every image instead of every few. 0 is the original's stepped poses; game
  * state is the same either way (draw only). */
@@ -437,6 +440,7 @@ const Entry entries[] = {
     I("audio_latency_ms", pc_audio_latency_ms), /* 10..500 */
     I("sound_autopan_quirk", pc_sound_autopan_quirk), /* 1: the original's auto pan of types 16 and up; 0: flat */
     I("analog_move", pc_analog_move),
+    I("tails_mode", pc_tails_mode), /* 1: a second gamepad brings in a second player (tails.c) */
     I("analog_dead_zone", pc_analog_dead_zone), /* percent of the stick's travel */
     I("analog_run", pc_analog_run), /* percent: at or past it Ashley runs (analog_pace 0) */
     I("analog_pace", pc_analog_pace), /* 1 continuous speed by the stick's pressure, 0 the original's two paces */
