@@ -86,6 +86,26 @@ typedef unsigned long psx_ulong;
 #define PSX_SIZE(T, n) (n)
 #define PSX_OFFSET(T, field, n) (n)
 
+/* The guest-pointer accessors src/ is still written with (the port's own copy, pc/src/game, no longer has them): on the PS1 a pointer
+ * is already 4 bytes, so each is the plain C the original had and the matched objects do not change. */
+#define psx_ptr(T) T*
+#define psx_get(field) (field)
+#define psx_set(field, pointer) ((field) = (pointer))
+#define psx_copy(dst, src) ((dst) = (src))
+#define psx_raw(field) ((unsigned long)(field))
+#define psx_postinc(field) ((field)++)
+#define psx_add(field, n) ((field) += (n))
+#define psx_set_raw(field, T, value) ((field) = (T)(value))
+#define psx_to_ptr(T, value) ((T)(value))
+#define psx_to_int(T, pointer) ((T)(pointer))
+#define psx_load(T, address)                                                   \
+    psx_to_ptr(T, *(const __UINT32_TYPE__*)(const void*)(address))
+#define psx_store(address, pointer)                                            \
+    ((void)(*(__UINT32_TYPE__*)(void*)(address)                                \
+             = psx_to_int(__UINT32_TYPE__, pointer)))
+#define psx_slot_get(T, base, k) (((T*)(base))[k])
+#define psx_slot_set(T, base, k, value) (((T*)(base))[k] = (value))
+
 #endif
 
 #endif
