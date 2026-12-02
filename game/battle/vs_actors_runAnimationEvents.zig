@@ -13,13 +13,13 @@ fn word5AC(actor: *v.D_800F4538_t) c_int {
     return psx.bitsAt(c_int, &actor._bits_unk5AC_0, 0).*;
 }
 
-const TailsActor = *const fn (c_int) callconv(.c) c_int;
+const TailsMute = *const fn (c_int) callconv(.c) c_int;
 
-/// ROOD_PC: the second player's clone (pc/src/tails.c) plays the attack, hit and fall animations without their effects: the hit frame (op 2:
-/// func_8006C84C), the effect tracks (12, 63) and the weapon trail (14, 15) all apply the action state's effects to its targets, which for the clone are
-/// Ashley's last action's, not its own blow.
+/// ROOD_PC: the second player's clone and the enemy that lunges at it (pc/src/tails.c) play their attack, hit and fall animations without
+/// their effects: the hit frame (op 2: func_8006C84C) and the effect tracks (12, 63) apply the action state's effects to its targets, which for
+/// them are Ashley's last action's, not their own blow. (The weapon trail, ops 14 and 15, reads only the actor's weapon bone points: it plays.)
 fn effectsMuted(id: c_int) bool {
-    if (psx.weak(TailsActor, "pc_tails_actor")) |isClone| return isClone(id) != 0;
+    if (psx.weak(TailsMute, "pc_tails_mute")) |muted| return muted(id) != 0;
     return false;
 }
 
@@ -65,8 +65,8 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
     var sfx0: c_int = undefined;
     var sfx1: c_int = undefined;
     switch (op) {
-        14 => if (!effectsMuted(id)) c.func_8006C480(id, s[1]),
-        15 => if (!effectsMuted(id)) c.func_8006C4A4(id, s[1]),
+        14 => c.func_8006C480(id, s[1]),
+        15 => c.func_8006C4A4(id, s[1]),
         29 => {
             psx.setBits(actor, "unk5AC_21", 1);
             actor.unk1802[0] = 0;

@@ -25,9 +25,11 @@ pub fn vs_battle_aiRecoverMovement(state: ?*v.vs_battle_aiState) callconv(.c) vo
         }
     }
 
-    if (st.movementTargetId != 16) {
-        const actorSlot = psx.at(v.g.vs_actors_actorRecords(), st.movementTargetId).*;
-        const actor: *v.movementActorPosition = @ptrCast(actorSlot.?);
+    // ROOD_PC: a movement target whose actor is gone falls through as no actor target. The second player's blow (pc/src/tails.c) can defeat
+    // an enemy in the field while another moves towards it; the PS1 would read the position from address 0.
+    const targetRecord = if (st.movementTargetId != 16) psx.at(v.g.vs_actors_actorRecords(), st.movementTargetId).* else null;
+    if (targetRecord) |actorSlot| {
+        const actor: *v.movementActorPosition = @ptrCast(actorSlot);
         const direction: c_int = c.ratan2(
             @as(c_int, st.position.v.vx) -% @as(c_int, actor.x),
             @as(c_int, st.position.v.vz) -% @as(c_int, actor.z),

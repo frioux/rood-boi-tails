@@ -1723,9 +1723,10 @@ static void handle_method(int fd, const char* request)
         input_player2(fd, id, params);
     } else if (!strcmp(method, "tails")) {
         /* The drop-in second player (tails.c): {connected: true|false} forces a virtual second pad (false: the real pad's own state again);
-         * {enabled} sets tails_mode; the reply is the state. */
+         * {enabled} sets tails_mode; {lunges} the enemies' lunges at it, {lunge_wait} the frames to the next; the reply is the state. */
         extern int pc_tails_mode; /* project_settings.cpp */
         extern void pc_tails_status(char* out, unsigned size) __attribute__((weak));
+        extern void pc_tails_set_lunges(int on, int wait) __attribute__((weak));
         int flag;
         if (!pc_tails_status) {
             fail(fd, id, -32000, "tails needs the battle build");
@@ -1735,6 +1736,15 @@ static void handle_method(int fd, const char* request)
             pad2_forced = flag;
         if (params && bool_value(member(params, "enabled"), &flag))
             pc_tails_mode = flag;
+        if (params && pc_tails_set_lunges) {
+            int on = -1, wait = -1;
+            long long frames;
+            if (bool_value(member(params, "lunges"), &flag))
+                on = flag;
+            if (number_value(member(params, "lunge_wait"), &frames) && frames >= 0)
+                wait = (int)frames;
+            pc_tails_set_lunges(on, wait);
+        }
         pc_tails_status(result, sizeof result);
         reply(fd, id, result);
     } else if (!strcmp(method, "input")) {

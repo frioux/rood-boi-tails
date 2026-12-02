@@ -380,16 +380,42 @@ Player 2 moves with the left stick or the D-pad (relative to the camera, as
 player 1), walks while R2 is held, jumps with Square (standing or running, as
 Ashley does; it cannot pass through a wall in the air) and attacks with Cross or Circle. The attack is
 real-time on the nearest enemy in reach, for small damage (about 5% of the
-enemy's maximum HP, at most 15, about every 1.5 seconds), with no pause, no
-targeting sphere and no hit effects or sounds of its own. Player 2 plays on in real time
-while player 1's targeting sphere is open and while an action runs (the game
-freezes every other actor then; the helper walks, jumps and swings regardless,
-and its blow does its damage, without the enemy's flinch, which would cut an action's animation short). Enemies do not target it, but it
-takes a hit when an enemy's attack goes off while it stands in the area that
-attack covers; three hits knock it out, and after about 5 seconds it gets back up
-beside Ashley with a short invulnerability window. It warps back to Ashley
-when it falls behind or the room changes, and is hidden during cutscenes. The
-camera follows player 1 only, and Ashley cannot target the helper.
+enemy's maximum HP, at most 15, about every 1.5 seconds), with no pause and no
+targeting sphere. A blow that lands plays the weapon's hit sound (the game's own
+table, by weapon category) and the game's hit spark (secondary effect 1) at the
+enemy, the swing plays its own whoosh, and a weapon trail plays if the animation
+has one (Ashley's swings seen so far have none); the enemy flinches and its AI is staggered for a moment.
+
+**Triangle, held, is a charged hit.** The helper takes the game's cast wind-up
+stance and stands still while it charges (its tint whitens with the charge and
+pulses at the full charge, about a second). Released before 0.4 s it is the
+ordinary light swing. Released after, it is a heavy swing: 3 times the light
+blow's damage (and cap), 1.5 times its reach, on every enemy in reach, with a
+cooldown of about 2.5 seconds. A hit taken while charging loses the charge.
+
+Player 2 plays on in real time while player 1's targeting sphere is open and
+while an action runs (the game freezes every other actor then; the helper
+walks, jumps, charges and swings regardless). Its blows do their damage, sound
+and spark then too, but the enemy's flinch is held back (it would cut an
+action's animation short; on the action's user, the hit frame would never come)
+and played on the first frame of the field after the action.
+
+Enemies do not target the helper (it is out of the actors' chain), but it is hurt
+in two ways. When an enemy's attack goes off while it stands in the area that
+attack covers, it takes a hit; and now and then (a random 4 to 8 seconds apart,
+one enemy at a time, only in the free field) an idle enemy beside it lunges at it:
+a real-time melee swing, with no battle action and no pause, whose blow lands
+a moment into the swing if the helper is still in its reach and on the ground
+(walking or jumping away, or flinching the enemy first with a blow, avoids it).
+The enemy's AI is held for the swing and let go when it ends or on any way out
+(the enemy falling, the helper knocked out, hidden, put aside for a menu or
+removed, a room change, the field leaving free-roam). Three hits knock the
+helper out, and after about 5 seconds it gets back up beside Ashley with a short
+invulnerability window (no lunges while it is down or invulnerable). It warps
+back to Ashley when it falls behind or the room changes, and is hidden during
+cutscenes. The camera follows player 1 only, and Ashley cannot target the
+helper. RPC `tails {lunges: false}` turns the lunges off (the tests do, outside
+their own section).
 
 ### Weapon slots (optional)
 
@@ -2541,7 +2567,7 @@ redraws at about 60 Hz, and after each request):
 | `step` | `vsyncs` | run exactly N vsyncs, then pause |
 | `rumble` | `reset` | the game's actuator bytes (`small`, `large`) and the SDL motor values last sent (`low`, `high`, 0..65535) with the number of rumble calls (`pc/src/boot_gamepad.c`) |
 | `input` | `player` (1 default, or 2: the second player's buttons and `left_stick` instead; not recorded), `buttons` (name or list), `right_stick` (`[x, y]`, -1..1, down +y), `left_stick` (the same: analog movement), `triggers` (`[l2, r2]`, 0..1 past the press point), `vsyncs` | hold PS1 buttons and/or the right stick (the camera) and/or the triggers' analog travel (the map's zoom; the L2 / R2 bits come from `buttons`); works unfocused |
-| `tails` | `connected` (bool: force a virtual second gamepad on or off), `enabled` (bool: the setting `tails_mode`) | tails mode's helper: its status (position, HP, knocked out, attack timer, `jump_state` (0 on the floor, 2 wind-up, 3 flight, 4 landing) and `vy`), the setting and whether a second gamepad is connected; `{"connected": true}` attaches a virtual one for tests |
+| `tails` | `connected` (bool: force a virtual second gamepad on or off), `enabled` (bool: the setting `tails_mode`), `lunges` (bool: the enemies' lunges at the helper), `lunge_wait` (frames until the next lunge) | tails mode's helper: its status (position, HP, knocked out, attack timer, `jump_state` (0 on the floor, 2 wind-up, 3 flight, 4 landing) and `vy`, `pose` (1 swing, 2 hurt, 3 charging), `attack` (the last blow: target, damage, `heavy`, the swing `cooldown`, and the counts of hit `sounds`, `sparks`, `flinches` and `flinches_owed` (held back by the action mode)), `charge` (`frames`, the cue's `glow` of 256, `last`), `lunge` (`slot` of the lunging enemy (0: none), `held` (its AI hold), `started`, `landed`, `wait`), `effects` (running secondary effects: all, hit sparks, weapon trails)), the setting and whether a second gamepad is connected; `{"connected": true}` attaches a virtual one for tests |
 | `camera_stick` | the settings without `camera_stick_` (`enabled`, `speed`, ..., `r3_reset`, `idle_reset`, `keys`), `action` (`reset`) | the right-stick camera: settings and state (zoom, distances, collision hit, yaw; the first-person look: `first_person`, `fp_looks`, `fp_step`) |
 | `camera_options` | `map_invert`, `map_controls`, `fp_invert_y` | the optional map panning and first-person up/down inversions and the map's stick controls (settings `qol_map_invert`, `qol_map_controls` 0 Modern / 1 Original, `qol_fp_invert_y`) |
 | `skip_charging` | `mode` (0/1 or `off`/`skip`), `who` (0/1 or `mine`/`all`), `name`, `hold_mine`, `hold_enemy` (seconds), `kinds`, `pump`, `pin`, `reset` | battle charging skip (settings `qol_skip_charging`, `qol_skip_charging_who`; pc/src/dev_rpc.c has the fields): whether this vsync is in a wind-up and skipped or hidden, the counters since the last reset (wind-ups, their vsyncs per phase, skipped, hidden, presented, wall `ms`), the view at the last release, the actions that ended; tests: `kinds` (a mask of spells, enemy arts, Break Arts, items), `pump` (the effect's files a step a frame when false), `pin` (seed the random numbers at each action's end) |
