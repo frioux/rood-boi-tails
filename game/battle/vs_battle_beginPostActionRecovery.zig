@@ -1,6 +1,15 @@
 //! Battle cleanup on a new turn: clears the enemy actors that are not the target and resets the camera and tick speed (pc/src/game/BATTLE/BATTLE.PRG/146C.c).
+const psx = @import("common").psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
+
+const TailsActor = *const fn (c_int) callconv(.c) c_int;
+
+/// ROOD_PC: the second player's clone (pc/src/tails.c) plays on in real time through an action: its animation is not reset to its base pose.
+fn isTailsClone(i: c_int) bool {
+    if (psx.weak(TailsActor, "pc_tails_actor")) |isClone| return isClone(i) != 0;
+    return false;
+}
 
 /// orig: vs_battle_beginPostActionRecovery (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Runs the per-actor cleanup for slots 0..15 (except the target), then resets the camera, the CLUT state and the tick speed.
@@ -8,7 +17,7 @@ pub fn vs_battle_beginPostActionRecovery(arg0: c_int) callconv(.c) void {
     var i: c_int = 0;
     while (i < 16) : (i +%= 1) {
         // Each condition is evaluated in C's order and short-circuits the same way.
-        if (i != @as(c_int, v.g.vs_battle_actionState().*.?.unk8.primaryTarget.target.targetActor) and
+        if (i != @as(c_int, v.g.vs_battle_actionState().*.?.unk8.primaryTarget.target.targetActor) and !isTailsClone(i) and
             (c.vs_actors_actorStateFlags(i) & 0x01000000) == 0 and
             (c.vs_actors_actorStateFlags(i) & 1) != 0)
         {

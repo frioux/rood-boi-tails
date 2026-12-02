@@ -1,9 +1,10 @@
 /* Tails mode, the game side: a drop-in second player, as Tails in Sonic 2. With a second gamepad connected (and the setting tails_mode on,
  * the default), a second character appears next to Ashley: a clone of her, tinted, that player 2 moves freely in real time. The camera
  * keeps following Ashley. Player 2 swings at the nearest hostile in reach on a button (a light attack: no pause, no targeting sphere),
- * can be hurt and knocked out by the enemies' attacks, gets back up after a few seconds, and is brought back beside Ashley when it
- * falls behind or the room changes. It leaves when the pad does. Compiled with the game headers; its statics are game state (save
- * states, rewind: build_boot.py).
+ * jumps on another, can be hurt and knocked out by the enemies' attacks, gets back up after a few seconds, and is brought back beside
+ * Ashley when it falls behind or the room changes. It plays on in real time while player 1's targeting sphere is open and while an action
+ * runs (battle mode 2: the game then freezes every other actor and runs no movement pass; see playable). It leaves when the pad does.
+ * Compiled with the game headers; its statics are game state (save states, rewind: build_boot.py).
  *
  * The clone is an actor in slot 1, the game's own "ally" slot that nothing fills (a script's NPC may: pc_tails_evict). It is made as Ashley
  * is (vs_actors_createActorWithEquipment, INITBTL's vs_actors_spawnAshleyWithEquipment) with her stats copied, then:
@@ -13,7 +14,10 @@
  *   - left with unk27 == 0x80, so the vitals pass, the defeat and loot code ignore it: its HP, KO and revival are here.
  * Player 1's pad word and analog state are not touched: player 2's input is read here (the second gamepad, the RPC's `input` with
  * "player": 2) and written as the movement request enemies' commands write (func_800B64CC, kind 1: the movement pass of slots other than
- * 0 consumes only that). Hooks (ROOD_PC): battle_exec.zig calls pc_tails_update once a logic frame; vs_battle_applyActionTargetEffects
+ * 0 consumes only that). A jump is Ashley's (vs_actors_beginActorJumpMovement, the game's wind-up, flight and landing); the game gives an
+ * actor other than slot 0 no step to promote a running jump and no wall in the air, so those are done here (jump, air_walls). Hooks (ROOD_PC):
+ * battle_exec.zig calls pc_tails_update once a logic frame; commit_action.zig and vs_battle_beginPostActionRecovery.zig leave the clone
+ * out of their func_8009E5C4 loops (an action's start would reset its animation: pc_tails_actor); vs_battle_applyActionTargetEffects
  * pc_tails_action_applied (an enemy's action landed); vs_actors_queueScriptedActorSpawn pc_tails_evict; vs_actors_runAnimationEvents
  * pc_tails_actor (the clone's animations start no effects: they would apply Ashley's last action again); room_warp.c pc_tails_room_loaded;
  * actor_prepare.c pc_tails_tint; occlusion.c pc_tails_actor (Ashley's kind of subject, not an enemy's); dev_rpc.c the `tails` method
@@ -61,6 +65,7 @@ extern u_int D_800F196C; /* the battle's mode: 1 free, 2 while an action runs, 3
 extern char vs_event_playbackPhase; /* an event script is running */
 extern short vs_event_roomChangeState; /* a script room change is pending */
 extern unsigned char* vs_battle_actionState;
+extern int D_800F1968; /* nonzero: the game holds the room's movement pass (a reward pause) */
 int _removeActor(vs_battle_actor* actor);
 int _removeActorAtIndex(u_int index, int arg1);
 int ratan2(int, int);
@@ -89,7 +94,7 @@ int func_80093B68(int actor, int limb, int value, int flags); /* the damage numb
 #define TAILS_REACH 224 /* the swing's reach, units (128 to a tile), plus the target's collision radius */
 #define TAILS_WARP_DISTANCE (6 * 128) /* farther from Ashley than this: brought back beside her */
 #define TAILS_WARP_HEIGHT 384 /* ... or this far above or below */
-#define TAILS_AIRBORNE_FRAMES TAILS_FPS /* falling or stuck in the air this long: brought back */
+#define TAILS_AIRBORNE_FRAMES (3 * TAILS_FPS) /* falling or stuck in the air this long: brought back (a jump takes about 0.7 s, a long fall more) */
 #define TAILS_GONE_FRAMES TAILS_FPS /* the pad has been gone this long: it leaves */
 #define TAILS_RETRY_FRAMES TAILS_FPS /* after a spawn the game refused */
 #define TAILS_STASH_FRAMES (2 * TAILS_FPS) /* the menu is shut but slot 1 is not free yet: waited for this long */
@@ -97,6 +102,8 @@ int func_80093B68(int actor, int limb, int value, int flags); /* the damage numb
 #define TAILS_STICK_DEAD 0.2f
 #define TAILS_ATTACK_BUTTON ((1u << 5) | (1u << 6)) /* Circle or Cross */
 #define TAILS_WALK_BUTTON (1u << 1) /* R2: walk */
+#define TAILS_JUMP_BUTTON (1u << 7) /* Square */
+#define TAILS_JUMP_SLACK 8 /* a floor this much above its feet, or less, is not a wall for a jump */
 /* The tint: the room's light on Ashley's model, times this (per channel, 128 = unchanged): a cool blue. */
 #define TAILS_TINT_R 96
 #define TAILS_TINT_G 136
@@ -121,7 +128,7 @@ static struct {
     int ko_left, invulnerable, cooldown;
     int pose, pose_age; /* a swing or a hit's reaction plays: nothing else moves it */
     int swing_left, swing_target; /* frames to the blow, the slot it was aimed at (-1: the air) */
-    int react, react_x, react_y, react_z; /* a hit's reaction waits for the field (the action mode freezes the animation) */
+    int react, react_x, react_y, react_z; /* a hit's reaction waits for the swing in progress, if any */
     int airborne;
     int retry;
     int episode, hit_episode; /* the action modes seen, the one that last hurt it */
@@ -174,6 +181,16 @@ static int free_roam(void)
 {
     return D_800F196C == 1 && vs_battle_screenTransitionStep == 0 && vs_event_playbackPhase == 0 && vs_event_roomChangeState == 0
         && !vs_main_stateFlags.gameOver;
+}
+/* The clone plays: free-roam, the targeting sphere open or an action running (mode 2: the game freezes every other actor and runs no
+ * movement pass, so it is run for the clone here; the swing and walk below need nothing else), Ashley drawing or sheathing her weapon (10)
+ * and the room's gimmicks moving (12: the game's follow camera runs the movement pass in both, as in 1). Not the modes that hand the
+ * camera to an interaction (8 a trap, 9 a chest and its contents, 11 an object) or to a menu or first-person view (4 to 7, 3 an event). */
+static int playable(void)
+{
+    int m = (int)D_800F196C;
+    return (m == 1 || m == 2 || m == 10 || m == 12) && D_800F1968 == 0 && vs_battle_screenTransitionStep == 0 && vs_event_playbackPhase == 0
+        && vs_event_roomChangeState == 0 && !vs_main_stateFlags.gameOver;
 }
 static int in_event(void) { return D_800F196C == 3 || vs_event_playbackPhase != 0; }
 
@@ -253,6 +270,8 @@ static void place_beside_ashley(void)
     pl.unk0_24 = (u_int)(BODY(her)->facing >> 4) & 0xFF;
     vs_actors_placeActorInRoom(1, &pl, 0, 0);
     BODY(me)->unkA_0 = 0;
+    BODY(me)->unk11 = 0;
+    BODY(me)->unk34.vx = BODY(me)->unk34.vy = BODY(me)->unk34.vz = 0;
     S.airborne = 0;
     S.pose = POSE_NONE;
     S.swing_left = 0;
@@ -550,20 +569,86 @@ static int heading(unsigned pad, int* angle, int* run)
     return 1;
 }
 
+/* The heading and speed player 2 asks for (the walk's or the run's), or 0 when nothing is held. */
+static int pace(unsigned pad, int* angle, int* speed)
+{
+    vs_battle_actor2* st = stats_of(act(1));
+    int run = 4096;
+    if (!st || !heading(pad, angle, &run))
+        return 0;
+    *speed = run == 0 ? st->unk31 * 4096 : (int)((long long)st->unk33 * 4096 * run / 4096);
+    if (*speed < 1)
+        *speed = 1;
+    return 1;
+}
+
 /* The movement request of this frame (the pass that follows consumes it, moves the clone with the game's collision and plays its stride).
  * Nothing held is a request of no speed: it stops the stride too. */
 static void walk(D_800F4538_t* me, unsigned pad)
 {
-    vs_battle_actor2* st = stats_of(act(1));
-    int angle = BODY(me)->facing & 0xFFF, run = 4096, speed = 0;
-    if (!st)
-        return;
-    if (heading(pad, &angle, &run)) {
-        speed = run == 0 ? st->unk31 * 4096 : (int)((long long)st->unk33 * 4096 * run / 4096);
-        if (speed < 1)
-            speed = 1;
-    }
+    int angle = BODY(me)->facing & 0xFFF, speed = 0;
+    pace(pad, &angle, &speed);
     func_800B64CC(1, angle, speed, angle);
+}
+
+/* ---- jumping ---- */
+
+/* The jump, as Ashley's (vs_actors_beginActorJumpMovement; the game's wind-up, flight and landing in vs_actors_updateActorJumpAndFall, which
+ * its movement pass runs for any actor in the air). Standing: the game's wind-up. Running: the game promotes the request to the flight for slot 0
+ * only (vs_actors_moveActorWithCollision), so that is done here: the step of a frame, as that function computes it, in the velocity the
+ * flight applies, the jump's animation, the wind-up (which takes off at once for a running jump), and the heading it faces. */
+static void jump(D_800F4538_t* me, unsigned pad)
+{
+    int angle = BODY(me)->facing & 0xFFF, speed = 0, a;
+    pace(pad, &angle, &speed);
+    vs_actors_beginActorJumpMovement(1, angle, speed);
+    me->unk181A = 0; /* takes off, not a platform's jump */
+    BODY(me)->unk34.vx = BODY(me)->unk34.vz = 0;
+    if (BODY(me)->unkA_0 != 1)
+        return; /* the standing jump (or the game refused: nothing started) */
+    if (speed / 4096 >= me->unk5B9 && !(me->unk5B0_0 & 4))
+        speed = me->unk5BA << 12; /* the cap vs_actors_moveActorWithCollision puts on a running jump */
+    a = 0xC00 - angle;
+    BODY(me)->unk34.vx = (short)((long long)rcos(a) * speed / 0x1000000);
+    BODY(me)->unk34.vz = (short)((long long)rsin(a) * speed / 0x1000000);
+    BODY(me)->facing = (short)angle;
+    vs_actors_playActorAnimation(1, 0x30, 0, 4);
+    BODY(me)->unkA_0 = 2;
+}
+
+/* Whether a step of (dx, dz) from the clone's position is open to it in the air: a floor there, and not above its feet (a wall's side). */
+static int air_open(int dx, int dz, int feet)
+{
+    SVECTOR p = BODY(mine())->position;
+    int floor = vs_field_sampleActorSupportHeight(&p, dx, dz, 1);
+    return floor > -3000 && floor < 3000 && floor >= feet - TAILS_JUMP_SLACK;
+}
+
+/* The game moves an actor other than Ashley through the air with no wall (vs_actors_updateActorJumpAndFall only lands it): a step that would
+ * enter a solid, leave the floor or go into the side of a block is dropped, an axis at a time, so it slides along. */
+static void air_walls(D_800F4538_t* me)
+{
+    SVECTOR* v = &BODY(me)->unk34;
+    int feet = BODY(me)->position.vy + v->vy;
+    if ((v->vx | v->vz) == 0 || air_open(v->vx, v->vz, feet))
+        return;
+    if (v->vx && !air_open(v->vx, 0, feet))
+        v->vx = 0;
+    if (v->vz && !air_open(0, v->vz, feet))
+        v->vz = 0;
+    if ((v->vx | v->vz) && !air_open(v->vx, v->vz, feet))
+        v->vx = v->vz = 0;
+}
+
+/* The game's movement pass moves the clone this frame (the follow camera runs it in modes 1, 10 and 12, skipping a hidden actor: the blink
+ * is one). Otherwise it is run here, once. */
+static void advance(D_800F4538_t* me)
+{
+    int m = (int)D_800F196C;
+    if (BODY(me)->unkA_0 == 3)
+        air_walls(me);
+    if (!((m == 1 || m == 10 || m == 12) && !BODY(me)->skip))
+        vs_actors_updateActorMovement(1);
 }
 
 /* ---- fighting ---- */
@@ -637,6 +722,10 @@ static void strike(D_800F4538_t* me)
     S.last_damage = dmg;
     S.last_target_hp = st->currentHP;
     vs_battle_queueActorStatChangeNumber(t, -1, (int)((unsigned)dmg | 0x80000000u), 0);
+    /* In the action mode the blow's damage and number apply, and the enemy may fall (its defeat is the vitals pass's, when the field runs
+     * again). Its hit reaction and notice wait for the field: they would cut an action's animation short. */
+    if (D_800F196C == 2)
+        return;
     func_8009EA14(t, &BODY(me)->position);
     func_800E4C64(t);
 }
@@ -778,8 +867,9 @@ void pc_tails_update(void)
         else
             place_beside_ashley();
     }
-    if (!free_roam())
-        return; /* the game holds it: a menu, a transition, an action */
+    if (!playable())
+        return; /* the game holds it: a menu, a transition, an event's camera */
+    BODY(me)->freeze = 1; /* (the animate bit: the targeting sphere and an action's start clear it on everyone but the actor) */
     pad = pad_buttons();
     pressed = pad & ~S.buttons;
     S.buttons = pad;
@@ -795,9 +885,10 @@ void pc_tails_update(void)
     if (S.state == KO) {
         if (--S.ko_left <= 0)
             revive();
+        advance(me);
         return;
     }
-    /* A hit's reaction, now that the field runs (the action mode holds the animations). */
+    /* A hit's reaction (it waits out a swing in progress). */
     if (S.react && S.pose != POSE_SWING) {
         SVECTOR from;
         memset(&from, 0, sizeof from);
@@ -818,11 +909,16 @@ void pc_tails_update(void)
             S.pose = POSE_NONE;
             vs_actors_playActorAnimation(1, 1, 0, 0);
         }
+    } else if (BODY(me)->unkA_0 != 0) {
+        /* in the air or landing: the game's flight, which takes no request */
     } else if ((pressed & TAILS_ATTACK_BUTTON) && S.cooldown == 0) {
         swing(me);
+    } else if ((pressed & TAILS_JUMP_BUTTON) && BODY(me)->unkA_3 == 0) {
+        jump(me, pad);
     } else {
         walk(me, pad);
     }
+    advance(me);
     /* Falling behind: far, or stuck in the air, or not on Ashley's floor. */
     {
         int dx = BODY(me)->position.vx - BODY(her)->position.vx, dz = BODY(me)->position.vz - BODY(her)->position.vz;
@@ -847,10 +943,10 @@ void pc_tails_status(char* out, unsigned size)
     snprintf(out, size,
         "{\"enabled\":%s,\"connected\":%s,\"spawned\":%s,\"slot\":%d,\"hp\":%d,\"max_hp\":%d,\"state\":\"%s\","
         "\"position\":[%d,%d,%d],\"tile\":[%d,%d],\"facing\":%d,\"animation\":%d,\"ko_frames_left\":%d,\"invulnerable_frames\":%d,"
-        "\"airborne\":%d,\"pose\":%d,\"foreign_slot1\":%s,\"attack\":{\"target\":%d,\"damage\":%d,\"target_hp\":%d}}",
+        "\"airborne\":%d,\"jump_state\":%d,\"vy\":%d,\"pose\":%d,\"foreign_slot1\":%s,\"attack\":{\"target\":%d,\"damage\":%d,\"target_hp\":%d}}",
         pc_tails_mode ? "true" : "false", pad_connected() ? "true" : "false", me ? "true" : "false", me ? 1 : -1, me ? S.hp : 0,
         TAILS_MAX_HP, state, me ? BODY(me)->position.vx : 0, me ? BODY(me)->position.vy : 0, me ? BODY(me)->position.vz : 0,
         me ? BODY(me)->currentTileX : 0, me ? BODY(me)->currentTileZ : 0, me ? BODY(me)->facing : 0, me ? me->animationId : 0,
-        S.state == KO ? S.ko_left : 0, S.invulnerable, S.airborne, S.pose, !me && vs_battle_actors[1] ? "true" : "false", S.last_target,
+        S.state == KO ? S.ko_left : 0, S.invulnerable, S.airborne, me ? BODY(me)->unkA_0 : 0, me ? BODY(me)->unk34.vy : 0, S.pose, !me && vs_battle_actors[1] ? "true" : "false", S.last_target,
         S.last_damage, S.last_target_hp);
 }

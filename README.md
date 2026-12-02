@@ -77,8 +77,9 @@ with design notes in [`pc/docs/`](pc/docs).
   ported from eremtsov's QoL mod; off by default, memory cards stay
   compatible with the mod and the unmodded game.
 - **Second player (tails mode).** A second gamepad drops in a tinted clone of
-  Ashley as a helper: it follows player 1's camera, has a real-time light attack
-  and is knocked out and revives. On by default; `tails_mode` in the settings.
+  Ashley as a helper: it follows player 1's camera, jumps (Square), has a
+  real-time light attack, plays on while player 1's actions run, and is knocked
+  out and revives. On by default; `tails_mode` in the settings.
 - **Camera and view options.** The right stick turns and zooms the game's own
   follow camera; optional *smart* cutaway walls hide only the walls actually
   between the camera and Ashley; optional MMPX upscaling for 2D/UI.

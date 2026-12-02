@@ -377,10 +377,14 @@ the port's chords (Travel, save states, photo, fast-forward), the button
 prompts, rumble or input recordings.
 
 Player 2 moves with the left stick or the D-pad (relative to the camera, as
-player 1), walks while R2 is held, and attacks with Cross or Circle. The attack is
+player 1), walks while R2 is held, jumps with Square (standing or running, as
+Ashley does; it cannot pass through a wall in the air) and attacks with Cross or Circle. The attack is
 real-time on the nearest enemy in reach, for small damage (about 5% of the
 enemy's maximum HP, at most 15, about every 1.5 seconds), with no pause, no
-targeting sphere and no hit effects or sounds of its own. The helper cannot jump. Enemies do not target it, but it
+targeting sphere and no hit effects or sounds of its own. Player 2 plays on in real time
+while player 1's targeting sphere is open and while an action runs (the game
+freezes every other actor then; the helper walks, jumps and swings regardless,
+and its blow does its damage, without the enemy's flinch, which would cut an action's animation short). Enemies do not target it, but it
 takes a hit when an enemy's attack goes off while it stands in the area that
 attack covers; three hits knock it out, and after about 5 seconds it gets back up
 beside Ashley with a short invulnerability window. It warps back to Ashley
@@ -2537,7 +2541,7 @@ redraws at about 60 Hz, and after each request):
 | `step` | `vsyncs` | run exactly N vsyncs, then pause |
 | `rumble` | `reset` | the game's actuator bytes (`small`, `large`) and the SDL motor values last sent (`low`, `high`, 0..65535) with the number of rumble calls (`pc/src/boot_gamepad.c`) |
 | `input` | `player` (1 default, or 2: the second player's buttons and `left_stick` instead; not recorded), `buttons` (name or list), `right_stick` (`[x, y]`, -1..1, down +y), `left_stick` (the same: analog movement), `triggers` (`[l2, r2]`, 0..1 past the press point), `vsyncs` | hold PS1 buttons and/or the right stick (the camera) and/or the triggers' analog travel (the map's zoom; the L2 / R2 bits come from `buttons`); works unfocused |
-| `tails` | `connected` (bool: force a virtual second gamepad on or off), `enabled` (bool: the setting `tails_mode`) | tails mode's helper: its status (position, HP, knocked out, attack timer), the setting and whether a second gamepad is connected; `{"connected": true}` attaches a virtual one for tests |
+| `tails` | `connected` (bool: force a virtual second gamepad on or off), `enabled` (bool: the setting `tails_mode`) | tails mode's helper: its status (position, HP, knocked out, attack timer, `jump_state` (0 on the floor, 2 wind-up, 3 flight, 4 landing) and `vy`), the setting and whether a second gamepad is connected; `{"connected": true}` attaches a virtual one for tests |
 | `camera_stick` | the settings without `camera_stick_` (`enabled`, `speed`, ..., `r3_reset`, `idle_reset`, `keys`), `action` (`reset`) | the right-stick camera: settings and state (zoom, distances, collision hit, yaw; the first-person look: `first_person`, `fp_looks`, `fp_step`) |
 | `camera_options` | `map_invert`, `map_controls`, `fp_invert_y` | the optional map panning and first-person up/down inversions and the map's stick controls (settings `qol_map_invert`, `qol_map_controls` 0 Modern / 1 Original, `qol_fp_invert_y`) |
 | `skip_charging` | `mode` (0/1 or `off`/`skip`), `who` (0/1 or `mine`/`all`), `name`, `hold_mine`, `hold_enemy` (seconds), `kinds`, `pump`, `pin`, `reset` | battle charging skip (settings `qol_skip_charging`, `qol_skip_charging_who`; pc/src/dev_rpc.c has the fields): whether this vsync is in a wind-up and skipped or hidden, the counters since the last reset (wind-ups, their vsyncs per phase, skipped, hidden, presented, wall `ms`), the view at the last release, the actions that ended; tests: `kinds` (a mask of spells, enemy arts, Break Arts, items), `pump` (the effect's files a step a frame when false), `pin` (seed the random numbers at each action's end) |

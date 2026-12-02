@@ -4,6 +4,14 @@ const psx = @import("common").psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
 
+const TailsActor = *const fn (c_int) callconv(.c) c_int;
+
+/// ROOD_PC: the second player's clone (pc/src/tails.c) plays on in real time through an action: its animation is not reset to its base pose.
+fn isTailsClone(i: c_int) bool {
+    if (psx.weak(TailsActor, "pc_tails_actor")) |isClone| return isClone(i) != 0;
+    return false;
+}
+
 /// vs_battle_actionState, read at each use as the C does.
 fn state() *v.vs_battle_ActionState {
     return v.g.vs_battle_actionState().*.?;
@@ -120,7 +128,7 @@ pub fn commitAction(kind: c_int) callconv(.c) void {
     v.g._cameraMode().* = 4;
     var i: c_int = 0;
     while (i < 16) : (i += 1) {
-        if (i != state().unk8.primaryTarget.target.targetActor) {
+        if (i != state().unk8.primaryTarget.target.targetActor and !isTailsClone(i)) {
             c.func_8009E5C4(i);
         }
     }

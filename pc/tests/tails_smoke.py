@@ -12,10 +12,14 @@ enemies), and RPC `tails {connected: true}` plugs in a second pad:
      later it is up beside Ashley with its health and a moment of invulnerability;
   4. its Cross swings at the nearest hostile: the enemy's health falls by max / 20 (1..15); more swings bring it to 0 and the game
      removes it (its own defeat, not ours);
-  5. a room change (beside Ashley in the new room), the menu (the clone steps out of slot 1 for the menu's model preview and comes
+  5. Square makes it jump, as Ashley does (standing and running: it leaves the floor, comes down on it, is not brought back by the
+     fall-behind watchdog); a running jump into a wall does not go through it; the same in the action mode: with Ashley's targeting sphere
+     open and while her action runs, player 2 still walks (stride animation), jumps and swings (an enemy's health falls, and its
+     blows can bring one to 0: the game defeats it when the field runs, and Ashley acts as before);
+  6. a room change (beside Ashley in the new room), the menu (the clone steps out of slot 1 for the menu's model preview and comes
      back), a save state rewind, the pad gone (the clone and its heap blocks leave: the heap's free total is what it was), tails_mode off
      and on;
-  6. with no second pad nothing is in slot 1, the game plays on, and no crash.
+  7. with no second pad nothing is in slot 1, the game plays on, and no crash.
 
     python3 pc/tests/tails_smoke.py [--out DIR]
 """
@@ -187,6 +191,171 @@ def main():
                 break
         settle()
 
+        # 2b. jumping: standing, running, and into a wall (a flat floor at y 0: the room's raised floor, 128 up, is a box that a jump
+        # from inside it would only climb out of)
+        FLAT = (foe[0] + 128, 0, 330)
+        place(0, foe[0], 0, 330)
+        game.run(4)
+        place(1, *FLAT)
+        game.run(6)
+
+        def jump_from(hold, stick, steps=36):
+            """Player 2 presses Square (with the stick, if any); the clone watched for `steps` samples of two vsyncs: how high it got, how far
+            it went, whether it stands on the floor again, the longest step between two samples (a warp is a long one) and the longest the
+            watchdog's counter ran."""
+            before = position(1)
+            game.call("input", player=2, buttons="square", left_stick=stick, vsyncs=3) if stick else game.call("input", player=2, buttons="square", vsyncs=3)
+            game.run(3)
+            if stick:
+                game.call("input", player=2, left_stick=stick, vsyncs=hold)
+            high, far, prev, step_max, count, states, zmin = before[1], 0, before, 0, 0, set(), before[2]
+            for _ in range(steps):
+                game.run(2)
+                now, st = position(1), tails()
+                high = min(high, now[1])
+                zmin = min(zmin, now[2])
+                far = max(far, flat(before, now))
+                step_max = max(step_max, flat(prev, now))
+                count = max(count, st["airborne"])
+                states.add(st["jump_state"])
+                prev = now
+            st = tails()
+            return {"rise": before[1] - high, "far": far, "end": position(1), "ground": before[1], "state": st["jump_state"], "step": step_max,
+                    "count": count, "states": states, "from": before, "zmin": zmin}
+
+        def grounded():
+            for _ in range(20):
+                st = tails()
+                if st["state"] == "active" and st["jump_state"] == 0 and st["pose"] == 0:
+                    return True
+                game.run(6)
+            return False
+
+        check(grounded(), "player 2 stands on the floor")
+        j = jump_from(0, None)
+        check(j["rise"] > 60 and 3 in j["states"], f"Square jumps standing: it rises {j['rise']} units (jump states {sorted(j['states'])})")
+        check(j["state"] == 0 and abs(j["end"][1] - j["ground"]) <= 8 and j["far"] < 40,
+              f"... and lands on the floor where it was (state {j['state']}, {j['from']} -> {j['end']})")
+        check(j["step"] < 150 and j["count"] < 60, f"... the watchdog did not bring it back (longest step {j['step']:.0f}, airborne counter {j['count']})")
+        game.run(30)
+        check(grounded(), "player 2 stands again")
+        j = jump_from(40, [0.0, 0.9])
+        check(j["rise"] > 60 and j["far"] > 80, f"Square running jumps: it rises {j['rise']} and travels {j['far']:.0f} units")
+        check(j["step"] < 150 and j["count"] < 60, f"... not brought back (longest step {j['step']:.0f}, airborne counter {j['count']})")
+        game.run(60)
+        check(grounded() and abs(position(1)[1] - j["ground"]) <= 200, f"... and stands on a floor again ({j['from']} -> {position(1)})")
+        game.screenshot(str(out / "jump.png"))
+
+        def wall_ahead():
+            """A wall along the z axis: two sticks (the camera is turned: both walk toward lower z) that the clone walks into and stops
+            dead, at about the same z (a step's reach), with the heading's unit step of the first. Walked from the flat spot, a few steps from the wall; it
+            must stand still for the last samples (a walk that merely ran out of time is no wall)."""
+            stops = []
+            for stick in ([0.0, 0.9], [0.9, 0.0]):
+                place(1, *FLAT)
+                game.run(6)
+                start = position(1)
+                game.call("input", player=2, left_stick=stick, vsyncs=90)
+                last = None
+                for _ in range(40):
+                    game.run(4)
+                    at = position(1)
+                    still = last is not None and flat(at, last) == 0
+                    last = at
+                    if still and flat(start, at) > 40:
+                        break
+                    still = False
+                game.run(100)  # (the held stick runs out)
+                if not still or at[2] >= start[2]:
+                    return None, start, at
+                stops.append((stick, start, at))
+            (stick, start, end), (_, _, other) = stops
+            return (stick, start, end) if abs(end[2] - other[2]) <= 16 else (None, start, end)
+
+        stick, start, end = wall_ahead()
+        check(stick is not None, f"a wall to run into: stopped dead at z {end[2]} from {start} to {end}")
+        if stick is not None:
+            ux, uz = (end[0] - start[0]) / flat(start, end), (end[2] - start[2]) / flat(start, end)
+            near = (round(end[0] - ux * 90), end[1], round(end[2] - uz * 90))
+            place(1, *near)
+            place(0, near[0] - 128, 0, near[2] + 128)
+            game.run(8)
+            before = position(1)
+            j = jump_from(60, stick, steps=45)
+            check(j["zmin"] >= end[2] - 12 and j["far"] > 40,
+                  f"a running jump toward a wall stops at it (lowest z {j['zmin']}, the wall at {end[2]}; went {j['far']:.0f} units, sliding along it)")
+            check(j["state"] == 0 and abs(position(1)[1] - before[1]) <= 100 and flat(position(1), position(0)) < 6 * 128,
+                  f"... and lands in the room, on a floor ({before} -> {position(1)}, jump state {j['state']})")
+
+        # 2c. in the action mode: the targeting sphere open (player 1's: mode 2, camera 1, an action chosen; an enemy's attack is mode 2
+        # as well), then Ashley's action running
+        def sphere_open():
+            return game.value("D_800F196C") == 2 and game.value("_cameraMode") == 1 and game.value("vs_battle_actionState->unk8.actionIndex") != 0
+
+        def open_sphere():
+            for _ in range(6):
+                settle()
+                place(0, foe[0], 0, foe[2] - 130)
+                game.run(4)
+                place(1, foe[0] + 30, 0, foe[2] - 100)
+                game.run(6)
+                game.press("circle", vsyncs=3, settle=40)
+                if sphere_open():
+                    return True
+            return False
+
+        check(open_sphere() and game.value("vs_battle_actionState->previewCount") > 0, f"the targeting sphere is open (mode {game.value('D_800F196C')}, camera {game.value('_cameraMode')})")
+        a0, c0 = position(0), position(1)
+        game.call("input", player=2, left_stick=[0.0, -0.9], vsyncs=20)
+        game.run(12)
+        check(animation() in STRIDE and sphere_open(), f"in the action mode, player 2's stick gives a stride (animation {tails()['animation']})")
+        game.run(14)
+        c1 = position(1)
+        check(flat(c0, c1) > 30 and position(0) == a0, f"... and moves the clone ({c0} -> {c1}) and not Ashley")
+        check(grounded(), "... which stands on the floor")
+        j = jump_from(0, None, steps=40)
+        check(sphere_open() and j["rise"] > 60 and j["state"] == 0 and j["step"] < 150, f"... and jumps in it (rise {j['rise']}, jump state {j['state']}, sphere {sphere_open()})")
+        mode2_hit = False
+        cands = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
+        for t in cands:
+            p = position(t)
+            place(1, p[0], p[1], p[2] - 150)
+            game.run(4)
+            before = [hp(i) for i in cands]
+            game.call("input", player=2, buttons="cross", vsyncs=3)
+            game.run(40)
+            if sum(hp(i) for i in cands) < sum(before) and sphere_open():
+                mode2_hit = True
+                break
+        check(mode2_hit, f"... and its swing hurts an enemy (health {before} -> {[hp(i) for i in cands]}, sphere {sphere_open()})")
+        game.screenshot(str(out / "sphere_swing.png"))
+        def action_runs():
+            return game.value("D_800F196C") == 2 and game.value("vs_battle_actionState->unk8.actionIndex") != 0 and game.value("_cameraMode") not in (0, 1)
+
+        for _ in range(8):  # (the action: Ashley's attack goes off; the clone plays on while it runs)
+            game.press("cross", vsyncs=3, settle=0)
+            for _ in range(15):
+                game.run(2)
+                if action_runs():
+                    break
+            if action_runs():
+                break
+        mid_action = action_runs() and tails()["state"] == "active"
+        check(mid_action, f"Ashley's action runs (mode {game.value('D_800F196C')}, camera {game.value('_cameraMode')})")
+        if mid_action:
+            c0 = position(1)
+            game.call("input", player=2, left_stick=[0.9, 0.0], vsyncs=30)
+            moved, ran, seen = 0, 0, set()
+            for _ in range(16):
+                game.run(4)
+                if game.value("D_800F196C") == 2:
+                    ran += 1
+                    moved = max(moved, flat(c0, position(1)))
+                    seen.add(tails()["animation"] % 100)
+            check(ran >= 4 and moved > 30 and seen & set(STRIDE), f"while Ashley's action runs it still walks ({moved:.0f} units in {ran} samples, animations {sorted(seen)})")
+        settle()
+        check(tails()["state"] == "active" and occupied(1), "the field again: the clone is still there and active")
+
         # 3. hurt, knocked out, up again
         place(0, foe[0], 0, foe[2] - 200)
         game.run(4)
@@ -259,7 +428,43 @@ def main():
               f"enough swings and the game defeats and removes enemy {target} (its last health seen {last}; room {game.state()['zone']}/{game.state()['room']})")
         game.run(200)
 
-        # 5. a room change, the menu, a save state, the pad gone
+        # 4b. the action mode's kill: the clone's blows bring the other enemy to 0 with the sphere open; the game defeats it when the field runs
+        rest = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
+        if rest and tails()["state"] == "active":
+            victim = rest[0]
+            game.store("vs_battle_actors[0]->stats.currentHP", 250)
+            opened = open_sphere()
+            last = hp(victim)
+            for _ in range(60):
+                if not (opened and sphere_open() and hp(victim) > 0):
+                    break
+                p = position(victim)
+                place(1, p[0], p[1], p[2] - 150)
+                game.run(4)
+                game.call("input", player=2, buttons="cross", vsyncs=3)
+                game.run(60)
+                last = min(last, hp(victim))
+            killed_open = opened and sphere_open() and hp(victim) == 0
+            check(killed_open, f"in the action mode its blows bring enemy {victim} to 0 with the sphere open (health {hp(victim)}, sphere {sphere_open()})")
+            for _ in range(6):  # (the sphere closes: Ashley's own action, at whatever it targets; the field runs again)
+                game.press("cross", vsyncs=3, settle=60)
+                if game.value("D_800F196C") == 1:
+                    break
+            settle()
+            game.run(120)
+            check(not occupied(victim) or game.value(f"vs_battle_actors[{victim}]->defeated") != 0, f"... and the field removes it by the game's own defeat (slot {victim}: {occupied(victim)})")
+            check(game.value("D_800F196C") == 1 and game.state()["hp"] > 0 and tails()["state"] == "active", f"... nothing is stuck (mode {game.value('D_800F196C')}, the clone {tails()['state']})")
+            opened = open_sphere()
+            check(opened, "... and Ashley acts again: her sphere opens")
+            for _ in range(6):
+                game.press("cross", vsyncs=3, settle=60)
+                if game.value("D_800F196C") == 1:
+                    break
+            settle()
+        else:
+            check(False, "an enemy is left for the action mode's kill")
+
+        # 6. a room change, the menu, a save state, the pad gone
         settle()
         warp(*OTHER_ROOM)
         check(tails()["state"] == "active" and flat(position(1), position(0)) < 300, "a room change: the clone is beside Ashley in the new room")
