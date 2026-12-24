@@ -2,16 +2,16 @@
  * the default), a second character appears next to Ashley: a clone of her, tinted, that player 2 moves freely in real time. The camera
  * keeps following Ashley. Player 2 swings at the nearest hostile in reach on a button (a light attack: no pause, no targeting sphere; the
  * blow has the weapon's hit sound and the hit spark), charges a heavy blow while Triangle is held, jumps on another, can be hurt and knocked
- * out by the enemies' attacks and by the lunges an idle enemy beside it makes now and then, gets back up after a few seconds, and is brought
- * back beside Ashley when it falls behind or the room changes. It plays on in real time while player 1's targeting sphere is open and while
+ * out by the enemies' attacks and by the lunges an idle enemy beside it makes now and then, gets back up after a few seconds (sooner for
+ * every button pressed), and is brought back beside Ashley when it falls behind, when the room changes, when a crate or a platform came to
+ * where it stands (embedded) and on L1. No blow, lunge or place beside Ashley goes through a wall (open_between). It plays on in real time while player 1's targeting sphere is open and while
  * an action runs (battle mode 2: the game then freezes every other actor and runs no movement pass; see playable; the flinch of an enemy it
  * hurts waits for the field). It leaves when the pad does.
  * Compiled with the game headers; its statics are game state (save states, rewind: build_boot.py).
  *
  * The clone is an actor in slot 1, the game's own "ally" slot that nothing fills (a script's NPC may: pc_tails_evict). It is made as Ashley
  * is (vs_actors_createActorWithEquipment, INITBTL's vs_actors_spawnAshleyWithEquipment) with her stats copied, then:
- *   - taken out of the actors' chain (_removeActor): the enemies' AI walkers (which only ever perceive Ashley) never see it. Its AI
- *     state stays, as every slot has one, and is freed with the actor;
+ *   - taken out of the actors' chain (_removeActor): the enemies' AI walkers (which only ever perceive Ashley) never see it;
  *   - kept out of every targeting collector with allegiance bit 0x8000 (the sphere, the enemies' area attacks);
  *   - left with unk27 == 0x80, so the vitals pass, the defeat and loot code ignore it: its HP, KO and revival are here.
  * The enemy AI cannot target it, so the lunges are made here (see "the enemies' lunges"): the AI of the enemy that swings is held (state 0x40
@@ -24,7 +24,9 @@
  * out of their func_8009E5C4 loops (an action's start would reset its animation: pc_tails_actor); vs_battle_applyActionTargetEffects
  * pc_tails_action_applied (an enemy's action landed); vs_actors_queueScriptedActorSpawn pc_tails_evict; vs_actors_runAnimationEvents
  * pc_tails_mute (the animations of the clone, and of the enemy lunging at it, start no action effects: they would apply Ashley's last action
- * again); room_warp.c pc_tails_room_loaded;
+ * again); vs_field_unloadCurrentRoom.zig pc_tails_room_unloading (the clone leaves before the room's actors are freed) and room_warp.c
+ * pc_tails_room_loaded (and is made again in the next room, if the heap has room: heap_room); main.c's vs_main_initHeap pc_tails_heap_reset
+ * (the heap is made anew: every block the clone had is gone);
  * actor_prepare.c pc_tails_tint; occlusion.c pc_tails_actor (Ashley's kind of subject, not an enemy's); dev_rpc.c the `tails` method
  * (pc_tails_status). The menus build their model preview in slot 1: while one is up the clone steps aside (stash). Its heap block is checked
  * against the game's free list each frame (freed): a game over makes the heap anew. */
@@ -93,17 +95,23 @@ int func_80093B68(int actor, int limb, int value, int flags); /* the damage numb
 #define TAILS_HITS_TO_KO 3 /* each hit an enemy's action lands in reach takes max HP / this */
 #define TAILS_KO_FRAMES (5 * TAILS_FPS)
 #define TAILS_INVULNERABLE_FRAMES (2 * TAILS_FPS)
-#define TAILS_ATTACK_COOLDOWN (3 * TAILS_FPS / 2)
+#define TAILS_ATTACK_COOLDOWN (2 * TAILS_FPS / 3) /* from the swing's start: about the swing itself, so blows chain */
+#define TAILS_KO_MASH 6 /* knocked out, each press of a button takes this many frames off the wait */
+#define TAILS_EMBEDDED_FRAMES (TAILS_FPS / 2) /* standing in a solid (a crate pushed onto it, a door shut on it) this long: brought back */
+#define TAILS_REGROUP_BUTTON (1u << 2) /* L1: back beside Ashley */
+#define TAILS_REGROUP_COOLDOWN (2 * TAILS_FPS)
 #define TAILS_HIT_DELAY 8 /* the swing's frame the blow lands on */
 #define TAILS_DAMAGE_DIVISOR 20 /* the blow: the target's max HP / this ... */
 #define TAILS_DAMAGE_MIN 1
 #define TAILS_DAMAGE_MAX 15 /* ... between these */
 #define TAILS_REACH 224 /* the swing's reach, units (128 to a tile), plus the target's collision radius */
+#define TAILS_WALL_RISE 160 /* a rise of the floor taller than this between two actors is a wall to a blow (a crate is 128) */
 #define TAILS_WARP_DISTANCE (6 * 128) /* farther from Ashley than this: brought back beside her */
 #define TAILS_WARP_HEIGHT 384 /* ... or this far above or below */
 #define TAILS_AIRBORNE_FRAMES (3 * TAILS_FPS) /* falling or stuck in the air this long: brought back (a jump takes about 0.7 s, a long fall more) */
 #define TAILS_GONE_FRAMES TAILS_FPS /* the pad has been gone this long: it leaves */
 #define TAILS_RETRY_FRAMES TAILS_FPS /* after a spawn the game refused */
+#define TAILS_HEAP_ROOM 0x30000ul /* no spawn unless the heap's largest free block is this big: several times what the clone takes, the rest the room's */
 #define TAILS_STASH_FRAMES (2 * TAILS_FPS) /* the menu is shut but slot 1 is not free yet: waited for this long */
 #define TAILS_HIT_GAP TAILS_FPS /* hits landed outside the action mode: not twice within this */
 #define TAILS_STICK_DEAD 0.2f
@@ -150,6 +158,8 @@ static struct {
     int swing_left, swing_target; /* frames to the blow, the slot it was aimed at (-1: the air) */
     int react, react_x, react_y, react_z; /* a hit's reaction waits for the swing in progress, if any */
     int airborne;
+    int embedded; /* frames it has stood where the floor is not (see TAILS_EMBEDDED_FRAMES) */
+    int regroup; /* frames until L1 brings it back again */
     int retry;
     int episode, hit_episode; /* the action modes seen, the one that last hurt it */
     unsigned hit_frame; /* ... and when (0: never) */
@@ -164,7 +174,9 @@ static struct {
     int lunge_slot; /* the enemy lunging (0: none), the actor it is, its frames, whether the blow has been tried */
     void* lunge_actor;
     int lunge_age;
+    int lunge_again; /* the swing was played a second time (the game put the enemy back in its stance on the first frame) */
     int lunges, landed, last_lunge_frames; /* started, and landed, since the clone was made */
+    int returning; /* it left with the room being unloaded: made again when the next one is loaded */
     int hit_sounds, sparks, flinches; /* what the clone's blows did, for the report */
     void* owed[16]; /* the enemies whose flinch waits for the field (the actor it was owed to) */
 } S = { .gone = TAILS_GONE_FRAMES, .last_target = -1 }; /* no pad until one is seen: nothing here changes without one */
@@ -193,13 +205,30 @@ static D_800F4538_t* mine(void)
 
 /* A lunge's hold on its enemy's AI, let go: only if the enemy is still the actor that was held and the hold is still there (state 0x40 with
  * our command id). Safe in every state (a room's actors are new ones), and the one way a hold ends. */
+static int held(const vs_battle_actor* a) { return a && (a->unk8 == 0x40 || a->unk8 == 0x10) && a->unk9 == TAILS_LUNGE_HOLD; }
 static void lunge_release(void)
 {
     vs_battle_actor* a = S.lunge_slot ? act(S.lunge_slot) : NULL;
-    if (a && a == S.lunge_actor && a->unk8 == 0x40 && a->unk9 == TAILS_LUNGE_HOLD)
+    if (a && a == S.lunge_actor && held(a))
         a->unk8 = a->unk9 = 0;
     S.lunge_slot = 0;
     S.lunge_actor = NULL;
+}
+/* The enemies whose AI a lunge holds (a cutscene's start turns the held state 0x40 into its own 0x10, and back at its end:
+ * vs_event_prepareCutsceneActors). `let_go`: every hold but the running lunge's is dropped, so none outlives its lunge whatever cut it short. */
+static int holds(int let_go)
+{
+    int i, n = 0;
+    for (i = 2; i < 16; ++i) {
+        vs_battle_actor* a = act(i);
+        if (!held(a))
+            continue;
+        if (let_go && !(i == S.lunge_slot && a == S.lunge_actor))
+            a->unk8 = a->unk9 = 0;
+        else
+            ++n;
+    }
+    return n;
 }
 /* The weapon trail of a swing cut short is faded (func_8006C4A4 fades every trail: the animation's own op 15 never comes). */
 static void end_trail(void)
@@ -283,6 +312,25 @@ static void pad_stick(float s[2])
 
 static int tile_of(int v) { return v >> 7; }
 
+/* The floor at (dx, dz) from `p`, by the game's own probe (-3000 no floor, 3000 a solid; slopes, crates and platforms counted). The probe
+ * leaves its findings in globals the game's movement reads later (the cell, the crate and the platform an actor stands on): they are put
+ * back, so a look at the floor from here (or from the RPC's report, between frames) changes nothing for the actors. */
+extern u_int* vs_field_collisionProbeTile;
+extern u_char vs_actors_supportingGimmickIndex;
+extern int D_800F49F4; /* the moving platform the probe met */
+static int floor_at(const SVECTOR* p, int dx, int dz)
+{
+    u_int* cell = vs_field_collisionProbeTile;
+    u_char crate = vs_actors_supportingGimmickIndex;
+    int platform = D_800F49F4, floor;
+    SVECTOR at = *p;
+    floor = vs_field_sampleActorSupportHeight(&at, dx, dz, 1);
+    vs_field_collisionProbeTile = cell;
+    vs_actors_supportingGimmickIndex = crate;
+    D_800F49F4 = platform;
+    return floor;
+}
+
 /* The floor under tile (tx, tz)'s centre is there and near `height` (the game's own probe: -3000 no floor, 3000 solid). */
 static int walkable(int tx, int tz, int height)
 {
@@ -293,11 +341,29 @@ static int walkable(int tx, int tz, int height)
     memset(&p, 0, sizeof p);
     p.vx = (short)(tx * 128 + 64);
     p.vz = (short)(tz * 128 + 64);
-    floor = vs_field_sampleActorSupportHeight(&p, 0, 0, 1);
+    floor = floor_at(&p, 0, 0);
     if (floor <= -3000 || floor >= 3000)
         return 0;
     d = floor - height;
     return d >= -96 && d <= 96;
+}
+
+/* Whether the floor runs unbroken from `a` to `b`: no solid, no gap and nothing standing taller than a crate on the way (sampled every
+ * quarter tile with the game's own probe; a drop is open: a blow reaches down a ledge, and over a crate's corner). What keeps a blow, a lunge and the helper's place beside Ashley
+ * from going through a wall. */
+static int open_between(const SVECTOR* a, const SVECTOR* b)
+{
+    SVECTOR p = *a;
+    int dx = b->vx - a->vx, dz = b->vz - a->vz;
+    int span = (dx < 0 ? -dx : dx) > (dz < 0 ? -dz : dz) ? (dx < 0 ? -dx : dx) : (dz < 0 ? -dz : dz);
+    int n = span / 32 + 1, i;
+    int top = (a->vy < b->vy ? a->vy : b->vy) - TAILS_WALL_RISE; /* (up is negative) */
+    for (i = 1; i < n; ++i) {
+        int h = floor_at(&p, dx * i / n, dz * i / n);
+        if (h <= -3000 || h >= 3000 || h < top)
+            return 0;
+    }
+    return 1;
 }
 
 /* Beside Ashley: a walkable tile next to hers (the ring of eight, then two out), her own if none is. */
@@ -318,6 +384,11 @@ static void place_beside_ashley(void)
     for (k = 0; k < 16; k++) {
         i = k < 8 ? (first + k) & 7 : k;
         if (walkable(tx + ring[i][0], tz + ring[i][1], height)) {
+            SVECTOR to = BODY(her)->position; /* ... that she could step to: not the far side of a wall */
+            to.vx = (short)((tx + ring[i][0]) * 128 + 64);
+            to.vz = (short)((tz + ring[i][1]) * 128 + 64);
+            if (!open_between(&BODY(her)->position, &to))
+                continue;
             tx += ring[i][0], tz += ring[i][1];
             break;
         }
@@ -332,6 +403,7 @@ static void place_beside_ashley(void)
     BODY(me)->unk11 = 0;
     BODY(me)->unk34.vx = BODY(me)->unk34.vy = BODY(me)->unk34.vz = 0;
     S.airborne = 0;
+    S.embedded = 0;
     S.pose = POSE_NONE;
     S.swing_left = 0;
     S.charge = 0;
@@ -425,6 +497,18 @@ static void equipment(int* blade, int* blade_material, int* shield, int* shield_
         }
 }
 
+/* The largest free block of the game's heap, in bytes. */
+static unsigned long heap_room(void)
+{
+    vs_main_HeapHeader* h = heapA.next;
+    unsigned long best = 0;
+    int guard;
+    for (guard = 0; h && h != &heapA && guard < 0x1000 && pc_game_pointer_ok(h, sizeof *h); ++guard, h = h->next)
+        if ((unsigned long)h->blockSz * VS_HEAP_UNIT > best)
+            best = (unsigned long)h->blockSz * VS_HEAP_UNIT;
+    return best;
+}
+
 /* The clone, in slot 1, beside Ashley; 0 when the game would not (the slot is taken, the heap is full: tried again later). */
 static int spawn(void)
 {
@@ -434,6 +518,11 @@ static int spawn(void)
     D_800F4538_t* me;
     int blade, blade_material, shield, shield_material, i;
     if (!her || !hers || !rec(0) || act(1) || rec(1))
+        return 0;
+    if (heap_room() < TAILS_HEAP_ROOM) /* (the game's loaders do not check their allocations: a heap this full is left to the room) */
+        return 0;
+    i = floor_at(&BODY(rec(0))->position, 0, 0);
+    if (i <= -3000 || i >= 3000) /* Ashley has no floor under her (outside the room's map, as a room warped to without its script leaves her) */
         return 0;
     equipment(&blade, &blade_material, &shield, &shield_material);
     memset(&flags, 0, sizeof flags);
@@ -733,7 +822,7 @@ static void jump(D_800F4538_t* me, unsigned pad)
 static int air_open(int dx, int dz, int feet)
 {
     SVECTOR p = BODY(mine())->position;
-    int floor = vs_field_sampleActorSupportHeight(&p, dx, dz, 1);
+    int floor = floor_at(&p, dx, dz);
     return floor > -3000 && floor < 3000 && floor >= feet - TAILS_JUMP_SLACK;
 }
 
@@ -784,10 +873,31 @@ static int nearest_hostile(D_800F4538_t* me, int reach0)
         reach = reach0 + r->collisionRadius;
         if (d > reach * reach || BODY(r)->position.vy - BODY(me)->position.vy > 256 || BODY(me)->position.vy - BODY(r)->position.vy > 256)
             continue;
+        if (!open_between(&BODY(me)->position, &BODY(r)->position)) /* a wall between them */
+            continue;
         if (best < 0 || d < best_d)
             best = i, best_d = d;
     }
     return best;
+}
+
+/* The hostiles a light swing from where it stands would reach (a bit a slot), walls counted: for the report. */
+static int in_reach(D_800F4538_t* me)
+{
+    int i, mask = 0;
+    for (i = 2; i < 16; ++i) {
+        D_800F4538_t* r = rec(i);
+        vs_battle_actor* a = act(i);
+        long long dx, dz, reach;
+        if (!a || !r || !(ALLEGIANCE(a) & 4))
+            continue;
+        dx = BODY(r)->position.vx - BODY(me)->position.vx;
+        dz = BODY(r)->position.vz - BODY(me)->position.vz;
+        reach = TAILS_REACH + r->collisionRadius;
+        if (dx * dx + dz * dz <= reach * reach && open_between(&BODY(me)->position, &BODY(r)->position))
+            mask |= 1 << i;
+    }
+    return mask;
 }
 
 /* The point a blow or a stance faces: the target, else forward a tile (the game's step: x by rcos, z by rsin of 0xC00 less the heading). */
@@ -831,7 +941,16 @@ static void spark(int slot)
 
 static void swing(D_800F4538_t* me, int heavy)
 {
-    int target = nearest_hostile(me, heavy ? TAILS_REACH * 3 / 2 : TAILS_REACH);
+    int reach = heavy ? TAILS_REACH * 3 / 2 : TAILS_REACH;
+    int target = nearest_hostile(me, reach);
+    /* The enemy lunging at it comes first, when it is in reach: the blow that flinches it is the counter to its swing. */
+    if (S.lunge_slot && target >= 0 && target != S.lunge_slot && act(S.lunge_slot) == S.lunge_actor && rec(S.lunge_slot)) {
+        D_800F4538_t* r = rec(S.lunge_slot);
+        long long dx = BODY(r)->position.vx - BODY(me)->position.vx, dz = BODY(r)->position.vz - BODY(me)->position.vz;
+        long long far = reach + r->collisionRadius;
+        if (dx * dx + dz * dz <= far * far && open_between(&BODY(me)->position, &BODY(r)->position))
+            target = S.lunge_slot;
+    }
     SVECTOR aim = aim_at(me, target);
     vs_battle_playMeleeAttackAnimation(1, &aim, 0);
     S.pose = POSE_SWING;
@@ -870,7 +989,7 @@ static void hit(D_800F4538_t* me, int t, int heavy)
     dx = BODY(r)->position.vx - BODY(me)->position.vx;
     dz = BODY(r)->position.vz - BODY(me)->position.vz;
     reach = (heavy ? TAILS_REACH * 9 / 4 : TAILS_REACH * 3 / 2) + r->collisionRadius;
-    if (dx * dx + dz * dz > reach * reach)
+    if (dx * dx + dz * dz > reach * reach || !open_between(&BODY(me)->position, &BODY(r)->position))
         return;
     dmg = st->maxHP / TAILS_DAMAGE_DIVISOR;
     dmg = dmg < TAILS_DAMAGE_MIN ? TAILS_DAMAGE_MIN : dmg > TAILS_DAMAGE_MAX ? TAILS_DAMAGE_MAX : dmg;
@@ -943,7 +1062,7 @@ static int lunge_in_reach(D_800F4538_t* me, D_800F4538_t* r)
     long long dx = BODY(r)->position.vx - BODY(me)->position.vx, dz = BODY(r)->position.vz - BODY(me)->position.vz;
     long long reach = TAILS_REACH + r->collisionRadius;
     int dy = BODY(r)->position.vy - BODY(me)->position.vy;
-    return dx * dx + dz * dz <= reach * reach && dy <= 256 && dy >= -256;
+    return dx * dx + dz * dz <= reach * reach && dy <= 256 && dy >= -256 && open_between(&BODY(r)->position, &BODY(me)->position);
 }
 
 /* Whether the actor plays one of the melee swings (vs_battle_playMeleeAttackAnimation's: 0x48 to 0x4A by the pitch, 0x4E). */
@@ -971,21 +1090,28 @@ static int lunge_pick(D_800F4538_t* me)
     return n ? pick[rnd() % (unsigned)n] : 0;
 }
 
-static void lunge_begin(D_800F4538_t* me, int slot)
+/* The enemy in `slot` swings at the helper. 0: the game would not play it (the actor's animation is locked). */
+static int lunge_swing(D_800F4538_t* me, int slot)
 {
-    vs_battle_actor* a = act(slot);
     SVECTOR aim;
     memset(&aim, 0, sizeof aim);
     if (vs_actors_anchorPoint(1, 255, &aim, 0) != 0)
         aim = BODY(me)->position;
+    vs_battle_playMeleeAttackAnimation(slot, &aim, 0);
+    rec(slot)->queuedAnimation = 0; /* (an animation a walk's stop queued would replace the swing a frame on) */
+    return is_swing(rec(slot));
+}
+
+static void lunge_begin(D_800F4538_t* me, int slot)
+{
+    vs_battle_actor* a = act(slot);
     a->unk8 = 0x40;
     a->unk9 = TAILS_LUNGE_HOLD;
     S.lunge_slot = slot;
     S.lunge_actor = a;
     S.lunge_age = 0;
-    vs_battle_playMeleeAttackAnimation(slot, &aim, 0);
-    rec(slot)->queuedAnimation = 0; /* (an animation a walk's stop queued would replace the swing a frame on) */
-    if (!is_swing(rec(slot))) { /* the game would not play it (the actor's animation is locked): no lunge */
+    S.lunge_again = 0;
+    if (!lunge_swing(me, slot)) {
         lunge_release();
         return;
     }
@@ -1023,6 +1149,12 @@ static void lunge_step(D_800F4538_t* me)
     }
     animation = r->animationId % 100;
     if (!is_swing(r)) { /* the swing is over (its script goes back to the stance) or something else plays: a flinch */
+        /* An enemy picked on the frame its own action ended is put back in its stance by the game a frame later: the swing once more. */
+        if (animation == 1 && S.lunge_age <= 1 && !S.lunge_again) {
+            S.lunge_again = 1;
+            if (lunge_swing(me, S.lunge_slot))
+                return;
+        }
         lunge_end(animation != 1 && animation != 13);
         return;
     }
@@ -1094,6 +1226,16 @@ void pc_tails_set_lunges(int on, int wait)
         S.lunge_wait = wait;
 }
 
+/* dev_rpc.c: RPC `tails {hp}`: the helper's health, while it is on its feet (a test's: a section starts from full health). */
+void pc_tails_set_hp(int hp)
+{
+    vs_battle_actor2* st = stats_of(mine() ? act(1) : NULL);
+    if (S.state != ACTIVE || !st)
+        return;
+    S.hp = hp < 1 ? 1 : hp > TAILS_MAX_HP ? TAILS_MAX_HP : hp;
+    st->currentHP = (short)S.hp;
+}
+
 /* An event script that spawns into slot 1 (vs_actors_queueScriptedActorSpawn does nothing in a slot that is taken): the helper steps out;
  * it comes back when the slot is free and the field is. */
 void pc_tails_evict(void)
@@ -1102,26 +1244,66 @@ void pc_tails_evict(void)
         despawn();
 }
 
-/* vs_field_finishRoomLoad, after Ashley is put at the room's entrance: beside her, on her feet, with its health. */
+/* vs_field_unloadCurrentRoom, before the room's actors go: the helper leaves with them, as every actor but Ashley does. Its blocks were
+ * allocated in the middle of the room's and would stay there, an island in the heap the next room (or zone) loads into, whose loaders do
+ * not check their allocations. */
+void pc_tails_room_unloading(void)
+{
+    void *menu_actor, *menu_rec, *menu_wep[2];
+    if (!S.actor)
+        return;
+    if (freed(S.actor)) {
+        drop();
+        S.returning = 1;
+        return;
+    }
+    if (!S.stashed) {
+        despawn();
+        S.returning = 1;
+        return;
+    }
+    /* A menu's preview is in the slot: the helper's own blocks are put there for the game to free, then the menu's again. */
+    menu_actor = vs_battle_actors[1], menu_rec = vs_actors_actorRecords[1];
+    menu_wep[0] = vs_battle_wepModels[2], menu_wep[1] = vs_battle_wepModels[3];
+    vs_battle_actors[1] = NULL, vs_actors_actorRecords[1] = NULL;
+    vs_battle_wepModels[2] = vs_battle_wepModels[3] = NULL;
+    unstash();
+    despawn();
+    vs_battle_actors[1] = menu_actor, vs_actors_actorRecords[1] = menu_rec;
+    vs_battle_wepModels[2] = menu_wep[0], vs_battle_wepModels[3] = menu_wep[1];
+    S.returning = 1;
+}
+
+/* vs_field_finishRoomLoad, after Ashley is put at the room's entrance and before the room's actors are made: the helper that left with the
+ * last room is made again beside her, on its feet, with its health (first in the heap after the room's own data; an event hides it:
+ * pc_tails_update). Not made here (the pad gone, a script's actor in the slot, the heap full): made when the field is, as on a pad's
+ * arrival. */
 void pc_tails_room_loaded(void)
 {
-    D_800F4538_t* me = mine();
-    if (!me)
+    int returning = S.returning;
+    S.returning = 0;
+    if (!returning || S.actor || !pc_tails_mode || S.gone >= TAILS_GONE_FRAMES || act(0) != vs_battle_characterState)
         return;
-    lunge_release();
-    if (S.state == KO) {
-        revive();
-    } else {
-        S.hp = TAILS_MAX_HP;
-        S.react = 0;
-        place_beside_ashley();
-    }
+    spawn();
+}
+
+/* vs_main_initHeap: the game's heap is made anew (a new game, a load, the title, the ending): every block this unit knew is gone, whatever
+ * the slots or the free list say. Nothing of the game is touched. */
+void pc_tails_heap_reset(void)
+{
+    int gone = S.gone;
+    memset(&S, 0, sizeof S);
+    S.gone = gone;
+    S.last_target = -1;
 }
 
 void pc_tails_update(void)
 {
+    extern void pc_heap_verify(const char* when) __attribute__((weak)); /* main.c: ROOD_HEAP_CHECK */
     D_800F4538_t *me, *her;
     unsigned pad, pressed;
+    if (&pc_heap_verify)
+        pc_heap_verify("a logic frame");
     if (pad_connected())
         S.gone = 0;
     else if (S.gone < TAILS_GONE_FRAMES)
@@ -1176,6 +1358,7 @@ void pc_tails_update(void)
         return;
     }
     keep_apart();
+    holds(1);
     /* A lunge goes on only in the field with the helper on its feet. */
     if (S.lunge_slot && (D_800F196C != 1 || !free_roam() || S.hidden || S.state != ACTIVE || !lunges_on))
         lunge_end(1);
@@ -1209,7 +1392,11 @@ void pc_tails_update(void)
         begin_ko();
         return;
     }
+    if (S.regroup > 0)
+        --S.regroup;
     if (S.state == KO) {
+        if (pressed) /* mashing gets it up sooner */
+            S.ko_left -= TAILS_KO_MASH;
         if (--S.ko_left <= 0)
             revive();
         advance(me);
@@ -1263,6 +1450,9 @@ void pc_tails_update(void)
         }
     } else if (BODY(me)->unkA_0 != 0) {
         /* in the air or landing: the game's flight, which takes no request */
+    } else if ((pressed & TAILS_REGROUP_BUTTON) && S.regroup == 0) {
+        S.regroup = TAILS_REGROUP_COOLDOWN;
+        place_beside_ashley();
     } else if ((pressed & TAILS_ATTACK_BUTTON) && S.cooldown == 0) {
         swing(me, 0);
     } else if ((pad & TAILS_CHARGE_BUTTON) && S.cooldown == 0) {
@@ -1281,8 +1471,17 @@ void pc_tails_update(void)
             ++S.airborne;
         else
             S.airborne = 0;
+        /* Standing in a solid, off the floor's edge or under a floor a step above its feet (the game does not keep a crate, a door or a
+         * platform from coming to where an actor other than Ashley stands). */
+        if (BODY(me)->unkA_0 == 0) {
+            SVECTOR p = BODY(me)->position;
+            int floor = floor_at(&p, 0, 0);
+            S.embedded = floor <= -3000 || floor >= 3000 || floor < p.vy - 160 ? S.embedded + 1 : 0;
+        } else {
+            S.embedded = 0;
+        }
         if (dx * dx + dz * dz > TAILS_WARP_DISTANCE * TAILS_WARP_DISTANCE || dy > TAILS_WARP_HEIGHT || dy < -TAILS_WARP_HEIGHT
-            || S.airborne > TAILS_AIRBORNE_FRAMES)
+            || S.airborne > TAILS_AIRBORNE_FRAMES || S.embedded > TAILS_EMBEDDED_FRAMES)
             place_beside_ashley();
     }
 }
@@ -1310,10 +1509,14 @@ void pc_tails_status(char* out, unsigned size)
     static const char* const names[] = { "absent", "active", "ko" };
     const char* state = S.stashed ? "menu" : !me ? "absent" : S.hidden ? "hidden" : names[S.state];
     vs_battle_actor* held = S.lunge_slot ? act(S.lunge_slot) : NULL;
-    int all, sparks, trails, owed = 0, t;
+    int all, sparks, trails, owed = 0, t, floor = 0;
     for (t = 2; t < 16; ++t)
         owed += S.owed[t] != NULL;
     effects_running(&all, &sparks, &trails);
+    if (me) { /* the floor under it, by the game's probe (3000 a solid, -3000 none) */
+        SVECTOR p = BODY(me)->position;
+        floor = floor_at(&p, 0, 0);
+    }
     snprintf(out, size,
         "{\"enabled\":%s,\"connected\":%s,\"spawned\":%s,\"slot\":%d,\"hp\":%d,\"max_hp\":%d,\"state\":\"%s\","
         "\"position\":[%d,%d,%d],\"tile\":[%d,%d],\"facing\":%d,\"animation\":%d,\"ko_frames_left\":%d,\"invulnerable_frames\":%d,"
@@ -1321,7 +1524,7 @@ void pc_tails_status(char* out, unsigned size)
         "\"heavy\":%s,\"cooldown\":%d,\"sounds\":%d,\"sparks\":%d,\"flinches\":%d,\"flinches_owed\":%d},"
         "\"charge\":{\"frames\":%d,\"glow\":%d,\"last\":%d,\"min\":%d,\"full\":%d},"
         "\"lunge\":{\"enabled\":%s,\"slot\":%d,\"held\":%s,\"frames\":%d,\"last_frames\":%d,\"started\":%d,\"landed\":%d,\"wait\":%d},"
-        "\"effects\":{\"running\":%d,\"sparks\":%d,\"trails\":%d}}",
+        "\"effects\":{\"running\":%d,\"sparks\":%d,\"trails\":%d},\"floor\":%d,\"embedded\":%d,\"reach\":%d,\"holds\":%d,\"heap_room\":%lu,\"ashley_floor\":%d}",
         pc_tails_mode ? "true" : "false", pad_connected() ? "true" : "false", me ? "true" : "false", me ? 1 : -1, me ? S.hp : 0,
         TAILS_MAX_HP, state, me ? BODY(me)->position.vx : 0, me ? BODY(me)->position.vy : 0, me ? BODY(me)->position.vz : 0,
         me ? BODY(me)->currentTileX : 0, me ? BODY(me)->currentTileZ : 0, me ? BODY(me)->facing : 0, me ? me->animationId : 0,
@@ -1329,5 +1532,6 @@ void pc_tails_status(char* out, unsigned size)
         !me && vs_battle_actors[1] ? "true" : "false", S.last_target, S.last_damage, S.last_target_hp, S.last_heavy ? "true" : "false", S.cooldown,
         S.hit_sounds, S.sparks, S.flinches, owed, S.charge, charge_glow(), S.last_charge, TAILS_CHARGE_MIN, TAILS_CHARGE_FULL, lunges_on ? "true" : "false",
         S.lunge_slot, held && held == S.lunge_actor && held->unk8 == 0x40 && held->unk9 == TAILS_LUNGE_HOLD ? "true" : "false", S.lunge_age,
-        S.last_lunge_frames, S.lunges, S.landed, S.lunge_wait, all, sparks, trails);
+        S.last_lunge_frames, S.lunges, S.landed, S.lunge_wait, all, sparks, trails, floor, S.embedded, me ? in_reach(me) : 0, holds(0), heap_room(),
+        rec(0) ? floor_at(&BODY(rec(0))->position, 0, 0) : -3000);
 }

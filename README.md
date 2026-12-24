@@ -80,7 +80,8 @@ with design notes in [`pc/docs/`](pc/docs).
   Ashley as a helper: it follows player 1's camera, jumps (Square), has a
   real-time light attack (with the weapon's hit sound and a hit spark)
   and a charged heavy one (hold Triangle), plays on while player 1's
-  actions run, is lunged at by idle enemies, and is knocked out and revives.
+  actions run, is lunged at by idle enemies, and is knocked out and revives
+  (mash a button to get up sooner; L1 jumps back to Ashley's side).
   On by default; `tails_mode` in the settings.
 - **Camera and view options.** The right stick turns and zooms the game's own
   follow camera; optional *smart* cutaway walls hide only the walls actually

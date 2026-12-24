@@ -380,8 +380,13 @@ Player 2 moves with the left stick or the D-pad (relative to the camera, as
 player 1), walks while R2 is held, jumps with Square (standing or running, as
 Ashley does; it cannot pass through a wall in the air) and attacks with Cross or Circle. The attack is
 real-time on the nearest enemy in reach, for small damage (about 5% of the
-enemy's maximum HP, at most 15, about every 1.5 seconds), with no pause and no
-targeting sphere. A blow that lands plays the weapon's hit sound (the game's own
+enemy's maximum HP, at most 15, about every two thirds of a second: the blows
+chain), with no pause and no targeting sphere. A wall stops it: an enemy is in
+reach only when the floor runs unbroken between the two (no solid, no gap,
+nothing taller than a crate), and the same holds for the heavy hit, the enemies'
+lunges and the tile the helper is put on beside Ashley. When an enemy is lunging
+at the helper and is in reach, the blow goes to that enemy first (the counter to
+its swing). A blow that lands plays the weapon's hit sound (the game's own
 table, by weapon category) and the game's hit spark (secondary effect 1) at the
 enemy, the swing plays its own whoosh, and a weapon trail plays if the animation
 has one (Ashley's swings seen so far have none); the enemy flinches and its AI is staggered for a moment.
@@ -411,11 +416,28 @@ The enemy's AI is held for the swing and let go when it ends or on any way out
 (the enemy falling, the helper knocked out, hidden, put aside for a menu or
 removed, a room change, the field leaving free-roam). Three hits knock the
 helper out, and after about 5 seconds it gets back up beside Ashley with a short
-invulnerability window (no lunges while it is down or invulnerable). It warps
-back to Ashley when it falls behind or the room changes, and is hidden during
-cutscenes. The camera follows player 1 only, and Ashley cannot target the
+invulnerability window (no lunges while it is down or invulnerable); every
+button press while it is down takes a fifth of a second off the wait. It warps
+back to Ashley when it falls behind or the room changes, when it has stood for
+half a second in a solid or under a floor (a crate or a platform moved onto
+it), and when player 2 presses **L1** (regroup, at most every 2 seconds). It
+leaves a room before the room's actors are freed and comes back when the next
+one is loaded, if the heap has room for it (it needs a block of about 200 KB),
+and is hidden during cutscenes. The camera follows player 1 only, and Ashley cannot target the
 helper. RPC `tails {lunges: false}` turns the lunges off (the tests do, outside
 their own section).
+
+Tests: `pc/tests/tails_smoke.py` checks each rule above in one room.
+`pc/tests/tails_soak.py` is the stress test: seeded random play for two
+players through rooms picked at random over the whole game (walking, jumping,
+swinging, charging, menus, room changes, rewinds, the pad pulled and put back),
+reporting crashes, stalls and broken invariants (no helper in a room, a helper
+in a solid, an enemy's AI left held); `--no-pad` is the one-player control,
+`--heap-check` runs the game with `ROOD_HEAP_CHECK=1`, `--budget` minutes and
+`--seed` pick the run. With `ROOD_HEAP_CHECK=1` the game heap is verified on
+every allocation and free (its blocks tile the arena, the free list is ordered,
+no block is freed twice: the report names the stack of the first free and of
+the second); a crash prints the faulting address and the stack.
 
 ### Weapon slots (optional)
 
@@ -2567,7 +2589,7 @@ redraws at about 60 Hz, and after each request):
 | `step` | `vsyncs` | run exactly N vsyncs, then pause |
 | `rumble` | `reset` | the game's actuator bytes (`small`, `large`) and the SDL motor values last sent (`low`, `high`, 0..65535) with the number of rumble calls (`pc/src/boot_gamepad.c`) |
 | `input` | `player` (1 default, or 2: the second player's buttons and `left_stick` instead; not recorded), `buttons` (name or list), `right_stick` (`[x, y]`, -1..1, down +y), `left_stick` (the same: analog movement), `triggers` (`[l2, r2]`, 0..1 past the press point), `vsyncs` | hold PS1 buttons and/or the right stick (the camera) and/or the triggers' analog travel (the map's zoom; the L2 / R2 bits come from `buttons`); works unfocused |
-| `tails` | `connected` (bool: force a virtual second gamepad on or off), `enabled` (bool: the setting `tails_mode`), `lunges` (bool: the enemies' lunges at the helper), `lunge_wait` (frames until the next lunge) | tails mode's helper: its status (position, HP, knocked out, attack timer, `jump_state` (0 on the floor, 2 wind-up, 3 flight, 4 landing) and `vy`, `pose` (1 swing, 2 hurt, 3 charging), `attack` (the last blow: target, damage, `heavy`, the swing `cooldown`, and the counts of hit `sounds`, `sparks`, `flinches` and `flinches_owed` (held back by the action mode)), `charge` (`frames`, the cue's `glow` of 256, `last`), `lunge` (`slot` of the lunging enemy (0: none), `held` (its AI hold), `started`, `landed`, `wait`), `effects` (running secondary effects: all, hit sparks, weapon trails)), the setting and whether a second gamepad is connected; `{"connected": true}` attaches a virtual one for tests |
+| `tails` | `connected` (bool: force a virtual second gamepad on or off), `enabled` (bool: the setting `tails_mode`), `lunges` (bool: the enemies' lunges at the helper), `lunge_wait` (frames until the next lunge), `hp` (its health, while it is on its feet: a test's) | tails mode's helper: its status (position, HP, knocked out, attack timer, `floor` (the floor under it by the game's probe), `embedded` (frames stood in a solid or under a floor), `reach` (a bit per enemy slot in the light swing's reach, walls counted), `holds` (enemies whose AI is held), `heap_room` (the heap's largest free block), `ashley_floor` (the floor under Ashley; -3000 or 3000: none, she is outside the room's map, and no helper appears), `jump_state` (0 on the floor, 2 wind-up, 3 flight, 4 landing) and `vy`, `pose` (1 swing, 2 hurt, 3 charging), `attack` (the last blow: target, damage, `heavy`, the swing `cooldown`, and the counts of hit `sounds`, `sparks`, `flinches` and `flinches_owed` (held back by the action mode)), `charge` (`frames`, the cue's `glow` of 256, `last`), `lunge` (`slot` of the lunging enemy (0: none), `held` (its AI hold), `started`, `landed`, `wait`), `effects` (running secondary effects: all, hit sparks, weapon trails)), the setting and whether a second gamepad is connected; `{"connected": true}` attaches a virtual one for tests |
 | `camera_stick` | the settings without `camera_stick_` (`enabled`, `speed`, ..., `r3_reset`, `idle_reset`, `keys`), `action` (`reset`) | the right-stick camera: settings and state (zoom, distances, collision hit, yaw; the first-person look: `first_person`, `fp_looks`, `fp_step`) |
 | `camera_options` | `map_invert`, `map_controls`, `fp_invert_y` | the optional map panning and first-person up/down inversions and the map's stick controls (settings `qol_map_invert`, `qol_map_controls` 0 Modern / 1 Original, `qol_fp_invert_y`) |
 | `skip_charging` | `mode` (0/1 or `off`/`skip`), `who` (0/1 or `mine`/`all`), `name`, `hold_mine`, `hold_enemy` (seconds), `kinds`, `pump`, `pin`, `reset` | battle charging skip (settings `qol_skip_charging`, `qol_skip_charging_who`; pc/src/dev_rpc.c has the fields): whether this vsync is in a wind-up and skipped or hidden, the counters since the last reset (wind-ups, their vsyncs per phase, skipped, hidden, presented, wall `ms`), the view at the last release, the actions that ended; tests: `kinds` (a mask of spells, enemy arts, Break Arts, items), `pump` (the effect's files a step a frame when false), `pin` (seed the random numbers at each action's end) |

@@ -77,6 +77,18 @@ def main():
     def place(slot, x, y, z):
         game.store_data(f"vs_actors_actorRecords[{slot}]->unk0.position", struct.pack("<3h", x, y, z))
 
+    def beside(slot):
+        """The clone 150 units from the enemy in `slot`, on a side with open floor between them (the clone's blows and the enemies' lunges do
+        not pass a wall, and the clone does not stay where there is no floor): the status's `reach` names the slot there."""
+        p = position(slot)
+        for dx, dz in ((0, -150), (150, 0), (-150, 0), (0, 150)):
+            place(1, p[0] + dx, p[1], p[2] + dz)
+            game.run(2)
+            st = tails()
+            if st["reach"] >> slot & 1 and st["embedded"] == 0:
+                return True
+        return False
+
     def occupied(slot):
         return bool(game.value(f"vs_battle_actors[{slot}]"))
 
@@ -332,7 +344,7 @@ def main():
         cands = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
         for t in cands:
             p = position(t)
-            place(1, p[0], p[1], p[2] - 150)
+            beside(t)
             game.run(4)
             before = [hp(i) for i in cands]
             game.call("input", player=2, buttons="cross", vsyncs=3)
@@ -385,7 +397,7 @@ def main():
             targets = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
             if game.value("D_800F196C") == 2 and targets:
                 p = position(targets[0])
-                place(1, p[0], p[1], p[2] - 150)
+                beside(targets[0])
                 game.run(2)
                 before = tails()["attack"]
                 game.call("input", player=2, buttons="cross", vsyncs=3)
@@ -456,7 +468,7 @@ def main():
             p = position(slot)
             place(0, p[0], 0, p[2] - 420)
             game.run(4)
-            place(1, p[0], p[1], p[2] - 150)
+            beside(slot)
             game.run(4)
             game.store("vs_battle_actors[0]->stats.currentHP", 250)
 
@@ -464,11 +476,15 @@ def main():
             """Run until a lunge starts (RPC lunges on, no wait); its status then, or None."""
             started = tails()["lunge"]["started"]
             tails(lunges=True, lunge_wait=0)
-            for _ in range(limit // 2):
+            for k in range(limit // 2):
                 game.run(2)
-                lunge = tails()["lunge"]
-                if lunge["started"] > started:
-                    return lunge
+                st = tails()
+                if st["lunge"]["started"] > started:
+                    return st["lunge"]
+                if k % 25 == 24 and st["reach"] == 0 and st["state"] == "active" and hostiles():
+                    tails(lunges=False)  # (the enemy walked off after Ashley: beside it again, no lunge starting on the way)
+                    stand_by(hostiles()[0])
+                    tails(lunges=True, lunge_wait=0)
             return None
 
         def play_out(frames=200):
@@ -493,6 +509,29 @@ def main():
             game.store(f"vs_battle_actors[{slot}]->stats.currentHP", game.value(f"vs_battle_actors[{slot}]->stats.maxHP"))
         victims = hostiles()
         check(len(victims) >= 1, f"enemies stand in the room: slots {victims}")
+        # walls: the clone's reach does not pass one (the room's wall at z 264: an enemy put 180 units away on the open floor is in reach,
+        # the same distance away behind the wall it is not); L1 brings the clone back beside Ashley
+        if victims:
+            home = position(victims[0])
+            place(1, 300, 0, 330)
+            place(victims[0], 300, 0, 510)
+            game.run(2)
+            open_floor = tails()["reach"] >> victims[0] & 1
+            place(1, 300, 0, 330)
+            place(victims[0], 300, 0, 150)
+            game.run(2)
+            walled = tails()["reach"] >> victims[0] & 1
+            place(victims[0], *home)
+            game.run(4)
+            check(open_floor == 1 and walled == 0, f"a wall between them takes an enemy out of the clone's reach (open floor {open_floor}, behind the wall {walled})")
+        place(0, 448, 0, 900)
+        game.run(2)
+        place(1, 448, 0, 330)
+        game.run(4)
+        apart = flat(position(1), position(0))
+        game.call("input", player=2, buttons="l1", vsyncs=3)
+        game.run(8)
+        check(apart > 400 and flat(position(1), position(0)) < 300, f"L1 brings the clone back beside Ashley ({apart:.0f} -> {flat(position(1), position(0)):.0f} units)")
         stand_by(victims[0])
         ashley_before = game.state()["hp"]
         clone_before = tails()["hp"]
@@ -547,19 +586,26 @@ def main():
         tails(lunges=False)
 
         # the clone's own blow flinches the lunging enemy: the swing is cut, nothing lands, the hold is released
-        settle()
-        stand_by(slot)
-        for _ in range(60):  # (the clone ready to swing)
-            if tails()["attack"]["cooldown"] == 0 and tails()["pose"] == 0:
+        for attempt in range(5):  # (again when an enemy's own action began meanwhile: the action mode ends a lunge, and holds the flinch back)
+            settle()
+            stand_by(slot)
+            for _ in range(60):  # (the clone ready to swing)
+                if tails()["attack"]["cooldown"] == 0 and tails()["pose"] == 0:
+                    break
+                game.run(2)
+            before = tails()
+            lunge = wait_lunge()
+            if not lunge:
                 break
-            game.run(2)
-        before = tails()
-        lunge = wait_lunge()
-        check(lunge is not None, "a lunge for the flinch")
-        if lunge:
             game.call("input", player=2, buttons="cross", vsyncs=3)
             modes, poses, cmds, anims = play_out()
             st = tails()
+            if 2 not in modes and st["lunge"]["last_frames"] >= 8:  # (and when the enemy's swing was over before the clone's blow could land)
+                break
+            tails(lunges=False)
+            game.run(200)
+        check(lunge is not None, "a lunge for the flinch")
+        if lunge:
             check(st["attack"]["flinches"] > before["attack"]["flinches"] and anims & {64, 66, 91},
                   f"its swing is met by the clone's blow: the enemy flinches (animations seen {sorted(anims)})")
             check(st["lunge"]["landed"] == before["lunge"]["landed"] and command(slot) != HOLD and not st["lunge"]["held"],
@@ -577,10 +623,18 @@ def main():
             if tails()["state"] == "ko":
                 break
             if not tails()["lunge"]["slot"]:
+                if tails()["reach"] >> slot & 1 == 0 and occupied(slot):
+                    tails(lunges=False)  # (the enemy walked off after Ashley: beside it again, no lunge starting on the way)
+                    stand_by(slot)
+                    tails(lunges=True)
                 tails(lunge_wait=0)
             game.store("vs_battle_actors[0]->stats.currentHP", 250)
         st = tails()
         check(st["state"] == "ko", f"the lunges bring it down (three hits: {st['lunge']['landed']} landed)")
+        left = st["ko_frames_left"]
+        game.call("input", player=2, buttons="cross", vsyncs=3)
+        game.run(6)
+        check(tails()["ko_frames_left"] <= left - 8, f"knocked out, a button press gets it up sooner ({left} -> {tails()['ko_frames_left']} frames in 3)")
         started = st["lunge"]["started"]
         tails(lunge_wait=0)
         game.run(120)
@@ -590,7 +644,7 @@ def main():
             game.run(4)
             if tails()["state"] == "active":
                 break
-        place(1, *position(slot)[:1], 0, position(slot)[2] - 150)
+        beside(slot)
         game.run(2)
         tails(lunge_wait=0)
         st = tails()
@@ -676,10 +730,17 @@ def main():
         tails(lunges=True, lunge_wait=0)
         peak, lost = 0, None
         for _ in range(8):
-            game.call("input", player=2, buttons="triangle", vsyncs=160)
+            game.call("input", player=2, buttons="triangle", vsyncs=400)  # (held without a gap: pressed again before it runs out)
             for _ in range(80):
                 game.run(2)
                 st = tails()
+                if not st["lunge"]["slot"] and st["lunge"]["landed"] == landed0:
+                    if st["reach"] >> foes[0] & 1 == 0 and occupied(foes[0]):
+                        tails(lunges=False)  # (the enemy walked off after Ashley: beside it again, no lunge starting on the way)
+                        stand_by(foes[0])
+                        tails(lunges=True, lunge_wait=0)
+                        break
+                    tails(lunge_wait=0)
                 if st["lunge"]["landed"] > landed0:
                     poses, low = set(), peak
                     for _ in range(8):  # (the reaction plays on the next frame, and the stance is taken again after it)
@@ -695,11 +756,17 @@ def main():
         check(lost is not None and peak > 6 and lost[0] < peak and (2 in lost[1] or lost[3] == "ko") and lost[2] is False,
               f"a hit taken while charging loses the charge (charge {peak} frames, then {lost})")
         tails(lunges=False)
-        game.run(400)  # (the hold runs out; the clone gets up if it was knocked out)
+        game.run(500)  # (the hold runs out, and the cooldown of the blow its release gives)
+        place(1, *position(0))  # (beside Ashley, out of the enemies' own actions; up again if one knocked it out)
+        for _ in range(200):
+            game.run(4)
+            if tails()["state"] == "active" and tails()["invulnerable_frames"] == 0:
+                break
         for i in foes:
             if occupied(i):
                 game.store(f"vs_battle_actors[{i}]->stats.currentHP", maxhps[i])
 
+        tails(hp=90)  # (an enemy's own action reaches the clone now and then: the charge checks start from full health)
         mid = [sum(position(i)[k] for i in foes) // len(foes) for k in range(3)]
         place(0, mid[0], 0, mid[2] - 700)
         game.run(4)
@@ -718,7 +785,7 @@ def main():
               f"a short Triangle tap is the light swing (charge {st['charge']['last']} frames, damage {drops})")
         game.run(100)
         before = {i: hp(i) for i in foes}
-        shot = tails()
+        shot = tails(hp=90)
         game.call("input", player=2, buttons="triangle", vsyncs=84)
         game.run(36)
         st = tails()
@@ -767,7 +834,7 @@ def main():
                 continue
             last = hp(target)
             p = position(target)
-            place(1, p[0], p[1], p[2] - 150)
+            beside(target)
             game.run(4)
             game.call("input", player=2, buttons="cross", vsyncs=3)
             game.run(8)
@@ -795,7 +862,9 @@ def main():
                 check(hp(target) >= last - expected - 1, f"... and nothing else hurts the enemy ({last} -> {hp(target)})")
                 check(st["attack"]["sounds"] == pre["sounds"] + 1, f"... with its hit sound ({pre['sounds']} -> {st['attack']['sounds']})")
                 check(st["attack"]["sparks"] == pre["sparks"] + 1 and sparks_seen > 0, f"... and a hit spark: a secondary effect runs ({sparks_seen} seen)")
-                check(st["attack"]["flinches"] == pre["flinches"] + 1, f"... and the enemy is made to flinch ({pre['flinches']} -> {st['attack']['flinches']})")
+                # (a flinch owed: the enemy was in an action of its own, and flinches when it is over)
+                check(st["attack"]["flinches"] + st["attack"]["flinches_owed"] == pre["flinches"] + pre["flinches_owed"] + 1,
+                      f"... and the enemy is made to flinch ({pre['flinches']} -> {st['attack']['flinches']}, owed {st['attack']['flinches_owed']})")
         gone = (game.state()["zone"], game.state()["room"]) != ENEMY_ROOM or not occupied(target)
         check(gone and last <= 2 * expected + 8,
               f"enough swings and the game defeats and removes enemy {target} (its last health seen {last}; room {game.state()['zone']}/{game.state()['room']})")
@@ -812,7 +881,7 @@ def main():
                 if not (opened and sphere_open() and hp(victim) > 0):
                     break
                 p = position(victim)
-                place(1, p[0], p[1], p[2] - 150)
+                beside(victim)
                 game.run(4)
                 game.call("input", player=2, buttons="cross", vsyncs=3)
                 game.run(60)
@@ -903,7 +972,7 @@ def main():
                     game.run(40)
                     continue
                 p = position(target)
-                place(1, p[0], p[1], p[2] - 150)
+                beside(target)
                 game.run(4)
                 game.call("input", player=2, buttons="cross", vsyncs=3)
                 game.run(30)

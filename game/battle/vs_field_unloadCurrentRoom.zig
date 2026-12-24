@@ -37,6 +37,8 @@ pub fn vs_field_unloadCurrentRoom() callconv(.c) void {
     if (v.g.D_800F192C().*) |actor| {
         c.vs_battle_aiFreeActorAiState(@ptrCast(actor));
     }
+    // ROOD_PC: the second player's helper leaves with the room's actors (pc/src/tails.c).
+    if (psx.weak(*const fn () callconv(.c) void, "pc_tails_room_unloading")) |leave| leave();
     c.vs_field_removeRoomActors();
     c.vs_battle_aiFreeRoomAiState();
     c.vs_battle_setActorMarker(0, 0);
