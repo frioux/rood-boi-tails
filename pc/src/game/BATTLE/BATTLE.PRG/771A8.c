@@ -93,7 +93,9 @@ typedef struct {
     short y;
     char pad20[0x3C];
     directionalCachePoint tile;
-    char pad60[0x5DE];
+    /* (to the actor record's field by its own offset: the record has pointers before it, 8 bytes each here; with the PS1's 0x5DE bytes of
+     * padding `height` read other bytes of the record) */
+    char pad60[__builtin_offsetof(D_800F4538_t, menuCameraHeightOffset) - 0x60];
     unsigned short height;
 } movementStepActor;
 int vs_battle_aiFlightDirectionObstruction(vs_battle_aiState*, int, int);

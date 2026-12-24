@@ -8997,10 +8997,99 @@ void vs_main_freeHeapR(void* block)
     target->prev = var_a1;
 }
 
+/* ROOD_HEAP_CHECK=1 (a debugging aid; pc/tests/tails_soak.py --heap-check): the heap is verified at every allocation and free and once a
+ * logic frame (pc_heap_verify), and the game stops at the first check that fails, with the stack of that check and the last one that passed.
+ * Verified: the blocks tile the arena from its base to its end by their sizes (a write past a block's end lands in the next block's header),
+ * the free list is exactly the free blocks in address order with matching links, and no block is freed twice (a freed block's spare header
+ * word holds a mark until it is allocated again). */
+extern void pc_heap_fail(const char* when, const char* problem, const char* last_ok, void* frame); /* boot_runtime.c: reports and stops */
+extern char* getenv(const char*);
+extern int snprintf(char*, unsigned long, const char*, ...);
+static int heap_check = -1;
+static const char* heap_last_ok = "start";
+#define heap_base ((vs_main_HeapHeader*)ROOD_HEAP_BASE)
+#define heap_end (heap_base + (VS_MAIN_HEAP_SIZE / VS_HEAP_UNIT - 1))
+#define HEAP_FREED_MARK 0x46524545
+static const char* heap_problem(void)
+{
+    static char text[160];
+    vs_main_HeapHeader *p = heap_base, *f = heapA.next, *last = &heapA;
+    int blocks = 0;
+    if (!f) /* (no heap yet) */
+        return NULL;
+    while (p < heap_end) {
+        if (p->blockSz == 0 || p->blockSz > (u_int)(heap_end - p)) {
+            snprintf(text, sizeof text, "block %d at %p has size %u units (%ld to the end): its header was written over", blocks, (void*)p,
+                p->blockSz, (long)(heap_end - p));
+            return text;
+        }
+        if (p == f) {
+            if (f->prev != last) {
+                snprintf(text, sizeof text, "free block %p: prev %p, the list came from %p", (void*)f, (void*)f->prev, (void*)last);
+                return text;
+            }
+            last = f;
+            f = f->next;
+            if (f != &heapA && (f <= p || f >= heap_end)) {
+                snprintf(text, sizeof text, "free block %p: next %p is not a later block", (void*)p, (void*)f);
+                return text;
+            }
+        }
+        p += p->blockSz;
+        ++blocks;
+    }
+    if (f != &heapA) {
+        snprintf(text, sizeof text, "the free list names %p, which is not a block", (void*)f);
+        return text;
+    }
+    if (heapA.prev != last) {
+        snprintf(text, sizeof text, "the free list's end is %p, its head says %p", (void*)last, (void*)heapA.prev);
+        return text;
+    }
+    return NULL;
+}
+void pc_heap_verify(const char* when)
+{
+    const char* problem;
+    if (heap_check < 0) {
+        const char* e = getenv("ROOD_HEAP_CHECK");
+        heap_check = e && e[0] && e[0] != '0';
+    }
+    if (!heap_check || !(problem = heap_problem())) {
+        heap_last_ok = when;
+        return;
+    }
+    heap_check = 0;
+    pc_heap_fail(when, problem, heap_last_ok, __builtin_frame_address(0));
+}
+
 void vs_main_freeHeap(void* block)
 {
     vs_main_HeapHeader* var_a1 = heapA.next;
     vs_main_HeapHeader* target = (vs_main_HeapHeader*)block - 1;
+
+    pc_heap_verify("a free");
+    if (heap_check) {
+        void** fp = __builtin_frame_address(0);
+        void** kept = (void**)(target + 1);
+        int k, room = target >= heap_base && target < heap_end ? (int)((target->blockSz - 1) * VS_HEAP_UNIT / sizeof(void*)) : 0;
+        if (target < heap_base || target >= heap_end || target->unkC == HEAP_FREED_MARK) {
+            static char text[200];
+            int bad = target < heap_base || target >= heap_end;
+            heap_check = 0;
+            /* (a freed block's first words hold the stack of its free: below) */
+            snprintf(text, sizeof text, bad ? "%p is not a heap block" : "%p is freed twice; its first free's stack: %p %p %p %p %p %p", block,
+                !bad && room > 0 ? kept[0] : 0, !bad && room > 1 ? kept[1] : 0, !bad && room > 2 ? kept[2] : 0, !bad && room > 3 ? kept[3] : 0,
+                !bad && room > 4 ? kept[4] : 0, !bad && room > 5 ? kept[5] : 0);
+            pc_heap_fail("a free", text, heap_last_ok, __builtin_frame_address(0));
+        }
+        target->unkC = HEAP_FREED_MARK;
+        for (k = 0; k < room && k < 6; ++k) {
+            void** next = fp ? (void**)fp[0] : NULL;
+            kept[k] = fp ? fp[1] : NULL;
+            fp = next > fp && (char*)next - (char*)fp < (1 << 20) ? next : NULL;
+        }
+    }
 
     for (; var_a1 >= target || target >= var_a1->next;
         var_a1 = var_a1->next) {
@@ -9033,6 +9122,7 @@ void vs_main_freeHeap(void* block)
  * original heap their result depended on the block's old contents and placement. */
 static void* heap_zeroed(vs_main_HeapHeader* block)
 {
+    block->unkC = 0; /* (the heap check's freed mark) */
     __builtin_memset(block + 1, 0, (block->blockSz - 1) * VS_HEAP_UNIT);
     return block + 1;
 }
@@ -9043,6 +9133,7 @@ void* vs_main_allocHeapR(u_int size)
     vs_main_HeapHeader* var_a2;
     u_int blockSz;
 
+    pc_heap_verify("an allocation");
     blockSz = (size + VS_HEAP_UNIT - 1) / VS_HEAP_UNIT + 1;
     var_a2 = &heapA;
     var_a1 = heapA.prev;
@@ -9073,6 +9164,7 @@ void* vs_main_allocHeap(u_int size)
     vs_main_HeapHeader* var_a1;
     vs_main_HeapHeader* var_v1;
 
+    pc_heap_verify("an allocation");
     var_v1 = &heapA;
     var_a1 = heapA.next;
     blockSz = (size + VS_HEAP_UNIT - 1) / VS_HEAP_UNIT + 1;
@@ -9103,6 +9195,9 @@ void* vs_main_allocHeap(u_int size)
 
 void vs_main_initHeap(vs_main_HeapHeader* node, u_int value)
 {
+    extern void pc_tails_heap_reset(void) __attribute__((weak)); /* pc/src/tails.c: its actor is gone with the heap */
+    if (pc_tails_heap_reset)
+        pc_tails_heap_reset();
     heapA.prev = node;
     heapA.next = node;
     heapA.blockSz = 0;

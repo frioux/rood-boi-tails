@@ -165,9 +165,16 @@ struct objectAnimationState {
     short drx, dry, drz;
     char pad42[0x1A];
     u_char tileX, pad5D, tileZ, pad5F;
-    char pad60[0x10C];
+    /* The record's model pointer (D_800F45E0_t unk68) is among these bytes: a member of its own, so that what follows it is where the record
+     * has it with 8-byte pointers too. One run of padding put `frame` on the object's type (unk6C[8], its first byte): a reaction's frame
+     * counter changed the type, the objects that share a model no longer found each other by it, and the model was freed twice. */
+    char pad60[8];
+    void* model;
+    char pad6C[0x100];
     u_char material, durability, pad16E, parentObject, frame;
 };
+_Static_assert(__builtin_offsetof(struct objectAnimationState, model) == __builtin_offsetof(D_800F45E0_t, unk68), "objectAnimationState is D_800F45E0_t");
+_Static_assert(__builtin_offsetof(struct objectAnimationState, material) == __builtin_offsetof(D_800F45E0_t, unk6C) + 8 * sizeof(D_800F4538_t2), "objectAnimationState is D_800F45E0_t");
 int vs_field_updateGimmickReactionAnimation();
 int vs_field_canPlaceGimmickAtPoint(int, int, int);
 int vs_field_sampleActorSupportHeight(SVECTOR*, int, int, int);
@@ -186,12 +193,17 @@ typedef struct {
     short rotationX, rotationY, rotationZ, padding2A;
     short scaleX, scaleY, scaleZ, padding32, padding34;
     short deltaY, padding38, orientation;
-    char padding3C[0xF0];
+    char padding3C[0x2C];
+    void* model; /* (D_800F45E0_t unk68: see objectAnimationState) */
+    char padding6C[0xC0];
     char savedState[32];
     char state[32];
     char padding16C[2];
     u_char material, padding16F, frame;
 } objectMotionContext;
+_Static_assert(__builtin_offsetof(objectMotionContext, model) == __builtin_offsetof(D_800F45E0_t, unk68), "objectMotionContext is D_800F45E0_t");
+_Static_assert(__builtin_offsetof(objectMotionContext, savedState) == __builtin_offsetof(D_800F45E0_t, unk6C) + 6 * sizeof(D_800F4538_t2), "objectMotionContext is D_800F45E0_t");
+_Static_assert(__builtin_offsetof(objectMotionContext, frame) == __builtin_offsetof(D_800F45E0_t, unk6C) + 8 * sizeof(D_800F4538_t2) + 4, "objectMotionContext is D_800F45E0_t");
 extern u_char D_800E91AC[], D_800E91BC[], D_800E91CC[], D_800E91DC[];
 extern u_char D_800E91EC[], D_800E91F0[], D_800E91FC[], D_800E9208[];
 extern u_char D_800E9218[], D_800E9228[], D_800E9238[], D_800E9248[];

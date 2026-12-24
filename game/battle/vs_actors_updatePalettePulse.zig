@@ -51,9 +51,11 @@ pub fn vs_actors_updatePalettePulse(actor_in: ?*v.D_800F4538_t, object: [*c]u8, 
     }
     s1.* = psx.conv(u8, value);
 
-    // The actor's colour tables are in unk1424 (the second 0x280 bytes in); the object's are at 0x12C and 0x14C.
-    const src: [*]u8 = if (actor_in) |a| @ptrCast(&a.unk1424) else @as([*]u8, @ptrCast(base)) + 0x12C;
-    const dst: [*]u8 = if (actor_in) |a| @as([*]u8, @ptrCast(&a.unk1424)) + 0x280 else @as([*]u8, @ptrCast(base)) + 0x14C;
+    // The actor's colour tables are in unk1424 (the second 0x280 bytes in); the object's are its records 6 and 7 (0x12C and 0x14C on the
+    // PS1; after its 8-byte model pointer here: those offsets were four bytes short, the pulse read and wrote across two records).
+    const object_tables: usize = @offsetOf(v.D_800F45E0_t, "unk6C") + 6 * @sizeOf(v.D_800F4538_t2);
+    const src: [*]u8 = if (actor_in) |a| @ptrCast(&a.unk1424) else @as([*]u8, @ptrCast(base)) + object_tables;
+    const dst: [*]u8 = if (actor_in) |a| @as([*]u8, @ptrCast(&a.unk1424)) + 0x280 else @as([*]u8, @ptrCast(base)) + object_tables + @sizeOf(v.D_800F4538_t2);
 
     var i: c_int = 0;
     while (i < count) : (i +%= 1) {

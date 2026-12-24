@@ -789,33 +789,50 @@ static void stack_selftest(const char* where)
     memcpy(text, number, 8);
     fprintf(stderr, "[stack] selftest at %s: rsp %% 16 = %lu, ok (%s)\n", where, (unsigned long)((uintptr_t)__builtin_frame_address(0) % 16), number);
 }
-static void pc_dump_stack(int sig)
+/* The frame-pointer chain from `fp` (the build keeps frame pointers), each link checked, after `first` (a frame's own address; NULL: none). */
+static int pc_frame_chain(void** frames, int n, int max, void** fp)
 {
-    void* frames[64];
-#ifdef _WIN32
-    int n = CaptureStackBackTrace(0, 62, frames, NULL);
-#else
-    /* The frame-pointer chain (the build keeps frame pointers), each link checked: backtrace() unwinds by CFI, which the game's
-     * own stack (mapped at ROOD_STACK_BASE, run_game_on_low_stack) does not describe past its first frame: it ran off the stack and
-     * the report of a stop (pc_unimplemented) died of a segmentation fault instead of printing. */
-    int n = 0;
-    void** fp = __builtin_frame_address(0);
-    while (n < 64 && fp && ((uintptr_t)fp & 7) == 0) {
+    while (n < max && fp && ((uintptr_t)fp & 7) == 0) {
         frames[n++] = fp[1];
         void** next = fp[0];
         if (next <= fp || (uintptr_t)next - (uintptr_t)fp > (1u << 20))
             break;
         fp = next;
     }
-#endif
+    return n;
+}
+static void pc_print_stack(void** frames, int n)
+{
     char line[32];
-    (void)sig;
     write(2, "[stack]", 7);
     for (int i = 0; i < n; i++) {
         int len = snprintf(line, sizeof line, " %p", frames[i]);
         write(2, line, len);
     }
     write(2, "\n", 1);
+}
+static void pc_dump_stack(int sig)
+{
+    void* frames[64];
+#ifdef _WIN32
+    int n = CaptureStackBackTrace(0, 62, frames, NULL);
+#else
+    /* The frame-pointer chain: backtrace() unwinds by CFI, which the game's
+     * own stack (mapped at ROOD_STACK_BASE, run_game_on_low_stack) does not describe past its first frame: it ran off the stack and
+     * the report of a stop (pc_unimplemented) died of a segmentation fault instead of printing. */
+    int n = pc_frame_chain(frames, 0, 64, __builtin_frame_address(0));
+#endif
+    (void)sig;
+    pc_print_stack(frames, n);
+}
+/* main.c's heap check (ROOD_HEAP_CHECK=1) failed: the problem and the stack of the game code that reached the check (from its `frame`),
+ * then the stop. */
+void pc_heap_fail(const char* when, const char* problem, const char* last_ok, void* frame)
+{
+    void* frames[64];
+    fprintf(stderr, "[heap] at %s: %s (last good check: %s)\n", when, problem, last_ok);
+    pc_print_stack(frames, pc_frame_chain(frames, 0, 64, frame));
+    pc_unimplemented("the game heap is corrupt (see the [heap] line)");
 }
 /* Every exit() the process makes says so on stderr (a quit, a checkpoint, an error exit): a game that is
  * gone without a [crash] line then either took a signal that cannot be caught (SIGKILL, SIGTERM and SIGINT:
@@ -858,6 +875,50 @@ static void pc_crash(int sig)
     signal(sig, SIG_DFL);
     raise(sig);
 }
+#ifndef _WIN32
+/* The same with the signal's own account: the address the fault touched, and the stack of the code that faulted (the frame-pointer chain
+ * from the interrupted context: the handler's own chain ends at the kernel's signal frame, so it named nothing but the handler). */
+static void pc_crash_info(int sig, siginfo_t* info, void* context)
+{
+    char line[128];
+    void* frames[64];
+    int n = 0;
+    void** fp = NULL;
+#if defined(__linux__) && defined(__x86_64__)
+    ucontext_t* uc = context;
+    frames[n++] = (void*)uc->uc_mcontext.gregs[REG_RIP];
+    fp = (void**)uc->uc_mcontext.gregs[REG_RBP];
+#elif defined(__linux__) && defined(__aarch64__)
+    ucontext_t* uc = context;
+    frames[n++] = (void*)uc->uc_mcontext.pc;
+    fp = (void**)uc->uc_mcontext.regs[29];
+#else
+    (void)context;
+#endif
+    int len = snprintf(line, sizeof line, "[crash] signal %d (%s) at battle frame %u, fault address %p\n", sig,
+        sig == SIGSEGV ? "segmentation fault" : sig == SIGFPE ? "arithmetic" : sig == SIGBUS ? "bus error" : "fatal", battle_frames,
+        info ? info->si_addr : NULL);
+    write(2, line, len);
+    if (n) {
+        n = pc_frame_chain(frames, n, 64, fp);
+        pc_print_stack(frames, n);
+    } else {
+        pc_dump_stack(sig);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+static void pc_crash_signals(void)
+{
+    struct sigaction action = {0};
+    action.sa_sigaction = pc_crash_info;
+    action.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&action.sa_mask);
+    static const int signals[] = {SIGBUS, SIGSEGV, SIGFPE, SIGILL, SIGABRT};
+    for (unsigned i = 0; i < sizeof signals / sizeof *signals; i++)
+        sigaction(signals[i], &action, NULL);
+}
+#endif
 /* The game's stack: the game thread runs on a stack of its own at a fixed address (ROOD_STACK_BASE), which save states need. */
 #ifdef _WIN32
 /* Windows cannot place a thread's or a fiber's stack, so the main thread
@@ -1055,7 +1116,6 @@ int main(int argc, char** argv)
     setvbuf(stderr, NULL, _IONBF, 0); /* the log, as on Linux */
 #else
     signal(SIGUSR1, pc_dump_stack);
-    signal(SIGBUS, pc_crash);
     pc_signal_notes();
 #endif
     atexit(pc_exit_note);
@@ -1063,6 +1123,9 @@ int main(int argc, char** argv)
     signal(SIGFPE, pc_crash);
     signal(SIGILL, pc_crash);
     signal(SIGABRT, pc_crash); /* e.g. stack protector failures */
+#ifndef _WIN32
+    pc_crash_signals(); /* (the same signals and SIGBUS, with the faulting code's stack) */
+#endif
     int window = 0, fast = 0, studio_app = 0;
     {   /* rood-studio (rood_studio.c): this executable started as `rood-studio`, or with --rood-studio and the studio's own options */
         const char* name = strrchr(argv[0], '/');

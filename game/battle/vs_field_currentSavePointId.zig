@@ -20,11 +20,13 @@ pub fn vs_field_currentSavePointId() callconv(.c) c_int {
 
     // vs_field_collisionCellAt(u_int, u_int, int): the first two ints are converted to unsigned, the third unsigned to int.
     // vs_field_collisionCellAt(...)->unk0_16 & 1: bit 16 of the struct's first word, i.e. byte 2 bit 0 (little endian).
+    // PC: no cell (Ashley outside the room's map, as a room warped to without its script leaves her): no save point. The PS1 reads
+    // address 0 there.
     const sec3 = c.vs_field_collisionCellAt(
         psx.conv(c_uint, var_a0),
         psx.conv(c_uint, var_a1),
         psx.conv(c_int, var_a2),
-    ).?;
+    ) orelse return 0;
     const flagByte: *align(1) u8 = @ptrFromInt(@intFromPtr(sec3) + 2);
 
     if ((flagByte.* & 1) != 0 and (temp_v0_2 & 0x504000) == 0) {

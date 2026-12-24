@@ -92,6 +92,8 @@ def orig_comment_problems(table, game_root=ROOT / "game"):
     whose doc comment has the line `/// orig: <name> (<unit>)` (PORTING.md
     §16): the table and the source say the same pairing. [] when they do."""
     out = []
+    texts, mentions = {}, {}  # an overlay's sources; (overlay, name) -> the sources with a `/// orig: name` line
+    orig = re.compile(r"^[ \t]*/// orig: (\S+) ", re.M)
     for s in table.subsystems:
         for _, name in s.functions:
             if name not in s.zig:
@@ -99,8 +101,12 @@ def orig_comment_problems(table, game_root=ROOT / "game"):
             fn = s.zig[name].rsplit(".", 1)[-1]
             pattern = re.compile(r"^[ \t]*/// orig: " + re.escape(name) + r" \(" + re.escape(s.unit) + r"\)[ \t]*\n"
                                  r"(?:[ \t]*///[^\n]*\n)*[ \t]*pub fn " + re.escape(fn) + r"\(", re.M)
-            hits = [p for p in sorted((pathlib.Path(game_root) / s.overlay).rglob("*.zig"))
-                    if pattern.search(p.read_text())]
+            if s.overlay not in texts:  # each file read once (a read per route and file took the build many minutes)
+                texts[s.overlay] = [p.read_text() for p in sorted((pathlib.Path(game_root) / s.overlay).rglob("*.zig"))]
+                for text in texts[s.overlay]:
+                    for word in set(orig.findall(text)):
+                        mentions.setdefault((s.overlay, word), []).append(text)
+            hits = [text for text in mentions.get((s.overlay, name), []) if pattern.search(text)]
             if len(hits) != 1:
                 out.append(f"{s.name}: {name} -> {s.zig[name]}: expected one `/// orig: {name} ({s.unit})` "
                            f"doc line on `pub fn {fn}` under game/{s.overlay}/, found {len(hits)}")
