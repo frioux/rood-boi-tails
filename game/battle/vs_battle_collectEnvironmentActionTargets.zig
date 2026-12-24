@@ -8,7 +8,7 @@ const c = @import("c_146C");
 /// Fills the environment target list of vs_battle_actionState for the current action.
 pub fn vs_battle_collectEnvironmentActionTargets() callconv(.c) void {
     const base = v.g.vs_battle_actionState().*.?;
-    const list: *align(1) v.environmentTargetList = @ptrCast(&base.unk8);
+    const list: *align(1) v.environmentTargetList = @ptrCast(&base.selection);
     var points: [4]v.func_8008D2C0_t = undefined;
     var count: c_int = undefined;
     var i: c_int = undefined;
@@ -16,11 +16,13 @@ pub fn vs_battle_collectEnvironmentActionTargets() callconv(.c) void {
     list.count = 0;
     switch (@as(c_int, list.action)) {
         93, 241 => {
-            const rooms: [*]v._mpdRoomSection9 = @ptrCast(c.func_8008E400(&count));
+            // Null with a count of 0 in a room without a section 9 (Dream of the Holy Land, issue 73) or with
+            // its floor traps off: the game reads the list only `count` times, so never there.
+            const rooms: ?[*]v._mpdRoomSection9 = @ptrCast(c.vs_field_activeRoomTriggers(&count));
             i = 0;
             while (i < count) : (i +%= 1) {
-                const r = psx.at(rooms, i);
-                if (r.unk6 != 16) {
+                const r = psx.at(rooms.?, i);
+                if (r.kind != 16) {
                     const t = psx.at(&list.targets, list.count);
                     t.kind = 3;
                     t.x = psx.conv(i16, @as(c_int, r.tileX) *% 128 +% 64);
@@ -41,14 +43,14 @@ pub fn vs_battle_collectEnvironmentActionTargets() callconv(.c) void {
                 const p = psx.at(&points, i);
                 const t = psx.at(&list.targets, list.count);
                 t.kind = 5;
-                t.x = p.unk0;
-                t.y = p.unk1;
-                t.z = p.unk2;
+                t.x = p.x;
+                t.y = p.y;
+                t.z = p.z;
                 t.radius = 64;
                 list.count +%= 1;
             }
         },
         else => {},
     }
-    c.vs_battle_aimActionBehindSource(@ptrCast(&base.unk8));
+    c.vs_battle_aimActionBehindSource(@ptrCast(&base.selection));
 }

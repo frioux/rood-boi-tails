@@ -10,23 +10,23 @@ pub fn vs_field_beginChestInteraction(arg0: ?*v._mpdRoomSectionA, arg1: c_int) c
     // sp10[1] and sp10[3] are uninitialised in the original; zeroed here.
     var sp10: [4]c_short = .{ 0, 0, 0, 0 };
 
-    v.g.D_800F196C().* = 9;
+    v.g.vs_battle_execMode().* = 9;
     v.g._cameraMode().* = 1;
     c.vs_field_storePreferredActionCameraDistance();
-    psx.put(&v.g.vs_field_interactionFocus().unk0, arg0);
-    _ = c.vs_actors_actorPlacement(arg1, @ptrCast(&v.g.vs_field_interactionFocus().unk4));
-    v.g.vs_field_interactionFocus().unk4.actorIndex = arg1;
+    psx.put(&v.g.vs_field_interactionFocus().triggerRecord, arg0);
+    _ = c.vs_actors_actorPlacement(arg1, @ptrCast(&v.g.vs_field_interactionFocus().actorQuery));
+    v.g.vs_field_interactionFocus().actorQuery.actorIndex = arg1;
 
     var i: c_int = 0;
     while (i < 16) : (i +%= 1) {
-        c.func_8009E5C4(i);
+        c.vs_actors_restoreActorIdlePose(i);
     }
 
     const section = arg0.?;
     sp10[0] = psx.conv(c_short, (@as(c_int, section.trigger.tileX) << 7) +% 0x40);
     sp10[2] = psx.conv(c_short, (@as(c_int, section.trigger.tileZ) << 7) +% 0x40);
-    c.func_8009E070(0, @ptrCast(&sp10), 1);
+    c.vs_actors_playActorActionPose(0, @ptrCast(&sp10), 1);
 
-    v.g.vs_battle_actionState().*.?.unk4 = 0;
-    v.g.vs_battle_actionState().*.?.unk8.actionIndex = 0;
+    v.g.vs_battle_actionState().*.?.chainStep = 0;
+    v.g.vs_battle_actionState().*.?.selection.actionIndex = 0;
 }

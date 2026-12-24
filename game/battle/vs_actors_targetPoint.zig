@@ -16,15 +16,15 @@ pub fn vs_actors_targetPoint(arg0: c_int, arg1: c_int, arg2: ?*v.SVECTOR, arg3: 
 
         const actor = psx.at(v.g.vs_actors_actorRecords(), arg0).*;
         if (actor) |a| {
-            if (psx.getBits(&a.unk0, "unkB_0") != 0) return -1;
-            arg2.?.vx = a.unk0.position.vx;
-            arg2.?.vz = a.unk0.position.vz;
-            arg2.?.vy = psx.conv(i16, @as(c_int, a.unk0.position.vy) -% @as(c_int, a.unk646));
+            if (psx.getBits(&a.instance, "reactionState") != 0) return -1;
+            arg2.?.vx = a.instance.position.vx;
+            arg2.?.vz = a.instance.position.vz;
+            arg2.?.vy = psx.conv(i16, @as(c_int, a.instance.position.vy) -% @as(c_int, a.targetPointHeight));
         } else {
             const slot = psx.at(v.g.vs_field_gimmickInstances(), arg0).* orelse return -1;
-            arg2.?.vx = slot.unk1C;
-            arg2.?.vz = slot.unk20;
-            arg2.?.vy = psx.conv(i16, @as(c_int, slot.unk1E) -% 0xC0);
+            arg2.?.vx = slot.positionX;
+            arg2.?.vz = slot.positionZ;
+            arg2.?.vy = psx.conv(i16, @as(c_int, slot.positionY) -% 0xC0);
         }
 
         const rot: *v.MATRIX = common.view.at(v.MATRIX, common.view.matrix_offset);
@@ -40,17 +40,17 @@ pub fn vs_actors_targetPoint(arg0: c_int, arg1: c_int, arg2: ?*v.SVECTOR, arg3: 
         v.g.pc_gte_anchored().* -%= 1;
 
         arg2.?.vx = psx.conv(i16, sp10);
-        arg2.?.vy = psx.byteAt(i16, &sp10, 2).*;
+        arg2.?.vy = @as([2]i16, @bitCast(sp10))[1];
 
         return 0;
     }
 
-    const var_v0 = c.func_800A152C(arg0, arg1, 0);
+    const var_v0 = c.vs_actors_findBoneIndex(arg0, arg1, 0);
     if (var_v0 < 0) {
         return var_v0;
     }
 
-    const v1 = c.func_800A141C(arg0, var_v0, arg2, arg3);
+    const v1 = c.vs_actors_getBoneScreenPosition(arg0, var_v0, arg2, arg3);
     if (v1 < 0) {
         return v1;
     }

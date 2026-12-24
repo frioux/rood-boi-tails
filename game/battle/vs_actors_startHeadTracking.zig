@@ -11,21 +11,21 @@ pub fn vs_actors_startHeadTracking(arg0: c_int, arg1: c_int, arg2: ?*v.SVECTOR, 
     // arg0 is not checked against the array's bound: the C indexes without one.
     const temp_s0: *v.D_800F4538_t = psx.at(v.g.vs_actors_actorRecords(), arg0).* orelse return -1;
 
-    if (c.func_800A152C(arg0, 2, 3) < 0) {
+    if (c.vs_actors_findBoneIndex(arg0, 2, 3) < 0) {
         return -2;
     }
 
-    temp_s0.unk17FC = psx.conv(i8, arg1);
+    temp_s0.headTrackTarget = psx.conv(i8, arg1);
     if (arg2) |pos| {
-        temp_s0.unk17F4 = pos.*;
+        temp_s0.headTracking = pos.*;
     } else {
-        temp_s0.unk17F4.vx = psx.conv(i16, temp_s0.unk0.unk16);
-        temp_s0.unk17F4.vy = psx.conv(i16, temp_s0.unk0.unk14);
+        temp_s0.headTracking.vx = psx.conv(i16, temp_s0.instance.lookPitch);
+        temp_s0.headTracking.vy = psx.conv(i16, temp_s0.instance.lookYaw);
     }
     if (arg3 == -1) {
         c.vs_actors_headTrackingSpeed(@ptrCast(temp_s0));
     } else {
-        temp_s0.unk17F4.pad = psx.conv(i16, arg3);
+        temp_s0.headTracking.pad = psx.conv(i16, arg3);
     }
     return 0;
 }

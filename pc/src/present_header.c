@@ -8,14 +8,18 @@
 #include <string.h>
 #include <pthread.h>
 #include "present_header.h"
+#include "present_guard.h"
+#include "view.h"
 #include "lighting_quality.h"
 #include "hw_cmd.h"
 #include "renderer_rq.h"
+#include "render_thread.h"
 #include "antialias.h"
 #include "atmosphere.h"
 #include "emissive.h"
 #include "lighting_quality.h"
 #include "post.h"
+#include "movie.h"
 #include "light_list.h"
 #include "ui/menu_light.h"
 
@@ -33,10 +37,17 @@ extern void pc_key_light_params(float out[9]);
 extern int pc_ui_menu_active(void) __attribute__((weak));
 extern int pc_ui_menu_backdrop(float rgba[4]) __attribute__((weak));
 extern int pc_ui_menu_model_light(pc_menu_light* out) __attribute__((weak));
+extern void pc_material_graph_poll(void);
+extern void pc_material_graph_publish(void);
+extern void pc_material_detail_publish(void);
+extern void pc_materials_publish(void);
+extern void pc_emissive_catalog_publish(void);
 extern int pc_photo_capture_wanted(void) __attribute__((weak));
+extern int pc_save_picture_offscreen(int* w, int* h) __attribute__((weak));
+extern float pc_photo_format(void) __attribute__((weak));
 extern int pc_emissive_active(void);
 extern void pc_lighting_sync(void);
-extern int pc_particles_gpu_snapshot(void);
+extern void pc_particles_gpu_snapshot(int slot);
 extern int pc_lights_output(unsigned long long* keys, float* importance, int max, unsigned* frame);
 extern int pc_probe_lights_base(float position[][4], float color[][4], float direction[][4], float extent_right[][4], float extent_up[][4],
     int shadows[], int max) __attribute__((weak));
@@ -50,6 +61,7 @@ extern float pc_hw_present_fade(float rect[4]) __attribute__((weak));
 extern const float* pc_hw_emissives(int* count, const void** surfaces) __attribute__((weak));
 extern const uint32_t* pc_hw_emissive_sources(void) __attribute__((weak));
 extern int pc_vsync_get(void);
+extern int pc_window_display_images(void);
 extern unsigned pc_vsync_count(void);
 extern void pc_window_pixel_size(int* w, int* h) __attribute__((weak)); /* boot_window.c */
 extern float pc_lighting_traced_haze_density(void);
@@ -59,13 +71,17 @@ extern int pc_lighting_ssao(int traced_this_frame);
 extern float pc_lighting_low_haze_density(int traced_haze);
 extern float pc_lighting_baked_scale(float room_baked, int light_count);
 
-extern int pc_baked_shadows_active, pc_display_rgb24, pc_gi_debug, pc_gi_enabled, pc_gl_aa, pc_gl_aspect, pc_gl_filter,
-    pc_gl_show_depth, pc_gl_view_mode, pc_gte_widescreen, pc_present_brightness, pc_rt_shadows;
+extern int pc_baked_shadows_active, pc_display_movie, pc_movie_filter, pc_movie_scale, pc_gi_debug, pc_gi_enabled, pc_gl_aa, pc_gl_aspect, pc_gl_filter,
+    pc_gl_show_depth, pc_studio_edges, pc_gl_view_mode, pc_view_live, pc_present_brightness, pc_rt_shadows;
 extern float pc_fog_anisotropy, pc_fog_density, pc_gi_strength, pc_light_size, pc_lights_baked, pc_normal_smoothing,
     pc_shadow_softness;
 extern int pc_gl_inset[4];
-extern int pc_baked_shadows, pc_fog_steps, pc_gi_bounces, pc_gi_denoise, pc_gi_rays, pc_gi_trace_debug, pc_glow_shadows, pc_nrd_glow, pc_nrd_max_frames, pc_probe_budget, pc_probe_rays, pc_probe_show, pc_shadow_samples, pc_fog_volume_render, pc_fog_volume_shadows, pc_fog_volume_steps, pc_haze_cell, pc_reflection_bounces, pc_gi_method, pc_haze_quality, pc_lights_enabled, pc_particles_untraced;
-extern float pc_baked_ambient, pc_contact_radius, pc_emitter_light, pc_fog_glow, pc_gi_baked_bounce, pc_gi_resolution, pc_haze_history, pc_probe_hysteresis, pc_probe_normal_bias, pc_probe_spacing, pc_probe_view_bias, pc_shadow_history, pc_shadow_motion_history, pc_fog_volume_history, pc_fog_volume_resolution;
+extern int pc_display_masked __attribute__((weak));
+extern int pc_shader_reload __attribute__((weak)), pc_shader_reload_poll_ms __attribute__((weak));
+extern int pc_gi_cache, pc_gi_cache_size, pc_gi_cache_bounces, pc_gi_cache_history, pc_gi_cache_evict, pc_gi_cache_settle, pc_gi_cache_min, pc_gi_cache_filter;
+extern float pc_gi_cache_cell, pc_gi_cache_lod, pc_gi_cache_update, pc_gi_cache_jitter, pc_gi_cache_refresh;
+extern int pc_gi_progressive, pc_baked_shadows, pc_fog_steps, pc_gi_bounces, pc_gi_denoise, pc_gi_rays, pc_gi_trace_debug, pc_glow_shadows, pc_nrd_glow, pc_nrd_max_frames, pc_probe_budget, pc_probe_rays, pc_probe_show, pc_shadow_samples, pc_fog_volume_render, pc_fog_volume_shadows, pc_fog_volume_steps, pc_haze_cell, pc_reflection_bounces, pc_gi_method, pc_haze_quality, pc_lights_enabled, pc_particles_untraced;
+extern float pc_baked_ambient, pc_contact_radius, pc_emitter_light, pc_fog_glow, pc_gi_baked_bounce, pc_gi_resolution, pc_haze_history, pc_probe_hysteresis, pc_probe_normal_bias, pc_probe_spacing, pc_probe_view_bias, pc_shadow_history, pc_shadow_motion_history, pc_shadow_motion_clip, pc_fog_volume_history, pc_fog_volume_resolution;
 
 pc_present_header pc_present_header_slots[PC_HEADER_SLOTS] __attribute__((section(".data.rood_host")));
 pc_present_header* pc_present_header_cur = &pc_present_header_slots[0];
@@ -77,8 +93,10 @@ static pthread_cond_t slot_free = PTHREAD_COND_INITIALIZER;
 static int slot_busy[PC_HEADER_SLOTS], slot_next;
 void pc_present_header_use(int slot)
 {
-    if (slot >= 0 && slot < PC_HEADER_SLOTS)
+    if (slot >= 0 && slot < PC_HEADER_SLOTS) {
         pc_present_header_cur = &pc_present_header_slots[slot];
+        pc_rt_set_frame_vsync(pc_present_header_cur->vsync_count);
+    }
 }
 void pc_present_header_release(int slot)
 {
@@ -94,6 +112,21 @@ static struct {
     unsigned long long count;
 } violations[64];
 static int violation_count, abort_on_violation;
+static int render_guard_fatal;
+__attribute__((constructor)) static void render_guard_init(void)
+{
+    const char* mode = getenv("ROOD_RENDER_GUARD_FATAL");
+    render_guard_fatal = mode && !strcmp(mode, "1");
+    if (render_guard_fatal)
+        pc_present_guard_on = 1;
+}
+
+void pc_render_guard_refuse(const char* message)
+{
+    fputs(message, stderr);
+    if (render_guard_fatal && pc_rt_on_thread())
+        abort();
+}
 static void report_violations(void)
 {
     for (int i = 0; i < violation_count; i++)
@@ -101,15 +134,15 @@ static void report_violations(void)
 }
 void pc_present_violation(const char* what)
 {
+    if ((render_guard_fatal && pc_rt_on_thread()) || abort_on_violation) {
+        fprintf(stderr, "[present-canary] live read of %s from the renderer\n", what);
+        abort();
+    }
     for (int i = 0; i < violation_count; i++)
         if (!strcmp(violations[i].what, what)) {
             ++violations[i].count;
             return;
         }
-    if (abort_on_violation) {
-        fprintf(stderr, "[present-canary] live read of %s from the present\n", what);
-        abort();
-    }
     if (violation_count < 64) {
         if (!violation_count)
             atexit(report_violations);
@@ -155,6 +188,8 @@ static void catalogue(void)
     PC_PH_INTS(PC_PH_ADD)
     PC_PH_FLOATS(PC_PH_ADD)
 #undef PC_PH_ADD
+    add("display_movie", &pc_display_movie, sizeof pc_display_movie);
+    add("movie_scale", &pc_movie_scale, sizeof pc_movie_scale);
     add("gl_inset", pc_gl_inset, sizeof pc_gl_inset);
     /* Level 2: the renderer's own settings the presenter still reads live (the 3D-maths slice's settings requests will carry them). */
     if (canary_level == 2)
@@ -203,6 +238,10 @@ unsigned pc_frame_vsync_count(void)
 }
 int pc_present_header_fill(void)
 {
+    if (pc_rt_on_thread()) {
+        pc_render_guard_refuse("[present] error: header fill called from the renderer thread (refused)\n");
+        return -1;
+    }
     pthread_mutex_lock(&slot_lock);
     int slot = slot_next;
     while (slot_busy[slot])
@@ -213,23 +252,65 @@ int pc_present_header_fill(void)
     pc_present_header* h = &pc_present_header_slots[slot];
     pc_present_header_target = h; /* (the fill's own reads of pc_ph() are of this slot) */
     filling = 1, emitters_gathered = 0;
-    pc_hwc_sync_widescreen(); /* (the renderer's copy of the flag follows the stream) */
+    {
+        /* The viewport record follows the window: the area the picture fills (less the editor's docks). */
+        int w = 0, h = 0;
+        if (pc_window_pixel_size)
+            pc_window_pixel_size(&w, &h);
+        int area[4];
+        pc_view_area(w, h, pc_gl_inset, area);
+        pc_view_window(area[2], area[3]);
+    }
+    pc_view_live = pc_view_n(); /* (the viewport record's copy for the presenters) */
+    pc_hwc_sync_view(); /* (the renderer's copy follows the stream) */
     pc_hwc_sync_settings();
+    pc_hwc_sync_ui_draw_settings();
     {
         pc_rq rq = { .kind = PC_RQ_FRAME_STATE, .out = &h->shown, .out_bytes = sizeof h->shown };
         pc_renderer_rq(&rq); /* (everything recorded so far applied, then the renderer's say on the picture shown) */
+        pc_baked_shadows_active = h->shown.baked_shadows_active;
     }
+    /* The guard flag is read by game code as well. Initialize it once,
+     * after the outstanding renderer work has completed. */
+    static int guards_initialized;
+    if (!guards_initialized) {
+        if (!render_guard_fatal)
+            pc_present_guard_on = getenv("ROOD_PRESENT_CANARY_CALLS") != NULL;
+        abort_on_violation = getenv("ROOD_PRESENT_CANARY_ABORT") != NULL;
+        guards_initialized = 1;
+    }
+    pc_emissive_catalog_publish();
+    pc_materials_publish();
+    pc_material_graph_poll();
+    pc_material_graph_publish();
+    pc_material_detail_publish();
     h->vsync = pc_vsync_get();
     h->vsync_count = pc_vsync_count();
+    h->display_images = pc_window_display_images();
     h->window_px_w = h->window_px_h = 0;
     if (pc_window_pixel_size)
         pc_window_pixel_size(&h->window_px_w, &h->window_px_h);
     pc_lighting_sync(); /* lighting quality: first-run preset, Custom on changes (the game thread's: it writes the settings) */
+    static int gi_env_checked;
+    if (!gi_env_checked) {
+        gi_env_checked = 1;
+        const char* setting = getenv("ROOD_GI");
+        if (setting && *setting == '0')
+            pc_gi_enabled = pc_rt_shadows = pc_baked_shadows = 0;
+    }
 #define PC_PH_COPY(f, live) h->f = live;
     PC_PH_INTS(PC_PH_COPY)
     PC_PH_FLOATS(PC_PH_COPY)
 #undef PC_PH_COPY
+    h->picture = pc_view_picture_for(pc_display_movie, pc_movie_scale);
     memcpy(h->gl_inset, pc_gl_inset, sizeof h->gl_inset);
+    h->display_masked = &pc_display_masked && pc_display_masked;
+    const unsigned char* picture = h->picture != PC_VIEW_GAME ? pc_movie_picture() : NULL;
+    h->shader_reload = &pc_shader_reload && pc_shader_reload;
+    h->shader_reload_poll_ms = &pc_shader_reload_poll_ms ? pc_shader_reload_poll_ms : 0;
+    h->movie_picture_ok = picture != NULL;
+    if (picture)
+        memcpy(h->movie_picture, picture, sizeof h->movie_picture);
     /* the scene */
     h->game_camera_ok = pc_scene_game_camera(h->game_r, h->game_t, &h->game_h, &h->game_ofx, &h->game_ofy);
     h->projection_ok = h->game_camera_ok && h->game_h > 0;
@@ -239,30 +320,41 @@ int pc_present_header_fill(void)
     h->out_count = pc_lights_output(h->out_keys, h->out_importance, PC_LIGHTS_MAX, &h->lights_frame); /* (straight after the list the pick goes by) */
     pc_baked_shadow_params(h->baked_shadow);
     pc_key_light_params(h->key_light);
+    pc_range_disk_frame(&h->range_disk);
     /* the menu */
     h->menu_active = pc_ui_menu_active && pc_ui_menu_active();
     h->menu_backdrop_ok = pc_ui_menu_backdrop && pc_ui_menu_backdrop(h->menu_backdrop);
     h->menu_light_ok = pc_ui_menu_model_light && pc_ui_menu_model_light(&h->menu_light);
     /* post, photo, emissive, lighting quality */
     pc_post_frame_get(&h->post);
-    h->photo_wanted = pc_photo_capture_wanted && pc_photo_capture_wanted();
+    pc_post_publish(slot);
+    h->capture_w = h->capture_h = 0;
+    if (pc_save_picture_offscreen && !pc_save_picture_offscreen(&h->capture_w, &h->capture_h))
+        h->capture_w = h->capture_h = 0;
+    h->photo_wanted = pc_photo_capture_wanted ? pc_photo_capture_wanted() : 0;
+    h->photo_aspect = h->photo_wanted && pc_photo_format ? pc_photo_format() : 0;
     h->emissive_active = pc_emissive_active();
+    h->material_active = pc_material_active();
     h->ao_traced = pc_lighting_ao_traced();
     h->ssao[0] = pc_lighting_ssao(0), h->ssao[1] = pc_lighting_ssao(1);
     h->low_haze = pc_lighting_low_haze_density(0);
     h->baked_scale = pc_lighting_baked_scale(h->lights_baked, h->light_count);
     h->traced_haze = pc_lighting_traced_haze_density();
     h->scene_serial = pc_scene_serial(), h->scene_uv_serial = pc_scene_uv_serial();
-    {
-        int count = 0;
-        const int* animated = pc_scene_animated(&count);
-        h->animated_overflow = count > 4096;
-        h->animated_count = count > 4096 ? 4096 : count;
-        if (animated)
-            memcpy(h->animated, animated, (size_t)h->animated_count * sizeof *h->animated);
+    const int* animated = pc_scene_animated(&h->animated_count);
+    if (h->animated_count > h->animated_capacity) {
+        int* copy = realloc(h->animated, (size_t)h->animated_count * sizeof *copy);
+        if (!copy) {
+            fprintf(stderr, "[present] could not allocate animated triangle indices\n");
+            abort();
+        }
+        h->animated = copy;
+        h->animated_capacity = h->animated_count;
     }
+    if (h->animated_count)
+        memcpy(h->animated, animated, (size_t)h->animated_count * sizeof *animated);
     h->light_count_all = pc_lights_list(h->lights_all, PC_LIGHTS_MAX);
-    pc_particles_gpu_snapshot(); /* the particles' game-thread half (particles.cpp) */
+    pc_particles_gpu_snapshot(slot); /* the particles' game-thread half (particles.cpp) */
     memset(h->world_light_shadows, 0, sizeof h->world_light_shadows);
     h->world_light_count = pc_lights_world(h->world_lights[0], h->world_lights[1], h->world_lights[2], h->world_lights[3], h->world_lights[4],
         h->world_light_shadows, 16);
@@ -275,8 +367,15 @@ int pc_present_header_fill(void)
     /* the atmosphere */
     h->medium_traced_ok = pc_medium_gpu_get(&h->medium_traced, h->traced_haze, h->room_lo, h->room_hi);
     h->medium_low_ok = pc_medium_gpu_get(&h->medium_low, h->low_haze, h->room_lo, h->room_hi);
+    h->medium_has_fog = pc_medium_has_fog();
     h->fogvol_count = pc_fogvol_gpu_get(&h->fogvol_medium, &h->fogvol, &h->fogvol_info, h->room_lo, h->room_hi);
     h->medium_hash = pc_medium_hash(), h->env_hash = pc_env_hash();
+    unsigned texture_serial;
+    const unsigned char* medium_fields = pc_medium_fields(&texture_serial);
+    if (texture_serial != h->medium_texture_serial) {
+        memcpy(h->medium_fields, medium_fields, sizeof h->medium_fields);
+        h->medium_texture_serial = texture_serial;
+    }
     pc_overlay_build_hook(); /* last: the UI reads and edits the live settings after the values above were copied, as the present's own overlay did */
     memset(h->probe_light_shadows, 0, sizeof h->probe_light_shadows);
     h->probe_light_count = pc_probe_lights_base
@@ -348,6 +447,11 @@ int pc_ph_medium_gpu_get(pc_medium_gpu* out, float density, const float room_lo[
         if (density == p->low_haze)
             return *out = p->medium_low, p->medium_low_ok;
     }
+    if (pc_present_inside || pc_rt_on_thread()) {
+        pc_present_violation("pc_ph_medium_gpu_get: no matching snapshot");
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
     return pc_medium_gpu_get(out, density, room_lo, room_hi);
 }
 int pc_ph_fogvol_gpu_get(pc_medium_gpu* medium, pc_fogvol_gpu* out, pc_fogvol_info* info, const float room_lo[3], const float room_hi[3])
@@ -358,6 +462,10 @@ int pc_ph_fogvol_gpu_get(pc_medium_gpu* medium, pc_fogvol_gpu* out, pc_fogvol_in
         if (info)
             *info = p->fogvol_info;
         return p->fogvol_count;
+    }
+    if (pc_present_inside || pc_rt_on_thread()) {
+        pc_present_violation("pc_ph_fogvol_gpu_get: no matching snapshot");
+        return 0;
     }
     return pc_fogvol_gpu_get(medium, out, info, room_lo, room_hi);
 }
@@ -490,7 +598,7 @@ int pc_ph_scene_serial(void) { return pc_present_inside ? pc_present_header_now.
 int pc_ph_scene_uv_serial(void) { return pc_present_inside ? pc_present_header_now.scene_uv_serial : pc_scene_uv_serial(); }
 const int* pc_ph_scene_animated(int* count)
 {
-    if (!pc_present_inside || pc_present_header_now.animated_overflow)
+    if (!pc_present_inside)
         return pc_scene_animated(count);
     *count = pc_present_header_now.animated_count;
     return pc_present_header_now.animated;
@@ -571,7 +679,7 @@ static void poison(int on)
 }
 void pc_present_guard_check(const char* what)
 {
-    if (pc_present_inside && !pc_present_paused)
+    if ((render_guard_fatal && pc_rt_on_thread()) || (pc_present_inside && pc_present_guard_on && !pc_present_paused))
         pc_present_violation(what);
 }
 void pc_present_enter(void)
@@ -580,11 +688,17 @@ void pc_present_enter(void)
         const char* v = getenv("ROOD_PRESENT_CANARY");
         canary = v && (*v == '1' || *v == '2' || *v == '3');
         canary_level = canary ? *v - '0' : 0;
-        pc_present_guard_on = getenv("ROOD_PRESENT_CANARY_CALLS") != NULL;
-        abort_on_violation = getenv("ROOD_PRESENT_CANARY_ABORT") != NULL;
         catalogue();
     }
     pc_present_inside = 1;
+    if (canary && pc_render_thread >= 2) {
+        /* (the poison is the game's variables overwritten in place while the presenter runs: with the game thread running at the same time it
+         * would be a race of the harness's own: present_canary_smoke plays the renderer thread in lockstep, where the game waits) */
+        static int told;
+        if (!told++)
+            fprintf(stderr, "[present-canary] not poisoning with the renderer thread async (render_thread 2): the game thread would read the poison\n");
+        return;
+    }
     if (canary) {
         poison(1);
         paused = 0;
@@ -592,7 +706,7 @@ void pc_present_enter(void)
 }
 void pc_present_leave(void)
 {
-    if (canary) {
+    if (canary && pc_render_thread < 2) {
         if (!paused)
             poison(0);
         paused = 0;
@@ -605,7 +719,7 @@ void pc_present_leave(void)
 void pc_present_canary_pause(int on)
 {
     pc_present_paused = on;
-    if (!canary || on == paused)
+    if (!canary || pc_render_thread >= 2 || on == paused)
         return;
     if (on)
         poison(0); /* the live values back */

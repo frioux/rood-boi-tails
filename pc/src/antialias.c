@@ -76,13 +76,45 @@ const char* pc_aa_string(void)
     return text;
 }
 
+char pc_aa_lost_note[64];
+static char aa_stable[64], aa_seen[64];
+static int aa_seen_ticks;
+void pc_aa_track(void)
+{
+    const char* now = pc_aa_string();
+    if (strcmp(now, aa_seen)) {
+        snprintf(aa_seen, sizeof aa_seen, "%s", now);
+        aa_seen_ticks = 0;
+    } else if (aa_seen_ticks < 100000 && ++aa_seen_ticks == 300) /* ~5 s of drawing with it */
+        snprintf(aa_stable, sizeof aa_stable, "%s", aa_seen);
+}
+int pc_aa_device_lost(void)
+{
+    char now[64];
+    snprintf(now, sizeof now, "%s", pc_aa_string());
+    /* The value in use was not proven before the loss (changed within the last seconds): the loss may be its. */
+    if (!strcmp(now, aa_stable) || (!aa_stable[0] && !strcmp(now, "smaa")))
+        return 0;
+    snprintf(pc_aa_lost_note, sizeof pc_aa_lost_note, "%s", now);
+    pc_aa_parse(aa_stable[0] ? aa_stable : "smaa");
+    return 1;
+}
+int pc_aa_lost_note_take(char* out, int size)
+{
+    if (!pc_aa_lost_note[0])
+        return 0;
+    snprintf(out, (size_t)size, "%s", pc_aa_lost_note);
+    pc_aa_lost_note[0] = 0;
+    return 1;
+}
+
 const char* pc_aa_autodetect(int integrated) { return integrated ? "smaa" : "msaa4+smaa"; }
 
-int pc_aa_ssaa_scale(int view_h, int display_h)
+int pc_aa_ssaa_scale(float factor, int output, int source)
 {
-    if (!(pc_aa_ssaa > 1.0f) || view_h <= 0 || display_h <= 0)
+    if (!(factor > 1.0f) || output <= 0 || source <= 0)
         return 0;
-    int scale = (int)ceilf(pc_aa_ssaa * (float)view_h / (float)display_h - 0.01f);
+    int scale = (int)ceilf(factor * (float)output / (float)source - 0.01f);
     return scale < 1 ? 1 : scale > 8 ? 8 : scale;
 }
 

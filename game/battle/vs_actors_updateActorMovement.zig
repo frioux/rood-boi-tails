@@ -8,11 +8,11 @@ const c = @import("c_3A1A0");
 
 // Called by this unit but not declared in c_3A1A0: the same symbols, declared here.
 extern fn vs_actors_updateActorPlatformContact(?*anyopaque, c_int) callconv(.c) void;
-extern fn func_800A2CD4(?*anyopaque) callconv(.c) void;
+extern fn vs_actors_updateActorTravelTransition(?*anyopaque) callconv(.c) void;
 
-/// The actor's status word: the u32 at offset 8 (skip, visible, the unk9_0 and unkA_0 fields).
+/// The actor's status word: the u32 at offset 8 (skip, visible, the actionAnimationState and movementMode fields).
 fn statusWord(actor: *v.D_800F4538_t) c_uint {
-    return psx.bitsAt(c_uint, &actor.unk0._bits_skip, 0).*;
+    return psx.bitsAt(c_uint, &actor.instance._bits_skip, 0).*;
 }
 
 /// orig: vs_actors_updateActorMovement (pc/src/game/BATTLE/BATTLE.PRG/3A1A0.c)
@@ -26,12 +26,12 @@ pub fn vs_actors_updateActorMovement(arg0: c_int) callconv(.c) void {
 
     if (arg0 == 0) {
         vs_actors_updateActorPlatformContact(s, 0);
-        const usable = ((statusWord(s) & 0x70000) == 0) or (s.unk181A == 0);
+        const usable = ((statusWord(s) & 0x70000) == 0) or (s.destinationMode == 0);
         // goto block_14 when not usable: the actor's call-out runs without the flag test.
         var callAC690 = !usable;
         if (usable) {
             var tail = false;
-            switch (s.unk1848.unk0) {
+            switch (s.turnState.mode) {
                 0, 7 => {
                     // movement.vx is not set on this path: uninitialised in the original.
                     movement.pad = 0;
@@ -39,7 +39,7 @@ pub fn vs_actors_updateActorMovement(arg0: c_int) callconv(.c) void {
                 },
                 1 => {
                     movement.pad = 1;
-                    movement.vx = s.unk1848.unk6;
+                    movement.vx = s.turnState.facing;
                     tail = true;
                 },
                 2 => c.vs_actors_applyActorGroundOffset(@ptrCast(s)),
@@ -48,8 +48,8 @@ pub fn vs_actors_updateActorMovement(arg0: c_int) callconv(.c) void {
             if (tail) {
                 _ = c.vs_actors_moveActorWithCollision(
                     0,
-                    psx.conv(c_int, psx.conv(i16, s.unk1848.unk4)),
-                    psx.conv(c_int, s.unk1848.unk8),
+                    psx.conv(c_int, psx.conv(i16, s.turnState.direction)),
+                    psx.conv(c_int, s.turnState.distance),
                     psx.cptr(c.SVECTOR, &movement),
                 );
                 if ((statusWord(s) & 0x70000) != 0) callAC690 = true;
@@ -60,7 +60,7 @@ pub fn vs_actors_updateActorMovement(arg0: c_int) callconv(.c) void {
         vs_actors_updateActorPlatformContact(s, 2);
     } else {
         vs_actors_updateActorPlatformContact(s, 0);
-        if (s.unk1848.unk0 == 2) {
+        if (s.turnState.mode == 2) {
             c.vs_actors_applyActorGroundOffset(@ptrCast(s));
         } else {
             const a0 = statusWord(s);
@@ -68,19 +68,19 @@ pub fn vs_actors_updateActorMovement(arg0: c_int) callconv(.c) void {
             var callAC690 = (a0 & 0x70000) != 0;
             if (!callAC690) {
                 if ((a0 & 0x0F000000) != 0) {
-                    c.func_800A29A0(@ptrCast(s));
+                    c.vs_actors_updateActorTeleportTransition(@ptrCast(s));
                 } else if ((a0 & 0x70000000) != 0) {
-                    func_800A2CD4(s);
+                    vs_actors_updateActorTravelTransition(s);
                 } else {
-                    switch (s.unk1848.unk0) {
+                    switch (s.turnState.mode) {
                         1 => {
                             if ((a0 & 0x8000_0000) == 0 and (a0 & 0x200000) == 0) {
                                 movement.pad = 1;
-                                movement.vx = s.unk1848.unk6;
+                                movement.vx = s.turnState.facing;
                                 _ = c.vs_actors_moveActorWithCollision(
                                     arg0,
-                                    psx.conv(c_int, psx.conv(i16, s.unk1848.unk4)),
-                                    psx.conv(c_int, s.unk1848.unk8),
+                                    psx.conv(c_int, psx.conv(i16, s.turnState.direction)),
+                                    psx.conv(c_int, s.turnState.distance),
                                     psx.cptr(c.SVECTOR, &movement),
                                 );
                                 if ((statusWord(s) & 0x70000) != 0) callAC690 = true;
@@ -95,30 +95,30 @@ pub fn vs_actors_updateActorMovement(arg0: c_int) callconv(.c) void {
             if (callAC690) c.vs_actors_updateActorJumpAndFall(arg0, @ptrCast(s));
         }
 
-        const tile6E4 = s.unk6E4;
+        const tile6E4 = s.contactKind;
         if (tile6E4 != 0) {
-            if (@as(c_int, psx.getBits(&s.unk0, "unkC_0")) == @as(c_int, tile6E4)) {
-                psx.setBits(&s.unk0, "unkC_0", 0);
+            if (@as(c_int, psx.getBits(&s.instance, "supportLayer")) == @as(c_int, tile6E4)) {
+                psx.setBits(&s.instance, "supportLayer", 0);
             }
-            if (c.vs_field_isPointOnMovingPlatform(s.unk6E4, psx.cptr(c.SVECTOR, &s.unk0.position)) == 0) {
-                s.unk6E4 = 0;
-                c.vs_battle_aiClearActorAiNavigationReset(s.unk0.slot);
+            if (c.vs_field_isPointOnMovingPlatform(s.contactKind, psx.cptr(c.SVECTOR, &s.instance.position)) == 0) {
+                s.contactKind = 0;
+                c.vs_battle_aiClearActorAiNavigationReset(s.instance.slot);
             }
-            if (s.unk181A == 1) {
-                s.unk1814 = s.unk0.position.vx;
-                s.unk1818 = s.unk0.position.vz;
+            if (s.destinationMode == 1) {
+                s.destinationX = s.instance.position.vx;
+                s.destinationZ = s.instance.position.vz;
             }
         }
 
         vs_actors_updateActorPlatformContact(s, 1);
         vs_actors_updateActorPlatformContact(s, 2);
 
-        var tx: c_int = s.unk0.position.vx;
+        var tx: c_int = s.instance.position.vx;
         if (tx < 0) tx +%= 0x7F;
-        var tz: c_int = s.unk0.position.vz;
-        s.unk0.currentTileX = psx.conv(u8, tx >> 7);
+        var tz: c_int = s.instance.position.vz;
+        s.instance.currentTileX = psx.conv(u8, tx >> 7);
         if (tz < 0) tz +%= 0x7F;
-        s.unk0.currentTileZ = psx.conv(u8, tz >> 7);
+        s.instance.currentTileZ = psx.conv(u8, tz >> 7);
     }
 
     c.vs_actors_clearActorMovementRequest(@ptrCast(s));

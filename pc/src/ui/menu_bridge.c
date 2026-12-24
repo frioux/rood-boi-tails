@@ -26,6 +26,7 @@
 #include "../../../pc/src/game/MENU/MAINMENU.PRG/58EC.h"
 #include "build/src/include/lbas.h"
 #include "ui_shell.h"
+extern const char* pc_asset_path(int id); /* asset_catalog.c */
 #include "../fast_travel.h"
 #include "../oracle.h"
 #include "../host_format.h"
@@ -75,20 +76,20 @@ static int mainmenu_resident(void)
 #define MAINMENU_CHECK 30
 #define MAINMENU_STALL 240
 extern vs_main_CdQueueSlot _cdQueue[32];
-extern struct {
-    short processing;
-    short queued;
-} _cdQueueCount;
 static int mainmenu_waited;  /* top-level ticks in a row without MAINMENU */
 static int mainmenu_longest; /* the longest such wait since the game started (RPC) */
 static int mainmenu_restarts; /* loads started over (RPC) */
 
 /* The menu load's slot can still be loaded: a queue slot, allocated, queued,
  * reading or loaded, holding MAINMENU.PRG. */
+extern int pc_asset_find(const char*); /* asset_catalog.c */
 static int mainmenu_slot_live(const vs_main_CdQueueSlot* slot)
 {
+    static int mainmenu = -2;
+    if (mainmenu == -2)
+        mainmenu = pc_asset_find("MENU/MAINMENU.PRG");
     return slot >= _cdQueue && slot < _cdQueue + 32 && slot->state >= vs_main_CdQueueStateAllocated
-        && slot->state <= vs_main_CdQueueStateLoaded && slot->cdFile.lba == VS_MAINMENU_PRG_LBA;
+        && slot->state <= vs_main_CdQueueStateLoaded && slot->asset == mainmenu;
 }
 static void mainmenu_wait(int resident)
 {
@@ -122,14 +123,13 @@ static void mainmenu_wait(int resident)
     if (n >= (int)sizeof line)
         n = sizeof line - 1;
     if (slot >= _cdQueue && slot < _cdQueue + 32)
-        n += pc_format(line + n, (int)sizeof line - n, "its CD slot %d: state %d, priority %d, lba %d; ",
-            (int)(slot - _cdQueue), slot->state, slot->priority, slot->cdFile.lba);
+        n += pc_format(line + n, (int)sizeof line - n, "its CD slot %d: state %d, file %s; ",
+            (int)(slot - _cdQueue), slot->state, pc_asset_path(slot->asset));
     else
         n += pc_format(line + n, (int)sizeof line - n, "its CD slot pointer is no queue slot; ");
     if (n >= (int)sizeof line)
         n = sizeof line - 1;
-    pc_format(line + n, (int)sizeof line - n, "queue: %d queued, %d reading, %d slots in use", _cdQueueCount.queued,
-        _cdQueueCount.processing, used);
+    pc_format(line + n, (int)sizeof line - n, "queue: %d slots in use", used);
     pc_log_line(line);
 }
 
@@ -191,6 +191,12 @@ void pc_ui_ashley_model_open(int fresh);
 void pc_ui_ashley_model_tick(int resident, int held);
 void pc_ui_ashley_model_close(void);
 void pc_ui_ashley_model_forget(void);
+/* bestiary_bridge.c: the Score screen's Bestiary viewer (its foe's model) */
+void pc_ui_bestiary_model_tick(int resident, int held);
+void pc_ui_bestiary_model_close(void);
+void pc_ui_bestiary_model_forget(void);
+void pc_ui_bestiary_model_heartbeat(void);
+int pc_ui_bestiary_model_busy(void);
 
 /* loot_bridge.c: the Loot screen's game side (direct entry 12) */
 int pc_ui_loot_begin(void);
@@ -294,6 +300,7 @@ void pc_weapon_slots_left_battle(void);
 static void abandon(void)
 {
     pc_ui_ashley_model_close(); /* the world back before anything else runs */
+    pc_ui_bestiary_model_close(); /* (a load runs to its end first, here) */
     pc_ui_shell_close();
     pc_ui_manual_bridge_abandon(); /* the Quick manual's store and its world freeze back */
     pc_ui_score_bridge_abandon();  /* the Score screen's likewise */
@@ -316,6 +323,7 @@ static void abandon(void)
 void pc_ui_menu_heartbeat(void)
 {
     ++frames;
+    pc_ui_bestiary_model_heartbeat(); /* a foe's load whose viewer went away runs to its end */
     /* the game left a direct session's menu */
     if (direct.menu && (vs_battle_menuState.currentMenu & 0x3F) != direct.menu)
         direct_abandon(0);
@@ -355,8 +363,8 @@ void pc_ui_menu_heartbeat(void)
     abandon();
 }
 
-/* boot_sdk.c: the game jumps to the title or a new battle (vs_main_resetGame,
- * the soft reset; vs_overlay_jumpToTitle/Battle). The battle loop is gone:
+/* main.c: the game enters the title or a new battle (vs_main_resetGame,
+ * the soft reset; _enterPhase). The battle loop is gone:
  * the session and a queued model reload's finish are not the next scene's. */
 extern void pc_options_reset(void); /* classic_options.c */
 void pc_ui_menu_reset(void)
@@ -365,6 +373,7 @@ void pc_ui_menu_reset(void)
     pc_ui_manual_bridge_reset(); /* nothing written: the game's memory is the next game's */
     pc_ui_score_bridge_reset();
     pc_ui_ashley_model_forget(); /* the heap is the next game's: nothing to free */
+    pc_ui_bestiary_model_forget();
     pc_ui_map_forget();
     pc_ui_data_forget(); /* (a load already ended it before its loading screen: 260.c) */
     pc_ui_container_forget(); /* both layers forgotten, hideMenu 0 (no other write) */
@@ -452,6 +461,7 @@ int pc_ui_menu_open(int mode)
     shell_open = top && session && pc_overlay_active && pc_overlay_active();
     if (!shell_open) {
         pc_ui_ashley_model_close();
+        pc_ui_bestiary_model_close();
         pc_ui_shell_close();
         pc_ui_manual_bridge_abandon(); /* the close's manual events (store, world back) applied now */
         pc_ui_score_bridge_abandon();
@@ -491,6 +501,7 @@ static int deliver(int r)
     int data = r == 7 && session && pc_overlay_active && pc_overlay_active();
     if (r != 0) {
         pc_ui_ashley_model_close(); /* before an original screen builds its own clone */
+        pc_ui_bestiary_model_close(); /* (no load runs here: results wait for it, pc_ui_menu_top) */
         /* original screens and the field manage the HUD themselves; the Data
          * frame keeps it out (MENU7 leaves it as the menu had it: the frame's
          * backdrop would show it; back with the session, pc_ui_menu_heartbeat) */
@@ -552,12 +563,13 @@ static int deliver(int r)
 static int close_for_cast(int target)
 {
     pc_ui_ashley_model_close();
+    pc_ui_bestiary_model_close();
     show_hud();
     vs_battle_playMenuSelectSfx();
     vs_battle_textBoxes[7].state = 0;
     shell_open = 0;
     closing = 1;
-    if (D_800F4FDB == 0)
+    if (vs_menu_frameworkStateOpened_without_main_menu == 0)
         vs_render_retireTexturePages(26, 3, 6);
     vs_battle_menuState.currentMenu = 0x7F;
     cast_shell = target;
@@ -629,8 +641,9 @@ int pc_ui_menu_top(void)
     pc_ui_workshop_fill(resident);
     if (held) {
         pc_ui_ashley_model_tick(0, 1);
+        pc_ui_bestiary_model_tick(0, 1); /* a foe's load drains */
         vs_mainMenu_setMenuCommand(menuActionNone);
-        if (busy)
+        if (busy || pc_ui_bestiary_model_busy())
             return 0;
         r = held;
         held = 0;
@@ -672,10 +685,12 @@ int pc_ui_menu_top(void)
     /* Ashley's model: built, drawn or torn down for what the shell shows now
      * (a result hid the shell: torn down here, before delivery) */
     pc_ui_ashley_model_tick(resident, 0);
+    /* the Score screen's Bestiary viewer likewise (a load the shell no longer wants drains) */
+    pc_ui_bestiary_model_tick(resident, 0);
     /* MAINMENU sets its "COMMAND" title every frame before calling the top
      * level; the shell has its own tabs, so the title slides away. */
     vs_mainMenu_setMenuCommand(menuActionNone);
-    if (r != 0 && pc_ui_equip_busy()) {
+    if (r != 0 && (pc_ui_equip_busy() || pc_ui_bestiary_model_busy())) {
         held = r;
         pc_ui_shell_set_holding(1); /* the shell keeps drawing (loading) until delivery */
         return 0;
@@ -689,6 +704,12 @@ int pc_ui_menu_active(void)
     if (pc_oracle_classic && pc_oracle_classic())
         return 0;
     return shell_open;
+}
+
+int pc_ui_menu_snapshot_ready(void)
+{
+    return shell_open && mainmenu_resident() && !held && !closing && !pc_ui_equip_busy() &&
+           pc_ui_shell_snapshot_ready();
 }
 
 /* vs_menu_frameworkUpdateMenuOverlay: the original top-level rows stay hidden while the shell

@@ -7,7 +7,7 @@
  *   status_panel  vs_battle_drawBattleHud (146C.c's frame): HP / MP / RISK gauges and
  *                 digits, RISK ZERO, the limbs' figure, the status icons, the
  *                 chain abilities' icons, the top-right sprite; its slots:
- *                 vs_scratch.unk8 (the ability icons) and unk4 - 4 .. - 16. */
+ *                 vs_scratch_menu()->overlayOrderingTable (the ability icons) and unk4 - 4 .. - 16. */
 #include "common.h"
 #include "../../../pc/src/game/BATTLE/BATTLE.PRG/146C.h"
 #include "classic_parity.h"
@@ -40,6 +40,7 @@ typedef char pc_classic_sites_agree[PC_CLASSIC_SITE_GAUGES == PC_CLASSIC_GAUGES
             && PC_CLASSIC_SITE_RENAME_GRID == PC_CLASSIC_RENAME_GRID && PC_CLASSIC_SITE_RENAME_BOX == PC_CLASSIC_RENAME_BOX
             && PC_CLASSIC_SITE_FILE_MENU == PC_CLASSIC_FILE_MENU && PC_CLASSIC_SITE_FILE_ELEMENT == PC_CLASSIC_FILE_ELEMENT
             && PC_CLASSIC_SITE_MENUF == PC_CLASSIC_MENUF && PC_CLASSIC_SITE_MENUF_LOAD == PC_CLASSIC_MENUF_LOAD
+            && PC_CLASSIC_SITE_MAP_ROOMS == PC_CLASSIC_MAP_ROOMS && PC_CLASSIC_SITE_MINIMAP == PC_CLASSIC_MINIMAP
         ? 1
         : -1];
 
@@ -63,6 +64,8 @@ void pc_hud_target_line(void* record, void* first, void* end);
 void pc_hud_target_marker(void* record, void* first, void* end);
 void pc_hud_gauges(void* record, void* first, void* end); /* hud_bridge.c */
 void pc_hud_menu(int kind, void* record, void* first, void* end); /* hud_bridge.c: MAINMENU's frame */
+void pc_hud_map_rooms(void* record, void* first, void* end);       /* hud_bridge.c: the map's rooms */
+void pc_hud_minimap(void* record, void* first, void* end);         /* hud_bridge.c: the field's area map */
 void pc_hud_menuf(void* record, void* first, void* end);           /* hud_bridge.c: MENUF's screens */
 extern unsigned pc_vsync_count(void) __attribute__((weak));
 
@@ -74,7 +77,7 @@ static int enclosed_anchor(const unsigned* tag, void* user)
     return anchor ? anchor : *(const int*)user;
 }
 
-/* Walks slots (byte offsets from vs_scratch.unk4, or the unk8 one) in drawing order (the
+/* Walks slots (byte offsets from vs_scratch_menu()->orderingTable, or the unk8 one) in drawing order (the
  * ordering table is drawn from its top: the higher slot first), into out. */
 int pc_classic_walk_slots(const int* offsets, int count, int with_unk8, int enclosing, const void* first,
     const void* end, pc_classic_packet* out, int max)
@@ -82,13 +85,13 @@ int pc_classic_walk_slots(const int* offsets, int count, int with_unk8, int encl
     pc_classic_walker walker = pc_classic_guest();
     const u_long* slots[8];
     int n = 0, total = 0, i, j;
-    char* base = vs_scratch.unk4;
+    char* base = vs_scratch_menu()->orderingTable;
     walker.anchor = enclosed_anchor;
     walker.user = &enclosing;
     for (i = 0; i < count && n < 7; ++i)
         slots[n++] = (const u_long*)(base + offsets[i]);
     if (with_unk8)
-        slots[n++] = (const u_long*)vs_scratch.unk8;
+        slots[n++] = (const u_long*)vs_scratch_menu()->overlayOrderingTable;
     for (i = 1; i < n; ++i) /* (insertion sort: highest address first) */
         for (j = i; j > 0 && slots[j] > slots[j - 1]; --j) {
             const u_long* t = slots[j];
@@ -112,22 +115,61 @@ extern int pc_photo_hud_words __attribute__((weak)), pc_photo_hud_timer __attrib
 
 /* The site's draw items (PC_CLASSIC set them for the call: draw_items.h pc_frame_site; a site called without them has
  * none), read by the layer below for the call's length. */
-static int site_first, site_end;
+static int site_first __attribute__((section(".data.rood_host"))), site_end __attribute__((section(".data.rood_host")));
 void pc_classic_site_items(int* first, int* end) { *first = site_first, *end = site_end; }
 /* The game's drawing of the site hidden: its packets no-ops and its items not drawn. */
 static void hide_site(void* first)
 {
-    pc_classic_suppress(first, vs_scratch.unk0);
+    pc_classic_suppress(first, vs_scratch_menu()->primitiveCursor);
     pc_frame_suppress(site_first, site_end);
+}
+
+/* ---- The menus' draws (photo.h PC_PHOTO_HIDE_MENU: the Option pages' preview of a HUD row) ----
+ * A menu's printer says its draws are the menus' where it makes them: the menu sites (MAINMENU's background, command
+ * title, rows (render_menu_item.zig), hand, tabs, our Option values, the menu screens' panels, MENUF) by
+ * their kind, and pc_draw_menu_begin / _end around any other (the menu's information box: vs_menu_updateTextBoxes.zig).
+ * While the menus are hidden those draws are not drawn, whatever ordering-table slot they lie in; the HUD's are. */
+extern int pc_photo_hide_menu __attribute__((weak));
+static struct {
+    int depth;
+    void* first; /* the outermost scope's packets and draw items, from its begin */
+    int items;
+} menu_scope __attribute__((section(".data.rood_host")));
+static int menu_hidden(void) { return &pc_photo_hide_menu && pc_photo_hide_menu; }
+static int menu_kind(int kind)
+{
+    /* (not the file menu's, drawn at once, nor MENUF's VRAM uploads: not draws to leave out; nor the map's rooms,
+     * reported in the field too, where their range holds the HUD's gauges) */
+    return (kind >= PC_CLASSIC_MENU_BACKGROUND && kind <= PC_CLASSIC_RENAME_BOX) || kind == PC_CLASSIC_MENUF;
+}
+void pc_draw_menu_begin(void)
+{
+    if (menu_scope.depth++ == 0)
+        menu_scope.first = vs_scratch_menu()->primitiveCursor, menu_scope.items = pc_frame_count();
+}
+void pc_draw_menu_end(void)
+{
+    if (menu_scope.depth <= 0 || --menu_scope.depth)
+        return;
+    if (menu_hidden()) {
+        pc_classic_suppress(menu_scope.first, vs_scratch_menu()->primitiveCursor);
+        pc_frame_suppress(menu_scope.items, pc_frame_count());
+    }
 }
 
 static void site(int kind, void* record, int x, int y, void* first, void* end)
 {
-    static pc_classic_packet captured[PC_CLASSIC_CAPTURE];
+    static pc_classic_packet captured[PC_CLASSIC_CAPTURE] __attribute__((section(".data.rood_host")));
     pc_frame_site_range(&site_first, &site_end);
     pc_frame_site(0, 0);
     if (site_first == site_end && first != end) /* (a site reported without its items: those the printers placed in its range) */
         pc_frame_marker_range(first, end, &site_first, &site_end);
+    if (menu_hidden() && (menu_kind(kind) || menu_scope.depth > 0)) { /* a menu's draw, the menus hidden: its own packets
+                                                                          * and items, not a native presenter's either */
+        pc_classic_suppress(first, end);
+        pc_frame_suppress(site_first, site_end);
+        return;
+    }
     /* (the HUD's sites, the words over the actors and the timer with them (photo_ui.cpp hud_words, hud_timer);
      * the emotes, the text boxes and the images were never the HUD's to hide; the dialogue has its own, GAME2D) */
     int hide = pc_photo_hide_hud && pc_photo_hide_hud()
@@ -137,6 +179,14 @@ static void site(int kind, void* record, int x, int y, void* first, void* end)
         && kind != PC_CLASSIC_BOX_TEXT && kind != PC_CLASSIC_IMAGE;
     if (kind >= PC_CLASSIC_MENU_BACKGROUND && kind <= PC_CLASSIC_RENAME_BOX) { /* (the menus: never the HUD's to hide) */
         pc_hud_menu(kind, record, first, end);
+        return;
+    }
+    if (kind == PC_CLASSIC_MAP_ROOMS) { /* (the map: never the HUD's to hide) */
+        pc_hud_map_rooms(record, first, end);
+        return;
+    }
+    if (kind == PC_CLASSIC_MINIMAP) { /* (the area map: not the HUD's to hide; the photo mode's game2d hides it by its slots) */
+        pc_hud_minimap(record, first, end);
         return;
     }
     if (kind == PC_CLASSIC_MENUF) { /* (a menu screen: never the HUD's to hide) */
@@ -239,7 +289,7 @@ static void site(int kind, void* record, int x, int y, void* first, void* end)
     }
     if (kind == PC_CLASSIC_STATUS_PANEL && pc_classic_capturing()) {
         int n = pc_classic_walk_slots(panel_slots, 4, 1, 0, first, end, captured, PC_CLASSIC_CAPTURE);
-        static pc_classic_packet scanned[PC_CLASSIC_CAPTURE];
+        static pc_classic_packet scanned[PC_CLASSIC_CAPTURE] __attribute__((section(".data.rood_host")));
         pc_classic_capture_game(kind, captured, n, pc_vsync_count ? pc_vsync_count() : 0, "");
         pc_classic_walker guest = pc_classic_guest();
         pc_classic_capture_allocated(kind, pc_classic_scan(&guest, first, end, scanned, PC_CLASSIC_CAPTURE));
@@ -249,6 +299,12 @@ static void site(int kind, void* record, int x, int y, void* first, void* end)
 /* (the site's items are its call's: none are left to the next, or to the saved state) */
 void pc_classic_site(int kind, void* record, int x, int y, void* first, void* end)
 {
+    const int before = pc_frame_count();
     site(kind, record, x, y, first, end);
+    const int layer = pc_photo_layer_of(kind);
+    if (layer) {
+        pc_frame_photo_layer(site_first, site_end, layer);
+        pc_frame_photo_layer(before, pc_frame_count(), layer);
+    }
     site_first = site_end = 0;
 }

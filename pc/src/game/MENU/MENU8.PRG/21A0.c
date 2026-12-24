@@ -1,4 +1,6 @@
+#include "pc/src/item_catalog.h"
 #ifdef ROOD_PC
+#include "pc/src/draw_items.h"
 #include "pc/src/widescreen.h"
 #endif
 #include "21A0.h"
@@ -17,6 +19,7 @@
 #include <libetc.h>
 #ifdef ROOD_PC
 #include "pc/src/classic/classic_hook.h"
+#include "pc/src/disc_text.h"
 #endif
 
 static u_char weaponId;
@@ -29,7 +32,7 @@ static char _3[8] __attribute__((unused));
 static char _stringBuf[20];
 
 // Purpose unclear.
-static char D_80105DB0 = 0;
+static char vs_menu_renameNavIconPulseRequest = 0;
 
 /**
  * Manages character insertion and deletion.
@@ -39,7 +42,7 @@ static int _insertDeleteHandler(int bufPos)
     int previousPos;
     int i;
 
-    D_80105DB0 = 1;
+    vs_menu_renameNavIconPulseRequest = 1;
     previousPos = bufPos;
 
     if (vs_main_buttonRepeat & PADRup) {
@@ -132,6 +135,7 @@ static u_char _selectedControllerAction = 0;
 static u_short _renderRenameMenuStrings[] = {
 #include "build/assets/MENU/MENU8.PRG/rename.vsString"
 };
+PC_DISC_TEXT(_renderRenameMenuStrings, "MENU/MENU8.PRG/rename");
 
 /**
  * Renders all UI elements.
@@ -165,7 +169,7 @@ static void _renderRenameMenu(int xOffset)
      * (as the loop below reads them), the arrows' light and step (as the block below
      * steps them), the name and the game's words. The function runs as it is. */
     pc_classic_rename_grid pcGrid;
-    void* pcGridFirst = vs_scratch.unk0;
+    void* pcGridFirst = vs_scratch_menu()->primitiveCursor;
     int pcGridItems = pc_frame_count();
     /* (zeroed: the words' tails too; the record is kept) */
     __builtin_memset(&pcGrid, 0, sizeof pcGrid);
@@ -179,7 +183,7 @@ static void _renderRenameMenu(int xOffset)
                                    ? 8
                                    : _controllerActionAnimationCounters[k];
         }
-        pcGrid.lit = (D_80105DB0 != 0) || (anim != 11);
+        pcGrid.lit = (vs_menu_renameNavIconPulseRequest != 0) || (anim != 11);
         if (pcGrid.lit && ++anim > 11) {
             anim = 0;
         }
@@ -201,15 +205,18 @@ static void _renderRenameMenu(int xOffset)
     }
 #endif
 
-    vs_mainmenu_renderButton(buttonIdCross, (-xOffset + 16), 50, 0);
-    vs_mainmenu_renderButton(buttonIdSquare, (-xOffset + 16), 66, 0);
-    vs_mainmenu_renderButton(buttonIdTriangle, (-xOffset + 16), 82, 0);
-    vs_battle_spriteItem(NULL, 128, ((-xOffset + 16) & 0xFFFF) | (34 << 16), vs_getWH(16, 16), VS_SPRITE_PAGE,
-        vs_getUV0Clut(176, 112, 944, 223));
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_LEFT, { /* (the commands hold the left edge: the buttons, the pad, the bars, their words) */
+        vs_mainmenu_renderButton(buttonIdCross, (-xOffset + 16), 50, 0);
+        vs_mainmenu_renderButton(buttonIdSquare, (-xOffset + 16), 66, 0);
+        vs_mainmenu_renderButton(buttonIdTriangle, (-xOffset + 16), 82, 0);
+        vs_battle_spriteItem(NULL, 128, ((-xOffset + 16) & 0xFFFF) | (34 << 16), vs_getWH(16, 16), VS_SPRITE_PAGE,
+            vs_getUV0Clut(176, 112, 944, 223));
+    });
 
     _controllerActionAnimationCounters[_selectedControllerAction] = 8;
     _selectedControllerAction = 0;
 
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_LEFT, {
     for (i = 1; i < 5; ++i) {
 
         counter = _controllerActionAnimationCounters[i];
@@ -240,14 +247,16 @@ static void _renderRenameMenu(int xOffset)
 
         while ((j = *commandString++) != vs_char_terminator) {
             vs_battle_printVariableWidthFontChar(
-                j, x - xOffset, 84 - (i * 16), vs_scratch.unk4 - 0x14);
+                j, x - xOffset, 84 - (i * 16), vs_scratch_menu()->orderingTable - 0x14);
 
             x += 6;
         }
     }
+    });
 
     vs_battle_setMenuItem(29, xOffset + 156, 48, 164, 0, namePlaceHolder)->selected = 1;
 
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, { /* (the name, the grid and its background hold the right edge, as the name's row does) */
     for (j = 0; j < 20; ++j) {
         counter = _stringBuf[j];
 
@@ -256,15 +265,16 @@ static void _renderRenameMenu(int xOffset)
             int new_var3 = (j * 6 + 0xA2);
 
             vs_battle_printVariableWidthFontChar(
-                counter, xOffset + new_var3, 0x30, vs_scratch.unk8 - 8);
+                counter, xOffset + new_var3, 0x30, vs_scratch_menu()->overlayOrderingTable - 8);
         }
     }
+    });
 
     if (xOffset == 0) {
         int color = vs_getRGB888(64, 64, 64);
         x = 0x37F9;
 
-        if ((D_80105DB0 != 0) || (_nameNavIconAnim != 11)) {
+        if ((vs_menu_renameNavIconPulseRequest != 0) || (_nameNavIconAnim != 11)) {
 
             color = vs_getRGB888(128, 128, 128);
             ++_nameNavIconAnim;
@@ -275,9 +285,10 @@ static void _renderRenameMenu(int xOffset)
             }
         }
 
-        D_80105DB0 = 0;
+        vs_menu_renameNavIconPulseRequest = 0;
         j = (_nameNavIconAnim >> 2);
 
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, {
         vs_battle_renderTextRawColor("1", vs_getXY(152, 51), color, 0);
         vs_battle_renderTextRawColor("L", vs_getXY(146, 51), color, 0);
         vs_battle_spriteItem(NULL, 128, (136 - j) | (48 << 16), vs_getWH(16, 16), VS_SPRITE_PAGE,
@@ -289,6 +300,7 @@ static void _renderRenameMenu(int xOffset)
 
         vs_menu_g4(-16, vs_getTpage(0, 0, 0, 0, 1), 0, vs_getRGB0(primPolyG4, 0, 0, 0), vs_getRGB888(208, 0, 30), 0,
             vs_getRGB888(232, 0, 32), 0xC0A080, vs_getRGB888(232, 0, 46), 0, vs_getRGB888(0, 1, 30));
+        });
 
         if (++vs_menu_renameUnusedFrameCycle >= 12) {
             vs_menu_renameUnusedFrameCycle = 0;
@@ -297,13 +309,14 @@ static void _renderRenameMenu(int xOffset)
 
     commandString = (char*)(_renderRenameMenuStrings + VS_rename_OFFSET_charTable);
 
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, {
     for (i = 0; i < 9; ++i) {
         for (j = 0; j < 14; ++j) {
 
             int temp_s8 = (xOffset + 0x82);
 
             vs_battle_printVariableWidthFontChar(commandString[i * 15 + j],
-                temp_s8 + j * 12, (i * 16) + 78, vs_scratch.unk8 - 8);
+                temp_s8 + j * 12, (i * 16) + 78, vs_scratch_menu()->overlayOrderingTable - 8);
         }
     }
 
@@ -312,11 +325,12 @@ static void _renderRenameMenu(int xOffset)
             vs_getRGB888(0, 5, 51), xOffset + _backgroundHexCoords[j + 1], vs_getRGB888(0, 5, 51),
             xOffset + _backgroundHexCoords[j + 2], vs_getRGB888(0, 5, 51), xOffset + _backgroundHexCoords[j + 3]);
     }
+    });
 #ifdef ROOD_PC
     if (pc_classic_site) {
         pc_frame_site(pcGridItems, pc_frame_count()); /* (its draw items too) */
         pc_classic_site(PC_CLASSIC_SITE_RENAME_GRID, &pcGrid, 0, 0, pcGridFirst,
-            vs_scratch.unk0);
+            vs_scratch_menu()->primitiveCursor);
     }
 #endif
 }
@@ -329,18 +343,19 @@ static void _highlightSelection(int x, int y, int w, int h)
 #ifdef ROOD_PC
     /* PC_CLASSIC (classic_hook.h): the box, from its place and size. */
     pc_classic_rename_box pcBox = { x, y, w, h };
-    void* pcBoxFirst = vs_scratch.unk0;
+    void* pcBoxFirst = vs_scratch_menu()->primitiveCursor;
     int pcBoxItems = pc_frame_count();
 #endif
 
-    vs_menu_g4(-16, vs_getTpage(0, 0, 0, semiTransparencyFull, ditheringOn), 1,
-        vs_getRGB0(primPolyG4SemiTrans, 128, 160, 192), (x | (y << 16)), 0, (x + w) | (y << 16), 0, x | ((y + h) << 16),
-        vs_getRGB888(128, 160, 192), (x + w) | ((y + h) << 16));
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, /* (the grid's and the name's boxes hold the grid's edge) */
+        vs_menu_g4(-16, vs_getTpage(0, 0, 0, semiTransparencyFull, ditheringOn), 1,
+            vs_getRGB0(primPolyG4SemiTrans, 128, 160, 192), (x | (y << 16)), 0, (x + w) | (y << 16), 0, x | ((y + h) << 16),
+            vs_getRGB888(128, 160, 192), (x + w) | ((y + h) << 16)));
 #ifdef ROOD_PC
     if (pc_classic_site) {
         pc_frame_site(pcBoxItems, pc_frame_count());
         pc_classic_site(PC_CLASSIC_SITE_RENAME_BOX, &pcBox, 0, 0, pcBoxFirst,
-            vs_scratch.unk0);
+            vs_scratch_menu()->primitiveCursor);
     }
 #endif
 }
@@ -360,7 +375,14 @@ static int _highlightCharSelection(int cursorState, int column, int row)
 
     _highlightSelection(x + 128, y + 76, 10, 18);
 
+#ifdef ROOD_PC
+    pc_menu_cursor_hold(PC_LAYER_MENU_RIGHT); /* (the hand in the grid points at no row: it holds the grid's edge) */
+    cursorState = vs_mainMenu_renderCursor(cursorState, (x + 112) | ((y + 66) << 16));
+    pc_menu_cursor_hold(PC_LAYER_DEFAULT);
+    return cursorState;
+#else
     return vs_mainMenu_renderCursor(cursorState, (x + 112) | ((y + 66) << 16));
+#endif
 }
 
 /**
@@ -740,10 +762,7 @@ static int _renameMenuInput(int initialize)
 
         if (_copyNormalizedString(_nameBuffer) != 0) {
             vs_battle_rMemcpy(_nameBuffer,
-                vs_mainMenu_itemNames
-                    + vs_main_inventory
-                        .blades[vs_main_inventory.weapons[weaponId].blade - 1]
-                        .id,
+                pc_item_name_text(vs_main_inventory.blades[vs_main_inventory.weapons[weaponId].blade - 1].id),
                 0x18);
         }
 
@@ -790,8 +809,7 @@ static int _renameMenuInput(int initialize)
 
             if (weapon->name[0] == vs_char_terminator) {
                 vs_battle_rMemcpy(weapon->name,
-                    vs_mainMenu_itemNames
-                        + vs_main_inventory.blades[weapon->blade - 1].id,
+                    pc_item_name_text(vs_main_inventory.blades[weapon->blade - 1].id),
                     sizeof weapon->name);
             }
         }
@@ -901,10 +919,10 @@ int vs_menu8_execRename(char* state)
             --_animStep;
         }
 #ifdef ROOD_PC
-        int pcSlideFirst = pc_frame_count(); /* the rename panel slides while its offset is not 0 (PC_ANCHOR_SLIDE) */
+        int pcSlideFirst = pc_frame_count(); /* the rename panel slides while its offset is not 0 */
         _renderRenameMenu(vs_battle_rowAnimationSteps[_animStep]);
         if (vs_battle_rowAnimationSteps[_animStep] != 0)
-            pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+            pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #else
         _renderRenameMenu(vs_battle_rowAnimationSteps[_animStep]);
 #endif
@@ -913,7 +931,7 @@ int vs_menu8_execRename(char* state)
 #ifdef ROOD_PC
         int pcSlideFirst = pc_frame_count();
         _renderRenameMenu(_animStep << 5);
-        pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+        pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #else
         _renderRenameMenu(_animStep << 5);
 #endif

@@ -34,7 +34,7 @@ extern fn vs_gte_run4(view: *const View, v: *const [4][3]i16, caller: ?*const an
 extern fn vs_gte_nclip(sxy0: c_uint, sxy1: c_uint, sxy2: c_uint) callconv(.c) c_int;
 extern fn vs_gte_avsz3(zsf3: c_int, sz1: c_uint, sz2: c_uint, sz3: c_uint) callconv(.c) c_uint;
 extern fn vs_gte_op0(r11: c_uint, r22: c_uint, r33: c_uint, ir1: c_uint, ir2: c_uint, ir3: c_uint, mac: *[3]c_int) callconv(.c) void;
-extern fn SetGeomOffset(ofx: c_int, ofy: c_int) callconv(.c) void;
+extern fn vs_gte_set_projection_origin(x: c_int, y: c_int) callconv(.c) void;
 extern fn vs_gte_light_transform(llm: *const [5]c_uint, bk: *const [3]c_uint, v: *const [3]i16, ir: *[3]i16) callconv(.c) void;
 extern fn vs_gte_ctx_init(ctx: *Ctx) callconv(.c) void;
 extern fn vs_gte_mtc2(ctx: *Ctx, reg: c_int, value: c_uint) callconv(.c) void;
@@ -43,7 +43,10 @@ extern fn vs_gte_mfc2(ctx: *Ctx, reg: c_int) callconv(.c) c_uint;
 extern fn vs_gte_cfc2(ctx: *Ctx, reg: c_int) callconv(.c) c_uint;
 extern fn vs_gte_cop2(ctx: *Ctx, op: c_int) callconv(.c) void;
 extern fn vs_gte_apply_matrix_lv(m: *anyopaque, v0: *anyopaque, v1: *anyopaque) callconv(.c) void;
+extern fn vs_core_mathRotationXYZ(*const anyopaque, *anyopaque) callconv(.c) *anyopaque;
+extern fn vs_gte_set_projection_distance(distance: c_int) callconv(.c) void;
 extern fn vs_gte_screen_current() callconv(.c) Screen;
+extern fn vs_gte_screen_game() callconv(.c) Screen;
 extern fn pc_gte_last_projection(x: *f32, y: *f32) callconv(.c) void;
 
 /// For a transform or a rotation, which do not project.
@@ -56,13 +59,42 @@ pub fn lastProjection() [2]f32 {
     return p;
 }
 
-/// The projection the game has set so far (SetGeomOffset, SetGeomScreen).
+/// Update the camera's projection distance in the screen record.
+pub const setProjectionDistance = vs_gte_set_projection_distance;
+
+/// Update the camera's projection origin in whole pixels.
+pub const setProjectionOrigin = vs_gte_set_projection_origin;
+
+/// Build an XYZ rotation from the three angles, leaving translation alone.
+pub fn rotationXYZ(angles: anytype, matrix: anytype) void {
+    _ = vs_core_mathRotationXYZ(@ptrCast(angles), @ptrCast(matrix));
+}
+
+/// The projection the game has set so far (SetGeomOffset, SetGeomScreen), as the view is drawn: its distance through the
+/// lens a host view may set (pc/src/camera_stick.c "the lens"; the game's own unless one does).
 pub fn screenCurrent() Screen {
     return vs_gte_screen_current();
 }
 
+/// The projection the game has set, as it set it: the game's own questions of its camera (not the view drawn).
+pub fn screenGame() Screen {
+    return vs_gte_screen_game();
+}
+
 /// The PS1 MATRIX layout: the rotation, a pad halfword, the translation at +20.
 const Matrix = extern struct { m: [3][3]i16, pad: i16, t: [3]c_int };
+
+/// Scale the rotation's columns with wide Q12 factors, keeping translation.
+pub fn scaleRotationColumns(matrix: anytype, scale: anytype) void {
+    const m: *align(1) Matrix = @ptrCast(matrix);
+    const factors: *align(1) const [3]i32 = @ptrCast(scale);
+    for (&m.m) |*row| {
+        for (row, factors.*) |*entry, factor| {
+            const product = (@as(i64, entry.*) * factor) >> 12;
+            entry.* = @intCast(@max(-32768, @min(32767, product)));
+        }
+    }
+}
 
 /// SetRotMatrix and SetTransMatrix of a MATRIX (rotation at +0, translation at +20).
 pub fn viewOf(m: anytype, screen: Screen) View {
@@ -79,6 +111,21 @@ pub fn viewRotation(m: anytype, screen: Screen) View {
     var view = viewOf(m, screen);
     view.t = .{ 0, 0, 0 };
     return view;
+}
+
+/// Compose the parent and local transforms. The local translation is
+/// rotated as a short vector before adding the parent's full translation.
+pub fn composeLocalTransform(parent: anytype, local: anytype, target: anytype) void {
+    const b: Matrix = @as(*align(1) const Matrix, @ptrCast(local)).*;
+    const out: *align(1) Matrix = @ptrCast(target);
+    const view = viewOf(parent, no_screen);
+    for (0..3) |col| {
+        const r = rotate(&view, &[_]i16{ b.m[0][col], b.m[1][col], b.m[2][col] });
+        for (0..3) |row| out.m[row][col] = r.ir[row];
+    }
+    const translation = [_]i16{ @truncate(b.t[0]), @truncate(b.t[1]), @truncate(b.t[2]) };
+    const r = transform(&view, &translation);
+    out.t = r.mac[1..4].*;
 }
 
 /// RotTrans: the vector rotated and translated (MAC1-3).
@@ -148,11 +195,6 @@ pub const Ctx = extern struct {
         vs_gte_cop2(ctx, op);
     }
 };
-
-/// SetGeomOffset: the screen offset in pixels (the registers and the screen record).
-pub fn setGeomOffset(ofx: c_int, ofy: c_int) void {
-    SetGeomOffset(ofx, ofy);
-}
 
 /// MVMVA through the light matrix with the background colour as the translation (the raw CTC2 register values: the matrix's
 /// five words, the colour's three); IR1-3 of the vector.

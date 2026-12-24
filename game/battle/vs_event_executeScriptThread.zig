@@ -34,7 +34,7 @@ pub fn vs_event_executeScriptThread(arg0: [*c][*c]u8, arg1: c_short) callconv(.c
         _ = c.vs_input_stopVibrationPatterns(0, 2);
         c.vs_event_resetCutsceneActorsToIdle();
         c.vs_field_beginScreenFadeOut(0, 0xFF, 0);
-        c.func_8007C424();
+        c.vs_event_hideFieldDisplay();
         c.vs_battle_setStateFlag(0xA8, 1);
         v.g.vs_event_skipState().* = 2;
     }
@@ -67,10 +67,8 @@ pub fn vs_event_executeScriptThread(arg0: [*c][*c]u8, arg1: c_short) callconv(.c
                 script = event_jump.take();
                 continue;
             },
-            else => {
-                script = @ptrFromInt(@as(usize, @as(u32, @bitCast(ret))));
-                continue;
-            },
+            // Native jump handlers return event_jump.code and pass a typed cursor.
+            else => @panic("invalid event opcode result"),
         }
 
         arg0[0] = script;

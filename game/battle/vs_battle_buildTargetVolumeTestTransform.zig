@@ -1,4 +1,5 @@
 //! Builds a battle rotation block from a transform's values and its GTE rotation matrix (pc/src/game/BATTLE/BATTLE.PRG/58578.c).
+const gte = @import("common").gte;
 const common = @import("common");
 const psx = common.psx;
 const v = @import("views_58578");
@@ -13,14 +14,14 @@ pub fn vs_battle_buildTargetVolumeTestTransform(arg0: ?*v.func_800C1564_t, arg1:
     var i: c_int = 0;
     while (i < 3) : (i +%= 1) {
         const k: usize = @intCast(i);
-        dst.unk10[k] = psx.at(&src.unk8.vx, i).*;
-        dst.unk18[k] = psx.conv(i16, @divTrunc(@as(c_int, 0x8000), @as(c_int, src.unk4.values[k])));
+        dst.origin[k] = psx.at(&src.position.vx, i).*;
+        dst.inverseExtents[k] = psx.conv(i16, @divTrunc(@as(c_int, 0x8000), @as(c_int, src.scale.values[k])));
     }
 
-    dst.unk0.vx = psx.conv(i16, @as(c_int, src.unk4.values[3]) *% 0x10);
-    dst.unk0.vy = psx.conv(i16, -%@as(c_int, src.unk2));
-    dst.unk0.vz = 0;
+    dst.transformInput.vx = psx.conv(i16, @as(c_int, src.scale.values[3]) *% 0x10);
+    dst.transformInput.vy = psx.conv(i16, -%@as(c_int, src.angle));
+    dst.transformInput.vz = 0;
 
     const mat: [*c]c.MATRIX = if (arg2) |m| psx.cptr(c.MATRIX, m) else null;
-    _ = c.RotMatrix_gte(psx.cptr(c.SVECTOR, &dst.unk0), mat);
+    gte.rotationXYZ(&dst.transformInput, mat);
 }

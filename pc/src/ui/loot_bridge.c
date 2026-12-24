@@ -19,7 +19,7 @@
  * (MAINMENU.PRG is resident: this runs inside its vs_mainMenu_exec, which
  * only runs once MAINMENU has loaded, and vs_mainMenu_exec only reaches its
  * direct entries with the submenu loaded). So the bag, its index lists, the
- * key flags and vs_menu_frameworkActionSelection.unk2 end byte for byte as the original menu leaves
+ * key flags and vs_menu_frameworkActionSelection.selectionKind end byte for byte as the original menu leaves
  * them (ui_loot_smoke). What is the original's presentation only (the rows'
  * animations, the information box, the item names MENUB loads for its rows,
  * cursor and scroll) is left out; the shell has its own.
@@ -74,7 +74,7 @@
  *           a key or sigil in the list cannot be left (invalidDiscard: the
  *           shell says so); else the Yes / No (on No): Yes sfx 0x7E 0x1C,
  *           ends with 2 if nothing was taken, else 1.
- *   end     vs_menuB_exec state 3 / 5 (1895, 1907): vs_menu_frameworkActionSelection.unk2 = (the
+ *   end     vs_menuB_exec state 3 / 5 (1895, 1907): vs_menu_frameworkActionSelection.selectionKind = (the
  *           result is 1); then, once text box 7 is dismissed
  *           (vs_battle_dismissTextBox(7)), the allocation freed, the drops
  *           list freed (vs_items_clearRoomLootList) when the loot came from it; *state 0, return 1
@@ -94,9 +94,13 @@
 #include "../../../pc/src/game/MENU/MAINMENU.PRG/C48.h"
 #include "build/assets/MENU/ITEMHELP.BIN.h"
 #include "build/assets/MENU/MENUB.PRG/menuText.h"
+#include "container_move.h"
 #include "inventory_ops.h"
 #include "item_names.h"
+#include "menu_effects.h"
+#include "menu_ext.h"
 #include "ui_shell.h"
+#include "pc/src/disc_text.h"
 
 /* ui_text.h (stdio in a game-header unit is avoided) */
 int pc_ui_text_decode(const unsigned char* text, int max_bytes, char* out, int out_size);
@@ -122,6 +126,7 @@ int pc_ui_item_record_id(int category, int i);
 static u_short menuB_text[] = {
 #include "build/assets/MENU/MENUB.PRG/menuText.vsString"
 };
+PC_DISC_TEXT(menuB_text, "MENU/MENUB.PRG/menuText");
 #define MENU_TEXT(offset) ((const unsigned char*)&menuB_text[offset])
 
 /* MENUB's lootItemState and _lootListItem (260.c:15). */
@@ -129,7 +134,7 @@ enum { lootStateNone, lootStateCopied, lootStateNoIndent, lootStateIndent1, loot
 typedef struct {
     char itemCategory;
     u_char itemIndex;
-    char unk2;
+    char slideStep;
     char state;
 } loot_item;
 
@@ -153,7 +158,7 @@ static struct {
     int focus;                      /* the focus the focused row's texts and card were filled for */
 } L;
 
-static pc_ui_loot snap;
+static pc_ui_loot snap __attribute__((section(".data.rood_host"))); /* (a host copy of what the game holds, made each frame: not the game's memory) */
 static vs_main_inventory_t swap_buf; /* _populateLootItem's swap, host side */
 
 /* ---- MENUB, ported (260.c) ---- */
@@ -331,7 +336,7 @@ static void add_loot(int itemCategory, int itemIndex) /* _addLootToList 874 */
     loot_item* item = &L.list[L.count++];
     item->itemCategory = itemCategory;
     item->itemIndex = itemIndex - 1;
-    item->unk2 = 0;
+    item->slideStep = 0;
 }
 
 /* _itemIncludesItemsInCategory (885). */
@@ -454,7 +459,7 @@ static void set_key_flag(int arg0) /* _setKeyFlag 1966 */
 static void finish(int result)
 {
     if (result != 0) {
-        vs_menu_frameworkActionSelection.unk2 = result == 1;
+        vs_menu_frameworkActionSelection.selectionKind = result == 1;
     }
     L.closing = 1;
     pc_ui_loot_close();
@@ -488,7 +493,7 @@ static void remove_claimed(void)
     int i;
     while (1) {
         for (i = 0; i < L.count; ++i) {
-            if (L.list[i].unk2 != 0) {
+            if (L.list[i].slideStep != 0) {
                 break;
             }
         }
@@ -511,8 +516,39 @@ static void remove_claimed(void)
     }
 }
 
-/* processInput, Square (1548). */
-static void take_all(void)
+/* The rows Take all would leave behind (the claim loop run on a copy of the bag), for a plugin's Take all hook (menu_ext.h). */
+static pc_ext_ref left_rows[LIST_ENTRIES];
+static unsigned char left_at[LIST_ENTRIES];
+static int left_behind(void)
+{
+    static vs_main_inventory_t bag_copy;
+    int i, left = 0;
+
+    vs_battle_memcpy(&bag_copy, &vs_main_inventory, sizeof bag_copy);
+    for (i = 0; i < L.count && left < LIST_ENTRIES; ++i) {
+        loot_item* loot = &L.list[i];
+
+        if (vs_mainMenu_copyItem(loot->itemCategory | copyItemFlagsWrite, &bag_copy, loot->itemIndex, L.inventory) == 0) {
+            left_rows[left].category = loot->itemCategory;
+            left_rows[left].index = loot->itemIndex;
+            left_at[left] = (unsigned char)i;
+            ++left;
+        }
+    }
+    return left;
+}
+
+/* The hook's question when rows would stay behind and it wants to ask (the snapshot's overflow, overflow_ask), else "". */
+static int overflow_rows(char* question, int size)
+{
+    int left = left_behind();
+
+    return left > 0 && pc_ext_take_all_ask(L.inventory, left_rows, left, question, size) ? 1 : 0;
+}
+
+/* processInput, Square (1548); `hook` (the answer to the hook's question): the rows left over go to the plugin's Take all hook,
+ * which has the core store them; the rows it stored are claimed as Take claims them. */
+static void take_all(int hook)
 {
     int i;
     int temp_s2 = L.claimed;
@@ -534,8 +570,29 @@ static void take_all(void)
                 }
             }
 
-            loot->unk2 = 1;
+            loot->slideStep = 1;
             ++L.claimed;
+        }
+    }
+
+    if (hook) {
+        int left = 0;
+        unsigned char stored[LIST_ENTRIES];
+
+        for (i = 0; i < L.count && left < LIST_ENTRIES; ++i) {
+            if (L.list[i].slideStep == 0) {
+                left_rows[left].category = L.list[i].itemCategory;
+                left_rows[left].index = L.list[i].itemIndex;
+                left_at[left] = (unsigned char)i;
+                ++left;
+            }
+        }
+        pc_ext_take_all_apply(L.inventory, left_rows, left, stored);
+        for (i = 0; i < left; ++i) {
+            if (stored[i]) {
+                L.list[left_at[i]].slideStep = 1;
+                ++L.claimed;
+            }
         }
     }
 
@@ -546,6 +603,26 @@ static void take_all(void)
     }
 
     vs_battle_playInvalidSfx();
+}
+
+/* A plugin's Organize row (menu_ext.h): its action asks the core to store the row, which is claimed as a Take claims it. */
+static void ext_row(loot_item* loot)
+{
+    pc_ext_def d;
+
+    if (pc_ext_defs(PC_EXT_ORGANIZE, &d, 1) < 1) {
+        vs_battle_playInvalidSfx();
+        return;
+    }
+    pc_ext_run(PC_EXT_ORGANIZE, d.id, L.inventory, loot->itemCategory, loot->itemIndex);
+    if (!pc_effect_loot_stored(loot->itemCategory, loot->itemIndex)) {
+        vs_battle_playInvalidSfx();
+        return;
+    }
+    vs_main_playSfxDefault(0x7E, 0xD);
+    loot->slideStep = 1;
+    ++L.claimed;
+    remove_claimed();
 }
 
 /* processInput, Circle on a row that fits (1597). */
@@ -566,7 +643,7 @@ static void take(loot_item* loot)
 
     vs_mainMenu_copyItem(loot->itemCategory | 0x10, &vs_main_inventory, loot->itemIndex, L.inventory);
 
-    loot->unk2 = 1;
+    loot->slideStep = 1;
     ++L.claimed;
     remove_claimed();
 }
@@ -729,7 +806,7 @@ static void consolidate(int lootIndex)
         loot = &L.list[L.count++];
         loot->itemCategory = itemCategoryMisc;
         loot->itemIndex = i;
-        loot->unk2 = 0;
+        loot->slideStep = 0;
         L.inventory->misc[i].id = itemId;
         loot->state = amountToAdd != 0;
 
@@ -789,7 +866,7 @@ static void consolidate(int lootIndex)
         loot = &L.working[lootCount++];
         loot->itemCategory = itemCategoryMisc;
         loot->itemIndex = j;
-        loot->unk2 = 0;
+        loot->slideStep = 0;
         loot->state = L.list[i].state;
         item = &L.backup->misc[j];
         item->id = itemId;
@@ -814,10 +891,10 @@ static void bag_open(int category)
         /* another category (MENUB's Items menu, L1 / R1: the change sound,
          * the current category) */
         vs_battle_playMenuChangeSfx();
-        vs_menu_frameworkMenuMemory.unk3A.currentItemCategory = (category + 1) & 7;
+        vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory = (category + 1) & 7;
         return;
     }
-    vs_menu_frameworkMenuMemory.unk3A.currentItemCategory = category + 1;
+    vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory = category + 1;
     vs_field_setFieldRenderingEnabled(0);
     L.hud_saved = pc_ui_menu_hud_game(); /* vs_battle_hudHidden (the shell's slide-out aside) */
     if (!L.hud_saved) {
@@ -826,7 +903,7 @@ static void bag_open(int category)
     }
     /* _itemNavigation(1): the memories start over without cursor memory */
     if (vs_main_settings.cursorMemory == 0) {
-        vs_main_bzero(&vs_menu_frameworkMenuMemory.unk3A, sizeof vs_menu_frameworkMenuMemory.unk3A);
+        vs_main_bzero(&vs_menu_frameworkMenuMemory.inventoryCursors, sizeof vs_menu_frameworkMenuMemory.inventoryCursors);
     }
     L.bag = 1;
 }
@@ -1045,6 +1122,8 @@ static void details(void)
  * session (pc_ui_loot_begin). */
 static void fill_texts(void)
 {
+    int i;
+
     menu_line(snap.empty, sizeof snap.empty, VS_menuText_OFFSET_emptyChest, NULL);
     menu_line(snap.leave_untouched, sizeof snap.leave_untouched, VS_menuText_OFFSET_discardAllConfirm, NULL);
     menu_line(snap.leave_rest, sizeof snap.leave_rest, VS_menuText_OFFSET_itemsRemaining, NULL);
@@ -1062,6 +1141,8 @@ static void fill_texts(void)
         NULL);
 }
 
+static pc_ext_def organize_ext; /* the plugin's Organize row of this snapshot (id "": none) */
+
 /* The rows and the bag's counts (L.dirty: after a change). */
 static void fill_rows(void)
 {
@@ -1078,6 +1159,13 @@ static void fill_rows(void)
         for (i = 0; i < capacities[c]; ++i)
             snap.bag_count[c] += pc_ui_item_record_id(c, i) != 0;
     }
+    snap.overflow_ask[0] = 0;
+    snap.org_label[PC_UI_LOOT_ORG_EXT][0] = snap.org_info[PC_UI_LOOT_ORG_EXT][0] = 0;
+    organize_ext.id[0] = 0; /* a plugin's Organize row (menu_ext.h): its words are the menu's third row */
+    if (pc_ext_defs(PC_EXT_ORGANIZE, &organize_ext, 1) > 0) {
+        copy_text(snap.org_label[PC_UI_LOOT_ORG_EXT], sizeof snap.org_label[0], organize_ext.label);
+        copy_text(snap.org_info[PC_UI_LOOT_ORG_EXT], sizeof snap.org_info[0], organize_ext.help);
+    }
     for (i = 0; i < L.count && i < PC_UI_LOOT_ROWS; ++i) {
         pc_ui_loot_row* e = &snap.rows[i];
         loot_item* loot = &L.list[i];
@@ -1090,6 +1178,11 @@ static void fill_rows(void)
             row_text(e, e->category, e->record);
         for (k = 0; k < PC_UI_ITEM_CATEGORIES; ++k)
             e->needs[k] = record_ok(e->category, e->record) ? includes(k, loot) : 0;
+        if (organize_ext.id[0] && record_ok(e->category, e->record) && loot->state == 0) {
+            pc_ext_status st;
+
+            e->ext = pc_ext_state(PC_EXT_ORGANIZE, organize_ext.id, L.inventory, e->category, e->record, &st) && st.enabled;
+        }
         /* _organizeInventory's availableAction (1408) */
         if (e->category == itemCategoryWeapon || e->category == itemCategoryShield)
             e->organize = PC_UI_LOOT_ORG_DISASSEMBLE;
@@ -1097,6 +1190,10 @@ static void fill_rows(void)
                  && L.inventory->misc[e->record].id < 458)
             e->organize = PC_UI_LOOT_ORG_CONSOLIDATE;
     }
+    snap.overflow = overflow_rows(snap.overflow_ask, sizeof snap.overflow_ask);
+    for (i = 0; snap.overflow_ask[i]; ++i)
+        if (snap.overflow_ask[i] == '\n') /* (the classic box breaks lines: this one wraps itself) */
+            snap.overflow_ask[i] = ' ';
     /* _discardItems(1)'s key check (1291): the last key or sigil's name */
     for (i = 0; i < L.count; ++i)
         if (L.list[i].itemCategory == itemCategoryMisc && record_ok(itemCategoryMisc, L.list[i].itemIndex)
@@ -1178,8 +1275,19 @@ static void request(const pc_ui_request* r)
     case PC_UI_REQ_LOOT_TAKE_ALL:
         if (L.bag)
             break;
-        take_all();
+        take_all(r->count != 0);
         return;
+    case PC_UI_REQ_LOOT_EXT: {
+        pc_ext_status st;
+
+        loot = named_row(r);
+        if (!loot || L.bag || loot->state != 0 || !record_ok(loot->itemCategory, loot->itemIndex) || !organize_ext.id[0]
+            || !pc_ext_state(PC_EXT_ORGANIZE, organize_ext.id, L.inventory, loot->itemCategory, loot->itemIndex, &st)
+            || !st.enabled)
+            break;
+        ext_row(loot);
+        return;
+    }
     case PC_UI_REQ_LOOT_DISASSEMBLE:
         loot = named_row(r);
         if (!loot || L.bag || loot->state != 0
@@ -1238,6 +1346,7 @@ static void request(const pc_ui_request* r)
     case PC_UI_REQ_ITEM_CANCEL:
     case PC_UI_REQ_ITEM_SORT:
     case PC_UI_REQ_ITEM_MOVE:
+    case PC_UI_REQ_ITEM_EXT:
         /* the Items screen's own ports (items_bridge.c), a Move's merge
          * MENU3's: no stack lost (MENUB's loses the moved one; see above) */
         if (!L.bag)
@@ -1345,13 +1454,13 @@ void pc_ui_loot_abandon(int reset)
  * otherwise). A node the heap has no room for gives back the ones allocated
  * before it (the drops list as it was). Returns 1 when opened. */
 void vs_field_beginBattleActionMenu(int arg0, int arg1); /* BATTLE 146C.c */
-extern u_int D_800F196C;                 /* the field's mode: 1 free to act, 9 a chest */
+extern u_int vs_battle_execMode;                 /* the field's mode: 1 free to act, 9 a chest */
 static vs_battle_loot debug_chest;
 static int field_free(void)
 {
-    return D_800F196C == 1 && vs_battle_screenTransitionStep != 1 && vs_battle_screenTransitionStep != 2
+    return vs_battle_execMode == 1 && vs_battle_screenTransitionStep != 1 && vs_battle_screenTransitionStep != 2
         && vs_battle_screenTransitionStep != 4 && vs_battle_characterState != NULL
-        && !(vs_actors_actorStateFlags(0) & 0x4000) && vs_battle_characterState->unk3C->actionRecoveryTimer == 0
+        && !(vs_actors_actorStateFlags(0) & 0x4000) && vs_battle_characterState->stats->actionRecoveryTimer == 0
         && vs_battle_menuState.currentMenu == 0x3F;
 }
 int pc_ui_loot_debug_open(const unsigned char* data, int nodes, int chest)
@@ -1393,7 +1502,7 @@ int pc_ui_loot_debug_open(const unsigned char* data, int nodes, int chest)
 
 /* RPC menuf (tests: classic_parity's MENUF tours): MAINMENU's screen 15 (MENUF: the congratulations, the time
  * attack's start and end, the cube puzzle's start, end and quit) opened as BATTLE opens it after a fight
- * (func_8007B7DC's vs_menu_frameworkOpenChallengeMenu: vs_menu_frameworkOpenGameMenu(0xF, 2), D_800F4FDB = 1) with vs_main_stateFlags.menuFSubmenu set
+ * (vs_battle_setRewardCameraMode's vs_menu_frameworkOpenChallengeMenu: vs_menu_frameworkOpenGameMenu(0xF, 2), vs_menu_frameworkStateOpened_without_main_menu = 1) with vs_main_stateFlags.menuFSubmenu set
  * to `submenu` (0..6; what the room's script sets) and, when boss >= 0, timeAttackBoss (the course: 0..6), then
  * the field's menu mode as for RPC container. Only in the field with Ashley free to act. */
 int pc_ui_menuf_debug_open(int submenu, int boss)
@@ -1417,8 +1526,8 @@ int pc_ui_menuf_debug_open(int submenu, int boss)
  * vs_field_findFacingUnlootedChest finds in front of Ashley), so field mode 9 runs as in play:
  * Ashley faces it, opens it (vs_field_openChestContents: vs_menu_frameworkOpenLootEntryMenu on its loot, the
  * menu), and vs_field_updateChestContentsSelection ticks the menu and, when it closes, sets the
- * chest's flag when something was taken (vs_menu_frameworkActionSelection.unk2) or closes the lid
- * (func_8008D5FC). Only in the field with Ashley free to act and the chest
+ * chest's flag when something was taken (vs_menu_frameworkActionSelection.selectionKind) or closes the lid
+ * (vs_field_operateRoomLock). Only in the field with Ashley free to act and the chest
  * not opened before. */
 void vs_field_beginChestInteraction(_mpdRoomSectionA* arg0, int arg1); /* BATTLE 146C.c */
 static _mpdRoomSection13* room_chest(int index, int* count)
@@ -1440,10 +1549,10 @@ int pc_ui_loot_debug_chest(int index, int out[12])
         return n;
     out[0] = c->tileX;
     out[1] = c->tileZ;
-    out[2] = c->unk4;
+    out[2] = c->layer;
     out[3] = c->openedFlag;
     out[4] = vs_battle_getStateFlag(c->openedFlag + 0x3C0);
-    out[5] = c->unkC;
+    out[5] = c->lockLevel;
     out[6] = c->loot.weapon.blade.id;
     out[7] = c->loot.shield.shield.id;
     out[8] = c->loot.armor[0].armor.id;
@@ -1467,7 +1576,7 @@ int pc_ui_loot_debug_chest_open(int index)
 
 /* RPC container (tests, the fallback where a room has no container object): the save
  * room's container opened as the field opens it (BATTLE vs_menu_frameworkOpenChestStorageMenu(location):
- * vs_menu_frameworkOpenGameMenu(7, 2), D_800F4E6B = location + 0x40, vs_menu_frameworkActionRestrictions |= 0x400), then the
+ * vs_menu_frameworkOpenGameMenu(7, 2), vs_menu_saveLocationId = location + 0x40, vs_menu_frameworkActionRestrictions |= 0x400), then the
  * field's menu mode as for RPC loot (vs_field_beginBattleActionMenu). location < 0: the room's save
  * point (vs_field_currentSavePointId()). Only in the field with Ashley free to act. */
 int pc_ui_container_debug_open(int location)

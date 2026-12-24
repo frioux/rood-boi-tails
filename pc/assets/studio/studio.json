@@ -5,16 +5,23 @@
     "controls_share": 0.55
   },
   "render": {
-    "about": "The picture's quality while the studio is up. height: lines the renderer works at (the internal resolution is the window's own height or this, whichever is larger, 1 or less: the game's own setting; the picture is scaled to the window), also the lines the GI and its denoiser work at (gi_resolution: pixels of GI to a native line, 0: height / 224); shadow_rays: the sun's shadow rays a pixel (1..8, 0: the settings'; more is a smoother penumbra from the look's sun.angle); aa: rood-studio's anti-aliasing as the setting's text (\"smaa\", \"msaa4+smaa\"; empty: the settings'; the internal resolution is 5x the game's, so SMAA is enough and MSAA's resolve left dark dots along the stage's triangle edges where the sun's shadow is lit); widescreen: rood-studio's picture is 16:9 in a window wider than 3:2, else 4:3 (the game's own); window_width, window_height: rood-studio's window when ROOD_WINDOW is not set. The in-game studio takes height and gi_resolution too.",
+    "about": "The picture's quality while the studio is up. height: lines the renderer works at (the internal resolution is the window's own height or this, whichever is larger, 1 or less: the game's own setting; the picture is scaled to the window), also the lines the GI and its denoiser work at (gi_resolution: pixels of GI to a native line, 0: height / 224); dither: 8-bit levels of triangular noise added before the picture's 8 bits (0: off), so a smooth gradient shows no contour steps; progressive: a view that stays the same is traced every frame at the full internal resolution with no denoiser, a running mean, until samples frames are in (rays GI paths a pixel a frame, shadow_rays sun shadow rays), then nothing is traced until something changes; the sun's disc is the look's sun.angle; shadow_rays: the sun's shadow rays a pixel (1..8, 0: the settings'; more is a smoother penumbra from the look's sun.angle); aa: rood-studio's anti-aliasing as the setting's text (\"smaa\", \"msaa4+smaa\"; empty: the settings'; the internal resolution is 5x the game's, so SMAA is enough and MSAA's resolve left dark dots along the stage's triangle edges where the sun's shadow is lit); widescreen: rood-studio's picture is 16:9 in a window wider than 3:2, else 4:3 (the game's own); window_width, window_height: rood-studio's window when ROOD_WINDOW is not set. The in-game studio takes height and gi_resolution too.",
     "height": 1080,
     "gi_resolution": 6,
     "shadow_rays": 6,
+    "dither": 1,
+    "progressive": true,
+    "samples": 256,
+    "rays": 2,
     "aa": "smaa",
     "widescreen": true,
     "window_width": 1920,
     "window_height": 1080
   },
   "stage": {
+    "about": "shape: plane (the default: one flat floor, y 0, out to the horizon, built once and never rebuilt by the camera's reach) or cyclorama (a floor, a fillet and a wall that grow with the camera's reach in steps of scale_step). plane: radius (units, at most 31000: the room format's coordinates are 16 bits), ring_max and ring_growth (the rings widen by this share of their radius, up to ring_max units), facet_growth (a facet is as wide as facet or this share of its radius), horizon_gain (the background behind the plane is the game's own background in one colour, not lit: grey times this, the gain the look's light has on the floor, so the floor melts into it at the far edge; each look has its own horizon_gain, or a horizon of its own, r, g, b 0..255). The other numbers are the cyclorama's (grey and facet are the plane's too).",
+    "shape": "plane",
+    "plane": { "radius": 7000, "ring_max": 700, "ring_growth": 0.35, "facet_growth": 0.25, "horizon_gain": 1 },
     "radius": 900,
     "fillet": 450,
     "height": 1600,
@@ -25,6 +32,7 @@
     "reach": 1.15,
     "max_scale": 12,
     "scale_step": 1.5,
+    "crease": 70,
     "actor_light": 8421504
   },
   "camera": {
@@ -36,7 +44,9 @@
     "fit": 1.25,
     "min_distance": 40,
     "guess_height": 220,
-    "guess_distance": 600
+    "guess_distance": 600,
+    "about_pan_speed": "middle drag in rood-studio moves the view across: 1 keeps the point under the pointer at the target's depth under it; F frames the model again",
+    "pan_speed": 1
   },
   "animation": {
     "about": "holds: the script's bone holds apply. handover: an animation that hands over (its script starts another: the game's commands 2 and 19 to 24) plays on into the next, mapped as the game maps it by the actor's state (weapon_drawn: the studio's actor holds its weapon out, as in the game's studio; stance_a5, stance_a0_3, stance_a6: the actor's stance flags unkA_5, unkA_0 = 3 and unkA_6, which the decomp leaves unnamed; off, as in the game's studio) with the blend of the old pose into the new; event_playback: the game is in its event-playback phase (the game's studio is: a handover always starts the next animation; off, one to the same table and record starts nothing); collision_radius: the actor's collision radius (0x80 and over, a large actor: its blends take twice the frames); action_done: command 2's condition, the action's hits are done (the game's func_8006C84C returns 0), so it goes on to the idle animation; tickspeed: the game's update spacing (2 the normal; 4 its slow tick, which doubles the frames an update plays and the steps a blend takes). smooth: the pose is shown at the time between the game's steps (the two steps around it, each bone's rotation slerped, scales and places linear; whole steps are exactly the game's); off, the game's own steps. smooth_blend: the frames a change of animation fades the shown pose into the new animation's over (0: a cut).",
@@ -65,7 +75,11 @@
     "hold": -1,
     "hold_material": 0,
     "materials": 16,
-    "rig": 0
+    "rig": 0,
+    "about_orient": "The model turned about its centre for display in the studio (never in the game): orient has one entry per model file, \"OBJ/60.WEP\": [pitch, yaw, roll] degrees (the Orientation controls and RPC studio action=orient write them in the user's overlay); orient_defaults is a group's default (the weapon files' groups: blade, shield) for a file with no entry of its own; orient_snap: the step Ctrl gives a drag.",
+    "orient": {},
+    "orient_defaults": { "shield": [-90, 0, 90] },
+    "orient_snap": 15
   },
   "turntable": {
     "about": "Automatic rotation, either or both. model: the model itself turns (the light moves across its surface); light: the key light's yaw goes round the model. Degrees a second, negative the other way. paused holds the angles; fixed_dt (seconds, 0: real time) gives each render a fixed step, for tests.",
@@ -90,6 +104,11 @@
       "show": true,
       "color": [40, 220, 255], "fill_alpha": 0.45, "outline_alpha": 1, "line_width": 1.5,
       "ring_radius": 9, "ring_width": 2, "crosshair": false, "pulse_hz": 0, "pulse_depth": 0, "back_alpha": 0.3
+    },
+    "sync": {
+      "about": "rood-studio's Split view: the texel the pointer is on in the texture half, shown on every place it lands on the model (same fields as pick).",
+      "color": [60, 255, 120], "fill_alpha": 0.5, "outline_alpha": 1, "line_width": 1.5,
+      "ring_radius": 9, "ring_width": 2, "crosshair": false, "pulse_hz": 0, "pulse_depth": 0, "back_alpha": 0.3
     }
   },
   "backdrop": {
@@ -98,16 +117,94 @@
     "color": [119, 119, 119],
     "presets": { "black": [0, 0, 0], "grey": [119, 119, 119], "white": [255, 255, 255] }
   },
+  "app": {
+    "about": "rood-studio's screen. left (the models) and right (the controls): width in font units with its min and max, open (shown); drag a column's inner edge to resize, its edge button hides it, toggle_key (Tab, Grave or F1..F12; never while typing in a field) hides or shows both; the choices are remembered in the user's overlay. edge: the drag strip's width and button: the edge button's size, in font units; picture_min: the least width the picture keeps; fit_aspect: the model's width as a share of the picture's height (a narrower picture area zooms the camera out to hold it); fit_width: the model's measured width on screen (its box seen from the camera) is held inside the picture area with this much room (1.3: a third over, the near side of a model being larger on screen than its middle), the zoom-out for a wide model such as a shield face on.",
+    "left": { "width": 16, "min": 10, "max": 48, "open": true },
+    "right": { "width": 26, "min": 16, "max": 64, "open": true },
+    "toggle_key": "Tab",
+    "edge": 0.5,
+    "button": 1.6,
+    "picture_min": 12,
+    "fit_aspect": 0.5,
+    "fit_width": 1.3
+  },
+  "layers": {
+    "about": "The material layer stack (pc/src/studio_layers.cpp, RPC studio {action: layers}). id_palette: the ID colours a new layer takes, the next one no layer has; undo_limit: edits kept.",
+    "autoload": true,
+    "autoload_about": "true: a summoned model's saved stack opens by itself (a model without one shows Make layers; a stack is never made unasked). false: Make layers / RPC open load it.",
+    "id_palette": ["#e6194b", "#3cb44b", "#ffe119", "#4363d8", "#f58231", "#911eb4", "#46f0f0", "#f032e6", "#bcf60c", "#fabebe", "#008080", "#e6beff"],
+    "undo_limit": 200,
+    "labels": { "about": "The panel's words for where the open stack comes from: shipped (pc/assets/materials/stacks, the repo's; an edit makes your own copy in your stacks folder) or yours; revert is the button that removes your copy of a shipped stack.",
+      "shipped": "shipped", "yours": "yours", "revert": "Revert to shipped",
+      "shipped_tip": "A stack that ships with the game's materials. Editing it makes your own copy; the shipped one is never changed.",
+      "revert_tip": "Removes your copy of this stack and opens the shipped one again." },
+    "material_names": ["Wood", "Leather", "Bronze", "Iron", "Hagane", "Silver", "Damascus"],
+    "material_names_about": "What a weapon's game materials (model.weapon_material 1 to 7) are called in the layers panel's scope line (\"This material: Iron\"); a material without a name there is shown by its palette key.",
+    "brush": { "about": "A brush's start values (the panel and RPC paint dabs): size in texels, hardness 0..1 (the share of the radius at full strength), flow 0..1; max_size ends the size slider.", "size": 3, "hardness": 0.8, "flow": 1, "max_size": 64,
+      "screen_about": "The Model view's brush (painting on the mesh): screen_radius in pixels, screen_max_radius ends the slider, screen_samples the disc samples per pixel along each axis (occlusion-aware texel lookup), screen_spacing the distance between a stroke's dabs in radii.", "screen_radius": 14, "screen_max_radius": 120, "screen_samples": 2, "screen_spacing": 0.25 },
+    "view": { "about": "The texture view (rood-studio): zoom_step per wheel notch, max_zoom, texel lines from grid_zoom (screen pixels per texel), the Split's arrangement (split_layout: below, the texture under the model; or right, beside it) and the share of the picture the texture takes (split, of the height when below, of the width when right; the divider moves it, within split_min..split_max; remembered per user), fit the share of the picture area that the used part of a texture page fills (zoom 1), the backdrop (background dark / background_light, r, g, b 0..255; backdrop the choice dark, light or checker for what lies outside the model's textures, remembered per user; outside_shade the page's texels outside them times this), transparent texels (colour 0 in the game) as a checker when transparency is 1 (key X; remembered per user): checker a and b (r, g, b), cell_texels a cell's size in texels and min_cell_px its least size on screen, mask_alpha of the selected layer's mask over the texture, mask_overlay_opacity the same mask tinted over the model (Show mask, key Q), id_grey and id_threshold the ID colours view.", "zoom_step": 1.2, "max_zoom": 48, "fit": 0.92, "split_min": 0.2, "split_max": 0.8, "grid_zoom": 8, "split_layout": "below", "split": 0.5, "background": [30, 30, 36], "background_light": [205, 205, 210], "backdrop": "dark", "outside_shade": 0.8, "transparency": 1, "checker": { "a": [122, 122, 126], "b": [84, 84, 88], "cell_texels": 2, "min_cell_px": 6 }, "mask_alpha": 0.55, "mask_overlay_opacity": 0.5,
+      "id_about": "The ID colours view: a texel takes the ID colour of the top visible layer whose effective mask is at least id_threshold (0..1); where none is, id_grey (r, g, b 0..255).", "id_grey": [110, 110, 110], "id_threshold": 0.5,
+      "polygons": { "about": "The polygon overlay (key W, the Polygons checkbox): the model's UV polygons as lines over the Texture view (and Split's texture half), a quad without its diagonal. on: shown from the start; color r, g, b 0..255; alpha 0..1; width in pixels; hover_alpha the fill of the polygon under the pointer while Fill by Polygon is the tool.", "on": false, "color": [255, 255, 255], "alpha": 0.55, "width": 1, "hover_alpha": 0.35 } },
+    "fill": { "about": "The Fill tool (key G): by is its start choice (region: the connected texels whose value in the painted plane is within tolerance of the clicked one, stopping at texels no triangle covers; island: the whole UV island; polygon: the one polygon, a quad as a whole; colour: every texel of the page with the clicked texel's colour, like Photoshop's Select > Color Range); tolerance 0..255 for Region. colour_tolerance 0..255 for Colour: how far a colour channel (0..255) of a texel may be from the clicked one's, 0 the same colour; contiguous true starts Colour fill as a flood fill from the click that stops at the edge of the UV islands (off takes the colour over the whole page). preview: the tint over the texels a Colour fill would take while the pointer is over a texel (color r, g, b 0..255; alpha on the Texture view, model_alpha on the model, 0..1).", "by": "region", "tolerance": 0, "colour_tolerance": 0, "contiguous": false, "preview": { "color": [0, 230, 255], "alpha": 0.6, "model_alpha": 0.6 } },
+    "shape": { "about": "The Rectangle tool (key U; Line is key L): outline true starts it as an outline (width = the brush Size in texels) instead of the filled box. A line is as wide as Size, with the brush's hardness and flow.", "outline": false },
+    "panel": { "about": "The layers panel: list_rows is the layer list's height in rows.", "list_rows": 6 },
+    "keys": { "about": "rood-studio's tool hotkeys, Photoshop-style (a letter, digit, [ or ]; ignored while a text field has focus and with Ctrl or Alt held): brush (Brush, mode Add), eraser (Brush, mode Erase), fill (Fill: bucket by Region, Island or Polygon), rect (Rectangle), line (Line), polygons (the polygon overlay), pointer (tool Off: left orbits), mask (Show mask: the selected layer's mask over the model), transparency (the checker for clear texels on or off); smaller and larger change the brush's size on the Texture view or its radius on the Model view (in Split, the half the pointer is on) by size_step times each press. Empty text: no key.",
+      "brush": "B", "eraser": "E", "fill": "G", "rect": "U", "line": "L", "polygons": "W", "pointer": "V", "mask": "Q", "transparency": "X", "smaller": "[", "larger": "]", "size_step": 1.25 },
+    "sync": { "about": "The pointer's texel on the other half of Split: the texture texel a model pixel is on (and the texels under the model brush) outlined on the texture, the model's pixels of the texture brush's texels tinted; color r, g, b 0..255, alphas 0..1.",
+      "color": [60, 255, 120], "fill_alpha": 0.4, "outline_alpha": 1 }
+  },
+  "pointer_light": {
+    "about": "The pointer light (any look; the Pointer light box in the controls, or hold key over the picture, RPC studio pointer_light): a light that follows the pointer, in the plane through the model's middle square to the view and lift model radii toward the camera. type (point, spot, rect), colour, intensity, radius (its reach) and size (a rect's width and height) are in model radii where they are lengths; a look may override any of them in its own pointer_light. on: lit always (remembered in the user overlay), else only while key is held.",
+    "on": false,
+    "key": "K",
+    "type": "point",
+    "color": [1, 0.93, 0.82],
+    "intensity": 2.5,
+    "radius": 3,
+    "lift": 0.6,
+    "shadows": false
+  },
   "looks": {
     "neutral": {
       "about": "A key light and a flat sky: the model read in clean light. The room's own lights, glows, haze and fog are off.",
+      "horizon_gain": 2.34,
       "sun": { "enabled": true, "azimuth": 45, "elevation": 65, "intensity": 1.2, "color": [1, 0.98, 0.95], "angle": 8, "shadows": true },
       "sky": { "enabled": true, "zenith": [0.62, 0.64, 0.68], "horizon": [0.66, 0.66, 0.68], "ground": [0.3, 0.3, 0.3], "intensity": 1, "ambient": 0.5 },
       "room": { "light_intensity": 0, "glow_light": 0, "haze_density": 0, "contact_radius": 0, "gi_strength": 0.5, "glow_fixtures_enabled": 0, "glow_magic_enabled": 0, "glow_effects_enabled": 0 },
       "fog": false
     },
+    "strips": {
+      "about": "Product-photo strips: a dark surround and four bright softboxes (rect lights: a top strip, two tall side strips, a thin strip behind). A polished surface mirrors each strip as a crisp bright shape and a rough one smears it, so polish reads at a glance. The strips are lights of this look (lights: azimuth in degrees from the side the camera first looks from, positive to the viewer's left; elevation above the floor; distance, size and radius in model radii; colour and intensity; turntable: false keeps one still); they go round with the turntable's light angle.",
+      "stage_grey": 12,
+      "horizon": [10, 10, 12],
+      "sun": { "enabled": false },
+      "sky": { "enabled": true, "zenith": [0.03, 0.03, 0.035], "horizon": [0.03, 0.03, 0.035], "ground": [0.012, 0.012, 0.014], "intensity": 1, "ambient": 0.5 },
+      "room": { "baked_lighting": 0.1, "light_intensity": 0, "glow_light": 0, "haze_density": 0, "contact_radius": 0, "gi_strength": 0.5, "glow_fixtures_enabled": 0, "glow_magic_enabled": 0, "glow_effects_enabled": 0 },
+      "fog": false,
+      "lights": [
+        { "about": "top strip", "type": "rect", "azimuth": 0, "elevation": 72, "distance": 3, "size": [3.2, 0.7], "radius": 9, "color": [1, 1, 1], "intensity": 1.8, "shadows": false },
+        { "about": "left strip", "type": "rect", "azimuth": 65, "elevation": 22, "distance": 3, "size": [0.6, 3.2], "radius": 9, "color": [1, 0.97, 0.92], "intensity": 1.8, "shadows": false },
+        { "about": "right strip", "type": "rect", "azimuth": -65, "elevation": 22, "distance": 3, "size": [0.6, 3.2], "radius": 9, "color": [0.92, 0.96, 1], "intensity": 1.8, "shadows": false },
+        { "about": "strip behind", "type": "rect", "azimuth": 180, "elevation": 28, "distance": 3, "size": [3.2, 0.5], "radius": 9, "color": [1, 1, 1], "intensity": 1.5, "shadows": false }
+      ]
+    },
+    "three_point": {
+      "about": "Key, fill and rim: three lights near the model on a dim sky. The key (warm, strong, from the viewer's left and above) shapes it, the fill (cool, soft, from the right) lifts the shadow side, the rim (from behind and above) catches the edges. The lights are this look's (lights: azimuth in degrees from the side the camera first looks from, positive to the viewer's left; elevation above the floor; distance, size and radius in model radii; colour and intensity; shadows: the light's shadow rays; turntable: false keeps one still).",
+      "stage_grey": 60,
+      "horizon_gain": 0.8,
+      "sun": { "enabled": false },
+      "sky": { "enabled": true, "zenith": [0.2, 0.21, 0.24], "horizon": [0.2, 0.2, 0.22], "ground": [0.08, 0.08, 0.08], "intensity": 1, "ambient": 0.5 },
+      "room": { "baked_lighting": 0.45, "light_intensity": 0, "glow_light": 0, "haze_density": 0, "contact_radius": 0, "gi_strength": 0.5, "glow_fixtures_enabled": 0, "glow_magic_enabled": 0, "glow_effects_enabled": 0 },
+      "fog": false,
+      "lights": [
+        { "about": "key", "type": "spot", "azimuth": 45, "elevation": 40, "distance": 3, "radius": 7, "cone": 70, "inner": 35, "color": [1, 0.93, 0.82], "intensity": 2.2, "shadows": true },
+        { "about": "fill", "type": "point", "azimuth": -60, "elevation": 15, "distance": 3, "radius": 6, "color": [0.7, 0.8, 1], "intensity": 0.8, "shadows": false },
+        { "about": "rim", "type": "spot", "azimuth": 160, "elevation": 35, "distance": 3, "radius": 7, "cone": 70, "inner": 35, "color": [1, 1, 1], "intensity": 2.4, "shadows": false }
+      ]
+    },
     "flat": {
       "about": "Ambient light only, from every side alike: the model's colour with no shading to read it by.",
+      "horizon_gain": 1,
       "sun": { "enabled": false },
       "sky": { "enabled": true, "zenith": [0.8, 0.8, 0.8], "horizon": [0.8, 0.8, 0.8], "ground": [0.8, 0.8, 0.8], "intensity": 1, "ambient": 1 },
       "room": { "light_intensity": 0, "glow_light": 0, "haze_density": 0, "contact_radius": 0, "gi_strength": 0, "glow_fixtures_enabled": 0, "glow_magic_enabled": 0, "glow_effects_enabled": 0 },

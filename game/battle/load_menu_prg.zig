@@ -20,25 +20,21 @@ pub fn loadMenuPrg(request: c_int) callconv(.c) c_int {
     }
 
     if (@as(c_int, v.g._loadedSubMenu().*) != subMenu) {
-        var fileData: c_uint = undefined;
+        var file: v.vs_main_AssetFile = undefined;
 
         v.g._loadedSubMenu().* = psx.conv(i8, subMenu);
         state.loading = 1;
 
         if (v.g.vs_battle_shortcutInvoked().* != 5) {
             // subMenu is 0..30 here (31 returned above), so the index is in range.
-            fileData = psx.conv(c_uint, v.g._menuLbas()[@intCast(subMenu)]);
+            file = v.g._menuFiles()[@intCast(subMenu)];
         } else {
-            fileData = (85000 << 8) | (36864 >> 11);
+            // the main menu's own file (MAINMENU.PRG, 36864 bytes: not its background after it)
+            file = .{ .asset = v.g._menuFiles()[0].asset, .size = 36864 };
         }
 
-        var file: v.vs_main_CdFile = .{
-            .lba = psx.conv(i32, fileData >> 8),
-            .size = psx.conv(i32, (fileData & 0xFF) << 11),
-        };
-        // The C macro evaluates the allocation once (the sizeof operand is not evaluated).
         psx.put(&state.cdQueue, @as(?*v.vs_main_CdQueueSlot, @ptrCast(
-            c.vs_main_allocateCdQueueSlot(psx.cptr(c.vs_main_CdFile, &file)),
+            c.vs_main_allocateAssetSlot(file.asset, file.size),
         )));
 
         const overlaySlot: ?*anyopaque = if (subMenu == 0)
@@ -63,13 +59,14 @@ pub fn loadMenuPrg(request: c_int) callconv(.c) c_int {
 
     // The C dereferences the queue slot unconditionally.
     const slot = psx.get(state.cdQueue).?;
-    if (@as(c_int, slot.state) == c.vs_main_CdQueueStateLoaded) {
+    if (c.vs_main_cdSlotLoaded(@ptrCast(slot)) != 0) {
+        c.vs_main_openLoadedOverlay(@ptrCast(@alignCast(slot)));
         c.vs_main_freeCdQueueSlot(@ptrCast(@alignCast(slot)));
         c.vs_main_wait();
 
         state.loading = 0;
 
-        if (v.g.D_800F4FDB().* != 0) {
+        if (v.g.vs_menu_frameworkStateOpened_without_main_menu().* != 0) {
             if (v.g.vs_battle_shortcutInvoked().* == 5) {
                 c.vs_mainMenu_miscItemsShortcutMenu(1);
                 return 0;

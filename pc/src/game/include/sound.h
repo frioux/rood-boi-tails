@@ -263,7 +263,7 @@ typedef struct {
     u_int KeyedFlags;
     u_int KeyOffFlags;
     u_int unk_Flags_0x10;
-    u_int unk14;
+    u_int effectTempo;
     u_int TempoAccumumulator;
     u_int NoiseVoiceFlags;
     u_int ReverbVoiceFlags;
@@ -327,33 +327,33 @@ typedef struct {
     short* VibratoWave;
     short* TremeloWave;
     short* AutoPanWave;
-    int unk28;
+    int effectTags;
     int PitchBase;
     int PitchSlide;
     u_int UpdateFlags;
-    int unk38;
-    __UINTPTR_TYPE__ unk3C; /* the playing sound's identity: an id, or the address of its blob */
-    int unk40;
-    u_int unk44;
+    int effectVoiceMask;
+    __UINTPTR_TYPE__ SfxKey; /* the playing sound's identity: an id, or the address of its blob */
+    int PitchMod;
+    u_int PitchModStep;
     int Volume;
     int VolumeSlideStep;
     int PitchSlideStep;
     int FinePitchDelta;
-    u_int unk58;
-    int unk5C;
-    int unk60;
+    u_int Priority;
+    int KeyOnVolume;
+    int KeyOnVolumeSlideStep;
     u_short Type;
     u_short Length1;
     u_short Length2;
     u_short InstrumentIndex;
-    u_short unk6C;
-    u_short unk6E;
+    u_short PanMod;
+    u_short PanModStepsRemaining;
     u_short OpcodeStepCounter;
     u_short LoopIterationCount[(4)];
     short LoopStepCounterSnapshot[(4)];
     u_short VolumeBalance;
     u_short VolumeBalanceSlideLength;
-    u_short unk86;
+    u_short PitchModStepsRemaining;
     u_short ChannelVolumeSlideLength;
     u_short KeyOnVolumeSlideLength;
     u_short effectVolumeSlideLength;
@@ -368,7 +368,7 @@ typedef struct {
     short VibratoDelay;
     u_short VibratoDelayCurrent;
     u_short VibratoRatePhase;
-    u_short unkA4;
+    u_short vibratoRateCounter;
     u_short VibratoType;
     u_short VibratoBase;
     u_short VibratoDepth;
@@ -377,7 +377,7 @@ typedef struct {
     short TremeloDelay;
     u_short TremeloDelayCurrent;
     u_short TremeloRatePhase;
-    short unkB6;
+    short tremoloRateCounter;
     u_short TremeloType;
     u_short TremeloDepth;
     u_short TremeloDepthSlideLength;
@@ -396,7 +396,7 @@ typedef struct {
     short LengthFixed;
     short VolumeBalanceSlideStep;
     short effectPanSlideStep;
-    short unkDC;
+    short VolumeMod;
     short effectVolumeSlideStep;
     short PanSlideStep;
     short Transpose;
@@ -428,7 +428,7 @@ typedef struct {
     /* 0x0C */ u_int unk0C;
 
     /* 0x10 */ u_int unk10;
-    /* 0x14 */ u_int unk14;
+    /* 0x14 */ u_int sampleBankId;
     /* 0x18 */ u_int unk18;
     /* 0x1C */ u_int unk1C;
 
@@ -439,8 +439,8 @@ typedef struct {
 
     /* 0x30 */ int PatchRegionOffset; // field-relative
     /* 0x34 */ int KeymapRegionOffset; // field-relative
-    /* 0x38 */ u_int unk38;
-    /* 0x3C */ u_int unk3C;
+    /* 0x38 */ u_int resumeKeyOnMask;
+    /* 0x3C */ u_int pushReleaseMask;
     /* 0x40 */ char Payload[1]; // starts at 0x40 (variable length)
 } FAkaoSequence; // size 0x40 (header), data blob variable
 
@@ -452,26 +452,26 @@ typedef struct {
     int PendingKeyOnMask;
     u_int ActiveNoteMask;
     int PendingKeyOffMask;
-    u_int unk1C;
+    u_int pausedChannels;
     int Tempo;
     int TempoSlideStep;
-    u_int unk28;
-    u_int unk2C;
-    int unk30;
-    int unk34;
-    int unk38;
+    u_int tickAccumulator;
+    u_int resumeKeyOnMask;
+    int pushReleaseMask;
+    int sequenceControlValue;
+    FAkaoSequence* sequenceBase; /* the sequence the cursors are in: compared, never followed */
     FAkaoSequence* SequencePatchTable;
     u_short* KeymapTable;
-    FSoundKeymapEntry8* unk44;
+    FSoundKeymapEntry8* noteRemapTable;
     int SomeIndexRelatedToSpuVoiceInfo;
     u_int NoiseChannelFlags;
     u_int ReverbChannelFlags;
     u_int FmChannelFlags;
     int RevDepth;
-    int unk5C;
+    int reverbDepthSlideStep;
     int A_Volume;
-    int unk64;
-    short unk68;
+    int masterVolumeStep;
+    short masterVolumeSlideLength;
     short ReverbDepthSlideLength;
     u_short TempoSlideLength;
     u_short MusicId;
@@ -485,7 +485,7 @@ typedef struct {
 } FSoundChannelConfig;
 // 0x80 bytes: the config is saved and restored with 0x80-byte copies, and the
 // next objects start there (g_PushedMusicConfig + 0x80 = vs_audio_soundEffectsChannels,
-// vs_audio_seqPrimaryMusicConfig + 0x80 = D_80036770).
+// vs_audio_seqPrimaryMusicConfig + 0x80 = vs_audio_musicBankIds).
 
 typedef struct {
     __UINTPTR_TYPE__ Param1; /* an id, or the address of a sequence or sound-effect blob */
@@ -539,7 +539,6 @@ typedef struct {
 // Sound API - IDK I'm just picking names right now....
 
 #define SPU_MALLOC_NUM_BLOCKS 4
-char g_SpuMallocRecTable[SPU_MALLOC_RECSIZ * (SPU_MALLOC_NUM_BLOCKS + 1)];
 
 typedef struct FAkaoHeader {
     /* 0x00 */ u_int Magic;
@@ -562,32 +561,16 @@ typedef struct FSoundCutsceneStreamData {
 } FSoundCutsceneStreamData; /** size 0x80 + DataBlob */
 
 typedef struct FSoundCutsceneStreamState {
-    /* 0x00 */ void* pCurrentChunk;
-    /* 0x04 */ void* unk_Mask_0x4;
-    /* 0x08 */ int field2_0x8;
-    /* 0x0C */ int VoicesInUseFlags;
-    /* 0x10 */ int VoiceIndex;
-    /* 0x14 */ u_int TotalPages; // Probably a bad name judged on the usage in
-                                 // Sound_Cutscene_BeginPlayback
-    /* 0x18 */ int CurrentPage;
-    /* 0x1C */ int field7_0x1c;
-    /* 0x20 */ int field8_0x20;
-    /* 0x24 */ int field9_0x24;
-    /* 0x28 */ int PageIndex;
-    /* 0x2C */ FSoundCutsceneStreamData* pStreamBase;
-    /* 0x30 */ int field12_0x30;
-    /* 0x34 */ u_int StreamPageIndex;
-    /* 0x38 */ int field14_0x38;
-    /* 0x3C */ u_int PageRingBufferSize;
-    /* 0x40 */ int Volume;
-    /* 0x44 */ int VolFadeStepSize;
-    /* 0x48 */ int VolFadeStepsRemaining;
-    /* 0x4C */ union {
+    int Stereo;
+    int VoicesInUseFlags;
+    int VoiceIndex;
+    int Volume;
+    int VolFadeStepSize;
+    int VolFadeStepsRemaining;
+    union {
         int s32;
         u_char u8[4];
     } field19_0x4c;
-    /* 0x50 */ int field23_0x50;
-    /* 0x54 */ int field24_0x54;
-    /* 0x58 */ int VoiceSampleRate;
-    /* 0x5C */ int ControlFlags;
+    int VoiceSampleRate;
+    int ControlFlags;
 } FSoundCutsceneStreamState;

@@ -49,6 +49,10 @@ bool project(const View& v, const float world[3], float out[2], float* depth);
 // nearer at its pixel by more than that.
 void shade(const std::vector<Tri>& tris, const View& v, std::vector<Hit>& hits, float tolerance);
 
+// A front face at `front` depth wins over a back face at `back` depth when it is about as near (a back face seen through nothing is a cloth the
+// game draws two-sided): pick and shade take it the same way.
+inline bool front_preferred(float front, float back) { return front <= back * 1.02f + 1e-3f; }
+
 struct Pick {
     bool hit = false;
     int tri = -1;
@@ -60,6 +64,29 @@ struct Pick {
 // The texel under window pixel (px, py): the nearest triangle there (one that faces the eye first, a back face only where nothing
 // else is), its texture coordinates interpolated as the GPU does for the screen's perspective (the barycentre divided by w).
 Pick pick(const std::vector<Tri>& tris, const View& v, float px, float py);
+
+struct PixelTexel {
+    int16_t page = -1; // -1: no triangle at the pixel
+    uint16_t clut = 0;
+    uint8_t x = 0, y = 0; // the texel
+    int8_t mesh = -1;     // which of the drawn models
+};
+// The texel at each pixel of the window rectangle (x0, y0, w, h) as `pick` finds it at the pixel's centre: out[(y - y0) * w + (x - x0)]. One pass over the
+// triangles, so a whole picture costs what a few hundred picks do.
+void raster_texels(const std::vector<Tri>& tris, const View& v, int x0, int y0, int w, int h, std::vector<PixelTexel>* out);
+
+struct DiscTexel {
+    int page, clut, x, y; // the texel
+    int cover;            // 0..255: the brush's falloff at the nearest sample that reached it
+};
+// The texels of the front-most visible triangles inside the screen disc of radius `radius_px` at window pixel (px, py): the disc is sampled
+// `samples` times per pixel along each axis, every sample takes the nearest triangle at it (back faces too where they are the nearest: a
+// two-sided cloth), so a triangle behind another contributes nothing there. A texel several places use (mirrored or shared coordinates) is
+// listed once, at its strongest cover. `hardness` 0..1: the share of the radius at full strength, the rest falls off smoothly to 0 at the
+// rim. `mesh_mask` (bit m: the triangles of mesh m): which meshes may paint; the others still hide what lies behind them. The texel under the
+// centre is always listed when a triangle is there.
+void texels_in_disc(const std::vector<Tri>& tris, const View& v, float px, float py, float radius_px, float hardness, int samples,
+    unsigned mesh_mask, std::vector<DiscTexel>* out);
 
 // The label of a page: "_p5_c0012" (the part after the model's key in a sprite's title).
 std::string page_label(int page, int clut);

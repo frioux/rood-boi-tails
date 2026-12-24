@@ -8,13 +8,13 @@ const c = @import("c_146C");
 pub fn vs_battle_actionCameraMidpoint(arg0: ?*v.SVECTOR) callconv(.c) void {
     const d = v.g.vs_battle_actionState().*.?;
     // unk0 indexes unk854 without a check in the original.
-    const temp_s0 = psx.at(&d.queue, d.unk0);
+    const temp_s0 = psx.at(&d.queue, d.queueIndex);
     var sp10: v.SVECTOR = undefined;
     var sp18: v.SVECTOR = undefined;
 
-    c.func_800A1AF8(@as(c_int, temp_s0.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &sp10), 0);
+    c.vs_actors_getBoneEndpointByIndex(@as(c_int, temp_s0.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &sp10), 0);
     if (temp_s0.targetCount != 0) {
-        if (temp_s0.targets[0].unk40 == 0) {
+        if (temp_s0.targets[0].kind == 0) {
             c.vs_battle_actionTargetLimbPosition(
                 @as(c_int, temp_s0.targets[0].target.targetActor),
                 @as(c_int, temp_s0.targets[0].target.targetLimb),
@@ -24,7 +24,7 @@ pub fn vs_battle_actionCameraMidpoint(arg0: ?*v.SVECTOR) callconv(.c) void {
             sp18 = @as(*align(1) v.SVECTOR, @ptrCast(&temp_s0.targets[0].target)).*;
         }
     } else {
-        sp18 = temp_s0.unk844;
+        sp18 = temp_s0.focusPosition;
     }
 
     arg0.?.vx = psx.conv(i16, @as(c_int, sp10.vx) +% @divTrunc(@as(c_int, sp18.vx) -% @as(c_int, sp10.vx), 2));

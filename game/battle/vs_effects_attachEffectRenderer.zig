@@ -9,10 +9,10 @@ const c = @import("c_5BF94");
 pub fn vs_effects_attachEffectRenderer(arg0: ?*v.vs_effects_EffectInstance, renderer: c.effectExec, arg2: c_int) callconv(.c) ?*v.func_800D4910_t {
     const node: *v.func_800D4910_t = @as(*v.func_800D4910_t, @ptrCast(@alignCast(c.vs_main_allocHeapR(@as(c_uint, @sizeOf(v.func_800D4910_t))).?)));
     const base = arg0.?;
-    node.next = @alignCast(psx.get(base.context.unk34));
-    psx.put(&base.context.unk34, node);
+    node.next = @alignCast(psx.get(base.context.renderer));
+    psx.put(&base.context.renderer, node);
     node.renderer = @ptrCast(renderer);
-    node.unk8 = null;
+    node.state = null;
     const call: c.effectExec = @ptrCast(node.renderer);
     _ = call.?(psx.cptr(c.func_800D4910_t, node), 1, arg2);
     return node;

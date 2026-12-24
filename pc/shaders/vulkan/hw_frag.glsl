@@ -21,6 +21,10 @@ layout(push_constant) uniform Push {
     float text_factor; // pass 5: the PS1 mode's alpha factor (B/2 + F/2: 0.5, B + F/4: 0.25)
     int emissive; // emissive texels: the slot map (binding 3) is read
     int materials; // material response: the slot map's material planes (material.glsl)
+    int composite_mode;
+    float half_alpha, sub_strength, add_gain;
+    float darken_amount, darken_full, darken_none; // text's stem darkening (text_darken)
+    float darken_target; // the target's pixels per output pixel (the darkening is sized in output pixels)
 } pc;
 layout(binding = 0) uniform usampler2D vram;
 #ifdef SURFACE_MS // MSAA (hw_ms.frag): the native surfaces' depth multisampled, sample 0
@@ -30,14 +34,17 @@ layout(binding = 1) uniform sampler2D room_depth;
 #endif
 layout(binding = 2) uniform usampler2D ui_atlas; // 2D regions magnified with MMPX
 layout(binding = 3) uniform usampler2D emissive_map; // emissive texels' slot map (emissive.glsl)
+layout(binding = 6) uniform sampler2DArray host_pictures; // full-colour pictures shown in place of a sprite's texels (WINDOW_PICTURE; vk_hw.c pc_vk_hw_picture_set)
 layout(binding = 4) uniform sampler2D capture; // the render-target capture (vk_hw.c pc_vk_hw_capture): a frame buffer at the target's resolution
 layout(location = 0) out vec4 color;
 layout(location = 1) out vec4 normal_out;
 layout(location = 2) out vec4 albedo_out;
 layout(location = 3) out vec4 shade_out;
 layout(location = 4) out vec4 material_out; // material_pack.glsl (lit textured 3D packets only)
+#include "blend_style.glsl"
 #include "vram.glsl"
 #include "tex_resources.glsl"
+#define TEXT_DIST_RESOURCE
 #include "text_dist.glsl"
 #include "emissive.glsl"
 #include "material.glsl"
@@ -62,25 +69,51 @@ void main() {
     vec3 c = v_color;
     vec3 albedo = v_color;
     vec4 shade = vec4(v_color, 0.5);
+    bool tint_flat = false; // the studio's flat tint (tint_apply): unlit
     vec4 material = vec4(0.0), relief = vec4(0.0);
     if ((flags & 1u) != 0u) {
         uint t;
         vec3 texel;
-        if ((win & 0x10000000u) != 0u && ((tpage >> 7) & 3u) == 2u) {
+        if ((win & 0x04000000u) != 0u) {
+            // WINDOW_PICTURE: a host picture over the sprite's texel box ([bounds.xy, bounds.zw]), its layer in the CLUT word,
+            // filtered from its mip levels: the picture's own colours (8 bits a channel), the sprite's colour scaling as ever.
+            vec2 span = max(vec2(v_bounds.zw) + 1.0 - vec2(v_bounds.xy), vec2(1.0));
+            vec2 at = clamp((v_uv - vec2(v_bounds.xy)) / span, vec2(0.0), vec2(1.0));
+            texel = texture(host_pictures, vec3(at, float(clut))).rgb * 31.0;
+            t = 0x7fffu;
+        } else if ((win & 0x10000000u) != 0u && ((tpage >> 7) & 3u) < 2u) {
+            // WINDOW_CAPTURE, an indexed page over a frame buffer (gpu_hw.c tex_palette_ready): the texel's index is its bits of the halfword the
+            // captured target holds there (the centre sample of the native pixel, 5 bits a channel), its
+            // colour the palette resource's.
+            uint depth = (tpage >> 7) & 3u;
+            ivec2 q = ivec2(floor(v_uv + 0.0001));
+            if ((flags & 32u) != 0u) q = clamp(q, ivec2(v_bounds.xy), max(ivec2(v_bounds.zw), ivec2(v_bounds.xy)));
+            uint mx = (win & 31u) * 8u, my = ((win >> 5) & 31u) * 8u;
+            uint u = ((uint(q.x) & ~mx) | ((((win >> 10) & 31u) * 8u) & mx)) & 255u;
+            uint v = ((uint(q.y) & ~my) | ((((win >> 15) & 31u) * 8u) & my)) & 255u;
+            uint shift = depth == 0u ? 2u : 1u;
+            ivec2 at = ivec2(int((tpage & 15u) * 64u + (u >> shift)), int(((tpage >> 4) & 1u) * 256u + v));
+            ivec2 scale = textureSize(capture, 0) / ivec2(1024, 512);
+            uvec4 cap = uvec4(round(texelFetch(capture, at * scale + scale / 2, 0) * 255.0));
+            uint half_word = (cap.r >> 3) | ((cap.g >> 3) << 5) | ((cap.b >> 3) << 10) | (cap.a >= 128u ? 0x8000u : 0u);
+            uint index = depth == 0u ? (half_word >> (4u * (u & 3u))) & 15u : (half_word >> (8u * (u & 1u))) & 255u;
+            t = texel_palette(index, depth, clut);
+            texel = rgb(t);
+        } else if ((win & 0x10000000u) != 0u && ((tpage >> 7) & 3u) == 2u) {
             // WINDOW_CAPTURE: a screen copy (15-bit texels of a frame buffer): the texels' own pixels of the captured target,
             // not the PS1-resolution copy of VRAM (a point sample of the target at each PS1 pixel: smooth text turned into
             // blocks). The captured picture is 8 bits a channel; the PS1's texel is 5 and black is transparent.
-            float scale = float(textureSize(capture, 0).x) / 1024.0;
+            vec2 scale = vec2(textureSize(capture, 0)) / vec2(1024.0, 512.0);
             vec2 at = (vec2(float((tpage & 15u) * 64u), float(((tpage >> 4) & 1u) * 256u)) + v_uv) * scale;
             vec2 lo = (vec2(float((tpage & 15u) * 64u), float(((tpage >> 4) & 1u) * 256u)) + vec2(v_bounds.xy)) * scale;
-            vec2 hi = (vec2(float((tpage & 15u) * 64u), float(((tpage >> 4) & 1u) * 256u)) + vec2(max(v_bounds.zw, v_bounds.xy + 1u))) * scale;
+            vec2 hi = (vec2(float((tpage & 15u) * 64u), float(((tpage >> 4) & 1u) * 256u)) + vec2(max(v_bounds.zw + 1u, v_bounds.xy + 1u))) * scale;
             vec4 cap = texelFetch(capture, ivec2(floor(clamp(at, lo, hi - 1.0))), 0);
             texel = cap.rgb * 31.0;
             vec3 q = floor(texel + 0.5);
             t = uint(q.r) | (uint(q.g) << 5) | (uint(q.b) << 10) | (cap.a >= 0.5 ? 0x8000u : 0u);
         } else if ((flags & 16u) != 0u && pc.ui_scale > 0) {
-            // The texel's block in the atlas, clamped to the region ([min, max - 1]).
-            ivec2 lo = ivec2(v_bounds.xy), hi = max(ivec2(v_bounds.zw) - 1, lo);
+            // The texel's block in the atlas, clamped to the region ([min, max]: both inclusive).
+            ivec2 lo = ivec2(v_bounds.xy), hi = max(ivec2(v_bounds.zw), lo);
             ivec2 q = clamp(ivec2(floor(v_uv * float(pc.ui_scale) + 0.0001)), lo * pc.ui_scale, (hi + 1) * pc.ui_scale - 1);
             t = texelFetch(ui_atlas, q + v_ui * pc.ui_scale, 0).r;
             texel = rgb(t);
@@ -88,13 +121,15 @@ void main() {
                 ivec2 o = v_ui * pc.ui_scale;
                 float d = text_distance(ui_atlas, v_uv * float(pc.ui_scale) + vec2(o), lo * pc.ui_scale + o,
                     (hi + 1) * pc.ui_scale - 1 + o);
-                text_alpha = text_colour(t, d, max(max(footprint.x, footprint.y), 1.0 / 64.0), clut, texel, t);
+                float w = max(max(footprint.x, footprint.y), 1.0 / 64.0);
+                d += text_darken(t, w * pc.darken_target, vec3(pc.darken_amount, pc.darken_full, pc.darken_none));
+                text_alpha = text_colour(t, d, w, clut, (win & WINDOW_RESOURCE) != 0u, texel, t);
                 if (text_alpha < 0.002) discard;
             }
         } else {
             ivec2 q = ivec2(floor(v_uv + 0.0001));
-            // FLAG_CLAMP (2D): the texels the PS1 samples, [min, max - 1].
-            if ((flags & 32u) != 0u) q = clamp(q, ivec2(v_bounds.xy), max(ivec2(v_bounds.zw) - 1, ivec2(v_bounds.xy)));
+            // FLAG_CLAMP (2D): the texels the PS1 samples, [min, max] (both inclusive).
+            if ((flags & 32u) != 0u) q = clamp(q, ivec2(v_bounds.xy), max(ivec2(v_bounds.zw), ivec2(v_bounds.xy)));
             t = texel_choice(uint(q.x) & 255u, uint(q.y) & 255u, tpage, clut, win);
             texel = rgb(t);
         }
@@ -125,6 +160,8 @@ void main() {
         if (pc.emissive != 0 && v_normal.w > 0.5 && (flags & 16u) == 0u) {
             ivec2 eq = ivec2(floor(v_uv + 0.0001));
             emissive_apply(uint(eq.x) & 255u, uint(eq.y) & 255u, tpage, win, t, 0u, c, albedo, shade); // (no scope bits: packets)
+            if ((pc.emissive & 2) != 0)
+                tint_apply(uint(eq.x) & 255u, uint(eq.y) & 255u, tpage, win, c, tint_flat);
         }
         if (pc.materials != 0 && v_normal.w > 0.5 && (flags & 16u) == 0u) {
             ivec2 mq = ivec2(floor(v_uv + 0.0001));
@@ -135,9 +172,27 @@ void main() {
     // (texels of a recorded frame redrawn with ui_text original: whole)
     // FLAG_FADE (2D at an opacity, gpu_hw.c text batches): the opacity, one value to a vertex.
     float fade = (flags & 128u) != 0u ? clamp(v_fade, 0.0, 1.0) : 1.0;
-    if ((pc.pass == 3 && (semi || fade < 0.5 || (text_alpha >= 0.0 && text_alpha < 0.5))) || (pc.pass == 4 && semi)
+    // Pass 3 makes a pixel UI (its depth and G-buffer: the post chain leaves it as drawn); a pixel it leaves is still the scene's (lit,
+    // hazed, exposed, graded). A pixel is one or the other. An opacity that is the same across the primitive (a fade in time) makes it UI
+    // from half. One that runs across it (v_normal.z: a ramp, gpu_hw.c; a list's end row fades along its height) makes it UI only where
+    // it is whole: with the half rule the ramp's two halves were treated apart, its outer half graded with the scene behind it and its
+    // inner half not, a hard line across the row. The scene shows through all of a ramp but its whole end, which is the shape's edge.
+    float claim = (flags & 128u) != 0u && v_normal.z > 0.5 ? 1.0 - 0.5 / 127.0 : 0.5;
+    if ((pc.pass == 3 && (semi || fade < claim || (text_alpha >= 0.0 && text_alpha < 0.5))) || (pc.pass == 4 && semi)
         || (pc.pass == 5 && !semi)) discard;
     color = vec4(c, float(mask));
+    if (pc.composite_mode >= 1 && pc.composite_mode <= 4) {
+        float coverage = 1.0;
+        if (pc.sub_strength >= 0.0 && pc.composite_mode == 1 && pc.occlusion != 0 && v_z_affine > 0.0
+                && all(greaterThanEqual(gl_FragCoord.xy, pc.occlusion_rect.xy))
+                && all(lessThan(gl_FragCoord.xy, pc.occlusion_rect.zw))) {
+            float wall = texelFetch(room_depth, ivec2(gl_FragCoord.xy), 0).r * 65536.0;
+            coverage = smoothstep(0.0, 8.0, wall - v_z_affine);
+        }
+        color = blend_source(c, pc.composite_mode - 1, vec3(pc.half_alpha, pc.sub_strength, pc.add_gain), coverage);
+    } else if (pc.composite_mode == 5) {
+        color.rgb = blend_decode(c); // (into the linear target: its light; the blend_style.glsl states)
+    }
     if (pc.pass >= 4) color.a = (text_alpha < 0.0 ? 1.0 : text_alpha) * (pc.pass == 5 ? pc.text_factor : 1.0) * fade;
     // FLAG_COVER (untextured 2D shapes, gpu_hw.c BLEND_COVER): U is the coverage.
     if ((flags & 65u) == 64u) {
@@ -145,7 +200,7 @@ void main() {
         if (cover < 0.002) discard;
         color = vec4(c, cover);
     }
-    bool lit = v_normal.w > 0.5;
+    bool lit = v_normal.w > 0.5 && !tint_flat;
     // a: 1 room surface, 0.75 something moving (character, prop), 0 unlit
     normal_out = lit ? vec4(normalize(v_normal.xyz) * 0.5 + 0.5, v_normal.w > 0.9 ? 1.0 : 0.75) : vec4(0.0);
     albedo_out = lit ? vec4(albedo, 1.0) : vec4(0.0);

@@ -1,15 +1,13 @@
 //! Terrain movement: steers a movement state toward its destination tile (pc/src/game/BATTLE/BATTLE.PRG/771A8.c).
-const psx = @import("common").psx;
+const fixed_angle = @import("common").fixed_angle;
+const nav_grid = @import("nav_grid.zig");
 const pad = @import("common").pad;
 const v = @import("views_771A8");
 const c = @import("c_771A8");
 
-/// Low nibble of the terrain entry at (z, x) in the tile table whose address the scratchpad slot 0x1F8003C0 holds.
+/// Navigation area encoded in the low nibble of a tile.
 fn terrainTile(z: u8, x: u8) c_int {
-    const table: usize = @intFromPtr(pad.nav.cells.?);
-    const off: u32 = @as(u32, z) *% 64 +% @as(u32, x) *% 2;
-    const p: *align(1) const u16 = @ptrFromInt(table +% @as(usize, off));
-    return @as(c_int, p.*) & 15;
+    return @as(c_int, nav_grid.cell(pad.nav.cells.?, x, z).*) & 15;
 }
 
 /// orig: vs_battle_aiUpdateNavigationAreaMovement (pc/src/game/BATTLE/BATTLE.PRG/771A8.c)
@@ -36,9 +34,9 @@ pub fn vs_battle_aiUpdateNavigationAreaMovement(state: ?*v.vs_battle_aiState) ca
                     at_move = true;
                 }
             } else {
-                c.func_800E4BB8(@ptrCast(st));
+                c.vs_battle_aiRebuildMovementFlags(@ptrCast(st));
                 if (mode == 5) {
-                    c.func_800E4B70(@ptrCast(st), @as(c_int, st.heading) << 9);
+                    c.vs_battle_aiBeginAiGroundMovement(@ptrCast(st), @as(c_int, st.heading) << 9);
                 } else {
                     c.vs_battle_aiIssueActorCommand(@ptrCast(st), mode);
                 }
@@ -51,7 +49,7 @@ pub fn vs_battle_aiUpdateNavigationAreaMovement(state: ?*v.vs_battle_aiState) ca
         }
     }
     // move:
-    const heading = c.ratan2(
+    const heading = fixed_angle.atan2Angle(
         @as(c_int, st.position.xyz[0]) -% st.moveX,
         @as(c_int, st.position.xyz[2]) -% st.moveZ,
     ) & 0xFFF;

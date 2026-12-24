@@ -10,27 +10,29 @@
  * Compiled with the game headers; its statics are game state (save states, rewind: build_boot.py).
  *
  * The clone is an actor in slot 1, the game's own "ally" slot that nothing fills (a script's NPC may: pc_tails_evict). It is made as Ashley
- * is (vs_actors_createActorWithEquipment, INITBTL's vs_actors_spawnAshleyWithEquipment) with her stats copied, then:
+ * is (vs_actors_allocateActorWithEquipment and vs_actors_registerLoadedActor, as INITBTL's vs_actors_spawnAshleyWithEquipment) with her stats copied, then:
  *   - taken out of the actors' chain (_removeActor): the enemies' AI walkers (which only ever perceive Ashley) never see it;
  *   - kept out of every targeting collector with allegiance bit 0x8000 (the sphere, the enemies' area attacks);
- *   - left with unk27 == 0x80, so the vitals pass, the defeat and loot code ignore it: its HP, KO and revival are here.
+ *   - left with roomSpawnIndex == 0x80, so the vitals pass, the defeat and loot code ignore it: its HP, KO and revival are here.
  * The enemy AI cannot target it, so the lunges are made here (see "the enemies' lunges"): the AI of the enemy that swings is held (state 0x40
  * with a command id nothing finishes) and let go on every way out; the swing's blow on the clone is ours.
  * Player 1's pad word and analog state are not touched: player 2's input is read here (the second gamepad, the RPC's `input` with
- * "player": 2) and written as the movement request enemies' commands write (func_800B64CC, kind 1: the movement pass of slots other than
+ * "player": 2) and written as the movement request enemies' commands write (vs_actors_queueDirectionalMovement, kind 1: the movement pass of slots other than
  * 0 consumes only that). A jump is Ashley's (vs_actors_beginActorJumpMovement, the game's wind-up, flight and landing); the game gives an
  * actor other than slot 0 no step to promote a running jump and no wall in the air, so those are done here (jump, air_walls). Hooks (ROOD_PC):
  * battle_exec.zig calls pc_tails_update once a logic frame; commit_action.zig and vs_battle_beginPostActionRecovery.zig leave the clone
- * out of their func_8009E5C4 loops (an action's start would reset its animation: pc_tails_actor); vs_battle_applyActionTargetEffects
+ * out of their vs_actors_restoreActorIdlePose loops (an action's start would reset its animation: pc_tails_actor); vs_battle_applyActionTargetEffects
  * pc_tails_action_applied (an enemy's action landed); vs_actors_queueScriptedActorSpawn pc_tails_evict; vs_actors_runAnimationEvents
  * pc_tails_mute (the animations of the clone, and of the enemy lunging at it, start no action effects: they would apply Ashley's last action
- * again); vs_field_unloadCurrentRoom.zig pc_tails_room_unloading (the clone leaves before the room's actors are freed) and room_warp.c
- * pc_tails_room_loaded (and is made again in the next room, if the heap has room: heap_room); main.c's vs_main_initHeap pc_tails_heap_reset
+ * again); vs_field_unloadCurrentRoom.zig pc_tails_room_unloading (the clone leaves before the room's actors are freed, and is made again when the
+ * next room's field is free); main.c's vs_main_initHeap pc_tails_heap_reset
  * (the heap is made anew: every block the clone had is gone);
  * actor_prepare.c pc_tails_tint; occlusion.c pc_tails_actor (Ashley's kind of subject, not an enemy's); dev_rpc.c the `tails` method
  * (pc_tails_status). The menus build their model preview in slot 1: while one is up the clone steps aside (stash). Its heap block is checked
  * against the game's free list each frame (freed): a game over makes the heap anew. */
+#include "fixed_angle.h"
 #include "game_pointer.h"
+#include "snapshot.h"
 #include "psx_types.h"
 #include "common.h"
 #include "../../pc/src/game/BATTLE/BATTLE.PRG/146C.h"
@@ -42,11 +44,11 @@
 #include "../../pc/src/game/SLUS_010.40/main.h"
 
 /* The record's first member is still named by its offset in the headers (pc/names): reached here by offsetof (as studio.c does). */
-#define BODY(a) ((vs_actors_ModelInstance*)((char*)(a) + __builtin_offsetof(D_800F4538_t, unk0)))
+#define BODY(a) ((vs_actors_ModelInstance*)((char*)(a) + __builtin_offsetof(D_800F4538_t, instance)))
 /* ... as are the actor's allegiance (a one-hot mask: 1 Ashley, 2 ally, 4 hostile, 8 not hostile; bit 0x8000 keeps it from targeting) and its stats record; named once here (the
  * PS1-ties lint counts each use). */
-#define ALLEGIANCE(a) ((a)->unk1C)
-#define STATS(a) ((a)->unk3C)
+#define ALLEGIANCE(a) ((a)->allegiance)
+#define STATS(a) ((a)->stats)
 
 extern float sqrtf(float), powf(float, float);
 extern long lrintf(float);
@@ -68,26 +70,23 @@ extern int pc_rpc_left_stick_p2(float out[2]) __attribute__((weak));
 extern int pc_input_record_state(const char** file, unsigned* end) __attribute__((weak));
 
 extern vs_main_HeapHeader heapA; /* the game heap's free list (main.c) */
-extern u_int D_800F196C; /* the battle's mode: 1 free, 2 while an action runs, 3 an event */
+extern u_int vs_battle_execMode; /* the battle's mode: 1 free, 2 while an action runs, 3 an event */
 extern char vs_event_playbackPhase; /* an event script is running */
 extern short vs_event_roomChangeState; /* a script room change is pending */
 extern unsigned char* vs_battle_actionState;
-extern int D_800F1968; /* nonzero: the game holds the room's movement pass (a reward pause) */
+extern int vs_field_isInteractionPaused; /* nonzero: the game holds the room's movement pass (a reward pause) */
 int _removeActor(vs_battle_actor* actor);
 int _removeActorAtIndex(u_int index, int arg1);
-int ratan2(int, int);
-int rsin(int);
-int rcos(int);
 int vs_actors_anchorPoint(int actor, int part, SVECTOR* out, int mode);
 int vs_field_sampleActorSupportHeight(SVECTOR* position, int dx, int dz, int kind);
 int vs_actors_isActorActionAnimationBusy(int);
 void vs_battle_queueActorStatChangeNumber(int actor, int limb, int value, int flags);
-void func_800B64CC(int id, int angle, int speed, int facing); /* battle_motion.c: the movement request, kind 1 */
-void func_8009EA14(int actor, SVECTOR* source); /* a hit's reaction animation */
-void func_800E4C64(int actor); /* the target's AI waits 30 of its frames before its next cooldown-gated action and remembers its best target again */
+void vs_actors_queueDirectionalMovement(int id, int angle, int speed, int facing); /* battle_motion.c: the movement request, kind 1 */
+void vs_battle_playActorDamageReaction(int actor, SVECTOR* source); /* a hit's reaction animation */
+void vs_battle_aiAlertActor(int actor); /* the target's AI waits 30 of its frames before its next cooldown-gated action and remembers its best target again */
 void* vs_actors_findActorAnimationHeader(void* actor, int animation, unsigned short** frames);
 extern vs_effects_EffectInstance* vs_effects_secondaryInstances; /* the running secondary effects (a list) */
-int func_80093B68(int actor, int limb, int value, int flags); /* the damage number */
+int vs_battle_queueActorValueLabel(int actor, int limb, int value, int flags); /* the damage number */
 
 /* ---- tuning ---- */
 #define TAILS_FPS 30 /* a field frame lasts two vsyncs */
@@ -111,7 +110,6 @@ int func_80093B68(int actor, int limb, int value, int flags); /* the damage numb
 #define TAILS_AIRBORNE_FRAMES (3 * TAILS_FPS) /* falling or stuck in the air this long: brought back (a jump takes about 0.7 s, a long fall more) */
 #define TAILS_GONE_FRAMES TAILS_FPS /* the pad has been gone this long: it leaves */
 #define TAILS_RETRY_FRAMES TAILS_FPS /* after a spawn the game refused */
-#define TAILS_HEAP_ROOM 0x30000ul /* no spawn unless the heap's largest free block is this big: several times what the clone takes, the rest the room's */
 #define TAILS_STASH_FRAMES (2 * TAILS_FPS) /* the menu is shut but slot 1 is not free yet: waited for this long */
 #define TAILS_HIT_GAP TAILS_FPS /* hits landed outside the action mode: not twice within this */
 #define TAILS_STICK_DEAD 0.2f
@@ -127,7 +125,7 @@ int func_80093B68(int actor, int limb, int value, int flags); /* the damage numb
 #define TAILS_LUNGE_WAIT_SPAN (4 * TAILS_FPS)
 #define TAILS_LUNGE_HIT 32 /* the lunge's frame the blow lands on: the hit frame of the enemies' melee swing (animation op 2, seen at frame 32 of 61) */
 #define TAILS_LUNGE_FRAMES (5 * TAILS_FPS) /* a swing that never ends */
-#define TAILS_LUNGE_HOLD 0x7F /* the command id (actor->unk9) of the AI's hold: state 0x40 with it is a command nothing finishes (see lunge_begin) */
+#define TAILS_LUNGE_HOLD 0x7F /* the command id (actor->commandOpcode) of the AI's hold: state 0x40 with it is a command nothing finishes (see lunge_begin) */
 #define TAILS_SPARK_EFFECT 1 /* the secondary effect a basic attack's hit makes */
 #define TAILS_JUMP_SLACK 8 /* a floor this much above its feet, or less, is not a wall for a jump */
 /* The tint: the room's light on Ashley's model, times this (per channel, 128 = unchanged): a cool blue. */
@@ -176,10 +174,19 @@ static struct {
     int lunge_age;
     int lunge_again; /* the swing was played a second time (the game put the enemy back in its stance on the first frame) */
     int lunges, landed, last_lunge_frames; /* started, and landed, since the clone was made */
-    int returning; /* it left with the room being unloaded: made again when the next one is loaded */
+    void* pending; /* slot 1's actor while its model and weapons load (spawn, spawn_step): no record yet */
+    int pending_blade, pending_shield;
     int hit_sounds, sparks, flinches; /* what the clone's blows did, for the report */
     void* owed[16]; /* the enemies whose flinch waits for the field (the actor it was owed to) */
 } S = { .gone = TAILS_GONE_FRAMES, .last_target = -1 }; /* no pad until one is seen: nothing here changes without one */
+/* Its pointers into the game's heap, for a save state resumed with the heap elsewhere (snapshot.h). */
+PC_SNAPSHOT_POINTERS(S.actor, 1);
+PC_SNAPSHOT_POINTERS(S.ashley, 1);
+PC_SNAPSHOT_POINTERS(S.stash_rec, 1);
+PC_SNAPSHOT_POINTERS(S.stash_wep, 2);
+PC_SNAPSHOT_POINTERS(S.pending, 1);
+PC_SNAPSHOT_POINTERS(S.lunge_actor, 1);
+PC_SNAPSHOT_POINTERS(S.owed, 16);
 
 /* ---- the game's records ---- */
 
@@ -205,12 +212,12 @@ static D_800F4538_t* mine(void)
 
 /* A lunge's hold on its enemy's AI, let go: only if the enemy is still the actor that was held and the hold is still there (state 0x40 with
  * our command id). Safe in every state (a room's actors are new ones), and the one way a hold ends. */
-static int held(const vs_battle_actor* a) { return a && (a->unk8 == 0x40 || a->unk8 == 0x10) && a->unk9 == TAILS_LUNGE_HOLD; }
+static int held(const vs_battle_actor* a) { return a && (a->commandState == 0x40 || a->commandState == 0x10) && a->commandOpcode == TAILS_LUNGE_HOLD; }
 static void lunge_release(void)
 {
     vs_battle_actor* a = S.lunge_slot ? act(S.lunge_slot) : NULL;
     if (a && a == S.lunge_actor && held(a))
-        a->unk8 = a->unk9 = 0;
+        a->commandState = a->commandOpcode = 0;
     S.lunge_slot = 0;
     S.lunge_actor = NULL;
 }
@@ -224,17 +231,17 @@ static int holds(int let_go)
         if (!held(a))
             continue;
         if (let_go && !(i == S.lunge_slot && a == S.lunge_actor))
-            a->unk8 = a->unk9 = 0;
+            a->commandState = a->commandOpcode = 0;
         else
             ++n;
     }
     return n;
 }
-/* The weapon trail of a swing cut short is faded (func_8006C4A4 fades every trail: the animation's own op 15 never comes). */
+/* The weapon trail of a swing cut short is faded (vs_effects_fadeWeaponTrails fades every trail: the animation's own op 15 never comes). */
 static void end_trail(void)
 {
     if (S.trail)
-        func_8006C4A4(1, 0);
+        vs_effects_fadeWeaponTrails(1, 0);
     S.trail = 0;
 }
 static void lunge_end(int fade); /* (below) */
@@ -267,7 +274,7 @@ static int freed(const void* p)
 /* The game stands in free-roam: Ashley walks, no transition, no event. */
 static int free_roam(void)
 {
-    return D_800F196C == 1 && vs_battle_screenTransitionStep == 0 && vs_event_playbackPhase == 0 && vs_event_roomChangeState == 0
+    return vs_battle_execMode == 1 && vs_battle_screenTransitionStep == 0 && vs_event_playbackPhase == 0 && vs_event_roomChangeState == 0
         && !vs_main_stateFlags.gameOver;
 }
 /* The clone plays: free-roam, the targeting sphere open or an action running (mode 2: the game freezes every other actor and runs no
@@ -276,11 +283,11 @@ static int free_roam(void)
  * camera to an interaction (8 a trap, 9 a chest and its contents, 11 an object) or to a menu or first-person view (4 to 7, 3 an event). */
 static int playable(void)
 {
-    int m = (int)D_800F196C;
-    return (m == 1 || m == 2 || m == 10 || m == 12) && D_800F1968 == 0 && vs_battle_screenTransitionStep == 0 && vs_event_playbackPhase == 0
+    int m = (int)vs_battle_execMode;
+    return (m == 1 || m == 2 || m == 10 || m == 12) && vs_field_isInteractionPaused == 0 && vs_battle_screenTransitionStep == 0 && vs_event_playbackPhase == 0
         && vs_event_roomChangeState == 0 && !vs_main_stateFlags.gameOver;
 }
-static int in_event(void) { return D_800F196C == 3 || vs_event_playbackPhase != 0; }
+static int in_event(void) { return vs_battle_execMode == 3 || vs_event_playbackPhase != 0; }
 
 /* ---- the second pad ---- */
 
@@ -317,17 +324,17 @@ static int tile_of(int v) { return v >> 7; }
  * back, so a look at the floor from here (or from the RPC's report, between frames) changes nothing for the actors. */
 extern u_int* vs_field_collisionProbeTile;
 extern u_char vs_actors_supportingGimmickIndex;
-extern int D_800F49F4; /* the moving platform the probe met */
+extern int vs_actors_platformContactId; /* the moving platform the probe met */
 static int floor_at(const SVECTOR* p, int dx, int dz)
 {
     u_int* cell = vs_field_collisionProbeTile;
     u_char crate = vs_actors_supportingGimmickIndex;
-    int platform = D_800F49F4, floor;
+    int platform = vs_actors_platformContactId, floor;
     SVECTOR at = *p;
     floor = vs_field_sampleActorSupportHeight(&at, dx, dz, 1);
     vs_field_collisionProbeTile = cell;
     vs_actors_supportingGimmickIndex = crate;
-    D_800F49F4 = platform;
+    vs_actors_platformContactId = platform;
     return floor;
 }
 
@@ -394,14 +401,14 @@ static void place_beside_ashley(void)
         }
     }
     memset(&pl, 0, sizeof pl);
-    pl.unk0_0 = (char)tx;
-    pl.unk0_8 = 0;
-    pl.unk0_16 = (char)tz;
-    pl.unk0_24 = (u_int)(BODY(her)->facing >> 4) & 0xFF;
+    pl.tileX = (char)tx;
+    pl.surface = 0;
+    pl.tileZ = (char)tz;
+    pl.facing = (u_int)(BODY(her)->facing >> 4) & 0xFF;
     vs_actors_placeActorInRoom(1, &pl, 0, 0);
-    BODY(me)->unkA_0 = 0;
-    BODY(me)->unk11 = 0;
-    BODY(me)->unk34.vx = BODY(me)->unk34.vy = BODY(me)->unk34.vz = 0;
+    BODY(me)->movementMode = 0;
+    BODY(me)->jumpCountdown = 0;
+    BODY(me)->rootMotion.vx = BODY(me)->rootMotion.vy = BODY(me)->rootMotion.vz = 0;
     S.airborne = 0;
     S.embedded = 0;
     S.pose = POSE_NONE;
@@ -419,7 +426,7 @@ static void show(int on)
     if (!me)
         return;
     if (on && S.hidden) {
-        vs_actors_setActorDisplayFlags(1, 1 | 2 | 4 | (BODY(me)->unk9_7 ? 0x40 : 0) | 0x800 | 0x1000);
+        vs_actors_setActorDisplayFlags(1, 1 | 2 | 4 | (BODY(me)->soundEnabled ? 0x40 : 0) | 0x800 | 0x1000);
         S.hidden = 0;
     }
     BODY(me)->skip = on ? 0 : 1;
@@ -455,7 +462,7 @@ static void drop(void)
 }
 
 /* Out of the game as a room's actor leaves it (_removeActorAtIndex: its model unless shared, its AI state, its heap block; nothing of the
- * room's enemy memory or loot for an actor of unk27 0x80). */
+ * room's enemy memory or loot for an actor of roomSpawnIndex 0x80). */
 static void despawn(void)
 {
     if (S.actor && act(1) == S.actor) {
@@ -497,48 +504,65 @@ static void equipment(int* blade, int* blade_material, int* shield, int* shield_
         }
 }
 
-/* The largest free block of the game's heap, in bytes. */
-static unsigned long heap_room(void)
-{
-    vs_main_HeapHeader* h = heapA.next;
-    unsigned long best = 0;
-    int guard;
-    for (guard = 0; h && h != &heapA && guard < 0x1000 && pc_game_pointer_ok(h, sizeof *h); ++guard, h = h->next)
-        if ((unsigned long)h->blockSz * VS_HEAP_UNIT > best)
-            best = (unsigned long)h->blockSz * VS_HEAP_UNIT;
-    return best;
-}
+/* BATTLE's two halves of making an actor (game/battle: Zig only, no C header has them). */
+void* vs_actors_allocateActorWithEquipment(int slot, int kind, int blade, int blade_material, int shield, int shield_material,
+    vs_battle_objectData_flags* placement, int arg7);
+void vs_actors_registerLoadedActor(vs_battle_actor* actor, int slot, int kind, int blade, int shield, int arg5);
 
-/* The clone, in slot 1, beside Ashley; 0 when the game would not (the slot is taken, the heap is full: tried again later). */
+/* The clone's actor, in slot 1; 0 when the game would not (the slot is taken: tried again later). Its model, weapons and animations are
+ * loads on the game's object-data queue, which spawn_step sees through before the actor has a record and is the helper. */
 static int spawn(void)
 {
     vs_battle_objectData_flags flags;
     vs_battle_actor *a, *her = act(0);
-    vs_battle_actor2 *st, *hers = stats_of(her);
-    D_800F4538_t* me;
     int blade, blade_material, shield, shield_material, i;
-    if (!her || !hers || !rec(0) || act(1) || rec(1))
-        return 0;
-    if (heap_room() < TAILS_HEAP_ROOM) /* (the game's loaders do not check their allocations: a heap this full is left to the room) */
+    if (!her || !stats_of(her) || !rec(0) || act(1) || rec(1))
         return 0;
     i = floor_at(&BODY(rec(0))->position, 0, 0);
     if (i <= -3000 || i >= 3000) /* Ashley has no floor under her (outside the room's map, as a room warped to without its script leaves her) */
         return 0;
     equipment(&blade, &blade_material, &shield, &shield_material);
     memset(&flags, 0, sizeof flags);
-    flags.unk0_0 = 4;
-    flags.unk0_16 = 2;
-    flags.unk0_8 = 0;
-    flags.unk0_24 = 128;
-    a = vs_actors_createActorWithEquipment(1, 0, blade, blade_material, shield, shield_material, &flags, 0);
+    flags.auxiliary.tileX = 4;
+    flags.auxiliary.tileZ = 2;
+    flags.auxiliary.surfaceAndVariant = 0;
+    flags.auxiliary.facing = 128;
+    a = (vs_battle_actor*)vs_actors_allocateActorWithEquipment(1, 0, blade, blade_material, shield, shield_material, &flags, 0);
     if (!a)
         return 0;
+    S.pending = a;
+    S.pending_blade = blade;
+    S.pending_shield = shield;
+    S.ashley = her;
+    return 1;
+}
+
+/* The loads of spawn: one a call while the queue holds any (the game's own spawns do the same: vs_field_spawnRoomActors), then the record
+ * (vs_actors_registerLoadedActor) and what makes the actor the helper. As many as a frame's worth here, so the helper is whole within the
+ * frame when the loads do not wait. */
+static void spawn_step(void)
+{
+    vs_battle_actor *a = S.pending, *her = act(0);
+    vs_battle_actor2 *st, *hers = stats_of(her);
+    D_800F4538_t* me;
+    int i;
+    /* (Until its record is made the actor is in no slot: vs_battle_actors[1] is vs_actors_registerLoadedActor's to fill.) */
+    if (act(1) || !her || !hers || her != S.ashley) { /* Ashley is another, or the slot was given away: nothing to finish */
+        S.pending = NULL;
+        return;
+    }
+    for (i = 0; i < 64 && vs_battle_getEmptyObjectDataSlot() != 0; ++i)
+        vs_battle_processObjectDataQueue();
+    if (vs_battle_getEmptyObjectDataSlot() != 0)
+        return;
+    S.pending = NULL;
+    vs_actors_registerLoadedActor(a, 1, 0, S.pending_blade, S.pending_shield, 0);
     me = rec(1);
     st = stats_of(a);
     if (act(1) != a || !me || !st) { /* not what the game should have made: not kept */
         if (act(1) == a)
             _removeActorAtIndex(1, 0);
-        return 0;
+        return;
     }
     /* Ashley's stats and bearing: the same fighter, with a pool of its own and no statuses. */
     memcpy(st, hers, sizeof *st);
@@ -547,13 +571,13 @@ static int spawn(void)
     st->statuses = 0;
     for (i = 0; i < 8; ++i)
         st->statusTimers[i] = 0;
-    a->unk18 = her->unk18;
+    a->modelId = her->modelId;
     a->subType = her->subType;
-    a->unk24 = her->unk24;
+    a->interactionFlags = her->interactionFlags;
     a->equippedWeaponCategory = her->equippedWeaponCategory;
-    a->unk26 = her->unk26;
-    a->unk2A = her->unk2A;
-    a->unk2B = her->unk2B;
+    a->retainAfterDefeat = her->retainAfterDefeat;
+    a->bladeId = her->bladeId;
+    a->shieldId = her->shieldId;
     a->weaponDrawn = 1;
     _removeActor(a); /* out of the chain the enemies' AI walks (every actor of allegiance 2 is linked in) */
     ALLEGIANCE(a) |= 0x8000; /* out of every targeting collector */
@@ -567,7 +591,6 @@ static int spawn(void)
     S.lunge_wait = lunge_wait();
     show(1);
     place_beside_ashley();
-    return 1;
 }
 
 /* ---- the colour ---- */
@@ -634,8 +657,8 @@ static void revive(void)
     D_800F4538_t* me = mine();
     vs_battle_actor2* st;
     vs_actors_setActorAnimationLocked(1, 0);
-    BODY(me)->unk9_0 = 0;
-    BODY(me)->unkA_0 = 0;
+    BODY(me)->actionAnimationState = 0;
+    BODY(me)->movementMode = 0;
     vs_actors_restoreActorVitals(1);
     st = stats_of(act(1));
     if (st)
@@ -682,7 +705,7 @@ static void hurt(int attacker, D_800F4538_t* from)
     st = stats_of(act(1));
     if (st)
         st->currentHP = (short)S.hp;
-    func_80093B68(1, -1, (int)((unsigned)dmg | 0x80000000u), 0); /* (vs_battle_queueActorStatChangeNumber skips an unk27 0x80 actor) */
+    vs_battle_queueActorValueLabel(1, -1, (int)((unsigned)dmg | 0x80000000u), 0); /* (vs_battle_queueActorStatChangeNumber skips a roomSpawnIndex 0x80 actor) */
     S.react = 1;
     S.react_x = BODY(from)->position.vx;
     S.react_y = BODY(from)->position.vy;
@@ -695,7 +718,7 @@ static int hit_already(void)
 {
     if (!S.hit_frame)
         return 0;
-    if (D_800F196C == 2)
+    if (vs_battle_execMode == 2)
         return S.episode == S.hit_episode;
     return S.frame - S.hit_frame < TAILS_HIT_GAP;
 }
@@ -767,7 +790,7 @@ static int heading(unsigned pad, int* angle, int* run)
         return 0;
     if (pad & TAILS_WALK_BUTTON)
         *run = 0;
-    *angle = (ratan2(x, z) + vs_battle_cameraCurrentSpherical.values.yaw + 2048) & 0xFFF;
+    *angle = (vs_core_mathAtan2Angle(x, z) + vs_battle_cameraCurrentSpherical.values.yaw + 2048) & 0xFFF;
     return 1;
 }
 
@@ -778,7 +801,7 @@ static int pace(unsigned pad, int* angle, int* speed)
     int run = 4096;
     if (!st || !heading(pad, angle, &run))
         return 0;
-    *speed = run == 0 ? st->unk31 * 4096 : (int)((long long)st->unk33 * 4096 * run / 4096);
+    *speed = run == 0 ? st->walkSpeed * 4096 : (int)((long long)st->runSpeed * 4096 * run / 4096);
     if (*speed < 1)
         *speed = 1;
     return 1;
@@ -790,7 +813,7 @@ static void walk(D_800F4538_t* me, unsigned pad)
 {
     int angle = BODY(me)->facing & 0xFFF, speed = 0;
     pace(pad, &angle, &speed);
-    func_800B64CC(1, angle, speed, angle);
+    vs_actors_queueDirectionalMovement(1, angle, speed, angle);
 }
 
 /* ---- jumping ---- */
@@ -804,18 +827,18 @@ static void jump(D_800F4538_t* me, unsigned pad)
     int angle = BODY(me)->facing & 0xFFF, speed = 0, a;
     pace(pad, &angle, &speed);
     vs_actors_beginActorJumpMovement(1, angle, speed);
-    me->unk181A = 0; /* takes off, not a platform's jump */
-    BODY(me)->unk34.vx = BODY(me)->unk34.vz = 0;
-    if (BODY(me)->unkA_0 != 1)
+    me->destinationMode = 0; /* takes off, not a platform's jump */
+    BODY(me)->rootMotion.vx = BODY(me)->rootMotion.vz = 0;
+    if (BODY(me)->movementMode != 1)
         return; /* the standing jump (or the game refused: nothing started) */
-    if (speed / 4096 >= me->unk5B9 && !(me->unk5B0_0 & 4))
-        speed = me->unk5BA << 12; /* the cap vs_actors_moveActorWithCollision puts on a running jump */
+    if (speed / 4096 >= me->runSpeed && !(me->jumpProfileAndStarted & 4))
+        speed = me->walkSpeed << 12; /* the cap vs_actors_moveActorWithCollision puts on a running jump */
     a = 0xC00 - angle;
-    BODY(me)->unk34.vx = (short)((long long)rcos(a) * speed / 0x1000000);
-    BODY(me)->unk34.vz = (short)((long long)rsin(a) * speed / 0x1000000);
+    BODY(me)->rootMotion.vx = (short)((long long)vs_core_mathCosineQ12(a) * speed / 0x1000000);
+    BODY(me)->rootMotion.vz = (short)((long long)vs_core_mathSineQ12(a) * speed / 0x1000000);
     BODY(me)->facing = (short)angle;
     vs_actors_playActorAnimation(1, 0x30, 0, 4);
-    BODY(me)->unkA_0 = 2;
+    BODY(me)->movementMode = 2;
 }
 
 /* Whether a step of (dx, dz) from the clone's position is open to it in the air: a floor there, and not above its feet (a wall's side). */
@@ -830,7 +853,7 @@ static int air_open(int dx, int dz, int feet)
  * enter a solid, leave the floor or go into the side of a block is dropped, an axis at a time, so it slides along. */
 static void air_walls(D_800F4538_t* me)
 {
-    SVECTOR* v = &BODY(me)->unk34;
+    SVECTOR* v = &BODY(me)->rootMotion;
     int feet = BODY(me)->position.vy + v->vy;
     if ((v->vx | v->vz) == 0 || air_open(v->vx, v->vz, feet))
         return;
@@ -846,8 +869,8 @@ static void air_walls(D_800F4538_t* me)
  * is one). Otherwise it is run here, once. */
 static void advance(D_800F4538_t* me)
 {
-    int m = (int)D_800F196C;
-    if (BODY(me)->unkA_0 == 3)
+    int m = (int)vs_battle_execMode;
+    if (BODY(me)->movementMode == 3)
         air_walls(me);
     if (!((m == 1 || m == 10 || m == 12) && !BODY(me)->skip))
         vs_actors_updateActorMovement(1);
@@ -865,7 +888,7 @@ static int nearest_hostile(D_800F4538_t* me, int reach0)
         D_800F4538_t* r = rec(i);
         vs_battle_actor2* st = stats_of(a);
         long long dx, dz, d, reach;
-        if (!a || !r || !st || !(ALLEGIANCE(a) & 4) || (ALLEGIANCE(a) & 0x8000) || a->defeated || st->currentHP <= 0 || BODY(r)->unk9_0 != 0)
+        if (!a || !r || !st || !(ALLEGIANCE(a) & 4) || (ALLEGIANCE(a) & 0x8000) || a->defeated || st->currentHP <= 0 || BODY(r)->actionAnimationState != 0)
             continue;
         dx = BODY(r)->position.vx - BODY(me)->position.vx;
         dz = BODY(r)->position.vz - BODY(me)->position.vz;
@@ -909,8 +932,8 @@ static SVECTOR aim_at(D_800F4538_t* me, int target)
     } else {
         int angle = 0xC00 - (BODY(me)->facing & 0xFFF);
         aim = BODY(me)->position;
-        aim.vx += (short)(rcos(angle) * 128 >> 12);
-        aim.vz += (short)(rsin(angle) * 128 >> 12);
+        aim.vx += (short)(vs_core_mathCosineQ12(angle) * 128 >> 12);
+        aim.vz += (short)(vs_core_mathSineQ12(angle) * 128 >> 12);
     }
     return aim;
 }
@@ -919,22 +942,22 @@ static SVECTOR aim_at(D_800F4538_t* me, int target)
 static int has_animation(D_800F4538_t* r, int animation)
 {
     unsigned short* frames = NULL;
-    return vs_actors_findActorAnimationHeader(r, animation + (BODY(r)->unk9_7 ? 100 : 0), &frames) && frames;
+    return vs_actors_findActorAnimationHeader(r, animation + (BODY(r)->soundEnabled ? 100 : 0), &frames) && frames;
 }
 
-/* The hit spark: the secondary effect a basic attack's hit makes (func_8006C4C4's request: the actor as source and as target; the effects
+/* The hit spark: the secondary effect a basic attack's hit makes (vs_effects_queueActionHitEffect's request: the actor as source and as target; the effects
  * system keeps its own copy and camera). */
 static void spark(int slot)
 {
     func_800CF0E8_t rq;
     memset(&rq, 0, sizeof rq);
     rq.effectId = TAILS_SPARK_EFFECT;
-    rq.unk2 = 1;
-    rq.unk4 = 4;
-    rq.unk8.u8[0] = (char)slot;
-    rq.unk10 = 4;
-    rq.unk14.u8[0] = (char)slot;
-    rq.unk16.u8[0] = (char)0xFD;
+    rq.count = 1;
+    rq.sourceType = 4;
+    rq.sourceValueLow.u8[0] = (char)slot;
+    rq.firstTargetType = 4;
+    rq.firstTargetValueLow.u8[0] = (char)slot;
+    rq.firstTargetValueHigh.u8[0] = (char)0xFD;
     vs_effects_beginSecondaryEffects(&rq, 0);
     ++S.sparks;
 }
@@ -967,9 +990,9 @@ static void begin_charge(D_800F4538_t* me)
 {
     SVECTOR aim = aim_at(me, nearest_hostile(me, TAILS_REACH * 3 / 2));
     if (has_animation(me, 0x55) || has_animation(me, 0x57))
-        func_8009E2E0(1, &aim, 0);
+        vs_battle_playSpellCastAnimation(1, &aim, 0);
     else
-        func_8009DDF4(1, &aim);
+        vs_battle_playWeaponDrawnAttack(1, &aim);
     S.pose = POSE_CHARGE;
     S.pose_age = 0;
     S.charge = 0;
@@ -984,7 +1007,7 @@ static void hit(D_800F4538_t* me, int t, int heavy)
     vs_battle_actor2* st;
     long long dx, dz, reach;
     if (t < 2 || t > 15 || !(a = act(t)) || !(r = rec(t)) || !(st = stats_of(a)) || !(ALLEGIANCE(a) & 4) || (ALLEGIANCE(a) & 0x8000) || a->defeated
-        || st->currentHP <= 0 || BODY(r)->unk9_0 != 0)
+        || st->currentHP <= 0 || BODY(r)->actionAnimationState != 0)
         return;
     dx = BODY(r)->position.vx - BODY(me)->position.vx;
     dz = BODY(r)->position.vz - BODY(me)->position.vz;
@@ -1008,12 +1031,12 @@ static void hit(D_800F4538_t* me, int t, int heavy)
     /* In the action mode the blow's damage and number apply, and the enemy may fall (its defeat is the vitals pass's, when the field runs
      * again). Its hit reaction and notice wait for the field: the reaction would cut an action's animation short (on the action's user, the
      * hit frame would never come). */
-    if (D_800F196C == 2) {
+    if (vs_battle_execMode == 2) {
         S.owed[t] = a;
         return;
     }
-    func_8009EA14(t, &BODY(me)->position);
-    func_800E4C64(t); /* (its AI waits a moment before its next cooldown-gated action: a small stagger) */
+    vs_battle_playActorDamageReaction(t, &BODY(me)->position);
+    vs_battle_aiAlertActor(t); /* (its AI waits a moment before its next cooldown-gated action: a small stagger) */
     ++S.flinches;
 }
 
@@ -1041,10 +1064,10 @@ static void flush_flinches(D_800F4538_t* me)
         if (!owed)
             continue;
         S.owed[t] = NULL;
-        if (!(a = act(t)) || a != owed || !(r = rec(t)) || !(st = stats_of(a)) || a->defeated || st->currentHP <= 0 || BODY(r)->unk9_0 != 0)
+        if (!(a = act(t)) || a != owed || !(r = rec(t)) || !(st = stats_of(a)) || a->defeated || st->currentHP <= 0 || BODY(r)->actionAnimationState != 0)
             continue;
-        func_8009EA14(t, &BODY(me)->position);
-        func_800E4C64(t);
+        vs_battle_playActorDamageReaction(t, &BODY(me)->position);
+        vs_battle_aiAlertActor(t);
         ++S.flinches;
     }
 }
@@ -1080,8 +1103,8 @@ static int lunge_pick(D_800F4538_t* me)
         vs_battle_actor* a = act(i);
         D_800F4538_t* r = rec(i);
         vs_battle_actor2* st = stats_of(a);
-        if (!a || !r || !st || !(ALLEGIANCE(a) & 4) || (ALLEGIANCE(a) & 0x8000) || a->defeated || st->currentHP <= 0 || BODY(r)->unk9_0 != 0
-            || BODY(r)->skip || a->unk8 != 0 || r->animationId % 100 != 1 || vs_actors_isActorActionAnimationBusy(i) != 0
+        if (!a || !r || !st || !(ALLEGIANCE(a) & 4) || (ALLEGIANCE(a) & 0x8000) || a->defeated || st->currentHP <= 0 || BODY(r)->actionAnimationState != 0
+            || BODY(r)->skip || a->commandState != 0 || r->animationId % 100 != 1 || vs_actors_isActorActionAnimationBusy(i) != 0
             || (vs_actors_actorStateFlags(i) & (0x1000000 | 0x2000 | 0x4000 | 0x10 | 0x8 | 0x80000)) || !lunge_in_reach(me, r) || !has_animation(r, 0x48)
             || !has_animation(r, 0x49) || !has_animation(r, 0x4A))
             continue;
@@ -1105,8 +1128,8 @@ static int lunge_swing(D_800F4538_t* me, int slot)
 static void lunge_begin(D_800F4538_t* me, int slot)
 {
     vs_battle_actor* a = act(slot);
-    a->unk8 = 0x40;
-    a->unk9 = TAILS_LUNGE_HOLD;
+    a->commandState = 0x40;
+    a->commandOpcode = TAILS_LUNGE_HOLD;
     S.lunge_slot = slot;
     S.lunge_actor = a;
     S.lunge_age = 0;
@@ -1128,13 +1151,13 @@ static void lunge_end(int fade)
     D_800F4538_t* r = a == S.lunge_actor ? rec(slot) : NULL;
     if (!slot)
         return;
-    swinging = r && BODY(r)->unk9_0 == 0 && is_swing(r);
+    swinging = r && BODY(r)->actionAnimationState == 0 && is_swing(r);
     S.last_lunge_frames = S.lunge_age;
     lunge_release();
     if (fade)
-        func_8006C4A4(1, 0);
+        vs_effects_fadeWeaponTrails(1, 0);
     if (swinging && a->defeated == 0)
-        func_8009E5C4(slot);
+        vs_actors_restoreActorIdlePose(slot);
 }
 
 static void lunge_step(D_800F4538_t* me)
@@ -1143,7 +1166,7 @@ static void lunge_step(D_800F4538_t* me)
     D_800F4538_t* r = rec(S.lunge_slot);
     vs_battle_actor2* st = stats_of(a);
     int animation;
-    if (!a || a != S.lunge_actor || !r || !st || a->defeated || st->currentHP <= 0 || BODY(r)->unk9_0 != 0 || a->unk8 != 0x40 || a->unk9 != TAILS_LUNGE_HOLD) {
+    if (!a || a != S.lunge_actor || !r || !st || a->defeated || st->currentHP <= 0 || BODY(r)->actionAnimationState != 0 || a->commandState != 0x40 || a->commandOpcode != TAILS_LUNGE_HOLD) {
         lunge_end(1);
         return;
     }
@@ -1159,7 +1182,7 @@ static void lunge_step(D_800F4538_t* me)
         return;
     }
     ++S.lunge_age;
-    if (S.lunge_age == TAILS_LUNGE_HIT && S.state == ACTIVE && !S.hidden && S.invulnerable == 0 && BODY(me)->unkA_0 == 0 && lunge_in_reach(me, r)) {
+    if (S.lunge_age == TAILS_LUNGE_HIT && S.state == ACTIVE && !S.hidden && S.invulnerable == 0 && BODY(me)->movementMode == 0 && lunge_in_reach(me, r)) {
         hurt(S.lunge_slot, r);
         ++S.landed;
     }
@@ -1250,16 +1273,18 @@ void pc_tails_evict(void)
 void pc_tails_room_unloading(void)
 {
     void *menu_actor, *menu_rec, *menu_wep[2];
+    int i;
+    for (i = 0; i < 8 && S.pending; ++i) /* (its loads seen through, if a call can: then it leaves as the whole actor it is) */
+        spawn_step();
+    S.pending = NULL;
     if (!S.actor)
         return;
     if (freed(S.actor)) {
         drop();
-        S.returning = 1;
         return;
     }
     if (!S.stashed) {
         despawn();
-        S.returning = 1;
         return;
     }
     /* A menu's preview is in the slot: the helper's own blocks are put there for the game to free, then the menu's again. */
@@ -1271,20 +1296,6 @@ void pc_tails_room_unloading(void)
     despawn();
     vs_battle_actors[1] = menu_actor, vs_actors_actorRecords[1] = menu_rec;
     vs_battle_wepModels[2] = menu_wep[0], vs_battle_wepModels[3] = menu_wep[1];
-    S.returning = 1;
-}
-
-/* vs_field_finishRoomLoad, after Ashley is put at the room's entrance and before the room's actors are made: the helper that left with the
- * last room is made again beside her, on its feet, with its health (first in the heap after the room's own data; an event hides it:
- * pc_tails_update). Not made here (the pad gone, a script's actor in the slot, the heap full): made when the field is, as on a pad's
- * arrival. */
-void pc_tails_room_loaded(void)
-{
-    int returning = S.returning;
-    S.returning = 0;
-    if (!returning || S.actor || !pc_tails_mode || S.gone >= TAILS_GONE_FRAMES || act(0) != vs_battle_characterState)
-        return;
-    spawn();
 }
 
 /* vs_main_initHeap: the game's heap is made anew (a new game, a load, the title, the ending): every block this unit knew is gone, whatever
@@ -1320,6 +1331,10 @@ void pc_tails_update(void)
         forget();
         return;
     }
+    if (S.pending) { /* (first: whatever else is so, slot 1's actor is not left half made) */
+        spawn_step();
+        return;
+    }
     if (S.stashed) {
         if (!menu_open())
             unstash();
@@ -1334,7 +1349,7 @@ void pc_tails_update(void)
             despawn();
         return;
     }
-    if (D_800F196C != 2)
+    if (vs_battle_execMode != 2)
         S.in_action = 0;
     else if (!S.in_action)
         S.in_action = 1, ++S.episode;
@@ -1360,7 +1375,7 @@ void pc_tails_update(void)
     keep_apart();
     holds(1);
     /* A lunge goes on only in the field with the helper on its feet. */
-    if (S.lunge_slot && (D_800F196C != 1 || !free_roam() || S.hidden || S.state != ACTIVE || !lunges_on))
+    if (S.lunge_slot && (vs_battle_execMode != 1 || !free_roam() || S.hidden || S.state != ACTIVE || !lunges_on))
         lunge_end(1);
     /* Out of sight in a cutscene; back, beside Ashley, when the field is. */
     if (in_event()) {
@@ -1409,20 +1424,20 @@ void pc_tails_update(void)
         from.vx = (short)S.react_x, from.vy = (short)S.react_y, from.vz = (short)S.react_z;
         S.react = S.swing_left = S.charge = 0;
         end_trail();
-        func_8009EA14(1, &from);
+        vs_battle_playActorDamageReaction(1, &from);
         S.pose = POSE_HURT;
         S.pose_age = 0;
     }
     if (S.swing_left > 0 && --S.swing_left == 0)
         strike(me);
-    if (D_800F196C == 1)
+    if (vs_battle_execMode == 1)
         flush_flinches(me);
     if (S.lunge_wait > 0)
         --S.lunge_wait;
     if (S.lunge_slot) {
         lunge_step(me);
-    } else if (lunges_on && S.lunge_wait == 0 && D_800F196C == 1 && free_roam() && !S.hidden && S.invulnerable == 0 && S.react == 0
-        && BODY(me)->unkA_0 == 0 && S.hp > 0) {
+    } else if (lunges_on && S.lunge_wait == 0 && vs_battle_execMode == 1 && free_roam() && !S.hidden && S.invulnerable == 0 && S.react == 0
+        && BODY(me)->movementMode == 0 && S.hp > 0) {
         int slot = lunge_pick(me);
         if (slot)
             lunge_begin(me, slot);
@@ -1448,7 +1463,7 @@ void pc_tails_update(void)
             end_trail();
             vs_actors_playActorAnimation(1, 1, 0, 0);
         }
-    } else if (BODY(me)->unkA_0 != 0) {
+    } else if (BODY(me)->movementMode != 0) {
         /* in the air or landing: the game's flight, which takes no request */
     } else if ((pressed & TAILS_REGROUP_BUTTON) && S.regroup == 0) {
         S.regroup = TAILS_REGROUP_COOLDOWN;
@@ -1457,7 +1472,7 @@ void pc_tails_update(void)
         swing(me, 0);
     } else if ((pad & TAILS_CHARGE_BUTTON) && S.cooldown == 0) {
         begin_charge(me);
-    } else if ((pressed & TAILS_JUMP_BUTTON) && BODY(me)->unkA_3 == 0) {
+    } else if ((pressed & TAILS_JUMP_BUTTON) && BODY(me)->locomotionState == 0) {
         jump(me, pad);
     } else {
         walk(me, pad);
@@ -1467,13 +1482,13 @@ void pc_tails_update(void)
     {
         int dx = BODY(me)->position.vx - BODY(her)->position.vx, dz = BODY(me)->position.vz - BODY(her)->position.vz;
         int dy = BODY(me)->position.vy - BODY(her)->position.vy;
-        if (BODY(me)->unkA_0 != 0)
+        if (BODY(me)->movementMode != 0)
             ++S.airborne;
         else
             S.airborne = 0;
         /* Standing in a solid, off the floor's edge or under a floor a step above its feet (the game does not keep a crate, a door or a
          * platform from coming to where an actor other than Ashley stands). */
-        if (BODY(me)->unkA_0 == 0) {
+        if (BODY(me)->movementMode == 0) {
             SVECTOR p = BODY(me)->position;
             int floor = floor_at(&p, 0, 0);
             S.embedded = floor <= -3000 || floor >= 3000 || floor < p.vy - 160 ? S.embedded + 1 : 0;
@@ -1524,14 +1539,14 @@ void pc_tails_status(char* out, unsigned size)
         "\"heavy\":%s,\"cooldown\":%d,\"sounds\":%d,\"sparks\":%d,\"flinches\":%d,\"flinches_owed\":%d},"
         "\"charge\":{\"frames\":%d,\"glow\":%d,\"last\":%d,\"min\":%d,\"full\":%d},"
         "\"lunge\":{\"enabled\":%s,\"slot\":%d,\"held\":%s,\"frames\":%d,\"last_frames\":%d,\"started\":%d,\"landed\":%d,\"wait\":%d},"
-        "\"effects\":{\"running\":%d,\"sparks\":%d,\"trails\":%d},\"floor\":%d,\"embedded\":%d,\"reach\":%d,\"holds\":%d,\"heap_room\":%lu,\"ashley_floor\":%d}",
+        "\"effects\":{\"running\":%d,\"sparks\":%d,\"trails\":%d},\"floor\":%d,\"embedded\":%d,\"reach\":%d,\"holds\":%d,\"pending\":%s,\"ashley_floor\":%d}",
         pc_tails_mode ? "true" : "false", pad_connected() ? "true" : "false", me ? "true" : "false", me ? 1 : -1, me ? S.hp : 0,
         TAILS_MAX_HP, state, me ? BODY(me)->position.vx : 0, me ? BODY(me)->position.vy : 0, me ? BODY(me)->position.vz : 0,
         me ? BODY(me)->currentTileX : 0, me ? BODY(me)->currentTileZ : 0, me ? BODY(me)->facing : 0, me ? me->animationId : 0,
-        S.state == KO ? S.ko_left : 0, S.invulnerable, S.airborne, me ? BODY(me)->unkA_0 : 0, me ? BODY(me)->unk34.vy : 0, S.pose,
+        S.state == KO ? S.ko_left : 0, S.invulnerable, S.airborne, me ? BODY(me)->movementMode : 0, me ? BODY(me)->rootMotion.vy : 0, S.pose,
         !me && vs_battle_actors[1] ? "true" : "false", S.last_target, S.last_damage, S.last_target_hp, S.last_heavy ? "true" : "false", S.cooldown,
         S.hit_sounds, S.sparks, S.flinches, owed, S.charge, charge_glow(), S.last_charge, TAILS_CHARGE_MIN, TAILS_CHARGE_FULL, lunges_on ? "true" : "false",
-        S.lunge_slot, held && held == S.lunge_actor && held->unk8 == 0x40 && held->unk9 == TAILS_LUNGE_HOLD ? "true" : "false", S.lunge_age,
-        S.last_lunge_frames, S.lunges, S.landed, S.lunge_wait, all, sparks, trails, floor, S.embedded, me ? in_reach(me) : 0, holds(0), heap_room(),
+        S.lunge_slot, held && held == S.lunge_actor && held->commandState == 0x40 && held->commandOpcode == TAILS_LUNGE_HOLD ? "true" : "false", S.lunge_age,
+        S.last_lunge_frames, S.lunges, S.landed, S.lunge_wait, all, sparks, trails, floor, S.embedded, me ? in_reach(me) : 0, holds(0), S.pending ? "true" : "false",
         rec(0) ? floor_at(&BODY(rec(0))->position, 0, 0) : -3000);
 }

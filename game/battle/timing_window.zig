@@ -26,7 +26,7 @@ fn missed() void {
 /// hit (an enemy's action, which counts the streak). Then, for an aimed action, the actor told unless it is busy,
 /// and the next step (vs_battle_advanceBattleAbilitySequence) once the cast flash is over.
 pub fn timingWindow() callconv(.c) void {
-    const slot = &state().queue[state().unk0 & 3];
+    const slot = &state().queue[state().queueIndex & 3];
     var margin: c_int = undefined;
     if (slot.primaryTarget.target.targetActor == 0) {
         margin = if (c.vs_battle_getStateFlag(1) != 0) 8 else 10;
@@ -37,7 +37,7 @@ pub fn timingWindow() callconv(.c) void {
         }
     }
     // int -= u_int: computed unsigned, the bits kept
-    margin = @bitCast(@as(c_uint, @bitCast(margin)) -% state().unk0 / 3);
+    margin = @bitCast(@as(c_uint, @bitCast(margin)) -% state().queueIndex / 3);
     if (margin < 2) {
         margin = 2;
     }
@@ -46,7 +46,7 @@ pub fn timingWindow() callconv(.c) void {
     if (state().battleAbilityTargetWindow != 0) {
         if (timer == @as(c_int, state().battleAbilityTargetWindow) -% v.g.vs_gametime_tickspeed().* *% 2) {
             if (c.vs_battle_canTriggerBattleAbility(0) != 0) {
-                c.func_80096FF0(@divTrunc(margin *% 2, v.g.vs_gametime_tickspeed().*));
+                c.vs_battle_showAbilityTimingCue(@divTrunc(margin *% 2, v.g.vs_gametime_tickspeed().*));
             }
         }
     }
@@ -66,7 +66,7 @@ pub fn timingWindow() callconv(.c) void {
         const settings = v.g.vs_main_settings();
 
         var mapped = false;
-        if (slot.primaryTarget.unk40 == 0) {
+        if (slot.primaryTarget.kind == 0) {
             if (slot.primaryTarget.target.targetActor == 0) {
                 mapped = settings.mappedChainAbilities[index] != 0;
             } else if (settings.mappedDefenseAbilities[index] != 0) {
@@ -79,7 +79,7 @@ pub fn timingWindow() callconv(.c) void {
                 if (state().battleAbilityTargetWindow == 0) {
                     _ = c.vs_battle_renderBattleAbilityTimingResult(1);
                     state().battleAbilityInputAttempted = 1;
-                } else if (slot.primaryTarget.unk40 == 0) {
+                } else if (slot.primaryTarget.kind == 0) {
                     const window: c_int = state().battleAbilityTargetWindow;
                     if (window -% margin >= timer) {
                         _ = c.vs_battle_renderBattleAbilityTimingResult(0);
@@ -90,7 +90,7 @@ pub fn timingWindow() callconv(.c) void {
                     } else if (@as(c_int, state().battleAbilityTargetWindow) +% margin >= timer) {
                         _ = c.vs_battle_renderBattleAbilityTimingResult(2);
                         if (state().battleAbilityInputAttempted == 0) {
-                            const fresh: c_int = ~@as(c_int, state().unk2C02) & @as(c_int, ability_buttons);
+                            const fresh: c_int = ~@as(c_int, state().previousChainButtons) & @as(c_int, ability_buttons);
                             if (v.g.vs_main_buttonsPressed().all & @as(c_uint, @bitCast(fresh)) != 0) {
                                 if (slot.primaryTarget.target.targetActor == 0) {
                                     if (state().previousChainInput != button and settings.mappedChainAbilities[index] != 0) {
@@ -105,7 +105,7 @@ pub fn timingWindow() callconv(.c) void {
                                     // The loop's index is unused: every pass tests the first hit, as in the C.
                                     var i: c_int = 0;
                                     while (i < slot.targetCount) : (i += 1) {
-                                        if (slot.targets[0].target.targetActor == 0 and slot.targets[0].unk40 == 0) {
+                                        if (slot.targets[0].target.targetActor == 0 and slot.targets[0].kind == 0) {
                                             if (state().previousChainInput != button and settings.mappedDefenseAbilities[index] != 0) {
                                                 state().previousChainInput = psx.conv(u8, button);
                                                 state().chainAbilitySlot = state().previousChainInput;
@@ -133,10 +133,10 @@ pub fn timingWindow() callconv(.c) void {
                         missed();
                     }
                     if (state().battleAbilityInputSuccessful == 0) {
-                        psx.Global(i16, "D_8005FFB0").ptr().* = 0;
+                        psx.Global(i16, "vs_battle_scoreChainStreakAlias").ptr().* = 0;
                     }
                 } else {
-                    if (v.g.D_800F1868().* & 3 == 0) {
+                    if (v.g.vs_effects_effectBusyFlags().* & 3 == 0) {
                         c.vs_battle_advanceBattleAbilitySequence();
                     }
                     return;
@@ -147,21 +147,21 @@ pub fn timingWindow() callconv(.c) void {
         }
     }
 
-    if (slot.primaryTarget.unk40 == 0) {
+    if (slot.primaryTarget.kind == 0) {
         if (c.vs_actors_isActorActionAnimationBusy(@as(c_int, slot.primaryTarget.target.targetActor)) != 0) {
             return;
         }
         if (state().battleAbilityInputAttempted != 0 or state().chainAbilitySlot == 0) {
-            c.func_8009E5C4(@as(c_int, slot.primaryTarget.target.targetActor));
+            c.vs_actors_restoreActorIdlePose(@as(c_int, slot.primaryTarget.target.targetActor));
         }
         // the first hit's target is not bounded by the C
-        if (slot.targets[0].unk40 == 0 and
+        if (slot.targets[0].kind == 0 and
             psx.get(psx.at(v.g.vs_battle_actors(), slot.targets[0].target.targetActor).*.?.stats).?.currentHP == 0)
         {
-            c.func_8009E5C4(@as(c_int, slot.primaryTarget.target.targetActor));
+            c.vs_actors_restoreActorIdlePose(@as(c_int, slot.primaryTarget.target.targetActor));
         }
     }
-    if (v.g.D_800F1868().* & 3 == 0) {
+    if (v.g.vs_effects_effectBusyFlags().* & 3 == 0) {
         c.vs_battle_advanceBattleAbilitySequence();
     }
 }

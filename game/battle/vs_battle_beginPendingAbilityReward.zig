@@ -5,42 +5,42 @@ const v = @import("views_146C");
 const c = @import("c_146C");
 
 /// orig: vs_battle_beginPendingAbilityReward (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
-/// Picks the ability camera or the plain tail for the battle state in D_800F18FC.
+/// Picks the ability camera or the plain tail for the battle state in vs_battle_recoveryRewardMode.
 pub fn vs_battle_beginPendingAbilityReward() callconv(.c) void {
-    switch (v.g.D_800F18FC().*) {
-        0 => c.func_8006F5FC(),
+    switch (v.g.vs_battle_recoveryRewardMode().*) {
+        0 => c.vs_battle_beginPostActionMovementWait(),
         2 => {
             if (c._isArtOrAbilityUnlocked() != 0 or blk: {
                 const d = v.g.vs_battle_actionState().*.?;
-                break :blk d.unk8.actionIndex != 0 and
-                    psx.getBits(psx.at(v.g.actions(), d.unk8.actionIndex), "unlocked") == 0 and
-                    d.unk8.primaryTarget.unk40 == 0 and
-                    d.unk2C07 == 0 and
-                    d.unk8.primaryTarget.target.targetActor == 0;
+                break :blk d.selection.actionIndex != 0 and
+                    psx.getBits(psx.at(v.g.actions(), d.selection.actionIndex), "unlocked") == 0 and
+                    d.selection.primaryTarget.kind == 0 and
+                    d.defenseContinued == 0 and
+                    d.selection.primaryTarget.target.targetActor == 0;
             }) {
                 v.g._cameraMode().* = 0xD;
-                c.func_8009E070(0, null, 6);
-                c.func_8006F848();
+                c.vs_actors_playActorActionPose(0, null, 6);
+                c.vs_effects_spawnAbilityLearnedEffect();
                 c.vs_field_setMovingPlatformsPaused(1);
             } else {
-                c.func_8006F5FC();
+                c.vs_battle_beginPostActionMovementWait();
             }
         },
         else => {
             if (blk: {
                 const d = v.g.vs_battle_actionState().*.?;
-                break :blk d.unk8.actionIndex != 0 and
-                    psx.getBits(psx.at(v.g.actions(), d.unk8.actionIndex), "unlocked") == 0 and
-                    d.unk8.primaryTarget.unk40 == 0 and
-                    d.unk2C07 == 0 and
-                    d.unk8.primaryTarget.target.targetActor == 0;
+                break :blk d.selection.actionIndex != 0 and
+                    psx.getBits(psx.at(v.g.actions(), d.selection.actionIndex), "unlocked") == 0 and
+                    d.selection.primaryTarget.kind == 0 and
+                    d.defenseContinued == 0 and
+                    d.selection.primaryTarget.target.targetActor == 0;
             }) {
                 v.g._cameraMode().* = 0xD;
-                c.func_8009E070(0, null, 6);
-                c.func_8006F848();
+                c.vs_actors_playActorActionPose(0, null, 6);
+                c.vs_effects_spawnAbilityLearnedEffect();
                 c.vs_field_setMovingPlatformsPaused(1);
             } else {
-                c.func_8006F5FC();
+                c.vs_battle_beginPostActionMovementWait();
             }
         },
     }

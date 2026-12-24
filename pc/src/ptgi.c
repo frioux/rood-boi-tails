@@ -17,9 +17,11 @@
  * Needs OpenGL 4.3 compute (pc_gl_compute); the game view simply has no
  * indirect light without it. */
 #define _POSIX_C_SOURCE 200809L
-#include "vram_texels.h"
+#include "view.h"
+#include "tex_provider.h"
 #include "vk_hooks.h" /* pc_tex_resource_for */
 #include "present_header.h" /* the present frame header: the Vulkan GI code reads its settings there (T1 R4b) */
+#include "frame_cost.h" /* pc_cost_mark: where the traced lighting update goes (ROOD_PERF) */
 #include "gl_api.h"
 #include "scene_capture.h"
 #include <math.h>
@@ -42,9 +44,10 @@ extern const float* pc_hw_casters(int* count, int* serial);
 extern const void* pc_hw_caster_surfaces(void);
 extern GLuint pc_hw_native_texture(void);
 extern GLuint pc_hw_depth_texture(void);
+#ifdef ROOD_VULKAN
+extern int pc_hw_scale, pc_hw_scale_x;
+#endif
 extern void pc_hw_gbuffer(GLuint* normal, GLuint* albedo);
-extern int pc_hw_scale;
-extern int pc_gte_widescreen;
 extern int pc_lights_world(float position[][4], float color[][4], float direction[][4], float extent_right[][4],
     float extent_up[][4], int shadows[], int max);
 extern int pc_lights_enabled;
@@ -81,6 +84,7 @@ void pc_gi_room_bounds(float lo[3], float hi[3])
 float pc_gi_strength = 1.0f; /* indirect light scale */
 float pc_gi_resolution = 3.0f; /* GI pixels per native display pixel (3: ~670 lines) */
 int pc_gi_bounces = 1;
+int pc_gi_progressive; /* the studio's progressive rendering: the samples to reach (0: off); vk_rt.inc */
 int pc_gi_rays = 1; /* paths per GI pixel per frame */
 float pc_gi_baked_bounce = 0.0f; /* let the baked vertex lighting bounce too */
 /* gi_denoiser: 0 raw samples, 1 our temporal + a-trous filter, 2 NVIDIA NRD
@@ -442,12 +446,12 @@ static float emitter_pos[MAX_EMITTERS][4], emitter_col[MAX_EMITTERS][4];
 static float emitter_shape[MAX_EMITTERS][4]; /* a column glow's half axis and radius (0: a sphere; glows.c) */
 static float emitter_shadow[MAX_EMITTERS][4]; /* a column's shadows: core radius, baked weight, clear radius (glows.c) */
 static int emitter_count;
-extern const uint16_t* pc_renderer_vram(void);
+extern pc_tex_view pc_renderer_tex_view(int renderer_side);
 extern const float* pc_hw_emissives(int* count, const void** surfaces);
 static uint16_t vram_texel(unsigned u, unsigned v, unsigned tpage, unsigned clut)
 {
     u &= 255, v &= 255;
-    return (uint16_t)pc_tex_colour(pc_renderer_vram(), tpage, clut, (int)u, (int)v);
+    return (uint16_t)pc_tex_colour_at(pc_renderer_tex_view(0), tpage, clut, (int)u, (int)v);
 }
 typedef pc_glow_fragment glow;
 static void add_glow(glow* g, int* n, int max, const float p[3][3], const uint8_t rgb[3][3], const uint8_t uv[3][2],
@@ -1499,7 +1503,6 @@ static const char* game_surface_source =
     "uniform sampler2D normal_tex;\n" /* G-buffer: view normal * 0.5 + 0.5, a = lit surface */
     "uniform sampler2D depth_tex;\n"  /* SZ / 65536 */
     "uniform ivec4 rect;\n"           /* display x, y, w, h in VRAM pixels */
-    "uniform int scale;\n"            /* target pixels per VRAM pixel */
     "uniform vec2 gi_scale;\n"        /* GI pixels per display pixel */
     "uniform vec3 projection;\n"      /* H (narrowed for widescreen), H */
     "uniform vec2 screen_offset;\n"
@@ -1510,8 +1513,9 @@ static const char* game_surface_source =
     "    ivec2 g = ivec2(gl_GlobalInvocationID.xy), size = imageSize(position_out);\n"
     "    if (any(greaterThanEqual(g, size))) return;\n"
     "    vec2 display = (vec2(g) + 0.5) / gi_scale;\n" /* display pixels */
-    "    ivec2 q = ivec2((vec2(rect.xy) + display) * float(scale));\n"
-    "    q = ivec2(q.x % (1024 * scale), q.y % (512 * scale));\n"
+    "    ivec2 scale = textureSize(depth_tex, 0) / ivec2(1024, 512);\n"
+    "    ivec2 q = ivec2((vec2(rect.xy) + display) * vec2(scale));\n"
+    "    q = (q % (ivec2(1024, 512) * scale));\n"
     "    vec4 nn = texelFetch(normal_tex, q, 0);\n"
     "    float z = texelFetch(depth_tex, q, 0).r * 65536.0;\n"
     "    if (nn.a < 0.5 || z < 0.5 || z >= 65535.0) { imageStore(position_out, g, vec4(0.0)); imageStore(normal_out, g, vec4(0.0)); return; }\n"
@@ -2056,7 +2060,7 @@ GLuint pc_gi_update(int x, int y, int w, int h)
     cadence_since = 0;
     ++cadence_traced;
     cadence_mark(1);
-    float hx = hh * (pc_gte_widescreen ? 0.75f : 1.0f);
+    float hx = hh * pc_view_k(pc_view_n());
     GLuint normal, albedo;
     pc_hw_gbuffer(&normal, &albedo);
     /* Surfaces from the G-buffer. */
@@ -2072,7 +2076,6 @@ GLuint pc_gi_update(int x, int y, int w, int h)
     gl_Uniform1i(U(pr, "depth_tex"), 1);
     gl_ActiveTexture(GL_TEXTURE0);
     gl_Uniform4i(U(pr, "rect"), x, y, w, h);
-    gl_Uniform1i(U(pr, "scale"), pc_hw_scale);
     gl_Uniform2f(U(pr, "gi_scale"), (float)gw / w, (float)gh / h);
     gl_Uniform3f(U(pr, "projection"), hx, hh, 0);
     gl_Uniform2f(U(pr, "screen_offset"), ox, oy);
@@ -2152,7 +2155,7 @@ int pc_gi_probe_world(const float p[3], float out[8], float uv[2])
         v[i] = r[i][0] * p[0] + r[i][1] * p[1] + r[i][2] * p[2] + t[i];
     if (v[2] < 1.0f)
         return 0;
-    float hx = hh * (pc_gte_widescreen ? 0.75f : 1.0f);
+    float hx = hh * pc_view_k(pc_view_n());
     uv[0] = (ox + hx * v[0] / v[2]) / (float)gi_display_size[0];
     uv[1] = (oy + hh * v[1] / v[2]) / (float)gi_display_size[1];
     return pc_gi_probe(uv[0], uv[1], out);

@@ -30,9 +30,14 @@ extern float pc_emissive;
 
 #define PC_EMISSIVE_MAP_W 4096
 /* 512 rows of cells (slots), 4 rows of slot parameters, 512 rows of the
- * cells' amounts (a painted map's value, else 255). */
-#define PC_EMISSIVE_MAP_H 1028
+ * cells' amounts (a painted map's value, else 255), then three planes of 512
+ * rows: each cell's glow colour (red, green, blue, x 255) from an
+ * emissive_rgb map; all three 0: the slot's own colour (the rows are only
+ * written, cleared and uploaded when some texture has such a map). */
+#define PC_EMISSIVE_BASE_H 1028
 #define PC_EMISSIVE_AMOUNT_ROW 516
+#define PC_EMISSIVE_COLOR_ROW 1028
+#define PC_EMISSIVE_MAP_H (PC_EMISSIVE_COLOR_ROW + 3 * 512)
 /* The shade target's alpha marking an emissive texel (its rgb: emission / 2). */
 #define PC_EMISSIVE_SHADE_ALPHA 0.25f
 
@@ -44,9 +49,24 @@ extern float pc_emissive;
  * them into the G-buffer's material target where pc_material_active(); the
  * present pass lights them (scaled.frag). OpenGL draws no material response. */
 #define PC_MATERIAL_ROW PC_EMISSIVE_MAP_H
-/* Plane 6 (part 4): the node material graph's slot (0 none; material_graph.h). */
-#define PC_MATERIAL_PLANES 7
+/* Plane 6 (part 4): the node material graph's slot (0 none; material_graph.h). Planes 7 and 8 (material detail,
+ * pc/docs/plans/2026-12-04-material-detail.md): the detail binding's id (0 none) and its coverage (x 255). */
+#define PC_MATERIAL_PLANES 9
 #define PC_MATERIAL_MAP_H (512 * PC_MATERIAL_PLANES)
+/* The studio's display-only tint (rood-studio's Show mask, ID colours and Channel views; pc/docs/Model_Studio.md): four more planes of 512
+ * rows below the material planes (Vulkan only): each cell's red, green, blue and alpha (x 255), blended over the drawn texel in the draw
+ * shaders (emissive.glsl tint_apply), alpha 255 as a flat, unlit colour. Never saved, never read by the lighting's albedo targets' users
+ * beyond the draw; nothing while pc_tint_active() is 0. The shaders find it by bit 2 of the emissive switch (pc_emissive_sync's result). */
+#define PC_TINT_ROW (PC_MATERIAL_ROW + PC_MATERIAL_MAP_H)
+#define PC_TINT_H (512 * 4)
+/* Sets the tint of the texels of a w x h box at (x, y) of texture page `tpage` (the page word: its depth too) to rgba (w x h x 4 bytes). */
+void pc_tint_set(unsigned tpage, int x, int y, int w, int h, const uint8_t* rgba);
+/* Takes every tint away. */
+void pc_tint_clear(void);
+/* The planes (PC_TINT_H x PC_EMISSIVE_MAP_W bytes) and the rows [row0, row1) of each that changed since the last call; returns whether to upload. */
+int pc_tint_rows(const uint8_t** planes, int* row0, int* row1);
+/* Whether any texel is tinted. */
+int pc_tint_active(void);
 /* Materials by object: the variants' map, a second image (emissive.cpp variants; nonzero when it changed). */
 int pc_material_variants(const uint8_t** map, int* rows);
 /* The switch (lighting quality key `specular`, 0: the specular lobe off
@@ -104,6 +124,10 @@ void pc_emissive_note_instance(uint32_t mesh, const void* polygons, int count, i
     unsigned clut);
 /* render.c: the mesh is gone (its uses go with it). */
 void pc_emissive_mesh_gone(uint32_t mesh);
+/* The model studio: a CLUT slot no use draws any more forgets its palette variants (pc/docs/Materials.md, Animated palettes), so a model's next
+ * game material loaded into the same slot is its own palette and not a variant of the last one's (a per-palette material entry then matches
+ * exactly). In the game a slot keeps its variants for the room. */
+void pc_emissive_forget_unused_palettes(int on);
 void pc_emissive_frame_room(int valid, int zone, int room); /* hw_cmd.c: the room the frame is drawn in */
 /* Scopes (pc/docs/Emissive.md): room_native.c built a mesh of the current
  * room's geometry block at byte `offset` of the room data (polygon i lies at
@@ -131,6 +155,9 @@ int pc_emissive_texel(unsigned u, unsigned v, unsigned tpage, unsigned clut, flo
  * map (including painted values), independent of its glow light weight.
  * Missing/non-emitting texels return 0 and clear rgb; coordinates clamp to 0..1. */
 int pc_emissive_key_texel(const char* key, float u, float v, float rgb[3]);
+/* The same, but the glow colour itself (0..1): the texel's painted emissive_rgb, else its entry's colour; not times the
+ * texel's colour or the strength. For the studio's game layer. */
+int pc_emissive_key_tint(const char* key, float u, float v, float rgb[3]);
 /* Room glows from light entries (ptgi.c, glows.c): changes whenever the set
  * of room triangles that are lights changes (then glows.c regroups). */
 uint32_t pc_emissive_light_serial(void);

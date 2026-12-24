@@ -166,10 +166,13 @@ typedef struct {
     int ray_query; /* VK_KHR_ray_query + acceleration structures enabled */
     VkFormat depth_format; /* X8_D24 when it can be sampled and attached, else D32_SFLOAT */
     VkSampler nearest, linear; /* clamp to edge */
+    VkSampler mipmapped;       /* trilinear, clamp to edge (a picture shown smaller than it is) */
     int frame; /* slot of the frame being recorded (0..VK_FRAMES-1) */
     uint64_t serial; /* frames submitted so far */
     float timestamp_period;
     VkDeviceSize scratch_alignment; /* acceleration structure build scratch */
+    int sample_rate_shading;
+    int fragment_stores, storage_ms; /* fragmentStoresAndAtomics, shaderStorageImageMultisample (vk_hw.c's linear session) */
     VkSampleCountFlags msaa_counts; /* multisampled colour + depth, drawn and sampled */
     int sample_locations; /* VK_EXT_sample_locations enabled */
     VkSampleCountFlags sample_location_counts; /* counts that take custom (pixel-centre) locations */
@@ -193,7 +196,7 @@ void vk_core_teardown(VkSurfaceKHR surface);
 /* Notes a pipeline created with vk.pipeline_cache outside vk_core.c (NRD,
  * the overlay) taking `ns` nanoseconds, so the cache is saved once creation
  * settles. */
-void vk_pipeline_cache_note(uint64_t ns);
+void vk_pipeline_cache_note(uint64_t ns, const char* first, const char* second, int blend, int samples); /* first, second: shader names when known */
 /* Note that the device was lost (vk.lost; logged once, `where` says which call saw it). */
 void vk_device_lost(const char* where);
 /* Report a failed call and return the condition. */
@@ -226,6 +229,8 @@ typedef struct {
 int vk_image_create(vk_image* image, int width, int height, VkFormat format, VkImageUsageFlags usage);
 /* The same with `samples` per pixel (2, 4, 8: multisampled). */
 int vk_image_create_ms(vk_image* image, int width, int height, VkFormat format, VkImageUsageFlags usage, int samples);
+/* A 2D array of `layers` images with `mips` levels (sampled and a blit's source and target; GENERAL like the rest), not cleared. */
+int vk_image_create_array(vk_image* image, int width, int height, int layers, int mips, VkFormat format);
 /* A 3D image (sampled; GENERAL like the rest), not cleared. */
 int vk_image_create_3d(vk_image* image, int width, int height, int depth, VkFormat format, VkImageUsageFlags usage);
 void vk_image_destroy(vk_image* image);
@@ -258,6 +263,15 @@ typedef struct {
     int width, height;
 } vk_attachments;
 void vk_begin_rendering(const vk_attachments* attachments);
+/* Called as an open scope is about to end (next NULL) or give way to another scope (next: its attachments), once at a
+ * time, before it does: it may record scopes of its own, and leave one open (vk_hw.c's linear session writes its light
+ * back to the target there). */
+void vk_set_rendering_hook(void (*hook)(const vk_attachments* next));
+/* Called as each scope begins, with its attachments (vk_hw.c: a held linear session's target drawn in by another scope). */
+void vk_set_begin_hook(void (*hook)(const vk_attachments* attachments));
+int vk_checks_on(void); /* ROOD_VK_VALIDATE=1 / ROOD_VK_CHECKS=1: attachments are checked at every pass */
+int vk_check_failures(void);
+void vk_check_bind(VkPipelineBindPoint point, VkPipeline pipeline, void* caller); /* a pipeline's samples against the open pass's */
 void vk_end_rendering(void); /* ends an open scope (and barriers) */
 int vk_rendering_open(void);
 /* ROOD_PERF: a named GPU section starts here and lasts until the next
@@ -314,6 +328,8 @@ typedef struct {
      * vk.sample_location_counts has the count): rasterised as if
      * single-sampled, every sample written (2D in multisampled targets). */
     int samples, centre;
+    /* The fragment shader runs for every sample, not every pixel (sampleRateShading; multisampled only). */
+    int sample_shading;
     /* Depth test/write/compare are dynamic state. */
 } vk_pipeline_desc;
 VkPipeline vk_pipeline(const vk_pipeline_desc* desc);

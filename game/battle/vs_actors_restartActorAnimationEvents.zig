@@ -4,17 +4,23 @@ const common = @import("common");
 const psx = common.psx;
 const v = @import("views_44F14");
 const c = @import("c_44F14");
+const AnimationTable = @import("views_40564").func_800AD494_t;
+
+const EventHeader = extern struct {
+    poseHeader: [2]u16,
+    eventOffset: u16,
+};
 
 /// vs_actors_findActorAnimationHeader: the animation's sequence word and its header (no prototype
 /// in the unit that takes the actor view).
-const LoadAnimFn = *const fn (*v.D_800F4538_t, c_int, *?[*]u16) callconv(.c) ?*anyopaque;
+const LoadAnimFn = *const fn (*v.D_800F4538_t, c_int, *?*align(1) const EventHeader) callconv(.c) ?*align(1) AnimationTable;
 /// (A function, not a module-level pointer constant: that would be a relocated data slot in the engine library.)
 inline fn loadAnimation() LoadAnimFn {
     return @extern(LoadAnimFn, .{ .name = "vs_actors_findActorAnimationHeader" });
 }
 
 /// The C calls vs_actors_runAnimationEvents through `(void (*)())` with a fourth argument
-/// the decoder ignores (it reads state->unk544 itself).
+/// the decoder ignores (it reads state->eventScript itself).
 const DecodeFn = *const fn (*v.D_800F4538_t, *v.D_800F4538_unkC54, c_int, *u8) callconv(.c) void;
 /// (A function, not a module-level pointer constant: that would be a relocated data slot in the engine library.)
 inline fn decode() DecodeFn {
@@ -27,9 +33,9 @@ inline fn decode() DecodeFn {
 /// mode 2. With no sequence loaded (PC guard) it logs that once and returns.
 pub fn vs_actors_restartActorAnimationEvents(arg0: ?*v.D_800F4538_t) callconv(.c) void {
     const actor = arg0.?;
-    var header: ?[*]u16 = undefined;
-    const word = loadAnimation()(actor, @as(c_int, actor.animationId), &header);
-    if (word == null or header == null) {
+    var header: ?*align(1) const EventHeader = undefined;
+    const table = loadAnimation()(actor, @as(c_int, actor.animationId), &header);
+    if (table == null or header == null) {
         // The C's block-scope `static int reported` (globalised by the build).
         const reported = v.g.func_800AE47C__reported();
         const before = reported.*;
@@ -37,13 +43,14 @@ pub fn vs_actors_restartActorAnimationEvents(arg0: ?*v.D_800F4538_t) callconv(.c
         if (before == 0) {
             var line: [96]u8 = undefined;
             _ = c.sprintf(&line, "[actor] slot %d: animation %d has no sequence loaded",
-                @as(c_int, actor.unk0.slot), @as(c_int, actor.animationId));
+                @as(c_int, actor.instance.slot), @as(c_int, actor.animationId));
             c.pc_log(&line);
         }
         return;
     }
-    const sequence: [*]u8 = @ptrFromInt(@intFromPtr(word.?) +% psx.byteAt(u32, @as(*u8, @ptrCast(word.?)), 0).*);
-    const op = sequence + header.?[2];
+    const bytes: [*]u8 = @ptrCast(table.?);
+    const sequence = bytes + table.?.dataOffset;
+    const op = sequence + header.?.eventOffset;
 
     var count: c_int = op[0];
     var next = op + 1;
@@ -52,8 +59,8 @@ pub fn vs_actors_restartActorAnimationEvents(arg0: ?*v.D_800F4538_t) callconv(.c
         count = @as(c_int, op[1]) + 0xFF;
     }
 
-    actor.blendPose.unk542 = psx.conv(u16, count);
-    psx.put(&actor.blendPose.unk544, next);
+    actor.blendPose.nextEventFrame = psx.conv(u16, count);
+    psx.put(&actor.blendPose.eventScript, next);
 
     decode()(actor, &actor.blendPose, 2, &next[0]);
 }

@@ -11,6 +11,8 @@
 #define ROOD_VK_HOOKS_H
 #include <stddef.h>
 #include <stdint.h>
+#include "tex_provider.h"
+#include "present_service.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,19 +43,23 @@ enum {
     VK_TOKEN_ROOM_ONLY = 13,
     VK_TOKEN_MS_ROOM_KEY = 14, /* their multisampled twins */
     VK_TOKEN_MS_ROOM_ONLY = 15,
+    VK_TOKEN_UI = 16,
 };
 
 /* ---- gpu_hw.c -> vk_hw.c ---- */
+int pc_vk_hw_blend_format_pending(void);
+void pc_vk_hw_update_blend_format(void);
 int pc_vk_hw_init(int scale, size_t vertex_size);
-void pc_vk_hw_resize(int scale);
+int pc_vk_hw_resize(int* scale_x, int* scale_y); /* writes the scales tried, returns their cap, 0 on failure */
 void pc_vk_hw_idle(void); /* the GPU has finished everything submitted (a drain) */
 /* Native VRAM rectangles (x, y, w, h; inside VRAM) into its sampled copy (VK_TOKEN_VRAM). */
-void pc_vk_hw_upload_rects(const uint16_t* vram, const int (*rects)[4], int count);
-/* The texture resources (vk_hw.h tex_pages and the others): page layer `layer` from 256 x 256 halfwords; palette `slot` (256 halfwords) for the CLUT word `clut` (`wide`: the
- * 256-entry palette's table half); a layer or slot read back (synchronously). 0 when the resources are not made. */
+void pc_vk_hw_upload_rects(pc_tex_view view, const int (*rects)[4], int count);
+/* The texture resources (vk_hw.h tex_pages and the others): physical page layer `layer` from 256 x 256 halfwords; palette `slot` (256 halfwords); the table entries that name them; a layer or slot read back (synchronously). 0 when the resources are not made. */
 int pc_vk_hw_tex_ready(void);
 void pc_vk_hw_tex_page(int layer, const uint16_t* texels);
-void pc_vk_hw_tex_palette(int slot, unsigned clut, int wide, const uint16_t* colours);
+void pc_vk_hw_tex_bind_layer(int logical, int layer); /* the logical page `logical` (depth x 32 + tpage & 31) reads physical layer `layer` from now on */
+void pc_vk_hw_tex_palette(int slot, const uint16_t* colours);
+void pc_vk_hw_tex_bind_palette(unsigned clut, int wide, int slot); /* the CLUT word `clut` (`wide`: its 256-entry half) reads palette `slot` from now on */
 int pc_vk_hw_tex_read_page(int layer, int u0, int v0, int u1, int v1, uint16_t* out);
 int pc_vk_hw_tex_read_palette(int slot, uint16_t* out);
 int pc_vk_hw_tex_read_vram(int x, int y, int w, int h, uint16_t* out); /* the sampled copy (what the draws read) */
@@ -61,27 +67,44 @@ int pc_vk_hw_tex_read_vram(int x, int y, int w, int h, uint16_t* out); /* the sa
 void pc_vk_hw_upload_emissive(const uint8_t* map, int row0, int row1);
 /* The material planes (emissive.h PC_MATERIAL_*) into the slot map image. */
 void pc_vk_hw_upload_material(const uint8_t* planes, int row0, int row1);
-void pc_vk_hw_upload_picture(const uint8_t* rgba); /* a state file's picture of the target over the whole target (vk_hw.c) */
+/* The game's vsync boundary: a linear-light blend session open or held ends (vk_hw.c). */
+void pc_vk_hw_linear_break(void);
+/* A host picture (full colour, RGBA top row first) a draw shows in place of a sprite's texels: array layer `layer`, none with rgba NULL (vk_hw.c). */
+void pc_vk_hw_picture_set(int layer, const uint8_t* rgba, int width, int height);
+void pc_vk_hw_upload_tint(const uint8_t* planes, int row0, int row1); /* the studio's tint planes (emissive.h PC_TINT_*) */
+void pc_vk_hw_upload_detail_tiles(const uint8_t* rgba, int rows); /* material detail's tile atlas (material_detail.h), 256 x rows RGBA8; the image is made again when the rows change */
 void pc_vk_hw_upload_variants(const uint8_t* map, int rows); /* the variants' map (emissive.h pc_material_variants): all `rows` rows, the image grown to hold them */
 void pc_vk_hw_draw_batch(unsigned fbo, const void* vertices, int count, int blend, const int* clip, int occlusion,
     const int* occlusion_rect);
 void pc_vk_hw_fill(unsigned fbo, int x, int y, int w, int h, int r, int g, int b);
 void pc_vk_hw_upload_rect(int x, int y, int w, int h);
 void pc_vk_hw_copy(int sx, int sy, int dx, int dy, int w, int h);
+/* Immutable colour observations kept in pages owned by the frame recorder.
+ * Dimensions and copy coordinates are in scaled target pixels. */
+struct pc_vk_recorded_colour;
+struct pc_vk_recorded_colour* pc_vk_hw_make_recorded_colour(int w, int h);
+int pc_vk_hw_recorded_colour_matches(const struct pc_vk_recorded_colour* page);
+void pc_vk_hw_drop_recorded_colour(struct pc_vk_recorded_colour* page);
+void pc_vk_hw_keep_recorded_colour(struct pc_vk_recorded_colour* page, int sx, int sy, int dx, int dy, int w, int h);
+int pc_vk_hw_keep_recorded_opening(struct pc_vk_recorded_colour* page);
+void pc_vk_hw_use_recorded_opening(const struct pc_vk_recorded_colour* page);
+void pc_vk_hw_observed_upload(int x, int y, int w, int h, const uint16_t* words);
+void pc_vk_hw_observed_colour(const struct pc_vk_recorded_colour* page, int capture,
+    int sx, int sy, int dx, int dy, int w, int h);
 /* Depth rectangle (scaled pixels, x1/y1 exclusive) between depth tokens. */
 void pc_vk_hw_copy_depth(unsigned from, unsigned to, int x0, int y0, int x1, int y1);
 /* A depth token's rectangle (scaled pixels, x1/y1 exclusive) to far (1). */
 void pc_vk_hw_clear_depth(unsigned token, int x0, int y0, int x1, int y1);
 /* The live target's colours and depth over a rectangle (scaled pixels) into
  * the replay target. */
-void pc_vk_hw_replay_copy(int x0, int y0, int x1, int y1);
-int pc_vk_hw_dump(const char* path, int replay);
+int pc_vk_hw_ui_copy(unsigned source, int x0, int y0, int x1, int y1);
+int pc_vk_hw_dump(const char* path, unsigned target);
 /* Renderer-owned photo presentation checkpoint (all target attachments). */
 int pc_vk_hw_photo_mark(void);
 int pc_vk_hw_photo_restore(void);
 void pc_vk_hw_photo_drop(void);
 /* The text overlay (gpu_hw.c pc_hw_text_overlay): `count` vertices of
- * distance-texel text, PS1 mode `mode` (4: opaque), over the presented
+ * distance-texel text, PS1 mode `mode` (4: opaque; -1: the depth view, its 2D colour where the text covers a pixel whole), over the presented
  * picture in the rendering open now: the view at (view_x, view_y) of the
  * window image, or of the brightness input (to_view, 16-bit float, from 0,
  * 0); rect: the presented VRAM area; clip: the drawing area in pixels from
@@ -92,13 +115,14 @@ void pc_vk_hw_text_overlay(const void* vertices, int count, int mode, const floa
 int pc_vk_hw_pick(int x, int y, float* depth, unsigned char normal[4]);
 /* The render-target capture: the live (replay: the replay) target's colour over native rectangle x0..x1, y0..y1 at the
  * target's own resolution, for the draws after it that sample a frame buffer (WINDOW_CAPTURE); 1 when taken. */
-int pc_vk_hw_capture(int replay, int x0, int y0, int x1, int y1);
+int pc_vk_hw_capture(int from, int x0, int y0, int x1, int y1); /* from: 0 the live target, 1 the replay */
+/* Game-frame pictures kept (gpu_hw.c keep_frame): the replay's over native x, y, w, h into a slot; a capture from a slot whose picture lies at
+ * x, y. */
+#define PC_VK_KEPT_FRAMES 3
+int pc_vk_hw_keep_frame(int slot, int x, int y, int w, int h);
+int pc_vk_hw_capture_kept(int slot, int x, int y, int x0, int y0, int x1, int y1);
 void pc_vk_hw_text_colour_only(int on); /* text drawn from here on: colour only (G-buffer and depth untouched) */
 void pc_vk_hw_scratch(int restore, int x0, int y0, int x1, int y1); /* the live colour over the rectangle kept aside / put back (held text drawn in for a read, taken out again) */
-/* The sampled copy of native VRAM (VK_TOKEN_VRAM) over native rectangle
- * x0..x1, y0..y1 from the live (replay: the replay) target's colour, on the
- * GPU, quantized as pc_hw_sync's read-back is; 0: unavailable here. */
-int pc_vk_hw_vram_from_target(int replay, int x0, int y0, int x1, int y1);
 /* The live target (replay: the replay target) over native rectangle x0..x1,
  * y0..y1 at native resolution (RGBA8, tightly packed), for VRAM readers
  * (gpu_hw.c pc_hw_sync) and replayed batches that sample the frame's own
@@ -110,7 +134,12 @@ int pc_vk_hw_sync_read(int replay, int x0, int y0, int x1, int y1, unsigned char
  * the native surfaces' depth too); resolve them back into it; and copy the
  * multisampled surfaces' depth into the single-sampled one (sample 0). */
 int pc_vk_hw_ms_max(void);
+/* Bytes the multisampled twins may take: an eighth of the largest device-local heap, 1 to 6 GiB. */
+double pc_vk_hw_ms_budget(void);
 int pc_vk_hw_ms_make(int samples, int width, int height);
+/* Make the pipelines the first 3D frames need now (at start-up), for `samples` (0: none) and the colour format the blend settings want. */
+void pc_vk_hw_prewarm(int samples);
+void pc_vk_native_prewarm(int samples); /* render.c: the native list pipelines, single-sampled and at `samples` */
 void pc_vk_hw_ms_load(unsigned fbo, int x0, int y0, int x1, int y1, int room);
 void pc_vk_hw_ms_resolve(unsigned fbo, int x0, int y0, int x1, int y1);
 void pc_vk_hw_ms_sync_room(int x0, int y0, int x1, int y1);
@@ -123,12 +152,13 @@ void pc_vk_mesh_destroy(uint32_t mesh);
 /* Whether the pure-upload resources for (tpage, clut) are current (brought up to date, and kept so by pc_tex_resources_refresh): the triangle's page word may carry the flag. */
 int pc_tex_resource_for(unsigned tpage, unsigned clut);
 void pc_tex_resources_refresh(void); /* before a dispatch that reads flagged triangles */
+void pc_tex_resources_room_begin(int serial); /* a new room's triangles (scene capture `serial`) are about to be flagged: the pairs the rooms before it held are let go */
 
 /* ---- boot_window.c -> vk_present.c ---- */
 struct SDL_Window;
 struct SDL_Window* pc_vk_create_window(const char* title, int width, int height);
 void pc_vk_resize(int width, int height);
-void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h);
+void pc_vk_present(const pc_present_display* display);
 
 /* ---- dev_overlay.cpp -> vk_overlay.cpp ---- */
 int pc_vk_overlay_init(void);

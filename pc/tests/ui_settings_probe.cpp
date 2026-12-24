@@ -17,6 +17,8 @@ extern "C" {
 #include "button_prompts.h"
 #include "camera_stick.h"
 #include "fast_travel.h"
+#include "gameplay_walls.h" /* gameplay_walls: the Walls choice */
+#include "occlusion.h" /* the silhouettes */
 #include "lighting_quality.h"
 #include "ui/ui_tint.h"
 #include "ui_settings_stubs.h"
@@ -25,10 +27,11 @@ extern "C" {
 #include <string>
 
 extern "C" {
-extern int pc_hw_active, pc_hw_interpolate, pc_hw_scale_setting, pc_gl_aspect, pc_gte_widescreen, pc_ui_menus,
-    pc_gameplay_walls, pc_button_prompts, pc_qol_map_invert, pc_qol_map_controls, pc_qol_skip_charging, pc_qol_skip_charging_who, pc_qol_confirm_cross;
+extern int pc_hw_active, pc_hw_interpolate, pc_hw_scale_setting, pc_gl_aspect, pc_view_mode, pc_ui_menus,
+    pc_button_prompts, pc_qol_map_invert, pc_qol_map_controls, pc_qol_skip_charging, pc_qol_skip_charging_who, pc_qol_confirm_cross, pc_shortcut_menu;
 extern float pc_emissive, pc_qol_skip_charging_name, pc_qol_skip_charging_hold_mine, pc_qol_skip_charging_hold_enemy;
-extern int pc_dust;
+extern int pc_dust, pc_present_pacing;
+int pc_vsync_get(void), pc_vsync_wanted(void);
 }
 
 static int failures;
@@ -72,17 +75,27 @@ const bool game = true;
 
 static void pages()
 {
-    CHECK(pc_ui_settings_pages() == 7);
-    // the Option screen's order (Bindings, Controls' sub-page, right after it)
-    const char* titles[] = {"Gameplay", "Display", "Graphics", "Audio", "Interface", "Controls", "Bindings"};
-    for (int p = 0; p < 7; p++)
+    CHECK(pc_ui_settings_pages() == 11);
+    // the Option screen's order (the sub-pages right after their parents: the Walls choices' pages under Gameplay,
+    // Bindings under Controls)
+    const char* titles[] = {"Gameplay", "Cut whole walls", "Fade whole walls", "Hole around Ashley", "See-through circle",
+        "Display", "Graphics", "Audio", "Interface", "Controls", "Bindings"};
+    for (int p = 0; p < 11; p++)
         CHECK(!std::strcmp(pc_ui_settings_page_title(p), titles[p]));
     CHECK(!std::strcmp(pc_ui_settings_page_id(D), "display"));
     CHECK(pc_ui_settings_page_index("rood.options/display") == D && pc_ui_settings_page_index("nothing") == -1);
     CHECK(!std::strcmp(pc_ui_settings_page_help(C), "The right stick camera and vibration."));
     CHECK(pc_ui_settings_page_depth(B) == 1 && pc_ui_settings_page_depth(C) == 0);
-    CHECK(pc_ui_settings_page_title(7) == nullptr);
-    CHECK(pc_ui_settings_rows(G) == 21);
+    CHECK(pc_ui_settings_page_depth(pc_ui_settings_page_index("rood.options/see_player")) == 1);
+    CHECK(pc_ui_settings_rows(pc_ui_settings_page_index("rood.options/see_player")) == 12);
+    CHECK(pc_ui_settings_page_title(11) == nullptr);
+    CHECK(pc_ui_settings_rows(G) == 22); // with Silhouettes, their strength, brightness and two colours
+    int walls_cut = pc_ui_settings_page_index("rood.options/walls_cut"), walls_fade = pc_ui_settings_page_index(
+                                                                             "rood.options/walls_fade"),
+        circle = pc_ui_settings_page_index("rood.options/walls_circle");
+    CHECK(pc_ui_settings_page_depth(walls_cut) == 1 && pc_ui_settings_rows(walls_cut) == 1);
+    CHECK(pc_ui_settings_page_depth(walls_fade) == 1 && pc_ui_settings_rows(walls_fade) == 8);
+    CHECK(pc_ui_settings_page_depth(circle) == 1 && pc_ui_settings_rows(circle) == 7);
     // Glowing surfaces (emissive): after Sun and sky, a slider 0..2, Off at 0
     CHECK(find(G, "emissive") == find(G, "environment") + 1);
     CHECK(value(G, "emissive") == "1.0");
@@ -95,29 +108,59 @@ static void pages()
     pc_dust = 2;
     CHECK(value(G, "dust") == "High");
     pc_dust = 0;
-    // See-through walls (occlusion.h): after Dust, Fade by default; its amount greyed unless it fades
+    // Silhouettes (occlusion.h): after Dust, Off by default; their strength and colours greyed while off
     CHECK(find(G, "occlusion") == find(G, "dust") + 1);
-    CHECK(value(G, "occlusion") == "Fade");
-    CHECK(find(G, "occlusion_visibility") == find(G, "occlusion") + 1);
-    CHECK(value(G, "occlusion_visibility") == "0.35");
-    // its size and softness, reachable from the player's page
-    CHECK(find(G, "occlusion_radius") == find(G, "occlusion_visibility") + 1);
-    CHECK(value(G, "occlusion_radius") == "96");
-    CHECK(find(G, "occlusion_softness") == find(G, "occlusion_radius") + 1);
-    CHECK(value(G, "occlusion_softness") == "0.45");
-    // Graphics rows offer the Option pages' preview (option_peek.h); Display's only on Brightness
+    CHECK(value(G, "occlusion") == "Off");
+    CHECK(find(G, "occlusion_silhouette_ashley") == find(G, "occlusion") + 1);
+    CHECK(!row(G, "occlusion_silhouette_ashley").enabled);
+    CHECK(value(G, "occlusion_tint_ashley") == "Cool");
+    CHECK(value(G, "occlusion_tint_enemy") == "Rust");
+    // See-through circle (Walls' choice; its page under Gameplay): amount, size, softness, the look (Dither by
+    // default; the silhouettes' too) and the dither's size, density and animation, greyed unless it is chosen
+    CHECK(find(circle, "occlusion_visibility") == 0 && value(circle, "occlusion_visibility") == "0.35");
+    CHECK(value(circle, "occlusion_radius") == "96" && value(circle, "occlusion_softness") == "0.45");
+    CHECK(value(circle, "occlusion_style") == "Dither" && value(circle, "occlusion_dither_scale") == "1 px");
+    CHECK(find(circle, "occlusion_dither_animate") == find(circle, "occlusion_style") + 3);
+    CHECK(!row(circle, "occlusion_visibility").enabled && !row(circle, "occlusion_style").enabled);
+    pc_occlusion = PC_OCCLUSION_SILHOUETTE; // the silhouettes take the look
+    CHECK(row(circle, "occlusion_style").enabled && !row(circle, "occlusion_visibility").enabled
+        && row(G, "occlusion_silhouette_ashley").enabled);
+    pc_occlusion = PC_OCCLUSION_OFF;
+    // Every choice, toggle and slider offers the Option pages' preview (option_peek.h) ...
     pc_ui_setting_row pr;
-    CHECK(pc_ui_settings_row(G, find(G, "occlusion_radius"), &pr) && pr.preview);
+    CHECK(pc_ui_settings_row(circle, find(circle, "occlusion_radius"), &pr) && pr.preview);
     CHECK(pc_ui_settings_row(G, find(G, "aa"), &pr) && pr.preview);
-    CHECK(pc_ui_settings_rows(D) == 12); // Images per vsync shows: interpolation is on
+    CHECK(pc_ui_settings_row(D, find(D, "view_aspect"), &pr) && pr.preview);
+    CHECK(pc_ui_settings_row(D, find(D, "brightness"), &pr) && pr.preview);
+    CHECK(pc_ui_settings_row(A, find(A, "master_volume"), &pr) && pr.preview);
+    CHECK(pc_ui_settings_row(I, find(I, "hud_figure"), &pr) && pr.preview);
+    CHECK(pc_ui_settings_row(I, find(I, "button_prompts_scale"), &pr) && pr.preview);
+    // the Interface page's rows change the HUD and the 2D text: their preview keeps the HUD drawn; no other page's
+    CHECK(pc_ui_settings_row(I, find(I, "hud_figure"), &pr) && pr.hud);
+    CHECK(pc_ui_settings_row(I, find(I, "ui_scale"), &pr) && pr.hud);
+    CHECK(pc_ui_settings_row(I, find(I, "ui_menus"), &pr) && !pr.hud); // (no preview)
+    CHECK(pc_ui_settings_row(G, find(G, "aa"), &pr) && !pr.hud);
+    CHECK(pc_ui_settings_row(D, find(D, "brightness"), &pr) && !pr.hud);
+    // ... but those whose change shows only in the menus (hidden by the preview), the risky display changes and
+    // the rows with no value (the renderer's read-out)
+    CHECK(pc_ui_settings_row(I, find(I, "ui_menus"), &pr) && !pr.preview);
+    CHECK(pc_ui_settings_row(I, find(I, "ui_menu_tint_g"), &pr) && !pr.preview);
+    CHECK(pc_ui_settings_row(I, find(I, "list_page_step"), &pr) && !pr.preview);
+    for (int k = 0, n = pc_ui_settings_rows(D); k < n; k++) // (Window, Display, Fullscreen mode where the window can)
+        CHECK(pc_ui_settings_row(D, k, &pr) && !(pr.confirm && pr.preview));
+    CHECK(pc_ui_settings_row(D, find(D, "renderer"), &pr) && !pr.preview);
+    CHECK(pc_ui_settings_rows(D) == 13); // Images per vsync shows: interpolation is on
     CHECK(pc_ui_settings_rows(A) == (game ? 2 : 1));
-    CHECK(pc_ui_settings_rows(I) == 16); // with Menu opacity, Menu tint, Tint red, green, blue, and the Wire width after Outline boost
-    CHECK(find(I, "ui_menu_tint") == 2 && find(I, "ui_menu_tint_b") == 5);
+    CHECK(pc_ui_settings_rows(I) == 22); // with Container, List paging, Menu opacity, Interface size, Smallest text, Menu tint, Tint red, green, blue, Small text weight after Text, the Wire width after Outline boost, and Battle figure
+    CHECK(find(I, "ui_container_split") == 1 && find(I, "list_page_step") == 2 && find(I, "ui_scale") == 4
+        && find(I, "ui_text_min") == 5);
+    CHECK(find(I, "ui_menu_tint") == 6 && find(I, "ui_menu_tint_b") == 9);
+    CHECK(value(I, "list_page_step") == "0"); // off by default: the original's L1 / R1
     // the 2D rows in order: Lines, Outline boost, Wire width (the targeting sphere's lines), Talk bubbles
     CHECK(find(I, "ui_outline_boost") == find(I, "ui_lines") + 1 && find(I, "ui_wire_width") == find(I, "ui_outline_boost") + 1
         && find(I, "ui_bubbles") == find(I, "ui_wire_width") + 1);
     CHECK(value(I, "ui_wire_width") == "1.5 px");
-    CHECK(pc_ui_settings_rows(C) == (game ? 29 : 28)); // with the six analog pace, curve, speed, stride, smoothing and hold rows
+    CHECK(pc_ui_settings_rows(C) == (game ? 31 : 30)); // with the six analog pace, curve, speed, stride, smoothing and hold rows, the mouse cursor and the shortcut menu
     // the look inversions after the stick camera (qol_fp_invert_y, qol_map_invert)
     CHECK(find(C, "qol_fp_invert_y") == find(C, "reset_camera") + 1 && find(C, "qol_map_invert") == find(C, "reset_camera") + 2);
     CHECK(value(C, "qol_map_invert") == "Off" && change(C, "qol_map_invert", 1) == 1 && pc_qol_map_invert == 1);
@@ -132,8 +175,14 @@ static void pages()
         && find(C, "qol_field_cross_attack") == find(C, "qol_map_controls") + 2);
     CHECK(value(C, "qol_confirm_cross") == "Off" && change(C, "qol_confirm_cross", 1) == 1 && pc_qol_confirm_cross == 1);
     pc_qol_confirm_cross = 0;
-    CHECK(pc_ui_settings_rows(B) == 24); // the 16 PS1 buttons, Travel, Unbind Travel, the 4 save state actions, Photo mode, Reset
-    CHECK(find(B, "bind_travel") == find(B, "bind_reset") - 7 && row(B, "bind_travel").button == PC_BIND_TRAVEL
+    // the L2 shortcut menu after them: Hold (0, the game's own) or Tap
+    CHECK(find(C, "shortcut_menu") == find(C, "qol_field_cross_attack") + 1);
+    CHECK(value(C, "shortcut_menu") == "Hold" && change(C, "shortcut_menu", 1) == 1 && pc_shortcut_menu == 1
+        && value(C, "shortcut_menu") == "Tap");
+    pc_shortcut_menu = 0;
+    CHECK(pc_ui_settings_rows(B) == 25); // the 16 PS1 buttons, Travel, Unbind Travel, the 4 save state actions, Photo mode,
+                                         // First-person camera, Reset
+    CHECK(find(B, "bind_travel") == find(B, "bind_reset") - 8 && row(B, "bind_travel").button == PC_BIND_TRAVEL
         && find(B, "bind_travel_clear") == find(B, "bind_travel") + 1);
     // the save state slots' actions (savestate_slots.c), after Unbind Travel
     CHECK(find(B, "bind_state_save") == find(B, "bind_travel_clear") + 1
@@ -141,10 +190,11 @@ static void pages()
         && row(B, "bind_state_slot_prev").button == PC_BIND_STATE_SLOT_PREV
         && row(B, "bind_state_slot_next").button == PC_BIND_STATE_SLOT_NEXT
         && find(B, "bind_state_slot_next") == find(B, "bind_photo") - 1
-        && row(B, "bind_photo").button == PC_BIND_PHOTO && find(B, "bind_photo") == find(B, "bind_reset") - 1);
+        && row(B, "bind_photo").button == PC_BIND_PHOTO && find(B, "bind_photo") == find(B, "bind_reset") - 2
+        && row(B, "bind_fps_camera").button == PC_BIND_FPS && find(B, "bind_fps_camera") == find(B, "bind_reset") - 1);
     // Save states: off by default
     CHECK(find(P, "save_states") >= 0 && value(P, "save_states") == "Off");
-    CHECK(pc_ui_settings_rows(P) == (game ? 20 : 13)); // fast travel: on, its cost, its prompt; save states
+    CHECK(pc_ui_settings_rows(P) == (game ? 20 : 13)); // fast travel: on, its cost, its prompt; Walls and the cutaway angle; save states (each Walls choice: its own page)
     // fast travel after battle charging (whose, the name's time, the holds): On, Free; Flat shows its MP, Scaled its factor
     CHECK(find(P, "qol_fast_travel") == find(P, "qol_skip_charging_hold_enemy") + 1
         && find(P, "qol_fast_travel_cost") == find(P, "qol_fast_travel") + 1);
@@ -182,12 +232,12 @@ static void pages()
         && pc_qol_skip_charging_hold_enemy < 0.41f);
     pc_qol_skip_charging_hold_enemy = 0.35f;
     pc_qol_skip_charging = pc_qol_skip_charging_who = 0;
-    CHECK(pc_ui_settings_rows(-1) == 0 && pc_ui_settings_rows(7) == 0);
+    CHECK(pc_ui_settings_rows(-1) == 0 && pc_ui_settings_rows(11) == 0);
     pc_ui_setting_row r;
     CHECK(!pc_ui_settings_row(G, 99, &r));
     // Images per vsync only while interpolating
     pc_hw_interpolate = 0;
-    CHECK(pc_ui_settings_rows(D) == 11);
+    CHECK(pc_ui_settings_rows(D) == 12);
     CHECK(find(D, "present_rate") < 0);
     pc_hw_interpolate = 1;
     CHECK(find(D, "present_rate") == 4);
@@ -206,12 +256,13 @@ static void pages()
 static void values()
 {
     // toggle
-    CHECK(value(D, "widescreen") == "Off");
-    pc_ui_setting_row w = row(D, "widescreen");
-    CHECK(w.kind == PC_UI_SET_TOGGLE && w.count == 2 && w.index == 0 && w.enabled && !w.reason[0]);
-    CHECK(change(D, "widescreen", 1) == 1);
-    CHECK(pc_gte_widescreen == 1 && value(D, "widescreen") == "On");
-    CHECK(change(D, "widescreen", 1) == 1 && pc_gte_widescreen == 0); // flips either way
+    CHECK(value(D, "view_aspect") == "4:3");
+    pc_ui_setting_row w = row(D, "view_aspect");
+    CHECK(w.kind == PC_UI_SET_CHOICE && w.count == 3 && w.index == 0 && w.enabled && !w.reason[0]);
+    CHECK(change(D, "view_aspect", 1) == 1);
+    CHECK(pc_view_mode == 1 && value(D, "view_aspect") == "16:9");
+    CHECK(change(D, "view_aspect", 1) == 1 && pc_view_mode == 2 && value(D, "view_aspect") == "Auto");
+    CHECK(change(D, "view_aspect", 1) == 1 && pc_view_mode == 0); // wraps
     // choice wraps
     CHECK(value(D, "aspect") == "Keep aspect");
     CHECK(change(D, "aspect", -1) == 1 && pc_gl_aspect == 2 && value(D, "aspect") == "Integer scale");
@@ -321,7 +372,7 @@ static void greyed()
     CHECK(change(G, "internal_resolution", 1) == 0 && stub.set_scale_calls == calls);
     CHECK(pc_ui_settings_set(G, find(G, "internal_resolution"), 2) == 0);
     CHECK(!row(I, "ui_text").enabled && row(I, "ui_menus").enabled);
-    CHECK(row(D, "widescreen").enabled && !row(D, "interpolate").enabled);
+    CHECK(row(D, "view_aspect").enabled && !row(D, "interpolate").enabled);
     CHECK(find(D, "present_rate") < 0);
     CHECK(std::string(row(D, "renderer").value) == "OpenGL, software");
     pc_hw_active = 1;
@@ -338,10 +389,22 @@ static void greyed()
     pc_button_prompts = 5;
     CHECK(!row(I, "button_prompts_style").enabled);
     pc_button_prompts = 0;
-    CHECK(!row(P, "gameplay_walls_ghost").enabled);
-    pc_gameplay_walls = 1;
-    CHECK(row(P, "gameplay_walls_ghost").enabled);
-    pc_gameplay_walls = 0;
+    // Walls: Classic by default, the choice and the cutaway angle together; the other choices' numbers greyed
+    {
+        int walls_cut = pc_ui_settings_page_index("rood.options/walls_cut"),
+            walls_fade = pc_ui_settings_page_index("rood.options/walls_fade");
+        CHECK(value(P, "gameplay_walls") == "Classic" && row(P, "gameplay_walls").preview);
+        CHECK(row(P, "gameplay_walls_angle").enabled && find(P, "gameplay_walls_angle") == find(P, "gameplay_walls") + 1);
+        CHECK(!row(walls_fade, "gameplay_walls_see_radius").enabled && !row(walls_cut, "gameplay_walls_near").enabled);
+        CHECK(!std::strcmp(row(walls_cut, "gameplay_walls_near").reason, "Needs Walls: Cut or Fade whole walls"));
+        CHECK(change(P, "gameplay_walls", 1) == 1 && pc_gameplay_walls == PC_WALLS_CUT
+            && row(walls_cut, "gameplay_walls_near").enabled && !row(walls_fade, "gameplay_walls_see_radius").enabled);
+        CHECK(change(P, "gameplay_walls", 1) == 1 && change(P, "gameplay_walls", 1) == 1);
+        CHECK(pc_gameplay_walls == PC_WALLS_HOLE);
+        CHECK(row(P, "gameplay_walls_angle").enabled);
+        CHECK(!row(walls_cut, "gameplay_walls_near").enabled);
+        pc_gameplay_walls = PC_WALLS_CLASSIC;
+    }
     // the hooks of later features
     pc_ui_setting_row wm = row(D, "window_mode"), br = row(D, "brightness"), mv = row(A, "master_volume");
     pc_ui_setting_row bind = row(B, "bind_circle");
@@ -355,6 +418,16 @@ static void greyed()
         CHECK(pc_ui_settings_activate(B, find(B, "bind_circle")) == 0 && pc_ui_settings_capture_button() == -1);
     } else {
         CHECK(wm.enabled && br.enabled && mv.enabled && bind.enabled);
+        // Vertical sync under display pacing: held on, with the reason; Frame pacing Classic frees it (off really off), Display holds it again
+        CHECK(row(D, "present_pacing").enabled && value(D, "present_pacing") == "Display");
+        CHECK(!row(D, "vsync").enabled && value(D, "vsync") == "On" && !std::strcmp(row(D, "vsync").reason, "Held on by Frame pacing: Display"));
+        CHECK(change(D, "vsync", 1) == 0 && pc_vsync_get() == 1);
+        CHECK(change(D, "present_pacing", -1) == 1 && pc_present_pacing == 0 && value(D, "present_pacing") == "Classic");
+        CHECK(row(D, "vsync").enabled && value(D, "vsync") == "Off" && pc_vsync_get() == 0);
+        CHECK(change(D, "vsync", 1) == 1 && pc_vsync_get() == 1 && value(D, "vsync") == "On");
+        CHECK(change(D, "vsync", 1) == 1 && pc_vsync_get() == 0 && value(D, "vsync") == "Off");
+        CHECK(change(D, "present_pacing", 1) == 1 && pc_present_pacing == 1 && pc_vsync_get() == 1 && !row(D, "vsync").enabled);
+        CHECK(pc_vsync_wanted() == 0); // the choice is kept (and saved) while held
         CHECK(change(D, "window_mode", -1) == 1 && stub.window_mode == 2 && value(D, "window_mode") == "Fullscreen");
         // the window mode applies and saves at once: no "Keep these settings?"
         char held[96];
@@ -397,12 +470,12 @@ static void saving()
     int saves = stub.saves;
     CHECK(!pc_ui_settings_dirty());
     // a change saves after one quiet second
-    change(D, "widescreen", 1);
+    change(D, "view_aspect", 1);
     CHECK(pc_ui_settings_dirty());
     pc_ui_settings_tick(10.0);
     pc_ui_settings_tick(10.9);
     CHECK(stub.saves == saves);
-    change(D, "widescreen", 1); // another change restarts the second
+    change(D, "view_aspect", 1); // another change restarts the second
     pc_ui_settings_tick(10.95);
     pc_ui_settings_tick(11.5);
     CHECK(stub.saves == saves);
@@ -616,7 +689,7 @@ static void json()
     int n = pc_ui_settings_json(D, buf, sizeof buf);
     CHECK(n > 0 && n < (int)sizeof buf);
     CHECK(std::strstr(buf, "{\"page\":\"display\",\"title\":\"Display\""));
-    CHECK(std::strstr(buf, "\"id\":\"widescreen\",\"label\":\"Widescreen 16:9\",\"kind\":\"toggle\""));
+    CHECK(std::strstr(buf, "\"id\":\"view_aspect\",\"label\":\"Aspect ratio\",\"kind\":\"choice\""));
     CHECK(std::strstr(buf, "\"kind\":\"info\""));
     pc_ui_settings_json(P, buf, sizeof buf);
     CHECK((std::strstr(buf, "\"game\":true") != nullptr) == game);
@@ -656,7 +729,7 @@ static void page_model()
     unsigned gen = pc_ui_settings_generation();
     const pc_option_row_def rows[] = {
         {PC_OPT_HEADER, nullptr, "Picture", nullptr, 0, 0},
-        {PC_OPT_SETTING, "widescreen", "Wide", nullptr, 0, 0},
+        {PC_OPT_SETTING, "view_aspect", "Wide", nullptr, 0, 0},
         {PC_OPT_SETTING, "plugin:me.test/speed", nullptr, nullptr, 0, 0},
         {PC_OPT_NOTE, nullptr, "Restart to apply.", nullptr, 0, 0},
         {PC_OPT_ACTION, "settings.save", nullptr, nullptr, 0, 0},
@@ -667,17 +740,18 @@ static void page_model()
     d.id = "me.test/tweaks", d.title = "Tweaks", d.help = "Mine.", d.group = "plugins";
     d.rows = rows, d.row_count = (int)(sizeof rows / sizeof rows[0]);
     CHECK(pc_option_pages_define("me.test", &d) == PC_OPT_OK);
-    CHECK(pc_ui_settings_generation() != gen && pc_ui_settings_pages() == 8);
+    CHECK(pc_ui_settings_generation() != gen && pc_ui_settings_pages() == 12);
     int t = pc_ui_settings_page_index("me.test/tweaks");
-    CHECK(t == 7 && !std::strcmp(pc_ui_settings_page_id(t), "me.test/tweaks")); // after every core page
+    CHECK(t == 11 && !std::strcmp(pc_ui_settings_page_id(t), "me.test/tweaks")); // after every core page
     CHECK(!std::strcmp(pc_ui_settings_page_title(t), "Tweaks") && !std::strcmp(pc_ui_settings_page_help(t), "Mine."));
     CHECK(pc_ui_settings_rows(t) == 6);
     pc_ui_setting_row r;
     CHECK(pc_ui_settings_row(t, 0, &r) && r.kind == PC_UI_SET_HEADER && !r.enabled);
     // a catalog setting on another page: the same row, its own label here
-    CHECK(pc_ui_settings_row(t, 1, &r) && !std::strcmp(r.id, "widescreen") && !std::strcmp(r.label, "Wide"));
-    CHECK(pc_ui_settings_change(t, 1, 1) == 1 && pc_gte_widescreen == 1 && value(D, "widescreen") == "On");
-    CHECK(pc_ui_settings_change(t, 1, 1) == 1 && pc_gte_widescreen == 0);
+    CHECK(pc_ui_settings_row(t, 1, &r) && !std::strcmp(r.id, "view_aspect") && !std::strcmp(r.label, "Wide"));
+    pc_view_mode = 0;
+    CHECK(pc_ui_settings_change(t, 1, 1) == 1 && pc_view_mode == 1 && value(D, "view_aspect") == "16:9");
+    CHECK(pc_ui_settings_change(t, 1, -1) == 1 && pc_view_mode == 0);
     // the provider's row
     CHECK(pc_ui_settings_row(t, 2, &r) && r.kind == PC_UI_SET_SLIDER && !std::strcmp(r.value, "2"));
     CHECK(pc_ui_settings_change(t, 2, 1) == 1 && speed == 3 && pc_ui_settings_set(t, 2, 20) == 1 && speed == 10);
@@ -690,10 +764,10 @@ static void page_model()
     pc_ui_settings_flush();
     CHECK(pc_ui_settings_row(t, 4, &r) && r.kind == PC_UI_SET_ACTION && !r.enabled && !std::strcmp(r.label, "Save now"));
     CHECK(pc_ui_settings_activate(t, 4) == 0);
-    pc_ui_settings_change(D, find(D, "widescreen"), 1);
+    pc_ui_settings_change(D, find(D, "view_aspect"), 1);
     int saves = stub.saves;
     CHECK(pc_ui_settings_row(t, 4, &r) && r.enabled && pc_ui_settings_activate(t, 4) == 1 && stub.saves == saves + 1);
-    pc_ui_settings_change(D, find(D, "widescreen"), 1);
+    pc_ui_settings_change(D, find(D, "view_aspect"), 1);
     pc_ui_settings_flush();
     // a link: the page it opens
     CHECK(pc_ui_settings_row(t, 5, &r) && r.kind == PC_UI_SET_LINK && !std::strcmp(r.value, "Display"));
@@ -703,7 +777,7 @@ static void page_model()
     CHECK(std::strstr(buf, "\"kind\":\"header\"") && std::strstr(buf, "\"kind\":\"link\"")
         && std::strstr(buf, "\"page\":\"display\""));
     // the plugin goes: its page with it
-    CHECK(pc_option_pages_remove_source("me.test") == 1 && pc_ui_settings_pages() == 7);
+    CHECK(pc_option_pages_remove_source("me.test") == 1 && pc_ui_settings_pages() == 11);
     pc_ui_settings_set_provider(nullptr);
     CHECK(pc_ui_settings_catalog_index("plugin:me.test/speed") == -1);
 }

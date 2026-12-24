@@ -1,3 +1,4 @@
+#include "pc/src/status_catalog.h"
 #include "143C.h"
 #include "64.h"
 #include "pc/src/game/MENU/MAINMENU.PRG/C48.h"
@@ -8,10 +9,12 @@
 #include "build/assets/MENU/MENU2.PRG/battleAbilities.h"
 #include "build/assets/MENU/MENU2.PRG/battleAbilitiesMenu.h"
 #include <memory.h>
+#include "pc/src/disc_text.h"
 
 static u_short _battleAbilityMenuStrings[] = {
 #include "build/assets/MENU/MENU2.PRG/battleAbilitiesMenu.vsString"
 };
+PC_DISC_TEXT(_battleAbilityMenuStrings, "MENU/MENU2.PRG/battleAbilitiesMenu");
 
 /**
  * Displays the unlock message.
@@ -42,7 +45,7 @@ static int _breakArtUnlocked(int init)
         }
 
         if (vs_main_artsStatus.kills.weaponCategories[weaponCategoryMod]
-            < vs_main_artsPointsRequirements[weaponCategoryMod][actionId]) {
+            < pc_break_art_threshold(weaponCategoryMod, actionId)) {
             return 1;
         }
 
@@ -59,7 +62,7 @@ static int _breakArtUnlocked(int init)
         vs_main_actions[actionId].unlocked = 1;
         messageTimeout = 120;
 
-    } else if (vs_battle_textBoxes[7].flags.done) {
+    } else if (vs_battle_textBoxes[7].flags.frame.done) {
         if ((messageTimeout == 0) || (vs_main_buttonsPressed.pad[0].low != 0)) {
             return 1;
         }
@@ -161,13 +164,13 @@ static int _battleAbilityUnlocked(int initialize)
 
         if ((i == 22)
             || (vs_main_artsStatus.kills.total
-                < vs_main_battleAbilitiesPointsRequirements[i])) {
+                < pc_battle_ability_threshold(i))) {
             return 1;
         }
 
         ++vs_main_artsStatus.kills.battleAbilitiesUnlocked;
 
-        memset(vs_menu_frameworkMenuMemory.unk34, 0, sizeof vs_menu_frameworkMenuMemory.unk34);
+        memset(vs_menu_frameworkMenuMemory.abilityUnlockCursors, 0, sizeof vs_menu_frameworkMenuMemory.abilityUnlockCursors);
 
         remainingChainAbilityCount = 0;
 
@@ -395,7 +398,7 @@ static int _battleAbilityUnlocked(int initialize)
         break;
 
     case showMessage:
-        if (vs_battle_textBoxes[7].flags.done) {
+        if (vs_battle_textBoxes[7].flags.frame.done) {
             if ((timeout == 0) || (vs_main_buttonsPressed.pad[0].low != 0)) {
                 return 1;
             }

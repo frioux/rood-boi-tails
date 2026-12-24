@@ -32,8 +32,8 @@ void vs_mpd_decode(vs_mpd_file* out, const void* file);
  * the parts. vs_znd_decode (146C.c) reads it once; the parts stay raw in the file's buffer, which the zone loader frees after it copies
  * what it keeps.
  *
- *   +0x00 i32 offset, i32 length: the MPD table (one vs_main_CdFile per room)
- *   +0x08 i32 offset, i32 length: the enemy part: i32 count N, N vs_main_CdFile (the ZUD files), N enemy records of 0x464 bytes
+ *   +0x00 i32 offset, i32 length: the MPD table (one vs_main_CdFile per room; the zone loader keeps it as vs_main_DataFile)
+ *   +0x08 i32 offset, i32 length: the enemy part: i32 count N, N vs_main_CdFile (the ZUD files; kept as vs_main_DataFile), N enemy records of 0x464 bytes
  *   +0x10 i32 offset, i32 length: the images (loadZndTims)
  *   +0x18 i32 music id
  */
@@ -49,7 +49,7 @@ void vs_znd_decode(vs_znd_file* out, const void* file);
 typedef struct {
     short width;
     short height;
-    short unk4;
+    short heightOrigin;
     short cellCount;
 } _mpdRoomCollisionMapSection;
 
@@ -110,13 +110,13 @@ typedef struct {
     u_int unk0_5 : 3;
     u_int unk0_8 : 1;
     u_int unk0_9 : 1;
-    u_int unk0_10 : 3;
+    u_int passability : 3;
     u_int unk0_13 : 1;
     u_int unk0_14 : 1;
     u_int unk0_15 : 1;
     u_int unk0_16 : 1;
     u_int unk0_17 : 1;
-    u_int unk0_18 : 2;
+    u_int occlusionAndFloorFlags : 2;
     u_int unk0_19 : 12;
 } _mpdRoomSection3;
 
@@ -124,67 +124,75 @@ typedef struct {
     short tileX;
     short tileZ;
     short floorLayer;
-    short unk6;
+    short kind;
     union {
         short s16;
         struct {
             char state;
-            char unk1;
+            char effectId;
         } lock;
-    } unk8;
-    char unkA;
-    char unkB;
+    } lockState;
+    union {
+        char activation;
+        char savePointId;
+        char lockDelayFrames;
+    } parameter;
+    char markerFade;
 } _mpdRoomSection9;
 
 typedef struct {
     _mpdRoomSection9 trigger;
     short keyOrSigil;
-    short unkE;
+    union {
+        struct {
+            short isOpen;
+        } door;
+        struct {
+            short requiredItemId;
+        } chest;
+    } interaction;
     short linkedLockIndex;
-    char unk12;
+    char isTriggered;
     char delayFrames;
 } _mpdRoomSectionA;
 
 typedef struct {
-    int unk0[5];
-    int unk14;
-    int unk18;
-    int unk1C;
-    int unk20;
+    int backgroundColors[5];
+    VECTOR backgroundRotation;
     int unk24;
     int unk28;
-    int unk2C;
+    int freezeEffectId;
     char isWorkshop;
-    char unk31;
+    char environmentFlags;
     char trapLevel;
     char unk33;
-    short unk34;
-    short unk36;
-    short unk38;
-    short unk3A;
-    short unk3C;
-    short unk3E;
-    short unk40;
-    short unk42;
-    short unk44;
-    short unk46;
+    short weatherKind;
+    short windDirection;
+    short windDirectionLimit;
+    short windDirectionInterval;
+    short weatherIntensity;
+    short weatherIntensityLimit;
+    short weatherIntensityInterval;
+    short windStrength;
+    short windStrengthLimit;
+    short windStrengthInterval;
     union {
         short s16[2];
         int s32;
-    } unk48[2];
+    } weatherArea[2];
     short sceneId;
-    short unk52;
-    short unk54;
-    short unk56;
+    short fallDestinationZone;
+    short fallDestinationRoom;
+    short opaque56;
 } _mpdRoomSectionB;
 
 typedef struct {
     int unk0;
-    int unk4;
-    int unk8;
-    u_int unkC; /* from the section's start: the entries after the header */
-    u_int unk10; /* the same, past the first unk4 / 4 words; 0 when the section has no more */
-    int unk14[0];
+    int firstArraySize;
+    int hasSecondArray;
+    u_int firstArrayOffset; /* from the section's start: the entries after the header */
+    u_int secondArrayOffset; /* the same, past the first firstArraySize / 4 words; 0 when the section has no more */
+    int payload[0];
 } _mpdRoomSectionE;
 PSX_ASSERT_SIZE(_mpdRoomSectionE, 0x14);
 
@@ -213,37 +221,37 @@ typedef struct {
 } _mpdRoomSection11;
 
 typedef struct {
-    u_int unk0_0 : 8;
+    u_int sceneObjectId : 8;
     u_int unk0_8 : 1;
-    u_int unk0_9 : 1;
-    u_int unk0_10 : 2;
-    u_int unk0_12 : 2;
-    u_int unk0_14 : 2;
+    u_int isHidden : 1;
+    u_int endWaypoint : 2;
+    u_int swapsColorsWhenFrozen : 2;
+    u_int startWaypoint : 2;
     u_int unk0_16 : 7;
     u_int unk0_23 : 3;
-    u_int unk0_26 : 1;
-    u_int unk0_27 : 2;
-    u_int unk0_29 : 3;
-    u_int unk4_0 : 1;
+    u_int isMovingForward : 1;
+    u_int currentWaypoint : 2;
+    u_int currentSegment : 3;
+    u_int isWaiting : 1;
     u_int unk4_1 : 7;
-    u_int unk4_8 : 2;
+    u_int terminalWaypoint : 2;
     u_int unk4_10 : 6;
-    u_int unk4_16 : 16;
-    VECTOR unk8[10];
-    int unkA8;
-    int unkAC;
-    int unkB0;
-    _mpdRoomSection3 unkB4;
+    u_int motionTicks : 16;
+    VECTOR waypoints[10];
+    int positionX;
+    int positionY;
+    int positionZ;
+    _mpdRoomSection3 tileCell;
 } _mpdRoomSection12;
 
 typedef struct {
     short tileX;
     short tileZ;
-    short unk4;
-    short unk6;
+    short layer;
+    short lidRotationId;
     short isOpen;
     short unkA;
-    short unkC;
+    short lockLevel;
     short unkE;
     short openedFlag;
     short facing;
@@ -258,9 +266,9 @@ typedef struct {
 } _zoneContextBounds;
 
 typedef struct {
-    char unk0;
-    char unk1;
-    short unk2;
+    char isLoaded;
+    char isDisplayed;
+    short roomIndex;
     struct {
         u_int geometrySectionLen;
         u_int collisionMapSectionLen;
@@ -354,7 +362,7 @@ typedef struct {
     /* 0x11 */ char costType;
     /* 0x12 */ char cost;
     /* 0x13 */ char material;
-    /* 0x14 */ char unk14;
+    /* 0x14 */ char recoveryDelay;
     /* 0x15 */ char gemSlots;
     /* 0x16 */ char gemEffects;
     /* 0x17 */ char index;
@@ -373,7 +381,7 @@ typedef struct {
     /* 0x108 */ char wepId;
     /* 0x109 */ char damageTypeValue;
     /* 0x10A */ char risk;
-    /* 0x10B */ char unk10B;
+    /* 0x10B */ char recoveryDelay;
     /* 0x10C */ char dropRate;
     /* 0x10D */ u_char index;
     /* 0x10E */ u_char damageType;
@@ -390,7 +398,7 @@ typedef struct {
     /* 0x122 */ u_short baseAgility;
     /* 0x124 */ vs_battle_range_t range;
     /* 0x128 */ vs_battle_classAffinityCurrent classAffinityCurrent;
-    /* 0x168 */ short unk168[8];
+    /* 0x168 */ short affinityModifiers[8];
     /* 0x178 */ vs_battle_classAffinityBaseline classAffinityBaseline;
     /* 0x198 */
 } vs_battle_uiWeapon;
@@ -415,7 +423,7 @@ typedef struct {
     /* 0x0EE */ u_short baseAgility;
     /* 0x0F0 */ char types[4];
     /* 0x0F4 */ vs_battle_classAffinityCurrent classAffinityCurrent;
-    /* 0x134 */ short unk134[8];
+    /* 0x134 */ short affinityModifiers[8];
     /* 0x144 */ vs_battle_classAffinityBaseline classAffinityBaseline;
     /* 0x164 */
 } vs_battle_uiShield;
@@ -432,9 +440,9 @@ typedef struct {
     /* 0x3E */ u_short baseAgility;
     /* 0x40 */ u_short types[4];
     /* 0x48 */ vs_battle_classAffinityCurrent classAffinityCurrent;
-    /* 0x88 */ short unk88[8];
+    /* 0x88 */ short affinityModifiers[8];
     /* 0x98 */ char dropRate;
-    /* 0x99 */ char unk99;
+    /* 0x99 */ char opaque99;
     /* 0x9A */ u_char index;
     /* 0x9B */ u_char unk9B;
     /* 0x9C */ vs_battle_classAffinityBaseline classAffinityBaseline;
@@ -486,8 +494,8 @@ typedef struct {
 typedef struct {
     short id;
     char index : 4;
-    char unk2_4 : 4;
-    char unk3;
+    char effectModelId : 4;
+    char opaque3;
 } vs_battle_actor_unk8C0;
 
 typedef struct {
@@ -566,21 +574,21 @@ typedef struct {
     /* 0x028 */ u_short totalIntelligence;
     /* 0x02A */ u_short agility;
     /* 0x02C */ u_short totalAgility;
-    /* 0x02E */ char unk2E;
-    /* 0x02F */ char unk2F;
-    /* 0x030 */ char unk30;
-    /* 0x031 */ char unk31;
-    /* 0x032 */ char unk32;
-    /* 0x033 */ char unk33;
-    /* 0x034 */ u_int unk34 : 8;
-    /* 0x035 */ u_int unk35 : 8;
-    /* 0x036 */ u_int unk36 : 8;
+    /* 0x02E */ char baseWalkSpeed;
+    /* 0x02F */ char baseRunSpeed;
+    /* 0x030 */ char movementClass;
+    /* 0x031 */ char walkSpeed;
+    /* 0x032 */ char gaitClass;
+    /* 0x033 */ char runSpeed;
+    /* 0x034 */ u_int mobilityLimb0 : 8;
+    /* 0x035 */ u_int mobilityLimb1 : 8;
+    /* 0x036 */ u_int defaultTargetLimb : 8;
     /* 0x037 */ u_int enemyClass : 3;
     /* 0x037 */ u_int reach : 5;
     /* 0x038 */ u_int currentRange : 8;
-    /* 0x039 */ u_int unk39 : 8;
-    /* 0x03A */ u_int unk3A : 8;
-    /* 0x03B */ u_int unk3B_0 : 3;
+    /* 0x039 */ u_int currentRangeY : 8;
+    /* 0x03A */ u_int currentRangeZ : 8;
+    /* 0x03B */ u_int currentAttackShape : 3;
     /* 0x03B */ u_int currentAttackShapeAngle : 5;
     /* 0x03C */ vs_battle_uiWeapon weapon;
     /* 0x1D4 */ vs_battle_uiShield shield;
@@ -592,71 +600,86 @@ typedef struct {
     /* 0x948 */ int statuses;
     /* 0x94C */ u_char statusTimers[8];
     /* 0x954 */ u_short actionRecoveryTimer;
-    /* 0x956 */ u_char unk956_0 : 1;
+    /* 0x956 */ u_char cancelsHitResults : 1;
     /* 0x956 */ u_char isAnalyzed : 1;
-    /* 0x956 */ u_char unk956_2 : 6;
+    /* 0x956 */ u_char recoveryDelayBonus : 6;
     /* 0x957 */ u_char actorId;
     /* 0x958 */ vs_battle_uiMisc miscItem;
     /* 0x95C */ int unk95C;
-    /* 0x960 */ vs_battle_uiMiscRand unk960;
+    /* 0x960 */ vs_battle_uiMiscRand randomDropItem;
     /* 0x964 */
 } vs_battle_actor2;
 
 typedef struct vs_battle_actor {
     /* 0x00 */ struct vs_battle_actor* next;
     /* 0x04 */ int id;
-    /* 0x08 */ u_char unk8;
-    /* 0x09 */ u_char unk9;
-    /* 0x0A */ u_char unkA;
-    /* 0x0B */ u_char unkB;
-    /* 0x0C */ int unkC;
+    /* 0x08 */ u_char commandState;
+    /* 0x09 */ u_char commandOpcode;
+    /* 0x0A */ u_char commandTarget;
+    /* 0x0B */ u_char commandFlags;
+    /* 0x0C */ int commandArg0;
     union {
         u_char u8[4];
         int s32;
-    /* 0x10 */ } unk10;
-    int unk14;
-    u_short unk18;
+    /* 0x10 */ } commandArg1;
+    int commandArg2;
+    u_short modelId;
     u_short subType;
-    u_short unk1C;
-    u_char unk1E;
-    u_char unk1F;
+    u_short allegiance;
+    u_char facing;
+    u_char combatPose;
     int weaponDrawn;
-    u_char unk24;
+    u_char interactionFlags;
     u_char equippedWeaponCategory;
-    u_char unk26;
-    u_char unk27;
+    u_char retainAfterDefeat;
+    u_char roomSpawnIndex;
     u_char defeated;
-    u_char unk29;
-    u_char unk2A;
-    u_char unk2B;
+    u_char killCounted;
+    u_char bladeId;
+    u_char shieldId;
     union {
         u_char u8[4];
         int s32;
-    } unk2C;
+    } lastTriggerTile;
     union {
         u_int raw;
         u_short half[2];
         u_char byte[4];
         struct {
-            u_short unk30_0 : 4;
-            u_short unk30_4 : 5;
-            u_int unk30_9 : 5;
+            u_short linkGroup : 4;
+            u_short decisionCallbackIndex : 5;
+            u_int linkedActorGroup : 5;
             u_int unk30_14 : 18;
         } bits;
     } flags30;
-    int unk34;
-    int unk38;
-    vs_battle_actor2* unk3C;
-    int unk40;
-    vs_actors_ModelInstance* unk44;
-    vs_battle_actor4* unk48[2];
+    int spawnAiSettings;
+    int aiSettings;
+    vs_battle_actor2* stats;
+    int allocationKind;
+    vs_actors_ModelInstance* model;
+    vs_battle_actor4* equipmentModels[2];
 } vs_battle_actor;
+
+/* C view of the stats pointer in the shared battle actor record. */
+typedef struct __attribute__((may_alias)) {
+    u_char beforeStats[__builtin_offsetof(vs_battle_actor, stats)];
+    vs_battle_actor2* stats;
+} vs_battle_ActorStatsView;
+
+_Static_assert(__builtin_offsetof(vs_battle_ActorStatsView, stats)
+    == __builtin_offsetof(vs_battle_actor, stats), "battle actor stats pointer layout");
+
+static inline vs_battle_actor2* vs_battle_actorStats(const void* actor)
+{
+    const vs_battle_ActorStatsView* view = actor;
+    return view->stats;
+}
 
 typedef struct {
     struct {
-        vs_battle_actor unk0;
-        vs_battle_actor2 unk50;
-    } unk0;
+        vs_battle_actor record;
+        vs_battle_actor2 stats;
+    } actorAndStats;
     vs_actors_ModelInstance model;
     MATRIX unk6C[8];
     int unk16C;
@@ -665,9 +688,9 @@ typedef struct {
 } vs_battle_actor_dat2;
 
 typedef struct {
-    vs_battle_actor_dat2 unk0;
+    vs_battle_actor_dat2 actor;
     /* the rest of the object: its room runs from unk9B4 */
-    char unkB2C[VS_OBJECT_REGION - (sizeof(vs_battle_actor_dat2) - __builtin_offsetof(vs_battle_actor_dat2, model))];
+    char body[VS_OBJECT_REGION - (sizeof(vs_battle_actor_dat2) - __builtin_offsetof(vs_battle_actor_dat2, model))];
     vs_battle_actor4 modelSlots[2];
 } vs_battle_actor_dat;
 
@@ -705,14 +728,18 @@ typedef struct {
     char unk23;
 } vs_battle_manualDisplayState_t;
 
-typedef struct {
-    char unk0[0x464];
+typedef union {
+    char bytes[0x464];
+    struct {
+        char subtypeBytes[2];
+        char characterKind;
+    } header;
 } _zndEnemy;
 
 typedef struct {
     u_char unk0;
     u_char unk1;
-    u_char unk2;
+    u_char hidden;
     u_char unk3;
     int unk4;
     int unk8;
@@ -727,10 +754,10 @@ typedef struct {
 
 typedef struct {
     int zndId;
-    vs_main_CdFile* mpdLbas;
+    vs_main_DataFile* mpdFiles;
     int zndEnemyCount;
     _zndEnemy* zndEnemies;
-    vs_main_CdFile* zudFiles;
+    vs_main_DataFile* zudFiles;
     int loadedZudIndexPlusOne;
     vs_main_CdQueueSlot* zudDiscRequest;
     void* zudData;
@@ -738,16 +765,16 @@ typedef struct {
     void* zndData;
     int musicId;
     int musicSlot;
-    int unk30;
+    int musicFadeEnabled;
     int mapId;
-    int unk38;
+    int reserved38;
     short tileColumns;
     short tileRows;
     _zoneContextBounds bounds;
-    int unk48;
-    int unk4C;
-    int unk50;
-    int unk54;
+    int reserved48;
+    int reserved4c;
+    int reserved50;
+    int reserved54;
     vs_main_CdQueueSlot* mpdCdFile;
     void* mpdData;
     u_int mpdEnemyCount;
@@ -758,8 +785,8 @@ typedef struct {
 typedef struct {
     int x;
     int y;
-    int unk8;
-    int unkC;
+    int reserved08;
+    int reserved0c;
 } vs_render_FramebufferEffectTranslation;
 
 typedef struct {
@@ -773,26 +800,26 @@ typedef struct {
     _sphericalValues values;
     _sphericalValues delta;
     int initialDistance;
-    int unk24;
+    int zoomVelocity;
     int speed;
 } _sphericalCamera;
 
 typedef struct {
-    short unk0;
-    short unk2;
-    short unk4;
-    short unk6;
+    short positionX;
+    short positionY;
+    short positionZ;
+    short queueDelay;
     union {
         char u8[2];
         u_short u16;
-    } unk8;
-    char unkA;
-    char unkB;
-    u_short unkC;
-    char unkE;
+    } key;
+    char limb;
+    char frame;
+    u_short value;
+    char colorFlags;
     char displayTextLen;
-    short unk10;
-    short unk12;
+    short scaleX;
+    short scaleY;
     char displayText[4];
 } D_800F1BAC_t;
 
@@ -857,7 +884,7 @@ typedef struct {
     vs_battle_uiEquipment equip;
     char material;
     char dropRate;
-    char unk32;
+    char opaque32;
     char index;
 } _armorIntermediate;
 
@@ -871,7 +898,7 @@ typedef struct {
 
 typedef struct {
     u_short id;
-    char unk2;
+    char effectModel;
     char index;
 } _actions;
 
@@ -891,24 +918,27 @@ typedef struct {
     u_short subType;
     char characterKind;
     u_int reach : 5;
-    u_int unk3_5 : 3;
+    u_int enemyClass : 3;
     char name[24];
     short hp;
     short mp;
     char strength;
     char intelligence;
     char agility;
-    char unk23;
-    char unk24;
+    char recoveryDelayBonus;
+    union {
+        char material;
+        char movementClass;
+    } body;
     char walkSpeed;
-    char unk26;
+    char gaitClass;
     char runSpeed;
-    int unk28;
-    int unk2C;
-    char unk30;
-    char unk31;
-    char unk32;
-    char unk33;
+    int statusImmunities;
+    int aiSettings;
+    char mobilityLimb0;
+    char mobilityLimb1;
+    char defaultTargetLimb;
+    char reserved33;
     vs_battle_weaponIntermediate weapon;
     vs_battle_shieldIntermediate shield;
     _accessoryIntermediate accessory;
@@ -916,14 +946,15 @@ typedef struct {
     int mpdIdentifer;
 } vs_battle_charInitData;
 
-typedef struct {
-    int unk0;
-    short unk4;
-    short unk6;
+typedef union {
+    struct {
+        int actorWord;
+    } actor;
+    SVECTOR position;
 } func_8006CE70_t;
 
 void vs_battle_armDefenseAbilityTimingWindow(int);
-void func_8006CDB8(int);
+void vs_effects_signalActorEffectAnimation(int);
 void vs_battle_applyActionSourceEffects(int, func_8006CE70_t*);
 void vs_battle_applyActionTargetEffects(int, func_8006CE70_t*);
 void vs_actors_rememberEnemy(int, int);
@@ -950,11 +981,11 @@ void vs_battle_copyUiShieldStats(vs_main_inventoryShield*, vs_battle_uiShield*);
 void vs_battle_copyUiArmorStats(vs_main_inventoryArmor*, vs_battle_uiArmor*);
 void vs_battle_copyUiAccessoryStats(vs_main_inventoryArmor*, vs_battle_uiAccessory*);
 void vs_battle_nop0(vs_battle_actor2*);
-void func_8006C480(int, int);
-void func_8006C4A4(int, int);
-int func_8006C84C(int);
+void vs_effects_makeWeaponTrailRequest(int, int);
+void vs_effects_fadeWeaponTrails(int, int);
+int vs_effects_queueActionImpactEffects(int);
 void vs_field_disableTrapAtPosition(func_8006CE70_t*);
-void func_8006CE50(void);
+void vs_field_freezeRoomGimmicksTemporarily(void);
 void vs_field_applyUnlockEffectToRoomObject(func_8006CE70_t*);
 int vs_battle_getCameraRoll(void);
 void vs_battle_lookAt(VECTOR* from, VECTOR* to, MATRIX* mat);
@@ -973,11 +1004,11 @@ vs_battle_actor* vs_actors_createActorWithEquipment(int arg0, int arg1, int blad
     int shieldWepId, int shieldMaterial, vs_battle_objectData_flags* arg6, int arg7);
 void vs_field_resetCameraToAshley(void);
 int vs_battle_syncCameraAnglesFromPosition(_sphericalCamera*);
-int func_8007BD8C(int);
+int vs_battle_setUiHidden(int);
 void vs_battle_setCameraRoll(int arg0);
 void vs_render_buildCameraViewMatrix(void);
-void func_8007B0FC(void);
-void func_8007B104(void);
+void vs_battle_noOpForClearCommandFlag(void);
+void vs_battle_noOpForSetCommandFlag(void);
 void vs_render_transformSceneColors(int, int, short, short, short);
 void vs_render_transformActorColors(int, int, int, short, short, short);
 void vs_render_transformBackgroundColors(int, int, short, short, short);
@@ -985,33 +1016,33 @@ void vs_battle_beginEventRewardResults(void);
 void vs_battle_beginPostActionRewards(void);
 int vs_battle_updateRewardSequence(void);
 void vs_items_presentScriptedLoot(int, int, int, int);
-void func_8007BBB8(int, int);
+void vs_battle_forgetZoneEnemies(int, int);
 void vs_state_startSceneTimer(int, int, int);
 void vs_field_cancelPendingRoomVisit(void);
-int func_8007C8F8(int);
+int vs_actors_queueAshleyModelLoad(int);
 void vs_field_setCameraPitchPreset(int);
 int vs_actors_countActorsByDisposition(int);
 void vs_state_resetSceneTimer(void);
 void vs_state_setSceneTimerPaused(int);
 int vs_field_setFirstPersonViewDisabled(int);
 int vs_audio_setZoneMusicSwitchEnabled(int);
-void func_8007BE20(int, int);
-void func_8007BEC4(int);
-int func_8007BEE4(void);
-void func_8007BF04(void);
-int func_8007BF0C(void);
-void func_8007BF2C(void);
-void func_8007BF4C(void);
+void vs_effects_startScriptedActorEffect(int, int);
+void vs_effects_releaseScriptedEffectTrigger(int);
+int vs_effects_scriptedEffectPlaybackState(void);
+void vs_effectNop(void);
+int vs_effects_isScriptedEffectTriggerReady(void);
+void vs_field_showPrimaryRoomGeometry(void);
+void vs_field_hidePrimaryRoomGeometry(void);
 void vs_actors_enableAllActorModels(void);
 void vs_actors_disableAllActorModels(void);
 void vs_battle_setActorBattleMode(int, int);
 void vs_actors_restoreActorVitals(int);
 void vs_battle_preserveAshleyStatuses(void);
-void func_8007C348(int, int);
+void vs_battle_triggerActorDeath(int, int);
 int vs_state_selectTickSpeed(int arg0);
 int vs_field_screenTransitionPhase(void);
-void func_8007C404(void);
-void func_8007C424(void);
+void vs_event_showFieldDisplay(void);
+void vs_event_hideFieldDisplay(void);
 void vs_field_configureScreenTransition(int, int, int);
 void vs_field_setTransitionWipeAngle(int);
 void vs_field_beginScreenFadeOut(int, int, int);
@@ -1028,12 +1059,12 @@ void vs_actors_queueSharedSequenceWithTextures(int, int, int);
 void vs_battle_loadEtm(int, int, int);
 void vs_actors_releaseSequenceEffectTextures(int);
 void vs_actors_setSharedSequenceBank(int);
-int func_8007CCAC(void);
+int vs_battle_queryFreeObjectDataSlot(void);
 void vs_battle_setFarClip(int arg0, int arg1);
 void vs_battle_initialiseCameraFromSpherical(VECTOR*, VECTOR*, int, int);
 int vs_actors_findActorByModelId(int);
 vs_battle_actor* vs_actors_isBattleActorSlot(int actorId);
-void func_8007CFF8(int, SVECTOR*);
+void vs_battle_walkActorToCoordinate(int, SVECTOR*);
 int vs_actors_isScriptedActorPathFinished(int);
 int vs_actors_setActorLogicEnabled(int, int);
 int vs_actors_setOtherActorLogicEnabled(int);
@@ -1041,8 +1072,8 @@ void vs_actors_setActorDetached(int, int);
 int vs_battle_isActionUnlocked(u_int);
 void vs_battle_setActionUnlocked(u_int);
 void vs_actors_removeActorAtSlot(int);
-void func_8007D3F8(void);
-void func_8007DF48(void);
+void vs_render_initializeFramebufferEffect(void);
+void vs_render_initializeTexturePages(void);
 void vs_battle_setProjectionDistance(int);
 void vs_battle_getCameraPosition(VECTOR* outPosition);
 void vs_battle_setCameraPosition(VECTOR* inPosition);
@@ -1059,12 +1090,12 @@ void vs_render_setFramebufferEffectDepth(u_int arg0);
 void vs_render_setFramebufferEffectPreviousFrame(int arg0);
 int vs_render_reserveTexturePages(u_int, u_int, int);
 int vs_render_retireTexturePages(u_int, u_int, int);
-int func_8007E180(int arg0);
-int func_8007E1C0(int arg0);
+int vs_content_acquireOverlayWorkspace(int arg0);
+int vs_content_releaseOverlayWorkspace(int arg0);
 int vs_battle_itemIdIsInInventory(int);
 void vs_battle_inflictActorStatuses(int, vs_battle_actor2*);
 void vs_battle_setDoorEntered(void);
-int func_80089104(void);
+int vs_field_getZoneSoundFileId(void);
 void vs_field_setFieldRenderingEnabled(int arg0);
 int vs_field_currentSavePointId(void);
 void vs_items_clearRoomLootList(void);
@@ -1082,7 +1113,7 @@ void vs_field_setRoomTint(D_800F4538_unk58_2*, int);
 _mpdRoomSection3* vs_field_collisionCellAt(u_int arg0, u_int arg1, int arg2);
 void vs_battle_setRoomsUnk0(vs_battle_scene*);
 void vs_field_resetGimmickAnimationQueue(void);
-int func_8008B808(int, int, int, int);
+int vs_battle_setTileBlocked(int, int, int, int);
 int vs_battle_getCurrentSceneId(void);
 int vs_battle_inWorkshop(void);
 void vs_battle_setDoorEntered2(int arg0);
@@ -1128,11 +1159,11 @@ extern _mpdRoomDoorSection_t vs_field_entranceDoorRecord;
 extern short vs_field_minimapSlideFrame;
 extern char vs_field_isMinimapVisible;
 extern int vs_battle_submenuState;
-extern int D_800F1CE0[8];
+extern int vs_field_backgroundReferenceVectors[8];
 extern int vs_battle_screenTransitionAlpha;
 extern vs_battle_cameraTransition_t* vs_battle_cameraTransition;
 extern u_int vs_battle_screenTransitionStep;
 extern int vs_battle_screenTransitionEffect;
 extern int vs_battle_screenTransitionWipeAngle;
 extern int vs_battle_screenTransitionSpeed;
-extern void* D_800F4930;
+extern void* vs_actors_primarySequenceBuffer;

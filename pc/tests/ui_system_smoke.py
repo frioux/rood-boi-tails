@@ -51,7 +51,7 @@ in the save room with ui_menus on; Triangle, L1 (System). One row per page:
     Circle; Reset to defaults puts both back; Circle on Triangle + a pushed
     "m" binds it (bind_key_triangle m saved); in the field "m" opens the menu
   - Display: Widescreen On: pc_gl_view is 16:9 (its outermost 32 px column
-    the tinted ground), widescreen 1 saved; Window
+    the tinted ground), view_aspect 16:9 saved; Window
     Right = Borderless (system RPC), applied and saved at once without
     "Keep these settings?" (only the exclusive fullscreen mode asks:
     options_confirm_smoke)
@@ -68,7 +68,6 @@ import shutil
 import struct
 import sys
 import tempfile
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pc/tools"))
@@ -214,17 +213,17 @@ def main():
 
     def settle(polls=2000):
         """Let the page's scroll animation finish (RPC ui_menu at_rest): it
-        runs on real time, not vsyncs, and a focus move stops it where it was
-        (the pointer's row positions assume the page at its top: settle on
-        the first row). The paused game redraws after every request, so
-        polling alone lets it finish; `polls` only bounds a hang."""
+        steps by the game's vsyncs (a redraw of the paused game steps
+        nothing, so each poll runs one), and a focus move stops it where it
+        was (the pointer's row positions assume the page at its top: settle
+        on the first row)."""
         for _ in range(polls):
             s = game.call("ui_menu")
             if "at_rest" not in s:
                 raise Timeout("RPC ui_menu has no at_rest (an older game?)")
             if s["at_rest"]:
                 return
-            time.sleep(0.01)
+            game.run(1)
         raise Timeout(f"the System page still gliding after {polls} polls")
 
     def leave():
@@ -254,6 +253,12 @@ def main():
         resets_before = cam["resets"]
 
         game.call("ui_menu", modern=True)
+        import numpy as np
+        from PIL import Image
+        game.run(60)
+        play_shot = out / "preview-play.png"
+        game.present_screenshot(play_shot)  # the field in play, before the menu opens
+        play_image = np.asarray(Image.open(play_shot).convert("RGB")).astype(np.float32)
         press("triangle", settle=40)
         press("l1", settle=10)
         s = shell()
@@ -323,8 +328,6 @@ def main():
         check(r2["value"] == r["value"] and sysv()["dirty"] == dirty and g["aa_downsample"]
               == game.call("graphics")["aa_downsample"], f"Right on the greyed row changes nothing ({r2['value']})")
         # the preview: Square held on a row that offers one hides the menu for the live 3D view
-        import numpy as np
-        from PIL import Image
         r = goto_row("emissive")
         settle()
         menu_shot = out / "preview-menu.png"
@@ -332,10 +335,20 @@ def main():
         menu_image = np.asarray(Image.open(menu_shot).convert("RGB")).astype(np.int16)
         game.call("input", buttons=["square"], vsyncs=40)
         wait(lambda: sysv().get("peek"), "the preview on", limit=30, step=1)
+        # the game's dim of the room (a menu open) fades out over ui_preview_fade: the field as bright as in play
+        wait(lambda: sysv().get("peek_level", -1) >= 0.999, "the room's dim faded out", limit=60, step=1)
         peek_shot = out / "preview-peek.png"
         game.present_screenshot(peek_shot)
         peek_image = np.asarray(Image.open(peek_shot).convert("RGB")).astype(np.int16)
         changed = float((np.abs(peek_image - menu_image).max(axis=2) > 16).mean())
+        H, W = play_image.shape[:2]
+        band = (slice(int(H * 0.22), int(H * 0.62)), slice(int(W * 0.05), int(W * 0.95)))  # (the HUD and the readout lie outside)
+        bright = float(peek_image[band].mean() / play_image[band].mean())
+        peek_font = sysv().get("peek_font", "")
+        check(peek_font.endswith(".ttf"),  # ("": ImGui's own monospace font, the dev tools')
+              f"the readout is set in the theme's name font, as the page's row labels ({peek_font!r})")
+        check(abs(bright - 1.0) < 0.08,
+              f"the preview shows the field as bright as in play (the middle band {bright:.3f} of it; the room's menu dim faded out)")
         before = r["value"]
         game.call("input", buttons=["square", "right"], vsyncs=4)
         game.run(6)
@@ -349,6 +362,7 @@ def main():
         check(rows()["emissive"]["value"] == before and sysv()["mode"] == "page",
               f"released: the page back ({rows()['emissive']['value']})")
         if not args.out:
+            play_shot.unlink(missing_ok=True)
             menu_shot.unlink(missing_ok=True)
             peek_shot.unlink(missing_ok=True)
         shot("graphics")
@@ -645,16 +659,16 @@ def main():
               f"saved bind_key_triangle m,... ({saved.get('bind_key_triangle')})")
         check(saved.get("bind_pad_circle") != "lefttrigger", f"saved bind_pad_circle default ({saved.get('bind_pad_circle')})")
 
-        # ---- Display (last: widescreen changes the shell's layout) ----
+        # ---- Display (last: the aspect ratio changes the shell's layout) ----
         enter("display")
-        r = goto_row("widescreen")
-        check(r["value"] == "Off" and abs(view_aspect(game)[0] - 4 / 3) < 0.01,
-              f"Display: Widescreen off, the view 4:3 ({view_aspect(game)[1]})")
+        r = goto_row("view_aspect")
+        check(r["value"] == "4:3" and abs(view_aspect(game)[0] - 4 / 3) < 0.01,
+              f"Display: Aspect ratio 4:3, the view 4:3 ({view_aspect(game)[1]})")
         press("right")
         game.run(10)
         aspect, view = view_aspect(game)
-        check(rows()["widescreen"]["value"] == "On" and game.call("graphics")["widescreen"]
-              and abs(aspect - 16 / 9) < 0.01, f"Right: widescreen on, pc_gl_view 16:9 ({view})")
+        check(rows()["view_aspect"]["value"] == "16:9" and game.call("graphics")["view"]["mode"] == 1
+              and abs(aspect - 16 / 9) < 0.01, f"Right: aspect ratio 16:9, pc_gl_view 16:9 ({view})")
         shot("display_169")
         # the tint at 16:9: the view's outermost column is the tinted backdrop (opacity 1)
         leave()
@@ -679,8 +693,8 @@ def main():
         check(not confirm["pending"], f"no Keep these settings? for the window mode ({confirm})")
         wait_clean()
         saved = settings_lines(settings)
-        check(saved.get("widescreen") == "1" and saved.get("window_mode") == "borderless",
-              f"saved widescreen 1, window_mode borderless ({saved.get('widescreen')}, {saved.get('window_mode')})")
+        check(saved.get("view_aspect") == "16:9" and saved.get("window_mode") == "borderless",
+              f"saved view_aspect 16:9, window_mode borderless ({saved.get('view_aspect')}, {saved.get('window_mode')})")
         leave()
 
         # ---- Game group: the original Data screen and back ----
@@ -725,7 +739,7 @@ def main():
             sy = game.call("system")
             g = game.call("graphics")
             aspect, view = view_aspect(game)
-            check(g["widescreen"] and abs(aspect - 16 / 9) < 0.01, f"relaunch: widescreen, the view 16:9 ({view})")
+            check(g["view"]["mode"] == 1 and abs(aspect - 16 / 9) < 0.01, f"relaunch: aspect ratio 16:9, the view 16:9 ({view})")
             check(sy["master_volume"] == 50 and sy["window_mode"] == "borderless"
                   and sy["brightness"] == defaults_title["brightness"] == 50,
                   f"relaunch: volume 50, borderless, brightness 50 ({sy['master_volume']}, {sy['window_mode']}, "

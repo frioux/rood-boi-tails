@@ -4,7 +4,9 @@
  * developer overlay) drawn into a window-sized image, then copied to the
  * swapchain. Settings are gl_present.c's (pc_ph()->gl_filter, pc_post_*, ...). */
 #define _POSIX_C_SOURCE 200809L
+#include "hw_calls.h"
 #include "vk_hw.h"
+#include "frame_cost.h" /* ROOD_PERF: acquire, present and swapchain timings */
 #include "present_header.h" /* the game-owned values the presenter reads (T1 R4a) */
 #include "light_list.h"
 #include "environment.h"
@@ -18,6 +20,7 @@ int pc_vk_shadows_sun(const float dir[3], float matrix[16], float light[4], floa
 #include "post.h"
 #include "emissive.h"
 #include "ui/menu_light.h" /* the model view's studio light */
+#include "actor_rim.h" /* a character's rim light: its slots */
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_vulkan.h>
 #include <math.h>
@@ -25,28 +28,44 @@ int pc_vk_shadows_sun(const float dir[3], float matrix[16], float light[4], floa
 #include <stdlib.h>
 #include <string.h>
 
-extern int pc_display_masked __attribute__((weak)); /* boot_sdk.c SetDispMask */
-extern int pc_hw_active, pc_hw_scale, pc_hw_perspective, pc_gte_widescreen; /* (pc_gte_widescreen: the init's env override only; the presenter reads the header) */
-extern int pc_gl_view[4], pc_gl_display[4];
+extern int pc_hw_active, pc_hw_scale_x, pc_hw_scale, pc_hw_perspective;
+extern int pc_gl_view[4], pc_gl_display[4], pc_present_view_n;
 static pc_post_frame post_frame; /* this present's resolved post profile (post.h) */
 static int post_hdr; /* the present shader's post bit 8: HDR out, the grade pass tone maps */
 static int post_grade_on; /* the grade pass runs this present (emissive texels may exceed 1: post bit 32) */
 void pc_baked_shadow_params(float out[5]); /* lights.cpp */
 extern void pc_scene_bounds(float lo[3], float hi[3]);
 extern char pc_present_capture[400];
+extern unsigned pc_present_capture_scene[2]; /* gl_present.c */
+extern void pc_hw_presented_scene(unsigned*, unsigned*);
 extern int pc_present_burst;
 extern void pc_hw_init(void);
 extern unsigned pc_hw_target(void);
+extern int pc_hw_present_replayed(void);
+extern int pc_hw_restore_held(void); /* gpu_hw.c: after a restore, until the display shows what the game drew since */
+extern float pc_hw_present_blend(void); /* gpu_hw.c */
+extern int pc_hw_present_fade_now(float* fade, float rect[4]); /* gpu_hw.c */
+static void apply_present_fade(pc_post_frame* f)
+{
+    float fade, rect[4];
+    if (!pc_hw_present_fade_now(&fade, rect))
+        return;
+    f->fade = fade;
+    memcpy(f->fade_rect, rect, sizeof f->fade_rect);
+    /* (the grade pass by the image's own fade: the header's was the fade before this vsync's present, so the image after a fade's
+     * last frame ran the pass the frame before it needed; the pass's rounding is not the plain picture's) */
+    f->grade = f->grade_own || fade != 0;
+    f->meter = f->meter_own && f->grade;
+}
 extern void pc_hw_present_done(void);
-extern void pc_hw_set_display(int x, int y, int w, int h);
-extern void pc_hw_supersample(int view_h, int display_h);
+extern void pc_hw_set_display(const pc_present_display* display);
 extern void pc_hw_present_origin(int* x, int* y);
 extern void pc_overlay_init(SDL_Window*, void*);
 extern void pc_settings_env_override(const char* key) __attribute__((weak)); /* project_settings.cpp */
 extern void pc_overlay_frame(int, int);
 extern int pc_overlay_active(void) __attribute__((weak));
 extern void pc_vk_overlay_render(VkCommandBuffer cmd);
-extern void pc_hw_text_overlay(int view_x, int view_y, int view_w, int view_h, int to_view);
+extern void pc_hw_text_overlay(int view_x, int view_y, int view_w, int view_h, int to_view, int depth_view);
 extern int pc_lights_view(float (*)[4], float (*)[4], float (*)[4], float (*)[4], int*, float (*)[4], float (*)[4],
     int);
 extern int pc_scene_camera_get(float (*)[3], float*, float*, float*, float*);
@@ -83,26 +102,41 @@ static VkExtent2D swapchain_extent; /* its images' size: the window image's whil
 /* stale: recreate the swapchain at the next frame's start (a size change,
  * OUT_OF_DATE or SUBOPTIMAL). window_w/h: the window image's size. */
 static int swapchain_stale, window_w, window_h;
+static const char* swapchain_why = "initial"; /* ROOD_PERF: why the swapchain is (re)made, the first reason named since the last */
+static void mark_stale(const char* why)
+{
+    if (!swapchain_stale)
+        swapchain_why = why;
+    swapchain_stale = 1;
+}
 void pc_vk_window_size(int* w, int* h) { *w = window_w, *h = window_h; } /* what the overlay is built for (T1 R4c) */
+static VkPresentModeKHR swapchain_mode; /* the swapchain's present mode */
 static int swapchain_vsync; /* the swapchain waits for the refresh (FIFO): settings vsync when it was made */
 extern int pc_vsync_get(void); /* boot_window.c */
 #define VSYNC_NOW() (pc_present_inside ? pc_ph()->vsync : pc_vsync_get()) /* (the header's inside a present: the loop's own variables are the game thread's) */
 extern unsigned pc_window_presents; /* gl_present.c: images that reached the window (RPC status) */
-static vk_image window_image, present_vram;
+static vk_image window_image, present_movie;
 typedef struct {
     vk_image image;
     int w, h;
 } view_target;
 /* The post chain's lit-sized images, used in turn (pass n writes chain[n & 1]). */
 static view_target chain[2];
+/* The lit image when depth of field is the only pass after it (else the lit pass writes to the window): 32-bit
+ * float, so the 2D the composite passes through reaches the window as exactly what the lit pass drew (a 16-bit
+ * one rounds it twice, to half and then to 8 bits: a level off here and there). */
+#define LIT32_FORMAT VK_FORMAT_R32G32B32A32_SFLOAT
+static vk_image lit32;
+static int lit32_stage; /* this frame's stage 0 writes lit32 */
 /* SMAA (antialias.h): its edges and blending weights at the lit image's
  * size, and the reference lookup textures. */
 static vk_image smaa_edges, smaa_weights, smaa_area, smaa_search;
 
 static VkDescriptorSetLayout scaled_set, single_set, triple_set;
-static VkPipelineLayout scaled_layout, fxaa_layout, vram_layout, smaa_layout, downsample_layout;
+static VkPipelineLayout scaled_layout, fxaa_layout, movie_layout, smaa_layout, downsample_layout;
+static VkPipeline scaled_to_lit32;
 static VkPipeline scaled_to_window, scaled_to_view, fxaa_pipeline, fxaa_to_view,
-    vram_pipeline, smaa_edges_pipeline, smaa_weights_pipeline, smaa_blend_to_window, smaa_blend_to_view,
+    movie_pipeline, smaa_edges_pipeline, smaa_weights_pipeline, smaa_blend_to_window, smaa_blend_to_view,
     downsample_pipeline;
 typedef struct {
     float metrics[4]; /* 1 / width, 1 / height, width, height */
@@ -149,7 +183,7 @@ typedef struct {
     /* The studio light's rig (ui/menu_light.h pc_menu_light_pack; scaled.frag studio_). */
     float studio[PC_MENU_LIGHT_VEC4S][4];
     int particles[4]; /* the particles (vk_particles.inc): on, the display's size in game pixels */
-    float look[4]; /* post.h pc_post_frame: the soft shoulder's start and width, tilt-shift's feather */
+    float look[4]; /* post.h pc_post_frame: the soft shoulder's start and width, tilt-shift's feather, the focus range's far edge */
     /* Material response (emissive.h): specular strength, roughness bias, the material target lit,
      * a traced reflection result bound (binding 24). */
     float material[4];
@@ -164,10 +198,38 @@ typedef struct {
     /* The room's key light (room_settings.cpp pc_key_light_params): [0] azimuth, elevation (radians), relative to
      * the view (0/1), relief share; [1] colour x intensity, highlight share (scaled.frag key_). */
     float key[3][4];
+    /* The battle range disk (range_disk.c; scaled.frag disk_): [0] the circle's centre (world), w on; [1] its axes' inverse (row-major 2 x 2);
+     * [2] colour, mean radius; [3] the ramp's top and bottom, the rim's softness; [4] a surface above the plane still takes the disk up to x, fading over z, if it faces up (w). */
+    float disk[5][4];
+    /* A character's rim light (actor_rim.h pc_actor_rim_slots; scaled.frag rim_): per slot its colour and in use, its
+     * view-space offset; [16] the look (strength, softness, width). */
+    float rim[PC_ACTOR_RIM_SLOTS * 2 + 1][4];
 } present_ubo;
 
 /* ---- swapchain ---- */
 
+const char* pc_vk_present_mode_name(void);
+/* ROOD_PERF: the swapchain just made: why, the present mode, what the surface supports, images asked and got, size, window mode. */
+static void log_swapchain(const VkPresentModeKHR* modes, uint32_t mode_count, VkSurfaceCapabilitiesKHR caps, uint32_t asked)
+{
+    static const char* const names[] = { "immediate", "mailbox", "fifo", "fifo_relaxed" };
+    static unsigned made;
+    char supported[96] = "";
+    for (uint32_t i = 0; i < mode_count; i++)
+        snprintf(supported + strlen(supported), sizeof supported - strlen(supported), "%s%s", i ? "," : "",
+            modes[i] < 4 ? names[modes[i]] : "other");
+    const char* window_mode = "windowed";
+    if (window) {
+        SDL_WindowFlags flags = SDL_GetWindowFlags(window);
+        if (flags & SDL_WINDOW_FULLSCREEN)
+            window_mode = SDL_GetWindowFullscreenMode(window) ? "exclusive" : "borderless";
+    }
+    fprintf(stderr,
+        "[perf] swapchain #%u (%s): mode %s, supported %s, images asked %u got %u (surface min %u max %u), extent %ux%u, "
+        "window %s, vsync %d\n",
+        ++made, swapchain_why, pc_vk_present_mode_name(), supported, asked, swapchain_count, caps.minImageCount,
+        caps.maxImageCount, swapchain_extent.width, swapchain_extent.height, window_mode, swapchain_vsync);
+}
 static void destroy_swapchain(void)
 {
     if (!swapchain)
@@ -179,10 +241,18 @@ static void destroy_swapchain(void)
     vkDestroySwapchainKHR(vk.device, swapchain, NULL);
     swapchain = VK_NULL_HANDLE;
 }
+static int make_swapchain_now(void);
 static int make_swapchain(void)
 {
     if (!surface)
         return 0;
+    uint64_t making = pc_cost_begin();
+    int made = make_swapchain_now();
+    pc_cost_end(PC_COST_SWAPCHAIN, making);
+    return made;
+}
+static int make_swapchain_now(void)
+{
     destroy_swapchain();
     VkSurfaceCapabilitiesKHR caps;
     if (!vk_check(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(vk.gpu, surface, &caps), "surface capabilities"))
@@ -254,6 +324,7 @@ static int make_swapchain(void)
         info.compositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     if (!vk_check(vkCreateSwapchainKHR(vk.device, &info, NULL, &swapchain), "vkCreateSwapchainKHR"))
         return 0;
+    swapchain_mode = mode;
     swapchain_format = format.format;
     swapchain_extent = extent;
     swapchain_count = 8;
@@ -262,6 +333,9 @@ static int make_swapchain(void)
     for (uint32_t i = 0; i < swapchain_count; i++)
         vkCreateSemaphore(vk.device, &semaphore, NULL, &rendered[i]);
     swapchain_stale = 0;
+    if (pc_cost_on)
+        log_swapchain(modes, mode_count, caps, images);
+    swapchain_why = "unknown";
     return 1;
 }
 
@@ -298,46 +372,109 @@ static int make_pipelines(void)
 {
     /* 12-15: the probe field (vk_probes.inc); 16: the lights; 17: the medium's texture; 18, 19: the fog volumes;
      * 20: the menu's backdrop (backdrop_keep); 21, 22: the particles (vk_particles.inc) */
-    VkDescriptorType scaled_types[25];
-    for (int i = 0; i < 25; i++)
+    VkDescriptorType scaled_types[31];
+    for (int i = 0; i < 31; i++)
         scaled_types[i] = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     scaled_types[0] = scaled_types[12] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     scaled_types[16] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    scaled_set = vk_push_layout(scaled_types, 25); /* 23: the material target; 24: traced reflections */
+    scaled_set = vk_push_layout(scaled_types, 31); /* 23: the material target; 24: traced reflections; 25-30: the target's translucent layer */
     single_set = vk_push_layout(&scaled_types[1], 1);
     triple_set = vk_push_layout(&scaled_types[1], 3);
     scaled_layout = make_layout(scaled_set, 0);
     fxaa_layout = make_layout(single_set, 8);
-    vram_layout = make_layout(single_set, 32);
+    movie_layout = make_layout(single_set, 8); /* the intro movie's picture, and its crop */
     smaa_layout = make_layout(triple_set, sizeof(smaa_push));
     downsample_layout = make_layout(single_set, sizeof(downsample_push));
     VkShaderModule vs = VK_SHADER(fullscreen_vert),
                    scaled = VK_SHADER(scaled_frag),
                    fxaa = VK_SHADER(fxaa_frag),
-                   vram = VK_SHADER(present_vram_frag),
+                   movie = VK_SHADER(present_movie_frag),
                    edges = VK_SHADER(smaa_edges_frag),
                    weights = VK_SHADER(smaa_weights_frag),
                    blend = VK_SHADER(smaa_blend_frag),
                    down = VK_SHADER(downsample_frag);
     scaled_to_window = fullscreen(vs, scaled, scaled_layout, WINDOW_FORMAT);
     scaled_to_view = fullscreen(vs, scaled, scaled_layout, VIEW_FORMAT);
+    scaled_to_lit32 = fullscreen(vs, scaled, scaled_layout, LIT32_FORMAT); /* (optional: without it, 16-bit) */
     fxaa_pipeline = fullscreen(vs, fxaa, fxaa_layout, WINDOW_FORMAT);
     fxaa_to_view = fullscreen(vs, fxaa, fxaa_layout, VIEW_FORMAT);
-    vram_pipeline = fullscreen(vs, vram, vram_layout, WINDOW_FORMAT);
+    movie_pipeline = fullscreen(vs, movie, movie_layout, WINDOW_FORMAT);
     smaa_edges_pipeline = fullscreen(vs, edges, smaa_layout, EDGES_FORMAT);
     smaa_weights_pipeline = fullscreen(vs, weights, smaa_layout, WEIGHTS_FORMAT);
     smaa_blend_to_window = fullscreen(vs, blend, smaa_layout, WINDOW_FORMAT);
     smaa_blend_to_view = fullscreen(vs, blend, smaa_layout, VIEW_FORMAT);
     downsample_pipeline = fullscreen(vs, down, downsample_layout, WINDOW_FORMAT);
-    VkShaderModule modules[8] = { vs, scaled, fxaa, vram, edges, weights, blend, down };
+    VkShaderModule modules[8] = { vs, scaled, fxaa, movie, edges, weights, blend, down };
     for (int i = 0; i < 8; i++)
         vkDestroyShaderModule(vk.device, modules[i], NULL);
     return scaled_to_window && scaled_to_view && fxaa_pipeline && fxaa_to_view
-        && vram_pipeline && smaa_edges_pipeline && smaa_weights_pipeline && smaa_blend_to_window && smaa_blend_to_view
+        && movie_pipeline && smaa_edges_pipeline && smaa_weights_pipeline && smaa_blend_to_window && smaa_blend_to_view
         && downsample_pipeline;
 }
 
 /* ---- window ---- */
+
+/* X11: the swapchain gets its own connection to the X server. SDL's surface would use the window's, whose events only the window
+ * thread reads (host_thread.c); while that thread's pump is held (the title bar dragged, a compositor round trip) the events back up
+ * on the shared connection, the X server stops taking its requests, and every present waits on the pump (host_pump_stall_smoke). With
+ * its own connection the presents go on. Elsewhere, or when the X library or the xcb surface is missing: SDL's surface. */
+#ifdef __linux__
+#include <dlfcn.h>
+typedef struct xcb_connection_t xcb_connection_t;
+typedef struct {
+    VkStructureType sType;
+    const void* pNext;
+    VkFlags flags;
+    xcb_connection_t* connection;
+    uint32_t window;
+} xcb_surface_info; /* (VkXcbSurfaceCreateInfoKHR, without the xcb headers) */
+typedef VkResult(VKAPI_PTR* create_xcb_surface_fn)(VkInstance, const xcb_surface_info*, const VkAllocationCallbacks*, VkSurfaceKHR*);
+static xcb_connection_t* surface_connection;
+static void (*xcb_disconnect_fn)(xcb_connection_t*);
+static int own_x_surface(SDL_Window* win, const char* const* extensions, Uint32 count)
+{
+    int xcb_surface = 0;
+    for (Uint32 i = 0; extensions && i < count; i++)
+        xcb_surface |= !strcmp(extensions[i], "VK_KHR_xcb_surface");
+    Sint64 xwindow = SDL_GetNumberProperty(SDL_GetWindowProperties(win), SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0);
+    create_xcb_surface_fn create = xcb_surface && xwindow
+        ? (create_xcb_surface_fn)vk_get_instance_proc_addr(vk.instance, "vkCreateXcbSurfaceKHR") : NULL;
+    static void* library;
+    if (create && !library)
+        library = dlopen("libxcb.so.1", RTLD_NOW | RTLD_LOCAL);
+    xcb_connection_t* (*connect)(const char*, int*) = library ? (xcb_connection_t * (*)(const char*, int*)) dlsym(library, "xcb_connect") : NULL;
+    int (*has_error)(xcb_connection_t*) = library ? (int (*)(xcb_connection_t*))dlsym(library, "xcb_connection_has_error") : NULL;
+    xcb_disconnect_fn = library ? (void (*)(xcb_connection_t*))dlsym(library, "xcb_disconnect") : NULL;
+    if (!create || !connect || !has_error || !xcb_disconnect_fn)
+        return 0;
+    xcb_connection_t* c = connect(NULL, NULL); /* ($DISPLAY, as SDL's) */
+    if (!c || has_error(c)) {
+        if (c)
+            xcb_disconnect_fn(c);
+        return 0;
+    }
+    xcb_surface_info info = { VK_STRUCTURE_TYPE_XCB_SURFACE_CREATE_INFO_KHR, NULL, 0, c, (uint32_t)xwindow };
+    if (create(vk.instance, &info, NULL, &surface) != VK_SUCCESS) {
+        xcb_disconnect_fn(c);
+        return 0;
+    }
+    surface_connection = c;
+    return 1;
+}
+static void own_x_surface_gone(void) /* (after the surface) */
+{
+    if (surface_connection)
+        xcb_disconnect_fn(surface_connection);
+    surface_connection = NULL;
+}
+#else
+static int own_x_surface(SDL_Window* win, const char* const* extensions, Uint32 count)
+{
+    (void)win, (void)extensions, (void)count;
+    return 0;
+}
+static void own_x_surface_gone(void) {}
+#endif
 
 extern SDL_Window* pc_window_create(SDL_PropertiesID props); /* boot_window.c: kept across an engine reload */
 extern void pc_window_place(SDL_PropertiesID props, int width, int height); /* boot_window.c */
@@ -349,6 +486,7 @@ void pc_vk_shutdown(void)
         return;
     vk_core_teardown(surface);
     surface = VK_NULL_HANDLE;
+    own_x_surface_gone();
     swapchain = VK_NULL_HANDLE;
 }
 static SDL_Window* abandon(SDL_Window* win)
@@ -387,7 +525,9 @@ SDL_Window* pc_vk_create_window(const char* title, int width, int height)
     window = win;
     SDL_GetWindowSizeInPixels(win, &window_w, &window_h);
     int headless = !strcmp(SDL_GetCurrentVideoDriver(), "offscreen") || getenv("ROOD_VK_HEADLESS");
-    if (!headless && vkCreateSwapchainKHR && SDL_Vulkan_CreateSurface(win, vk.instance, NULL, &surface)) {
+    int x11 = !strcmp(SDL_GetCurrentVideoDriver(), "x11");
+    if (!headless && vkCreateSwapchainKHR
+        && ((x11 && own_x_surface(win, extensions, extension_count)) || SDL_Vulkan_CreateSurface(win, vk.instance, NULL, &surface))) {
         VkBool32 supported = VK_FALSE;
         vkGetPhysicalDeviceSurfaceSupportKHR(vk.gpu, vk.queue_family, surface, &supported);
         if (!supported || !make_swapchain()) {
@@ -395,6 +535,7 @@ SDL_Window* pc_vk_create_window(const char* title, int width, int height)
             swapchain = VK_NULL_HANDLE;
             vkDestroySurfaceKHR(vk.instance, surface, NULL); /* offscreen from now on (sizes from the events) */
             surface = VK_NULL_HANDLE;
+            own_x_surface_gone();
         }
     } else if (!headless)
         fprintf(stderr, "[vk] no Vulkan surface (%s); rendering offscreen\n", SDL_GetError());
@@ -403,7 +544,7 @@ SDL_Window* pc_vk_create_window(const char* title, int width, int height)
         vkCreateSemaphore(vk.device, &semaphore, NULL, &acquired[i]);
     if (!make_pipelines())
         return abandon(win);
-    if (!vk_image_create(&present_vram, 1024, 512, VK_FORMAT_R16_UINT,
+    if (!vk_image_create(&present_movie, 320, 224, VK_FORMAT_R8G8B8A8_UNORM, /* the intro movie's picture */
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
         return abandon(win);
     pc_vk_active = 1;
@@ -412,9 +553,9 @@ SDL_Window* pc_vk_create_window(const char* title, int width, int height)
     /* As gl_present.c: the variables apply only when set (the settings keep theirs). */
     const char* widescreen = getenv("ROOD_WIDESCREEN");
     if (widescreen && *widescreen) {
-        pc_gte_widescreen = *widescreen == '1';
+        pc_view_set_env(widescreen);
         if (pc_settings_env_override)
-            pc_settings_env_override("widescreen"); /* not saved as the user's (project_settings.cpp) */
+            pc_settings_env_override("view_aspect"); /* not saved as the user's (project_settings.cpp) */
     }
     const char* perspective = getenv("ROOD_PERSPECTIVE");
     if (perspective && *perspective) {
@@ -437,7 +578,7 @@ void pc_vk_resize(int width, int height)
         window_h = height;
     }
     if (surface && (!swapchain || (int)swapchain_extent.width != width || (int)swapchain_extent.height != height))
-        swapchain_stale = 1;
+        mark_stale("resize");
 }
 /* At the frame's start (nothing drawn into the window image yet): a stale
  * swapchain is recreated (make_swapchain waits for the device to go idle
@@ -447,12 +588,20 @@ void pc_vk_resize(int width, int height)
  * than the swapchain (the window image kept a fullscreen size while the
  * surface was already back to windowed) wrote outside the swapchain image
  * and lost the device. */
+/* The swapchain's present mode for the system RPC and tests: "fifo" (waits for the refresh: vsync), "mailbox", "immediate", or "none"
+ * before the first swapchain. */
+const char* pc_vk_present_mode_name(void)
+{
+    if (!swapchain)
+        return "none";
+    return swapchain_mode == VK_PRESENT_MODE_FIFO_KHR ? "fifo" : swapchain_mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "immediate";
+}
 static void sync_swapchain(void)
 {
     if (!surface || vk.lost)
         return;
     if (swapchain && swapchain_vsync != VSYNC_NOW())
-        swapchain_stale = 1; /* settings vsync changed: another present mode */
+        mark_stale("vsync setting changed"); /* settings vsync changed: another present mode */
     if (swapchain_stale)
         make_swapchain(); /* fails while the window has no area (minimised): stays stale, tried next frame */
     if (swapchain) {
@@ -476,11 +625,13 @@ static int ensure_view(view_target* v, int w, int h)
     v->w = w, v->h = h;
     return 1;
 }
+static int window_image_shown; /* the window image holds a presented picture (one kept after a restore: pc_hw_restore_held) */
 static int ensure_window_image(void)
 {
     if (window_image.image && window_image.width == window_w && window_image.height == window_h)
         return 1;
     vk_image_destroy_later(&window_image);
+    window_image_shown = 0;
     return vk_image_create(&window_image, window_w, window_h, WINDOW_FORMAT,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT
             | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -506,8 +657,8 @@ VkImageView pc_vk_medium_texture(void)
     static unsigned uploaded[VK_FRAMES];
     static int whole[VK_FRAMES];
     vk_image* image = &images[vk.frame];
-    unsigned serial;
-    const unsigned char* texels = pc_medium_texture(&serial);
+    const pc_present_header* header = pc_ph();
+    unsigned serial = header->medium_texture_serial;
     if (!image->image) {
         if (!vk_image_create_3d(image, PC_MEDIUM_TEX_SIZE, PC_MEDIUM_TEX_SIZE, PC_MEDIUM_TEX_DEPTH, VK_FORMAT_R8G8B8A8_UNORM,
                 VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
@@ -519,7 +670,10 @@ VkImageView pc_vk_medium_texture(void)
         size_t slice = (size_t)PC_MEDIUM_TEX_SIZE * PC_MEDIUM_TEX_SIZE * 4, bytes = slice * depth; /* RGBA8 */
         vk_slice staging = vk_arena(bytes, 16);
         if (staging.data) {
-            memcpy(staging.data, texels + slice * z0, bytes);
+            size_t noise_bytes = whole[vk.frame] ? slice * PC_MEDIUM_TEX_NOISE : 0;
+            if (noise_bytes)
+                memcpy(staging.data, pc_medium_noise(), noise_bytes);
+            memcpy((unsigned char*)staging.data + noise_bytes, header->medium_fields, sizeof header->medium_fields);
             vk_end_rendering();
             VkCommandBuffer cmd = vk_cmd();
             VkBufferImageCopy region = { .bufferOffset = staging.offset,
@@ -586,6 +740,10 @@ static const vk_image* stage_begin(int stage, int stages, int lit_w, int lit_h, 
         begin_single(&window_image, view_x, view_y, view_w, view_h);
         return &window_image;
     }
+    if (stage == 0 && lit32_stage) {
+        begin_single(&lit32, 0, 0, lit_w, lit_h);
+        return &lit32;
+    }
     if (brightness_stage && stage + 2 >= stages) { /* settings brightness: its 16-bit input, view-sized */
         begin_single(&brightness_input.image, 0, 0, view_w, view_h);
         return &brightness_input.image;
@@ -617,7 +775,7 @@ static void begin_single(const vk_image* image, int x, int y, int w, int h)
  * passes have theirs already). */
 extern float pc_present_brightness_factor(void);
 static VkPipelineLayout brightness_layout;
-static VkPipeline brightness_pipeline, downsample_to_view, vram_to_view;
+static VkPipeline brightness_pipeline, downsample_to_view, movie_to_view;
 static int brightness_on(int view_w, int view_h)
 {
     static int state; /* 0 not yet, 1 ready, -1 failed */
@@ -627,18 +785,18 @@ static int brightness_on(int view_w, int view_h)
         VkShaderModule vs = VK_SHADER(fullscreen_vert),
                        fs = VK_SHADER(brightness_frag),
                        down = VK_SHADER(downsample_frag),
-                       vram = VK_SHADER(present_vram_frag);
+                       movie = VK_SHADER(present_movie_frag);
         brightness_layout = make_layout(single_set, 16);
-        if (vs && fs && down && vram && brightness_layout) {
+        if (vs && fs && down && movie && brightness_layout) {
             brightness_pipeline = fullscreen(vs, fs, brightness_layout, WINDOW_FORMAT);
             downsample_to_view = fullscreen(vs, down, downsample_layout, VIEW_FORMAT);
-            vram_to_view = fullscreen(vs, vram, vram_layout, VIEW_FORMAT);
+            movie_to_view = fullscreen(vs, movie, movie_layout, VIEW_FORMAT);
         }
-        VkShaderModule modules[4] = { vs, fs, down, vram };
+        VkShaderModule modules[4] = { vs, fs, down, movie };
         for (int i = 0; i < 4; i++)
             if (modules[i])
                 vkDestroyShaderModule(vk.device, modules[i], NULL);
-        state = brightness_pipeline && downsample_to_view && vram_to_view ? 1 : -1;
+        state = brightness_pipeline && downsample_to_view && movie_to_view ? 1 : -1;
         if (state < 0) {
             fprintf(stderr, "[vk] brightness unavailable (its pipelines did not build)\n");
             return 0;
@@ -726,41 +884,6 @@ static void brightness_draw(int view_x, int view_y, int view_w, int view_h)
 
 #include "post_vk.inc" /* the post stack: grade pass, Gaussian and convolution bloom, meter */
 
-/* The game image's rectangle in the window (as gl_present.c's update_view). */
-static void update_view(int* out_w, int* out_h)
-{
-    int area_x = pc_ph()->gl_inset[0], area_y = pc_ph()->gl_inset[1];
-    int area_w = window_w - pc_ph()->gl_inset[0] - pc_ph()->gl_inset[2], area_h = window_h - pc_ph()->gl_inset[1] - pc_ph()->gl_inset[3];
-    if (area_w < 64 || area_h < 48)
-        area_x = area_y = 0, area_w = window_w, area_h = window_h;
-    int view_w = area_w, view_h = area_h;
-    /* Stretch fills the window, not the editor's Game panel: a panel is any shape the user drags it to (the picture was stretched into a
-     * strip a tenth of its height), so inside one the picture keeps its aspect. */
-    int in_panel = (pc_ph()->gl_inset[0] | pc_ph()->gl_inset[1] | pc_ph()->gl_inset[2] | pc_ph()->gl_inset[3]) != 0;
-    if (pc_ph()->gl_aspect == 0 || pc_ph()->gl_aspect == 2 || in_panel) {
-        /* 4:3, or 16:9 when the GTE projects widescreen (Hor+); movie frames
-         * (24-bit display) are 4:3 pictures: pillarboxed in widescreen. */
-        int wide = pc_ph()->gte_widescreen && !pc_ph()->display_rgb24;
-        int aw = wide ? 16 : 4, ah = wide ? 9 : 3;
-        view_h = area_w * ah / aw;
-        if (view_h > area_h) {
-            view_h = area_h;
-            view_w = area_h * aw / ah;
-        }
-        int base_w = wide ? 427 : 320;
-        if (pc_ph()->gl_aspect == 2 && view_w >= base_w && view_h >= 240) {
-            int n = view_w / base_w < view_h / 240 ? view_w / base_w : view_h / 240;
-            view_w = base_w * n;
-            view_h = 240 * n;
-        }
-    }
-    pc_gl_view[0] = area_x + (area_w - view_w) / 2;
-    pc_gl_view[1] = area_y + (area_h - view_h) / 2;
-    pc_gl_view[2] = view_w;
-    pc_gl_view[3] = view_h;
-    *out_w = view_w, *out_h = view_h;
-}
-
 static pc_light_gpu present_lights[PC_LIGHTS_MAX];
 static int present_light_count;
 static void fill_present_ubo(present_ubo* u, int x, int y, int w, int h, int view_w, int view_h, int gi,
@@ -769,7 +892,7 @@ static void fill_present_ubo(present_ubo* u, int x, int y, int w, int h, int vie
     memset(u, 0, sizeof *u);
     u->rect[0] = x, u->rect[1] = y, u->rect[2] = w, u->rect[3] = h;
     const pc_post_frame* pf = &post_frame;
-    u->i0[0] = pc_hw_scale, u->i0[1] = pc_ph()->gl_filter, u->i0[2] = pc_ph()->gl_show_depth;
+    u->i0[0] = pc_hw_scale, u->i0[1] = pc_ph()->gl_filter == 2 && pc_ph()->studio_edges ? 3 : pc_ph()->gl_filter, u->i0[2] = pc_ph()->gl_show_depth;
     /* 16: emissive texels in the shade target (emissive.h); 32: the grade pass runs (they may exceed 1 for bloom). */
     u->i0[3] = pf->flags | post_hdr | (pc_ph()->emissive_active ? 16 : 0) | (post_grade_on ? 32 : 0);
     u->view[0] = (float)view_w, u->view[1] = (float)view_h;
@@ -778,7 +901,7 @@ static void fill_present_ubo(present_ubo* u, int x, int y, int w, int h, int vie
     u->f0[2] = pf->aperture;
     u->tilt[0] = pf->tilt[0], u->tilt[1] = pf->tilt[1], u->tilt[2] = pf->tilt[2] * view_h / 720.0f;
     u->tilt[3] = pf->near_blur; /* scaled.frag: the share of the blur in front of the focal plane */
-    u->look[0] = pf->shoulder[0], u->look[1] = pf->shoulder[1], u->look[2] = pf->tilt_feather;
+    u->look[0] = pf->shoulder[0], u->look[1] = pf->shoulder[1], u->look[2] = pf->tilt_feather, u->look[3] = pf->focus_far;
     memcpy(u->fog, pf->fog, sizeof u->fog);
     u->fog_range[0] = pf->fog_range[0], u->fog_range[1] = pf->fog_range[1];
     /* Lighting: world-space lights (every one: a storage buffer, binding
@@ -811,13 +934,30 @@ static void fill_present_ubo(present_ubo* u, int x, int y, int w, int h, int vie
             u->camera_translation[0] = t[0], u->camera_translation[1] = t[1], u->camera_translation[2] = t[2];
         }
         pc_ph_scene_projection(&hh, &ox, &oy);
-        u->projection[0] = hh * (pc_ph()->gte_widescreen ? 0.75f : 1.0f);
+        u->projection[0] = hh * pc_view_k(pc_ph()->view_n);
         u->projection[1] = hh;
         u->screen_offset[0] = ox, u->screen_offset[1] = oy;
     }
     for (int i = 0; i < count; i++)
         present_lights[i].info[0] = slots[i];
     present_light_count = count;
+    {
+        /* The battle range disk, between the game frames as the image is (range_disk.c); nothing in the depth view. */
+        float origin[3], inverse[4], radius;
+        const pc_range_disk_header* rd = &pc_ph()->range_disk;
+        if (!pc_ph()->gl_show_depth && pc_range_disk_blend(rd, pc_hw_present_blend(), origin, inverse, &radius)) {
+            for (int i = 0; i < 3; i++)
+                u->disk[0][i] = origin[i], u->disk[2][i] = rd->color[i];
+            u->disk[0][3] = 1.0f;
+            for (int i = 0; i < 4; i++)
+                u->disk[1][i] = inverse[i];
+            u->disk[2][3] = radius;
+            u->disk[3][0] = rd->top, u->disk[3][1] = rd->bottom, u->disk[3][2] = rd->rim;
+            u->disk[4][0] = rd->above, u->disk[4][1] = rd->below, u->disk[4][2] = rd->soft, u->disk[4][3] = rd->up;
+        }
+    }
+    if (!pc_ph()->gl_show_depth) /* the rims drawn into the target (actor_rim.c: the renderer's slots) */
+        pc_actor_rim_slots((float(*)[2][4])u->rim, u->rim[PC_ACTOR_RIM_SLOTS * 2]);
     u->i1[0] = pc_ph()->gl_view_mode;
     u->i1[1] = count;
     u->i1[2] = gi ? (pc_ph()->gi_enabled ? (pc_ph()->gi_debug == 1 ? 2 : 1) : 0) | (pc_ph()->rt_shadows ? 4 : 0)
@@ -903,8 +1043,10 @@ static void capture_present(void)
     int w = window_image.width, h = window_image.height;
     if (pc_present_burst <= 0) {
         unsigned char* pixels = malloc((size_t)w * h * 4);
-        if (pixels && vk_read_image(&window_image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, w, h, pixels, 4))
+        if (pixels && vk_read_image(&window_image, VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, w, h, pixels, 4)) {
+            pc_hw_presented_scene(&pc_present_capture_scene[0], &pc_present_capture_scene[1]);
             write_capture(pc_present_capture, pixels, w, h);
+        }
         free(pixels);
         pc_present_capture[0] = 0;
         return;
@@ -931,20 +1073,23 @@ static void capture_present(void)
 
 /* photo.cpp (rood.capture.photo): the picture as presented (post applied, the overlay not drawn yet),
  * the view's rectangle of the window image read back for a photo when one waits. */
-extern int pc_photo_capture_wanted(void) __attribute__((weak));
-extern void pc_photo_capture_pixels(const unsigned char* rgba, int w, int h, int stride, int bottom_up)
-    __attribute__((weak));
+extern void pc_photo_publish_pixels(int id, float aspect, unsigned char* rgba, int w, int h) __attribute__((weak));
 static void photo_capture(void)
 {
-    if (!pc_ph()->photo_wanted || pc_gl_view[2] <= 0 || pc_gl_view[3] <= 0)
+    static int last_capture;
+    int capture = pc_ph()->photo_wanted;
+    if (!pc_photo_publish_pixels || !capture || capture == last_capture || pc_gl_view[2] <= 0 || pc_gl_view[3] <= 0)
         return;
     int x = pc_gl_view[0], y = pc_gl_view[1], w = pc_gl_view[2], h = pc_gl_view[3];
     if (x < 0 || y < 0 || x + w > (int)window_image.width || y + h > (int)window_image.height)
         return;
     unsigned char* pixels = malloc((size_t)w * h * 4);
-    if (pixels && vk_read_image(&window_image, VK_IMAGE_ASPECT_COLOR_BIT, x, y, w, h, pixels, 4))
-        pc_photo_capture_pixels(pixels, w, h, w * 4, 0);
-    free(pixels);
+    if (pixels && vk_read_image(&window_image, VK_IMAGE_ASPECT_COLOR_BIT, x, y, w, h, pixels, 4)) {
+        pc_photo_publish_pixels(capture, pc_ph()->photo_aspect, pixels, w, h);
+        last_capture = capture;
+    } else {
+        free(pixels);
+    }
 }
 
 /* ---- the frame ---- */
@@ -960,29 +1105,33 @@ static void present_to_swapchain(void)
     if (!swapchain || vk.lost || window_image.width != (int)swapchain_extent.width
         || window_image.height != (int)swapchain_extent.height) {
         if (swapchain && !vk.lost)
-            swapchain_stale = 1;
+            mark_stale("window image size differs");
         vk_frame_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
         return;
     }
     uint32_t index = 0;
     VkSemaphore wait = acquired[vk.frame];
     /* Bounded: a window being reconfigured may hold its images for a while. */
+    uint64_t acquiring = pc_cost_begin();
     VkResult result
         = vkAcquireNextImageKHR(vk.device, swapchain, 1000ull * 1000 * 1000, wait, VK_NULL_HANDLE, &index);
+    pc_cost_end(PC_COST_ACQUIRE, acquiring);
+    pc_cost_mark("acquire");
     if (result == VK_SUBOPTIMAL_KHR)
-        swapchain_stale = 1; /* still presentable: present this one, recreate for the next frame */
+        mark_stale("suboptimal (acquire)"); /* still presentable: present this one, recreate for the next frame */
     else if (result != VK_SUCCESS) {
         if (result == VK_ERROR_OUT_OF_DATE_KHR)
-            swapchain_stale = 1;
+            mark_stale("out of date (acquire)");
         else if (result == VK_ERROR_DEVICE_LOST)
             vk_device_lost("vkAcquireNextImageKHR");
         else if (result != VK_TIMEOUT && result != VK_NOT_READY) {
             fprintf(stderr, "[vk] vkAcquireNextImageKHR failed (%d): recreating the swapchain\n", (int)result);
-            swapchain_stale = 1;
+            mark_stale("acquire failed");
         }
         vk_frame_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
         return;
     }
+    vk_section("blit");
     VkCommandBuffer cmd = vk_cmd();
     vk_end_rendering();
     VkImageMemoryBarrier2 to_transfer = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -1013,7 +1162,9 @@ static void present_to_swapchain(void)
     dependency.pImageMemoryBarriers = &to_present;
     vkCmdPipelineBarrier2(cmd, &dependency);
     VkSemaphore done = rendered[index];
+    pc_cost_mark("blit_record");
     vk_frame_submit(wait, VK_PIPELINE_STAGE_TRANSFER_BIT, done);
+    pc_cost_mark("frame_submit");
     if (vk.lost)
         return; /* not submitted: nothing signals `done` */
     VkPresentInfoKHR present = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
@@ -1022,39 +1173,139 @@ static void present_to_swapchain(void)
         .swapchainCount = 1,
         .pSwapchains = &swapchain,
         .pImageIndices = &index };
+    uint64_t presenting = pc_cost_begin();
     result = vkQueuePresentKHR(vk.queue, &present);
+    pc_cost_end(PC_COST_QPRESENT, presenting);
+    pc_cost_mark("queue_present");
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR)
         ++pc_window_presents;
     if (result == VK_ERROR_OUT_OF_DATE_KHR || result == VK_SUBOPTIMAL_KHR)
-        swapchain_stale = 1;
+        mark_stale(result == VK_SUBOPTIMAL_KHR ? "suboptimal (present)" : "out of date (present)");
     else if (result == VK_ERROR_DEVICE_LOST)
         vk_device_lost("vkQueuePresentKHR");
     else if (result != VK_SUCCESS) {
         fprintf(stderr, "[vk] vkQueuePresentKHR failed (%d): recreating the swapchain\n", (int)result);
-        swapchain_stale = 1;
+        mark_stale("present failed");
     }
 }
 
-void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
+
+static void present_frame(const pc_present_display* display);
+/* A save picture's capture (save_picture.h): the present draws into an image of its own size and nothing reaches the window, which keeps
+ * the last picture it showed. The window image, its size and the view are swapped for the call; every size-keyed pass follows them. */
+static int offscreen;
+static vk_image capture_image;
+void pc_vk_present(const pc_present_display* display)
 {
     /* (lighting quality's sync ran in the header's fill, on the game thread) */
     sync_swapchain(); /* a resize or window mode switch: the frame boundary */
+    pc_cost_mark("sync_swapchain");
+    const pc_present_header* header = pc_ph();
+    if (header->capture_w <= 0 || header->capture_h <= 0) {
+        present_frame(display);
+        return;
+    }
+    vk_image saved_image = window_image;
+    int saved_w = window_w, saved_h = window_h;
+    window_image = capture_image;
+    window_w = header->capture_w, window_h = header->capture_h;
+    offscreen = 1;
+    present_frame(display);
+    offscreen = 0;
+    capture_image = window_image;
+    window_image = saved_image;
+    window_w = saved_w, window_h = saved_h;
+}
+/* RPC graphics pin_tick (a test's reference): an image after the newest frame's tick, inside its interval, is the whole picture the tick's
+ * image presented (the game's picture, the post passes, the classic and modern UI as they were there), copied when it was made; the copy is
+ * of the frame it was made for (pc_hw_frame_serial). pc_window_ui_held: pinned, an image after the tick's first (boot_window.c). */
+extern int pc_hw_pin_tick __attribute__((weak));
+extern int pc_hw_pin_live(void);
+extern int pc_window_ui_held(void);
+extern unsigned pc_hw_frame_serial(void);
+static vk_image pinned_image;
+static unsigned pinned_frame;
+static int pinned_valid;
+static void pinned_copy(const vk_image* from, const vk_image* to)
+{
+    vk_end_rendering();
+    VkImageCopy region = { .srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
+        .extent = { (uint32_t)from->width, (uint32_t)from->height, 1 } };
+    vkCmdCopyImage(vk_cmd(), from->image, VK_IMAGE_LAYOUT_GENERAL, to->image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+    vk_barrier();
+}
+/* After the image is made (all of it, as every image is: what a present does besides its pixels stays the same in both runs), the tick's
+ * image is kept, or an image after it shows the kept one. */
+static void pinned_finish(void)
+{
+    if (!(&pc_hw_pin_tick && pc_hw_pin_tick && pc_hw_active)) {
+        pinned_valid = 0;
+        return;
+    }
+    if (pc_window_ui_held()) {
+        if (pinned_valid && pc_hw_pin_live() && pinned_frame == pc_hw_frame_serial() && pinned_image.width == window_image.width
+            && pinned_image.height == window_image.height)
+            pinned_copy(&pinned_image, &window_image);
+        return;
+    }
+    if (!pinned_image.image || pinned_image.width != window_image.width || pinned_image.height != window_image.height) {
+        vk_image_destroy_later(&pinned_image);
+        if (!vk_image_create(&pinned_image, window_image.width, window_image.height, WINDOW_FORMAT,
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+            pinned_valid = 0;
+            return;
+        }
+    }
+    pinned_copy(&window_image, &pinned_image);
+    pinned_frame = pc_hw_frame_serial(), pinned_valid = 1;
+}
+static void present_frame(const pc_present_display* display)
+{
+    int at[4]; /* (where the display lies in the target) */
+    pc_present_display_place(display, at);
+    int x = at[0], y = at[1], w = at[2], h = at[3];
+    const pc_present_header* header = pc_ph();
+    int area[4];
+    pc_view_area(window_w, window_h, header->gl_inset, area);
+    float crop[2];
     if (!ensure_window_image()) {
         vk_frame_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
         return;
     }
     if (pc_hw_active && w > 0 && h > 0) { /* supersampling: the internal resolution the view needs */
-        int view_w, view_h;
-        update_view(&view_w, &view_h);
-        pc_hw_supersample(view_h, h);
+        pc_present_view_n = pc_view_place_picture(area, header->gl_inset, header->gl_aspect, header->view_n,
+            header->picture, pc_gl_view, crop);
+        const int view_w = pc_gl_view[2], view_h = pc_gl_view[3];
+        pc_hw_supersample((pc_view_sampling){ view_w, view_h, w, h, pc_ph()->view_square, pc_ph()->aa_ssaa });
     }
+    pc_cost_mark("window_image");
     if (pc_hw_active)
-        pc_hw_set_display(x, y, w, h);
-    unsigned target = pc_hw_active ? pc_hw_target() : 0;
+        pc_hw_set_display(display);
+    pc_cost_mark("hw_set_display");
+    unsigned target = pc_hw_active ? pc_hw_target() : 0; /* the in-between image's replay: the game's drawing again */
+    pc_cost_mark("hw_target");
+    if (pc_hw_active && !offscreen && pc_hw_restore_held()) {
+        /* After a restore the game's next frame is not in the display yet: the window keeps the image it presented last (black when it
+         * has presented none). Nothing of the target is shown, nor the overlay drawn over it. */
+        vk_end_rendering();
+        if (!window_image_shown) {
+            VkClearColorValue black = { { 0, 0, 0, 1 } };
+            VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(vk_cmd(), window_image.image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &range);
+            vk_barrier();
+            window_image_shown = 1;
+        }
+        pc_hw_present_done();
+        capture_present();
+        present_to_swapchain();
+        return;
+    }
     post_frame = pc_ph()->post; /* the post profile for this present */
-    /* 24-bit display (movie frames): the scaled target only holds 15-bit
-     * pixels, so present native VRAM. */
-    if (pc_ph()->display_rgb24)
+    if (pc_hw_active) /* the screen fade at this image's own moment: the header's was filled once per game frame */
+        apply_present_fade(&post_frame);
+    /* The intro movie's picture is its own texture: the scaled target does not hold it, so present the native path. */
+    if (header->picture != PC_VIEW_GAME)
         target = 0;
     /* An interpolated frame may come from another area of the target (the
      * off-screen buffer the game shows next). */
@@ -1066,15 +1317,16 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
     VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
     vkCmdClearColorImage(cmd, window_image.image, VK_IMAGE_LAYOUT_GENERAL, &black, 1, &range);
     vk_barrier();
-    if (w > 0 && h > 0 && !(&pc_display_masked && pc_display_masked)) { /* SetDispMask(0): black */
-        int view_w, view_h;
-        update_view(&view_w, &view_h);
+    if (w > 0 && h > 0 && !header->display_masked) { /* SetDispMask(0): black */
+        pc_present_view_n = pc_view_place_picture(area, header->gl_inset, header->gl_aspect, header->view_n,
+            header->picture, pc_gl_view, crop);
+        const int view_w = pc_gl_view[2], view_h = pc_gl_view[3];
         pc_gl_display[0] = x, pc_gl_display[1] = y, pc_gl_display[2] = w, pc_gl_display[3] = h;
         int view_x = pc_gl_view[0], view_y = pc_gl_view[1];
         brightness_stage = brightness_on(view_w, view_h); /* settings brightness: one more stage (above) */
         if (target) {
-            const vk_target* t = target == VK_TOKEN_REPLAY ? &vk_hw.replay : &vk_hw.live;
-            int replay = target == VK_TOKEN_REPLAY;
+            int replay = pc_hw_present_replayed();
+            const vk_target* t = target == VK_TOKEN_UI ? &vk_hw.ui : replay ? &vk_hw.replay : &vk_hw.live;
             int gi = 0, gi_w = 1, gi_h = 1;
             float lo[3] = { 0, 0, 0 }, hi[3] = { 0, 0, 0 };
             VkImageView gi_views[4] = { vk_hw.dummy_color.view, vk_hw.dummy_color.view, vk_hw.dummy_color.view,
@@ -1083,17 +1335,21 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
                 gi = 1;
                 pc_vk_gi_bind(gi_views, &gi_w, &gi_h, lo, hi);
             }
+            pc_cost_mark("gi_update");
             int probes = !pc_ph()->gl_show_depth && pc_vk_probes_update ? pc_vk_probes_update(x, y, w, h, replay) : 0;
+            pc_cost_mark("probes_update");
             if (probes == 3) /* the field at GI resolution, in place of a traced result */
                 pc_vk_probes_gi_bind(gi_views, &gi_w, &gi_h);
             int fogvol = !pc_ph()->gl_show_depth && pc_vk_fogvol_update ? pc_vk_fogvol_update(x, y, w, h, replay, gi) : 0;
+            pc_cost_mark("fogvol_update");
             int particles = !pc_ph()->gl_show_depth && pc_vk_particles_update ? pc_vk_particles_update(x, y, w, h, gi) : 0;
+            pc_cost_mark("particles_update");
             /* The post chain (antialias.h): the lit image -> [FXAA | SMAA] -> [depth of field blur]
              * -> [supersampling's downsample] -> the window. The lit image is view-sized, or with
              * supersampling as large as the display area at the internal resolution. */
             int lit_w = view_w, lit_h = view_h, ssaa = 0;
-            if (pc_ph()->aa_ssaa > 1.0f && w * pc_hw_scale > view_w && h * pc_hw_scale > view_h)
-                ssaa = 1, lit_w = w * pc_hw_scale, lit_h = h * pc_hw_scale;
+            if (pc_ph()->aa_ssaa > 1.0f && w * pc_hw_scale_x > view_w && h * pc_hw_scale > view_h)
+                ssaa = 1, lit_w = w * pc_hw_scale_x, lit_h = h * pc_hw_scale;
             int post = pc_ph()->gl_aa == PC_AA_FXAA || (pc_ph()->gl_aa == PC_AA_SMAA && smaa_ready()) ? pc_ph()->gl_aa : PC_AA_OFF;
             int blur = !pc_ph()->gl_show_depth && (post_frame.flags & 3);
             /* The post stack's grade pass (post.h): only when an effect is on; never on the depth view. */
@@ -1115,10 +1371,13 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
                 stages = 1 + blur + grade + ssaa;
             }
             stages += brightness_stage;
+            lit32_stage = blur && stages - brightness_stage == 2 && scaled_to_lit32
+                && ensure_image(&lit32, lit_w, lit_h, LIT32_FORMAT);
             vk_slice ubo = vk_arena(sizeof(present_ubo), vk.properties.limits.minUniformBufferOffsetAlignment);
             if (!ubo.data)
                 goto overlay;
             vk_section("present");
+            pc_cost_mark("post_setup");
             fill_present_ubo(ubo.data, x, y, w, h, lit_w, lit_h, gi, gi_w, gi_h, lo, hi);
             VkDeviceSize light_bytes = (VkDeviceSize)(present_light_count ? present_light_count : 1) * sizeof(pc_light_gpu);
             vk_slice light_slice = vk_arena(light_bytes, vk.properties.limits.minStorageBufferOffsetAlignment);
@@ -1127,6 +1386,8 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
             memcpy(light_slice.data, present_lights, (size_t)present_light_count * sizeof(pc_light_gpu));
             VkImageView haze_view = vk_hw.dummy_color.view;
             present_ubo* pu = ubo.data;
+            if (t->color.format == VK_FORMAT_R16G16B16A16_SFLOAT)
+                pu->i0[3] |= 64; /* PS1 blend highlights may exceed display white */
             if (gi && pc_vk_haze_bind && pc_vk_haze_bind(&haze_view, pu->haze_grid, pu->haze_range))
                 pu->f1[1] = 0; /* no per-pixel haze */
             /* gi_on 128: a GI result is bound; 64: add the probe field per pixel; 256: the bound result's
@@ -1134,7 +1395,9 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
              * rgb is the field (or zero, per pixel), plus the glows. */
             pu->i1[2] |= (gi || probes == 3 ? 128 : 0) | (probes == 1 ? 64 : 0) | (probes == 3 ? 256 : 0)
                        | (probes && pc_ph()->gi_debug == 1 ? 2 : 0) | (probes && gi && pc_ph()->gi_debug != 1 ? 1 : 0);
+            pc_cost_mark("ubo_and_lights");
             VkImageView medium_view = pc_vk_medium_texture(); /* before the pass begins: may upload */
+            pc_cost_mark("medium_texture");
             /* The room's medium every frame (whatever the haze path: scaled.frag reads its void switch
              * and the interior for haze_debug 2); haze Low (or High where nothing traced it this frame)
              * marches it per pixel, unshadowed but for the sun's map. */
@@ -1142,7 +1405,7 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
                 && pc_ph_medium_gpu_get(&pu->medium, pc_ph()->low_haze, pu->room_lo, pu->room_hi);
             pu->quality0[0] = !pu->haze_grid[3] && medium_any
                 /* the uniform haze alone with nothing to light it would only darken: as before, none */
-                && (present_light_count > 0 || pu->env_mode[2] || pc_medium_has_fog());
+                && (present_light_count > 0 || pu->env_mode[2] || pc_ph()->medium_has_fog);
             /* The sky's ambient term where neither the path tracer nor the probes trace the sky. */
             pu->env_mode[1] = pu->env.zenith[3] > 0.5f && !(gi && pc_ph()->gi_enabled) && !probes;
             /* The depth of field's focus probe (post.h focus_probe): the depth around its point, read back. */
@@ -1151,7 +1414,7 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
             int stage = 0;
             const vk_image* input = stage_begin(stage, stages, lit_w, lit_h, view_x, view_y, view_w, view_h);
             cmd = vk_cmd();
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, stages > 1 ? scaled_to_view : scaled_to_window);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, stages > 1 ? lit32_stage ? scaled_to_lit32 : scaled_to_view : scaled_to_window);
             vk_descriptors d = { 0 };
             vk_descriptors_buffer(&d, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, ubo.buffer, ubo.offset, sizeof(present_ubo));
             vk_descriptors_image(&d, 1, t->color.view, vk.linear);
@@ -1193,7 +1456,7 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
             pu->material3[1] = pc_ph()->relief_indirect < 0 ? 0 : pc_ph()->relief_indirect > 4 ? 4 : pc_ph()->relief_indirect;
             pu->material3[2] = pc_ph()->relief_reach < 0 ? 0 : pc_ph()->relief_reach > 4096 ? 4096 : pc_ph()->relief_reach;
             pu->material3[3] = pc_ph()->relief_overhead < 0 ? 0 : pc_ph()->relief_overhead > 1 ? 1 : pc_ph()->relief_overhead;
-            pu->material[2] = !pc_ph()->gl_show_depth && pc_material_active() ? 1.0f : 0.0f;
+            pu->material[2] = !pc_ph()->gl_show_depth && pc_ph()->material_active ? 1.0f : 0.0f;
             /* The key light shows the maps' relief: nothing to show (no material in view, the specular switch off)
              * leaves the frame exactly as it was. */
             if (pu->material[2] > 0)
@@ -1203,8 +1466,18 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
                 pu->material[3] = 1;
             vk_descriptors_image(&d, 23, t->material.view, vk.nearest);
             vk_descriptors_image(&d, 24, reflect_view, vk.linear);
+            /* The target's translucent layer (vk_hw.h vk_layer): lit where it stands, over the surface behind it. */
+            const vk_layer* layer = vk_hw_layer_shown(t);
+            const vk_image* layer_images[6] = { layer ? &layer->color : NULL, layer ? &layer->normal : NULL,
+                layer ? &layer->albedo : NULL, layer ? &layer->shade : NULL, layer ? &layer->material : NULL,
+                layer ? &layer->depth : NULL };
+            for (int i = 0; i < 6; i++)
+                vk_descriptors_image(&d, 25 + i, layer_images[i] ? layer_images[i]->view : i == 5 ? vk_hw.dummy_depth.view : vk_hw.dummy_color.view,
+                    vk.nearest);
+            pu->i1[3] = layer != NULL;
             vk_descriptors_push(&d, VK_PIPELINE_BIND_POINT_GRAPHICS, scaled_layout);
             vkCmdDraw(cmd, 3, 1, 0, 0);
+            pc_cost_mark("lit_pass_record");
             if (post != PC_AA_OFF)
                 vk_section("aa");
             if (post == PC_AA_FXAA) {
@@ -1297,51 +1570,75 @@ void pc_vk_present(const uint16_t* vram, int x, int y, int w, int h)
                 backdrop_keep(view_x, view_y, view_w, view_h);
             /* Text held back for the window's resolution (gpu_hw.c ui_text_overlay), over the picture, before
              * the brightness curve (into the chain's last image, its view as the viewport). */
+            vk_section("text"); /* (ROOD_PERF: the passes of the presenter after the downsample, each its own section) */
             if (brightness_stage)
                 begin_single(&brightness_input.image, 0, 0, view_w, view_h);
             else
                 begin_single(&window_image, view_x, view_y, view_w, view_h);
-            pc_hw_text_overlay(view_x, view_y, view_w, view_h, brightness_stage);
-        } else {
-            /* Native VRAM: upload it whole (as the GL path does each frame). */
-            vk_slice staging = vk_arena(1024 * 512 * 2, 16);
+            pc_cost_mark("post_chain_record");
+            /* (the fog volumes' debug view shows the game's 2D as nothing there: their light black, their transmittance clear;
+             * the held text is 2D too, and drawn over the view it read as the volumes' own) */
+            if (pc_ph()->gl_show_depth || !pc_ph()->fog_volume_debug)
+                pc_hw_text_overlay(view_x, view_y, view_w, view_h, brightness_stage, pc_ph()->gl_show_depth);
+            pc_cost_mark("text_overlay");
+        } else if (header->movie_picture_ok) { /* the intro movie: its own layer, its picture as the movie decoded it */
+            vk_slice staging = vk_arena(320 * 224 * 4, 16);
             if (staging.data) {
-                memcpy(staging.data, vram, 1024 * 512 * 2);
                 vk_end_rendering();
                 cmd = vk_cmd();
-                VkBufferImageCopy region = { .bufferOffset = staging.offset,
+                unsigned char* out = staging.data;
+                for (int i = 0; i < 320 * 224; i++, out += 4) {
+                    memcpy(out, header->movie_picture + i * 3, 3);
+                    out[3] = 255;
+                }
+                VkBufferImageCopy movie_region = { .bufferOffset = staging.offset,
                     .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 },
-                    .imageExtent = { 1024, 512, 1 } };
-                vkCmdCopyBufferToImage(cmd, staging.buffer, present_vram.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+                    .imageExtent = { 320, 224, 1 } };
+                vkCmdCopyBufferToImage(cmd, staging.buffer, present_movie.image, VK_IMAGE_LAYOUT_GENERAL, 1, &movie_region);
                 vk_barrier();
                 if (brightness_stage) /* settings brightness: into its 16-bit input */
                     begin_single(&brightness_input.image, 0, 0, view_w, view_h);
                 else
                     begin_single(&window_image, view_x, view_y, view_w, view_h);
                 cmd = vk_cmd();
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, brightness_stage ? vram_to_view : vram_pipeline);
+                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, brightness_stage ? movie_to_view : movie_pipeline);
                 vk_descriptors d = { 0 };
-                vk_descriptors_image(&d, 0, present_vram.view, vk.nearest);
-                vk_descriptors_push(&d, VK_PIPELINE_BIND_POINT_GRAPHICS, vram_layout);
-                int push[8] = { x, y, w, h, pc_ph()->display_rgb24, 0, 0, 0 };
-                vkCmdPushConstants(cmd, vram_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                    sizeof push, push);
+                vk_descriptors_image(&d, 0, present_movie.view, pc_ph()->movie_filter ? vk.linear : vk.nearest);
+                vk_descriptors_push(&d, VK_PIPELINE_BIND_POINT_GRAPHICS, movie_layout);
+                float push[2] = { crop[0], crop[1] };
+                vkCmdPushConstants(cmd, movie_layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof push, push);
                 vkCmdDraw(cmd, 3, 1, 0, 0);
-            }
-        }
+            } else
+                brightness_stage = 0;
+        } else
+            brightness_stage = 0; /* (no target and no movie: the window stays black) */
         if (brightness_stage) /* settings brightness (above) */
             brightness_draw(view_x, view_y, view_w, view_h);
     }
 overlay:
+    vk_section("photo");
     photo_capture();
+    pc_cost_mark("photo_capture");
+    if (offscreen) { /* (no overlay, no screenshot, no window: the picture is read back above) */
+        vk_end_rendering();
+        vk_frame_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+        return;
+    }
     /* (the overlay was built on the game thread, with the header: pc_overlay_build; its draw data is the copy below) */
     {
+        vk_section("overlay");
         vk_attachments a = { .colors = { window_image.view }, .color_count = 1, .width = window_w, .height = window_h };
         vk_begin_rendering(&a);
         pc_vk_overlay_render(vk_cmd());
     }
+    pc_cost_mark("overlay_record");
+    pinned_finish();
+    if (!offscreen)
+        window_image_shown = 1;
+    vk_section("capture");
     if (pc_hw_active)
         pc_hw_present_done();
     capture_present();
+    pc_cost_mark("capture");
     present_to_swapchain();
 }

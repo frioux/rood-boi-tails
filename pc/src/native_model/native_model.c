@@ -1,6 +1,7 @@
 /* Native model decoders: see native_model.h. Pure data: no game headers, no guest memory. */
 #include "native_model.h"
 #include "../model_key.h"
+#include "../image_table.h" /* the image table: the model textures and palettes named (T5) */
 #include "../gte_value_core.h"
 #include <math.h>
 #include <stdio.h>
@@ -361,8 +362,9 @@ uint64_t pc_nm_content_key(const pc_nm_model* m, int u_add, int v_add)
 {
     unsigned short counts[3] = { (unsigned short)m->counts[0], (unsigned short)m->counts[1], (unsigned short)m->counts[2] };
     uint32_t* records = fixed_records(m, u_add, v_add);
+    pc_nm_weapon_pose pose;
     uint64_t key = pc_model_content_key(m->kind + (m->grouped ? 2 : 0), m->object_head, m->group_words, (unsigned)m->groups, &m->vertex[0][0],
-        (unsigned)m->vertices, m->model_head, records, counts);
+        (unsigned)m->vertices, m->model_head, records, counts, pc_nm_weapon_pose_of(m, &pose) >= 0 ? u_add : 0); /* (a weapon's slot column is not its) */
     free(records);
     return key;
 }
@@ -505,11 +507,14 @@ int pc_nm_texture_at(pc_nm_texture* t, int kind, int slot, int width, int rows)
 
 void pc_nm_texture_upload(const pc_nm_texture* t, const void* texels)
 {
+    pc_image_name((short)t->place.x, (short)t->place.y, (short)t->words, (short)t->rows, texels, PC_IMAGE_TEXTURE,
+        t->kind == PC_NM_TEXTURE_WEAPON ? "weapon.texture" : "model.texture");
     load_image((short)t->place.x, (short)t->place.y, (short)t->words, (short)t->rows, (void*)texels);
 }
 
 void pc_nm_palette_upload(int x, int y, int words, const void* colours)
 {
+    pc_image_name((short)x, (short)y, (short)words, 1, colours, PC_IMAGE_PALETTE, "model.palette");
     load_image((short)x, (short)y, (short)words, 1, (void*)colours);
 }
 
@@ -570,8 +575,8 @@ unsigned pc_nm_mesh_hash(const pc_nm_model* m, int u_add, int v_add)
     return hash;
 }
 
-/* The grouped builders' material groups (func_800B516C next_group, vs_render_drawModelGouraudPolygonsWithOverrides actor_blend_group): per section up to eight counts read
- * from the model (alternate CLUT when the mask bit for the group is set), then the remainder of the section with the model's CLUT. func_800B516C skips an empty section's eight
+/* The grouped builders' material groups (vs_render_drawModelFlatPolygonsWithOverrides next_group, vs_render_drawModelGouraudPolygonsWithOverrides actor_blend_group): per section up to eight counts read
+ * from the model (alternate CLUT when the mask bit for the group is set), then the remainder of the section with the model's CLUT. vs_render_drawModelFlatPolygonsWithOverrides skips an empty section's eight
  * counts, vs_render_drawModelGouraudPolygonsWithOverrides does not. Writes 1 per record that takes the alternate CLUT; returns 0 when the counts disagree with the sections. */
 static int group_cluts(const pc_nm_view* m, uint8_t* alternate)
 {
@@ -788,7 +793,7 @@ int pc_nm_pose_transforms(const pc_nm_model* m, const pc_nm_pose* pose, render_t
 {
     if (!m->bone || m->bones <= 0 || m->bones > RENDER_MAX_BONES)
         return -1;
-    float unscaled[RENDER_MAX_BONES][3][3]; /* what the children turn from (D_800F2458.boneMatrices) */
+    float unscaled[RENDER_MAX_BONES][3][3]; /* what the children turn from (vs_actors_modelRenderContext.boneMatrices) */
     float scale[RENDER_MAX_BONES][3];
     for (int i = 1; i < m->bones; i++)
         if (m->bone[i].parent >= i)
@@ -1608,12 +1613,12 @@ static void sim_update(pc_nm_anim* a, struct pc_nm_sim* m)
                 } else if (op == 56 || op == 57) {
                     m->since[ev[e].arg[0] % RENDER_MAX_BONES] = op == 57 ? frame : -1;
                 } else if (op == 61 || op == 62) {
-                    quick = op == 62; /* unk5B0_3 */
+                    quick = op == 62; /* fastAnimation */
                 } else if (op == 2 || (op >= 19 && op <= 24)) {
                     /* another animation (vs_actors_playActorAnimation): the number, and the blend over the frames after it */
                     int number = 0, blendframes = 0, go = 1;
                     if (op == 2) {
-                        go = !world || w->action_done; /* func_8006C84C: the action's hits are done */
+                        go = !world || w->action_done; /* vs_effects_queueActionImpactEffects: the action's hits are done */
                         number = 1, blendframes = ran_first ? 0 : ev[e].frame; /* (the function-wide `arg`: the stamp of the command, 0 when it is the first run) */
                     } else if (op == 19 || op == 20)
                         number = op == 19 ? 13 : 1, blendframes = ev[e].arg[0];
@@ -1643,10 +1648,10 @@ static void sim_update(pc_nm_anim* a, struct pc_nm_sim* m)
                         break;
                     }
                     id = mapped < 0 ? 0 : mapped;
-                    quick = 0; /* (playActorAnimation clears unk5B0_3 and the pose locks first of all, started or not) */
+                    quick = 0; /* (playActorAnimation clears fastAnimation and the pose locks first of all, started or not) */
                     for (int b = 0; b < RENDER_MAX_BONES; b++)
                         m->since[b] = -1;
-                    if (!w->event_playback && table.bytes == cur->source.bytes && index == cur->record) { /* the same table and record as the last start (unk187C, D_800F49DC), outside an event's playback: the game starts nothing; the command's reload still takes the counter back to 0 */
+                    if (!w->event_playback && table.bytes == cur->source.bytes && index == cur->record) { /* the same table and record as the last start (animationTableToken, vs_actors_lastResolvedSequenceIndex), outside an event's playback: the game starts nothing; the command's reload still takes the counter back to 0 */
                         reload = 1;
                         goto consumed;
                     }

@@ -6,9 +6,10 @@
 The reload drains the renderer thread and ends it before the library is unloaded (the thread runs in it); the library loaded next starts its own at
 its first use. Per scene (a fight, the original menu open) a game reloads in the middle and another never does, and 90 vsyncs later:
 - the game state (RPC snapshot hash) is the same and the picture is the same;
-- positive control: a library built with an edit the picture shows (perspective-correct texturing off: gpu_hw.c's
-  ROOD_DRAW_PERSPECTIVE_DEFAULT=0) shows it after the reload, so the equal pictures above are not an equal blank.
-Then 10 reloads in a row: every one goes through, no crash, the resident memory does not grow by more than LEAK_LIMIT MB each, and
+- positive control: an edited library forces affine texturing when the renderer consumes the draw settings.
+  The picture changes after the reload.
+Then 10 reloads in a row: every one goes through, no crash, the resident memory after each reload does not grow by more than LEAK_LIMIT MB
+a reload (a least-squares slope over the 10, so not hung on the figure before the first), and
 every reload ended one thread and started the next (the game log).
 """
 import argparse
@@ -31,19 +32,34 @@ import engine_reload_smoke as base  # noqa: E402
 
 FRAMES = 90
 RELOADS = 10
-LEAK_LIMIT = 64
+# MB a reload. Measured (fight scene, 10 reloads, this slope): with engine_host.c's trim of what the old generation freed, 0.8 to 3.6 (10
+# runs); without it 35 to 66 (8 runs). Unfixed, a generation's freed blocks (about 90 MB: glibc's mmap threshold has risen past them, so they
+# are arena memory) stay resident, in another arena each reload, until every arena holds some (about 1.1 GB). The old limit, 64 MB a reload
+# from the figure before the first, failed only when that start was low enough for the ceiling to reach it (470 -> 1116 MB: 64.6), so most
+# unfixed runs passed it.
+LEAK_LIMIT = 16
 DEV = base.DEV
 check = base.check
 
 
 def edited_library(work):
-    """The library with gpu_hw.c compiled with ROOD_DRAW_PERSPECTIVE_DEFAULT=0 (the manifest's command and link, as the reload smoke's note build)."""
+    """Build a library that forces the renderer's perspective setting off."""
     manifest = json.loads((DEV / "engine_library.json").read_text())
     unit = next(u for u in manifest["units"] if u["object"].endswith("/gpu_hw.o"))
     obj = work / "gpu_hw_edit.o"
     command = list(unit["command"])
     command[command.index("-o") + 1] = str(obj)
-    subprocess.run(command + ["-DROOD_DRAW_PERSPECTIVE_DEFAULT=0"], cwd=ROOT, check=True)
+    source = ROOT / "pc/src/gpu_hw.c"
+    private = work / source.name
+    text = source.read_text()
+    setting = "pc_hw_draw_perspective = v[0],"
+    if text.count(setting) != 1:
+        raise RuntimeError("renderer perspective setting assignment changed")
+    private.write_text(text.replace(setting, "pc_hw_draw_perspective = 0,"))
+    command = [str(private) if a in (str(source), str(source.relative_to(ROOT))) else a for a in command]
+    if str(private) not in command:
+        raise RuntimeError("engine build command does not compile gpu_hw.c")
+    subprocess.run(command + ["-I", str(source.parent)], cwd=ROOT, check=True)
     link = [str(obj) if a == unit["object"] or a == str(ROOT / unit["object"]) else a for a in manifest["link"]]
     library = work / "librood_engine.edit.so"
     link[-1] = str(library)
@@ -57,7 +73,9 @@ def launch(work, name, card, mode):
     env = dict(checkpoints._base_env(work), ROOD_ENGINE_LIBRARY=str(library), ROOD_RENDER_THREAD=str(mode),
                ROOD_SETTINGS=str(work / f"{name}.ini"), ROOD_CARD1=str(card), ROOD_CARD2=str(work / "card2.mcd"),
                ROOD_PLUGINS=str(work / "plugins"), ROOD_PLUGIN_DATA=str(work / "plugin_data"))
-    (work / f"{name}.ini").write_text("qol_skip_charging 0\nui_menus 0\ninterpolate 1\npresent_rate 4\n")
+    (work / f"{name}.ini").write_text(
+        "qol_skip_charging 0\nui_menus 0\ninterpolate 1\npresent_rate 4\nperspective_textures 1\n"
+    )
     game = checkpoints.launch_at("save_room", card=card, fast=True, socket_path=f"/tmp/rood-reload-{os.getpid()}-{name}.sock",
                                  log=work / f"{name}.log", extra_env=env)
     return game, library
@@ -139,13 +157,15 @@ def main():
     try:
         scene(game, "fight")
         pid = game.processes[0].pid
-        first = base.rss_mb(pid)
+        resident = []
         for i in range(RELOADS):
             reply = game.call("reload")
             check(reply.get("reloaded"), f"reload {i + 1} of {RELOADS} (generation {reply.get('generation')}, {reply.get('ms')} ms)")
             game.run(30)
-        growth = (base.rss_mb(pid) - first) / RELOADS
-        check(growth < LEAK_LIMIT, f"resident memory {first:.0f} -> {base.rss_mb(pid):.0f} MB: {growth:.1f} MB per reload")
+            resident.append(base.rss_mb(pid))
+        growth = float(np.polyfit(np.arange(RELOADS), resident, 1)[0])
+        check(growth < LEAK_LIMIT, f"resident memory after each reload {resident[0]:.0f} .. {resident[-1]:.0f} MB: {growth:.1f} MB per reload "
+              f"({' '.join(f'{r:.0f}' for r in resident)})")
         text = (work / "loop.log").read_text(errors="replace")
         check("[crash]" not in text, "no crash in the log")
         # What the old library held is freed at its unload (engine_alloc.c, engine_host.c rood_alloc_release): the heap in use stops growing (it was

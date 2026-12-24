@@ -1,5 +1,9 @@
 //! Per-frame actor navigation update (D2: 7C7E0.s; oracle pc/src/actor_update.c).
+const fixed_angle = @import("common").fixed_angle;
 const ai = @import("views_71618");
+const actor_words = @import("../actor_words.zig");
+const nav_grid = @import("../nav_grid.zig");
+const RoomTiles = nav_grid.RoomTiles;
 const c = @import("c_actor_update");
 const v = @import("views_actor_update");
 const psx = @import("common").psx;
@@ -15,13 +19,13 @@ fn routeTarget(state: *ai.vs_battle_aiState) void {
         c.pc_route_continuation(state, @truncate(@intFromPtr(state)));
         return;
     }
-    const target = state.unk160;
+    const target = state.scriptedTargetXZ;
     const x = target & 65535;
     const z = target >> 16;
     state.moveX = @bitCast(x);
     state.moveZ = @bitCast(z);
     state.destination168.destination = (x >> 7) | ((z >> 7) << 16);
-    const angle = c.ratan2(@as(c_int, @bitCast(x)) -% state.position.xyz[0], @as(c_int, @bitCast(z)) -% state.position.xyz[2]);
+    const angle = fixed_angle.atan2Angle(@as(c_int, @bitCast(x)) -% state.position.xyz[0], @as(c_int, @bitCast(z)) -% state.position.xyz[2]);
     c.vs_battle_aiUpdateNavigationAreaMovement(state, angle);
 }
 
@@ -39,14 +43,11 @@ pub fn updateActorNavigation() callconv(.c) void {
     while (actor) |a| : (actor = @ptrCast(a.next)) {
         visited +%= 1;
         if (visited > 17) c.pc_unimplemented("actor navigation list cycle");
-        if (a.unk8 & 0xc0 != 0) continue;
+        if (a.commandState & 0xc0 != 0) continue;
         const id: c_uint = @bitCast(a.id);
         if (id >= 17) c.pc_unimplemented("actor navigation index");
-        // An actor without an AI state (no attribute bit 0/2) has a null entry;
-        // the original then loads its route record from address 0x18C, the PS1
-        // kernel area (read here through guest RAM).
-        const base: *align(4) ai.vs_battle_aiState = if (pad.aiState(id)) |e| @ptrCast(@alignCast(e)) else @ptrFromInt(0x8000_0000);
-        const route = base.route;
+        const base: ?*align(4) ai.vs_battle_aiState = @ptrCast(@alignCast(pad.aiState(id)));
+        const route = if (base) |state| state.route else null;
         pad.move.randomIncrement = @bitCast(c.vs_core_elapsedFrameCounterTicks());
         const state = route orelse continue;
         state.waitTimer = 0;
@@ -63,23 +64,25 @@ pub fn updateActorNavigation() callconv(.c) void {
         state.movementFlags.raw = (flags & ~@as(c_uint, 0xfe0)) | (steps << 5);
         const model = v.g.vs_actors_actorRecords()[id];
         if (model == null) c.pc_unimplemented("actor navigation model missing");
-        const tile = psx.byteAt(c_uint, model.?, 0x5c).*;
-        var x = psx.byteAt(c_uint, model.?, 0x1c).*;
-        var z = psx.byteAt(c_uint, model.?, 0x20).*;
+        const body = actor_words.body(model.?);
+        const tile = actor_words.tileWord(body);
+        var x = actor_words.positionWord(body);
+        var z = actor_words.depthWord(body);
         state.tile.raw = tile;
         state.position.step.raw = x;
         state.position.word[1] = @bitCast(z);
-        const cell = ((tile >> 16) & 255) *% 32 +% (tile & 255);
-        if (cell >= 1024) c.pc_unimplemented("actor navigation tile outside grid");
-        const ground: c_uint = @as(*align(1) u16, @ptrFromInt(@intFromPtr(v.g.D_800F58B8().*.?) +% @as(usize, cell) *% 2)).* & 15;
+        const tile_x: u8 = body.currentTileX;
+        const tile_z: u8 = body.currentTileZ;
+        if (@as(c_uint, tile_z) * 32 + tile_x >= 1024) c.pc_unimplemented("actor navigation tile outside grid");
+        const ground: c_uint = nav_grid.cell(RoomTiles.flags().*.?, tile_x, tile_z).* & 15;
         x &= 65535;
         z &= 65535;
-        state.unk120 = (x >> 6) | ((z >> 6) << 16);
+        state.finePositionXZ = (x >> 6) | ((z >> 6) << 16);
         state.area = @truncate(ground);
         state.terrain132 = @bitCast(@as(u8, @truncate(ground)));
         pad.move.cache.word = 0;
-        const target = state.unk160;
-        if (state.unk125 == 0) {
+        const target = state.scriptedTargetXZ;
+        if (state.locomotionMode == 0) {
             if (c.vs_core_mathSquaredVectorLength(@bitCast((target & 65535) -% x), 0, @bitCast((target >> 16) -% z)) >= 1024) {
                 routeTarget(state);
                 continue;

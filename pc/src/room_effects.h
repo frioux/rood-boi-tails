@@ -37,10 +37,6 @@ typedef struct {
     int game_offset[2]; /* the offset in the polygon's bytes (the game's frame) */
     int offset[2]; /* the offset drawn (overrides applied) */
     float shift[2]; /* motion since the previous game frame (frame interpolation) */
-    /* Smooth scrolls (pc_interp_uv 2): how far the tick counter is towards
-     * the next step (texels), and the motion of offset + lead since the
-     * previous game frame. */
-    float lead[2], smooth[2];
     float speed; /* override: speed multiplier (1: the game's) */
     int freeze; /* override: hold the current offset */
 } pc_uv_effect;
@@ -50,6 +46,7 @@ typedef struct {
  * room changed and the game's effect state, so the effects' offsets follow
  * the game exactly (timing, pauses, save/load). Returns the effect count. */
 int pc_uv_effects_frame(const void* data);
+void pc_room_texture_motion(unsigned list);
 /* The table for the room's draw list (render_list_uv_effects): entry i
  * for effect i + 1 (zeros for effects not modelled). */
 const render_uv_effect* pc_uv_effects_table(int* count);

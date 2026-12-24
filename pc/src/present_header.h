@@ -15,20 +15,25 @@
 #include "environment.h"
 #include "scene_capture.h"
 #include "atmosphere.h"
+#include "view.h"
+#include "range_disk.h"
 #define PC_PH_INTS(X) \
     X(aa_downsample, pc_aa_downsample) \
     X(aa_geometry_edges, pc_aa_geometry_edges) \
     X(baked_shadows_active, pc_baked_shadows_active) \
-    X(display_rgb24, pc_display_rgb24) \
+    X(movie_filter, pc_movie_filter) \
     X(fog_volume_debug, pc_fog_volume_debug) \
     X(gi_debug, pc_gi_debug) \
+    X(gi_progressive, pc_gi_progressive) \
     X(gi_enabled, pc_gi_enabled) \
     X(gl_aa, pc_gl_aa) \
     X(gl_aspect, pc_gl_aspect) \
     X(gl_filter, pc_gl_filter) \
     X(gl_show_depth, pc_gl_show_depth) \
+    X(studio_edges, pc_studio_edges) \
     X(gl_view_mode, pc_gl_view_mode) \
-    X(gte_widescreen, pc_gte_widescreen) \
+    X(view_square, pc_view_square) \
+    X(view_n, pc_view_live) \
     X(haze_debug, pc_haze_debug) \
     X(present_brightness, pc_present_brightness) \
     X(rt_shadows, pc_rt_shadows) \
@@ -36,6 +41,14 @@
     X(baked_shadows, pc_baked_shadows) \
     X(fog_steps, pc_fog_steps) \
     X(gi_bounces, pc_gi_bounces) \
+    X(gi_cache, pc_gi_cache) \
+    X(gi_cache_size, pc_gi_cache_size) \
+    X(gi_cache_bounces, pc_gi_cache_bounces) \
+    X(gi_cache_history, pc_gi_cache_history) \
+    X(gi_cache_evict, pc_gi_cache_evict) \
+    X(gi_cache_settle, pc_gi_cache_settle) \
+    X(gi_cache_min, pc_gi_cache_min) \
+    X(gi_cache_filter, pc_gi_cache_filter) \
     X(gi_denoise, pc_gi_denoise) \
     X(gi_rays, pc_gi_rays) \
     X(gi_trace_debug, pc_gi_trace_debug) \
@@ -54,6 +67,7 @@
     X(gi_method, pc_gi_method) \
     X(haze_quality, pc_haze_quality) \
     X(lights_enabled, pc_lights_enabled) \
+    X(post_fft_size, pc_post_fft_size) \
     X(particles_untraced, pc_particles_untraced)
 #define PC_PH_FLOATS(X) \
     X(aa_ssaa, pc_aa_ssaa) \
@@ -66,6 +80,11 @@
     X(fog_anisotropy, pc_fog_anisotropy) \
     X(fog_density, pc_fog_density) \
     X(gi_strength, pc_gi_strength) \
+    X(gi_cache_cell, pc_gi_cache_cell) \
+    X(gi_cache_lod, pc_gi_cache_lod) \
+    X(gi_cache_update, pc_gi_cache_update) \
+    X(gi_cache_jitter, pc_gi_cache_jitter) \
+    X(gi_cache_refresh, pc_gi_cache_refresh) \
     X(light_size, pc_light_size) \
     X(lights_baked, pc_lights_baked) \
     X(normal_smoothing, pc_normal_smoothing) \
@@ -89,6 +108,7 @@
     X(probe_view_bias, pc_probe_view_bias) \
     X(shadow_history, pc_shadow_history) \
     X(shadow_motion_history, pc_shadow_motion_history) \
+    X(shadow_motion_clip, pc_shadow_motion_clip) \
     X(fog_volume_history, pc_fog_volume_history) \
     X(fog_volume_resolution, pc_fog_volume_resolution)
 #ifdef __cplusplus
@@ -102,7 +122,11 @@ typedef struct {
     PC_PH_FLOATS(PC_PH_FLOAT_FIELD)
 #undef PC_PH_INT_FIELD
 #undef PC_PH_FLOAT_FIELD
+    pc_view_picture picture;
     int gl_inset[4];
+    int display_masked, movie_picture_ok;
+    int shader_reload, shader_reload_poll_ms;
+    unsigned char movie_picture[320 * 224 * 3];
     /* the scene (scene_capture.c): projection, camera and its inverse, the room's bounds */
     /* The GTE camera of the frame the game is building (no overrides): the picture's camera is the renderer's to decide while it presents (the
      * newest frame or an interpolated one: gpu_hw.c), so pc_ph_scene_camera_get applies that to this at the call, as the live one did. */
@@ -114,17 +138,19 @@ typedef struct {
     pc_light_gpu lights[PC_LIGHTS_MAX];
     float baked_shadow[5];
     float key_light[9]; /* the room's key light (room_settings.cpp pc_key_light_params) */
+    pc_range_disk_header range_disk; /* the battle range disk's circle and look (range_disk.c) */
     /* the menu (ui/): active, its backdrop, the model's light */
     int menu_active, menu_backdrop_ok, menu_light_ok;
     float menu_backdrop[4];
     pc_menu_light menu_light;
     /* the post profile for this present, photo capture and emissive flags, lighting quality's answers */
     pc_post_frame post;
-    int photo_wanted, emissive_active, ao_traced, ssao[2];
-    float low_haze, baked_scale, traced_haze;
+    int capture_w, capture_h; /* a save picture's capture is pending: presents draw offscreen at this size, none to the window */
+    int photo_wanted, emissive_active, material_active, ao_traced, ssao[2];
+    float low_haze, baked_scale, traced_haze, photo_aspect;
     /* scene_capture.c's serials and the animated triangles' indices (the room's UV effects) */
-    int scene_serial, scene_uv_serial, animated_count, animated_overflow;
-    int animated[4096];
+    int scene_serial, scene_uv_serial, animated_count, animated_capacity;
+    int* animated;
     /* every light of the list whatever the projection (the Vulkan trace's), and the full count */
     /* the last gather's keys and importance (lights.cpp pc_lights_output): the renderer's shadow pick reads them */
     int out_count;
@@ -138,18 +164,22 @@ typedef struct {
     float world_lights[5][16][4];
     pc_env_gpu env;
     /* the atmosphere (atmosphere.cpp, environment.cpp, probe_overlay.cpp): the medium at the two hazes the presenter asks for (scene bounds), the
-     * fog volumes, the change hashes, the probes' base lights; a call with other arguments falls back to the live function (a guard hit) */
+     * fog volumes, the change hashes, the probes' base lights; the renderer only uses these records */
     unsigned medium_hash, env_hash;
     int medium_traced_ok, medium_low_ok, fogvol_count, probe_light_count;
+    int medium_has_fog; /* pc_medium_has_fog, asked on the game thread: it follows the room, which the renderer must not load */
     pc_medium_gpu medium_traced, medium_low, fogvol_medium;
     pc_fogvol_gpu fogvol;
     pc_fogvol_info fogvol_info;
+    unsigned medium_texture_serial;
+    unsigned char medium_fields[PC_MEDIUM_TEX_SIZE * PC_MEDIUM_TEX_SIZE * PC_MEDIUM_TEX_LAYERS * 4];
     float probe_lights[5][16][4];
     int probe_light_shadows[16];
     /* the emitters (ptgi.c pc_ptgi_emitters_gather: glows from the room's emissive triangles, the emissive lights and the effects' lists,
      * through glows.c's stable ids and smoothing and the editor's overrides): game-side state, gathered once at the fill */
     unsigned vsync_count;         /* pc_vsync_count(): the game's vsync this frame was requested at (the interpolation's clock) */
     int vsync;                    /* pc_vsync_get(): the swap waits for the display (boot_window.c: the setting, display pacing)  */
+    int display_images;           /* the display refresh as sampled for this frame */
     int window_px_w, window_px_h; /* the window's size in pixels (SDL: the game thread's), what a swapchain made in this present is sized to */
     pc_renderer_frame_state shown; /* the renderer's say on the picture shown (renderer_frame_state.h), asked at the fill */
     int emitter_count;

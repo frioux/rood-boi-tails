@@ -1,9 +1,17 @@
+#include "blend_style.h"
+#include "range_disk.h"
+#include "hud_figure.h"
+#include <mutex>
 // User settings for everything not tied to a room: graphics, post effects,
 // path tracer quality and shared lighting values. Loaded at startup from the
 // file named by ROOD_SETTINGS (pc/run-game.sh passes pc/user/settings.cfg;
 // tests leave it unset and keep the built-in defaults), saved from the
 // editor (File > Save settings) and reloaded when the file changes on disk.
 // One "key value..." line per setting; unknown keys are ignored.
+#include "view.h"
+#include "hud/hud.h"
+#include "hud/ui_damage.h"
+#include "render_thread.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,18 +22,18 @@
 #include <vector>
 
 extern "C" {
-extern int pc_gl_filter, pc_gl_aspect, pc_gte_widescreen, pc_hw_perspective, pc_hw_subpixel,
-    pc_hw_interpolate, pc_hw_texture_filter, pc_hw_scale, pc_hw_scale_setting, pc_interp_skeleton, pc_interp_holds, pc_interp_uv,
-    pc_present_rate, pc_present_pacing, pc_render_thread;
+extern int pc_gl_filter, pc_gl_aspect, pc_hw_perspective, pc_hw_subpixel,
+    pc_hw_interpolate, pc_hw_texture_filter, pc_hw_scale, pc_hw_scale_setting, pc_hw_scale_hold,
+    pc_present_rate, pc_present_pacing;
 int pc_hw_set_scale(int scale);
 extern int pc_gi_enabled, pc_rt_shadows, pc_baked_shadows, pc_shadow_samples, pc_gi_bounces, pc_gi_rays,
     pc_fog_steps, pc_gi_denoise, pc_baked_estimate, pc_glow_shadows;
-extern float pc_shadow_history, pc_gi_resolution;
+extern float pc_shadow_history, pc_shadow_motion_clip, pc_gi_resolution;
 extern int pc_lights_enabled;
 extern float pc_shadow_softness, pc_normal_smoothing;
 extern int pc_drop_shadow_mode __attribute__((weak)); // battle builds (actor_shadow.c)
 extern int pc_native_occlusion, pc_native_actor_order, pc_native_room_order,
-    pc_room_texture_lod;
+    pc_room_texture_lod, pc_vertex_snap;
 extern float pc_native_actor_window; /* render.c: characters in the room's PS1 order near its surfaces */
 extern int pc_editor_hide_masks, pc_editor_game_cutaway, pc_editor_cutaway, pc_editor_cutaway_auto;
 extern int pc_photo_full_room; /* room_native.c: a plugin's free camera sees the whole room */
@@ -53,10 +61,22 @@ extern float pc_lights_snap_move, pc_lights_snap_angle;
 /* Gameplay options, read by the game side. qol_weapon_slots: the weapon
  * slots quick swap on L2 + R2 (weapon_slots.c, battle builds), off by default. */
 int pc_qol_weapon_slots;
+extern "C" int pc_container_capacity; /* ui/container_caps.c */
+/* file_cue_extra_ms, file_cue_max_ms (main.c pc_file_cue_hold): a chosen file is read or written once the select sound has
+ * ended and file_cue_extra_ms more have passed (file_cue_max_ms at most), so the select and done sounds stay two cues. */
+extern "C" {
+int pc_file_cue_extra_ms = 100;
+int pc_file_cue_max_ms = 2000;
+}
 /* qol_file_flash_fix 1 (default) | 0: the file menus' completion flash (MENU7 260.c _fileProcessingCompleteAnim) ends at colour 0 on its last
  * step, as its table's pattern goes; 0: it reads the byte after the table there, as the game does, and draws a bright band above
  * the file for two frames (its colour follows the picture behind it). */
 int pc_qol_file_flash_fix = 1;
+/* title_menu_panel 1 (default) | 0: what is behind the title menu's labels. 1 (soft): the original disc's darker panel (the ring's lines and text
+ * dimmed so the labels read), its edges feathered into the backdrop over title_menu_feather game pixels (0..64) so no rectangle shows; 0 (clear): the
+ * plain backdrop, the ring's text running under the labels (TITLE 22C.c _uploadMenuPatch). */
+int pc_title_menu_panel = 1, pc_title_menu_feather = 24;
+#include "save_picture.h"
 /* Its look and timing (weapon_slots.c): qol_weapon_slots_name_ticks, how long
  * a swapped weapon's name stays up (game ticks); qol_weapon_slots_label<N>
  * (N 0..7: 0..3 the button group, 4..7 the D-pad group) a label's text x, y
@@ -89,13 +109,19 @@ int pc_qol_map_invert, pc_qol_fp_invert_y;
  * Ashley at any angle (analog_move.c; on by default, a gamepad's stick: the d-pad's eight
  * directions stay the original's); analog_dead_zone and analog_run are percent of
  * the stick's travel: below the dead zone nothing moves, from analog_run up
- * Ashley runs (the D-pad's pace), between she walks (the pace R2 held gives). */
+ * Ashley runs (the D-pad's pace), between he walks (the pace R2 held gives). */
 int pc_rumble_strength = 100;
 /* audio_latency_ms: how much sound the audio thread keeps queued ahead of the audio device
  * (audio_output.c; 10..500). More rides out a longer stall of that thread on a loaded machine, and
  * delays what is heard by as much. Without an audio device the sound is clocked by the game's fields
  * instead and this does nothing. */
 int pc_audio_latency_ms = 50;
+/* gi_tex_pairs_max: how many (page, palette) pairs the traced lighting keeps as texture resources at once (gpu_hw.c; 16..4096). The pairs of rooms
+ * left behind are let go when the next room's triangles are built, so this bounds one room and its casters; a pair past it is read the unflagged way
+ * (render_stats gi_tex_pairs_dropped counts them). */
+int pc_gi_tex_pairs_max = 4096;
+bool pc_xa_replace = true; /* use plugin WAVs at XA stream start */
+bool pc_sample_replace = true; /* use plugin WAVs when a sample bank is loaded */
 /* sound_autopan_quirk: the LFO wave types of 16 and up (auto pan 30, 40, 65, 72 in MUSIC047, 147, 159, 169, 172) read a few
  * bytes of the PS1 executable's code as their wave on the original (25AC.c pc_sound_lfo_wave). 1 (default): the same, so those
  * tracks sound as they did; 0: a flat wave, no pan movement. */
@@ -103,8 +129,8 @@ int pc_sound_autopan_quirk = 1;
 int pc_analog_move = 1, pc_analog_dead_zone = 20, pc_analog_run = 70;
 /* analog_pace: 1 (default) the stick's pressure is Ashley's speed, continuous (analog_min_speed percent of the run at the
  * dead zone's edge, the run at a full push, along analog_curve percent: 100 linear, 25..400); 0 the original's two paces
- * (analog_run). analog_anim_rate: how far her stride's playback follows the speed (0 the original's fixed rate, 100 the
- * feet keep up). analog_hysteresis: degrees past a 45 degree boundary her facing must go before chests, doors, blocks
+ * (analog_run). analog_anim_rate: how far his stride's playback follows the speed (0 the original's fixed rate, 100 the
+ * feet keep up). analog_hysteresis: degrees past a 45 degree boundary his facing must go before chests, doors, blocks
  * and the step lock pick the other of two tile directions (0 the original's nearest; analog_move.c). enemy_free_angle:
  * the enemies' free-angle steps carry the step's lost fraction too, so their heading is exact (0 the original's). */
 int pc_analog_pace = 1, pc_analog_curve = 100, pc_analog_min_speed = 10, pc_analog_anim_rate = 100, pc_analog_hysteresis = 15;
@@ -113,7 +139,7 @@ int pc_enemy_free_angle;
  * second pad moves and fights with (tails.c); 0 never. */
 int pc_tails_mode = 1;
 /* anim_blend: percent; Ashley's slowed stride is drawn at the fraction between its animation ticks (pose_blend.c), so a
- * light push on the stick moves her feet on every image instead of every few. 0 is the original's stepped poses; game
+ * light push on the stick moves his feet on every image instead of every few. 0 is the original's stepped poses; game
  * state is the same either way (draw only). */
 int pc_anim_blend = 100;
 /* hud_label_opaque: the battle stat bars' label (HP, MP, RISK) is drawn as an
@@ -131,13 +157,101 @@ int pc_opacity_2d = 1;
  * the previous screen. Plain needs 2D at an opacity (opacity_2d, the hardware renderer): without it the original
  * runs. menu_fade_dip (0..1) is where in the fade the field is black. */
 int pc_menu_fade = 1;
-/* screen_copy native | ps1: a sprite that samples a frame buffer as a texture (the menus' blend with the previous screen, the
- * feathers and rows they darken, the afterimage) reads it from the render-target capture at the target's own resolution
- * (native, default; Vulkan: pc_vk_hw_capture, OpenGL: the block of the target averaged) or from the PS1-resolution copy of
- * VRAM as it was (ps1; gpu_hw.c; ROOD_SCREEN_COPY overrides it). */
-extern "C" int pc_hw_screen_copy;
+/* list_page_step: L1 / R1 move a list's cursor this many rows (list_paging.h; 0 off), stopping at the list's ends: loot,
+ * the workshop's item lists, the quick item list, Score, the map's areas, Magick, ..., and the item lists whose L1 / R1
+ * change the category (classic Items and Storage, the modern Container), which change it with L2 / R2 instead while
+ * this is on. Off by default (the original's L1 / R1); 8 is a page of the loot and bag lists. Status' character and
+ * the modern menus' tabs keep L1 / R1 and do not page. */
+extern "C" {
+int pc_list_page_step = 0;
+}
 float pc_menu_fade_dip = 0.5f;
+/* info_box_* (the text boxes' band and header: INFORMATION, CAUTION, CHECK, the scene messages; battle_helpers.c pc_info_box_emit): the classic
+ * look's numbers for the one layout the band, its fading edge and the header are made from. The band is black over the picture, solid past
+ * a feather of info_box_feather_min .. info_box_feather_max game lines (the box's growing lines first, the settled box's the least) whose
+ * opacity runs from info_box_alpha_near to info_box_alpha_far (0..1); it covers info_box_cover game pixels past the screen's sides.
+ * The header sits info_box_inset from the viewport's left edge, its top info_box_header_dy from the box's settled top (240 - (13 lines + 4));
+ * the body's first line sits info_box_body_dy from the same top, a menu's information text info_box_body_indent past the inset. All are
+ * in game pixels of the viewport's height / 240, the same in output pixels whatever the aspect mode (pc_info_box_pixel_ratio). */
+extern "C" {
+float pc_info_box_feather_min = 4.0f, pc_info_box_feather_max = 16.0f, pc_info_box_alpha_near = 0.0f, pc_info_box_alpha_far = 1.0f,
+      pc_info_box_cover = 96.0f, pc_info_box_inset = 10.0f, pc_info_box_body_indent = 6.0f, pc_info_box_header_dy = -3.0f, pc_info_box_body_dy = 6.0f;
+/* The output pixels of a game pixel across, over those of one down (1: square: the fit modes; the stretch mode of a window of another shape: not). */
+extern int pc_gl_view[4] __attribute__((weak));
+float pc_info_box_pixel_ratio(void)
+{
+    if (!&pc_gl_view || pc_gl_view[2] <= 0 || pc_gl_view[3] <= 0)
+        return 1.0f;
+    return ((float)pc_gl_view[2] * pc_view_k(pc_view_n()) /* the view record's squeeze (view.h) */ / 320.0f) / ((float)pc_gl_view[3] / 240.0f);
+}
+}
+/* quick_sort_hint: the classic quick item list (L2 + Up) shows the game's Square button and SORT (MAINMENU C48.c). */
+extern "C" int pc_quick_sort_hint;
+int pc_quick_sort_hint = 1;
 extern "C" int pc_hw_opacity_on(void) __attribute__((weak)); /* hw_registry.c */
+extern "C" int pc_native_sphere; /* draw_items.c */
+extern "C" float pc_weather_density, pc_weather_size, pc_weather_brightness; /* draw_items.c (weather_native.inc) */
+extern "C" float pc_effect_brightness; /* draw_items.c (prim_native.inc) */
+extern "C" int pc_effect_hidden_by_surfaces; /* effect_native.c */
+extern "C" float pc_weather_box_size, pc_weather_box_density, pc_weather_box_fade;
+extern "C" int pc_bubble_shadow_dx, pc_bubble_shadow_dy, pc_bubble_shadow_color, pc_bubble_outline_color, pc_bubble_outline_width; /* draw_items.c (bubble_native.inc) */
+extern "C" float pc_sky_dome_scale, pc_sky_dome_lift; /* draw_items.c (sky_native.inc) */
+extern int pc_hw_active __attribute__((weak));
+extern int pc_ui_menus;
+extern "C" int pc_classic_parity_on(void) __attribute__((weak)); /* classic_parity.c: ROOD_CLASSIC_PARITY (the gate compares the game's own draws) */
+extern "C" int pc_present_ui_record_on(int kind)
+{
+    if (kind == PC_HUD_FIGURE) // (Ashley's model in place of the limb sprites: its own setting, and on whatever the menus are)
+        return pc_hud_figure_native();
+    if (pc_ui_menus || !&pc_hw_active || !pc_hw_active)
+        return 0;
+    switch (kind) {
+    case PC_HUD_DAMAGE: /* (the parity gate checks the game's own numbers: the presenter would take them out of its frame) */
+        return pc_ui_damage_ready() && !(pc_classic_parity_on && pc_classic_parity_on());
+    case PC_HUD_ACTOR_WORD:
+        return pc_ui_actor_word_ready();
+    case PC_HUD_GAUGES:
+        return pc_ui_gauges_ready();
+    default:
+        return 0;
+    }
+}
+/* The classic menus' pointing hand glides between cells at the display's rate (pc/docs/plans/2026-12-01-t2-display-rate.md). The glide is
+ * data: ui_glide_curve (the exponent of the ease-out: 1 linear) and ui_glide_max (the farthest a hand glides, in game pixels: a longer move jumps). */
+float pc_ui_glide_curve = 2.0f, pc_ui_glide_max = 48.0f;
+extern "C" int pc_window_display_images(void) __attribute__((weak)); /* boot_window.c: images a vsync can show at the display's refresh */
+/* The modern menus (ui_menus 1) at the display's rate on Vulkan (issue #33, pc/docs/plans/2026-12-01-t2-display-rate.md "Why the modern UI
+ * is at 60, not 144"). The overlay is built once per game field; the menus are drawn again, visual only (no input, no requests, no plugin
+ * frame), ui_modern_phases times a field at even steps of it, and each image shows the picture nearest its time (with frame interpolation
+ * off, or on a 60 Hz display, the overlay is the one build). ui_modern_phases 0 (auto: two for each image a vsync can show, at most 8) | 2 .. 8. */
+int pc_ui_modern_phases = 0;
+extern "C" int pc_present_modern_phases(void)
+{
+    if (!(pc_hw_interpolate && &pc_hw_active && pc_hw_active))
+        return 1;
+    int images = pc_window_display_images ? pc_window_display_images() : 1;
+    if (images < 2)
+        return 1;
+    if (pc_ui_modern_phases > 0)
+        return pc_ui_modern_phases;
+    return images * 2 > 8 ? 8 : images * 2;
+}
+/* load_screen auto | always, load_screen_delay (seconds; T9, pc/docs/plans/2026-11-29-t9-disc-assets.md): the NOW LOADING picture and the waits
+ * of the load paths (start-up, the restart from play, title into the game, and a room change: no picture there, the screen stays the transition's black). auto (default): the load completes as soon as its work is done
+ * (a file is read when asked for; the game's per-vsync countdowns and the fixed waits are not slept through) and the picture appears only
+ * when a load is still going after load_screen_delay (default 0.5 s); always: the original picture and waits, as main's. */
+int pc_load_screen = 0; /* 0 auto, 1 always */
+float pc_load_screen_delay = 0.5f;
+extern "C" int pc_pause_unfocused = 1; /* the game stands still while its window has lost the focus (boot_window.c, dev_rpc.c) */
+extern "C" {
+bool pc_disc_log_reads = false;
+}
+/* movie_filter 0 | 1 (T21 M4): how the presenters sample the intro movie's 320x224 picture: 0 nearest (the original's hard pixels, the default),
+ * 1 bilinear. */
+extern "C" int pc_movie_filter = 0;
+extern "C" int pc_movie_scale = 0; /* fit | fill */
+extern "C" int pc_load_screen_auto(void) { return pc_load_screen == 0; }
+extern "C" float pc_load_screen_delay_seconds(void) { return pc_load_screen_delay; }
 /* The plain fade at a step of the game's (1..15 of 16: the main menu's _renderBackground, and the classic Lua's menu_background):
  * 1 and the opacity (0..256) of the black tile over the field (dim) and of the menu's picture (open) at this step; 0 when the
  * game's own cross-fade runs (menu_fade original, or no 2D at an opacity: the null renderer, opacity_2d 0). */
@@ -177,6 +291,12 @@ float pc_qol_skip_charging_hold_mine = 0.0f, pc_qol_skip_charging_hold_enemy = 0
  * Circle interacts and sheathes. Off by default; button_roles.c exchanges the
  * two buttons in the pad word where the game's context calls for it. */
 int pc_qol_confirm_cross, pc_qol_field_cross_attack;
+/* shortcut_menu hold | tap (or 0 / 1): how the shortcut menu opens. hold (the game's own): open while L2 is held.
+ * tap: L2's press opens it and it stays open until L2 is pressed again, a shortcut is chosen or Cross with nothing
+ * on its slot closes it (battle_exec.zig field modes 1 and 6); R2 held then counts as L2 + R2 (weapon_slots.c).
+ * An accessibility option; one setting for every shortcut menu. */
+int pc_shortcut_menu;
+static const char* const shortcut_menu_names[2] = { "hold", "tap" };
 /* Fast travel (fast_travel.h, pc/docs/Fast_Travel.md): qol_fast_travel offers
  * the game's Teleportation from the first Circle of Magic once the prologue is
  * over (on by default; the game's own unlock always applies); while it is
@@ -212,11 +332,19 @@ float pc_qol_fast_travel_scale = 0.5f, pc_qol_fast_travel_prompt_offset_x = -0.0
 /* Modern menus (pc/src/ui, pc/docs/Modern_Menus.md): 0 the game's own
  * menus, 1 the modern shell. Off by default until the screens are verified. */
 int pc_ui_menus;
+/* Modern menus' Container (pc/docs/Modern_Menus.md "Container"): 1 the bag and the container side by side, one action
+ * moves an item across (the original's single transfer, whole); 0 the original's steps (a direction, staging, the
+ * commit). Read when the container opens. */
+int pc_ui_container_split = 1;
 /* Modern menus: the opacity of their backdrop over the game and their panels
  * (System > Interface > Menu opacity; ui/ui_theme.cpp theme()), 0..1. The
  * default is the theme's own ground alpha (0xF0): the menus' look before the
  * setting. */
 float pc_ui_menu_opacity = 0.94f;
+/* settings ui_scale (percent, 100..175) and ui_text_min (percent of the picture's height, 0 off): the modern menus' and
+ * HUD's size for play at a distance (ui_draw.cpp pc_ui_layout_scale, hud_draw.cpp, ui_text.c pc_ui_text_scale). */
+int pc_ui_scale = 100;
+float pc_ui_text_min = 0.0f;
 /* Modern menus: the backdrop and panel colour (System > Interface > Menu
  * tint; ui/ui_tint.h, ui/ui_theme.cpp theme()). 0 Lea Monde = the theme
  * file's own colours (the default). */
@@ -224,16 +352,19 @@ int pc_ui_menu_tint;                         /* PC_UI_TINT_* */
 int pc_ui_menu_tint_custom[3] = { 8, 7, 7 }; /* Custom's colour, 0..31 per channel */
 }
 #include "camera_stick.h" /* the right-stick camera (camera_stick_*) */
+#include "cursor_autohide.h" /* the mouse cursor hides after the gamepad (cursor_autohide) */
 #include "editor_overlays.h"
-#include "gameplay_walls.h" /* gameplay_walls original | smart, gameplay_walls_ghost, _opacity, _radius */
+#include "gameplay_walls.h" /* gameplay_walls_angle, _radius, _near, _see_* */
 #include <cstdio>
 #include "occlusion.h" /* occlusion off | fade | fade_silhouette | silhouette, occlusion_* */
+#include "actor_rim.h" /* actor_rim_* (the characters' rim light) */
+#include "see_player.h" /* see_player off | auto | on, see_player_* */
 #include "lighting_quality.h" /* the lighting quality keys (lighting_preset, gi_method, shadows, ...) */
 #include "probe_gi.h"
 #include "ui_upscale.h" /* 2D / UI: ui_upscale nearest | mmpx, ui_subpixel */
+#include "ui/option_peek.h" /* ui_preview_fade */
 extern int pc_menu_slide; /* gpu_hw.c */
 extern float pc_menu_end_fade, pc_menu_end_fade_length; /* gpu_hw.c */
-#include "screen_owner.h" /* screen_owner, screen_owner_fill: the 16:9 view's sides when opaque 2D covers the 4:3 screen */
 #include "ui_text.h"    /* 2D / UI: ui_text original | font, ui_text_<style>_font ... */
 #include "ui_bubbles.h" /* 2D / UI: ui_lines, ui_outline_boost, ui_bubbles, ui_bubble_outline */
 #include "button_prompts.h" /* button_prompts auto | ...; bind_key_* / bind_pad_* */
@@ -245,7 +376,6 @@ extern float pc_menu_end_fade, pc_menu_end_fade_length; /* gpu_hw.c */
 #include "post.h" /* post_* (post profiles; the old post_flags, focus_mode, ... still load) */
 #include "editor_selection.h" /* editor_hidden_<zone>_<room>: objects hidden in the editor */
 #include "editor_colour.h" /* editor_colour_tabs, editor_recent_colours */
-#include "hud/hud.h" /* hud_classic_override */
 #include "lua/lua_runtime.h" /* plugins_elevated, plugin_enabled, plugin_order, plugin_grant, plugin_budget_* */
 #include "editor_fit_window.h" /* editor_fit_window_offset, _kelvin */
 #include "editor_shell.h" /* editor_shell_*, editor_palette_* */
@@ -276,7 +406,7 @@ const char* pc_display_setting(void) __attribute__((weak));
 void pc_display_choose(const char* value) __attribute__((weak));
 const char* pc_fullscreen_mode_setting(void) __attribute__((weak));
 void pc_fullscreen_mode_choose(const char* value) __attribute__((weak));
-int pc_vsync_get(void) __attribute__((weak));
+int pc_vsync_wanted(void) __attribute__((weak));
 void pc_vsync_set(int on) __attribute__((weak));
 int pc_window_remember_get(void) __attribute__((weak));
 void pc_window_remember_set(int on) __attribute__((weak));
@@ -286,6 +416,9 @@ extern int pc_hw_scale_auto; /* gpu_hw.c: internal_resolution auto ("Match windo
 /* card1 / card2: the memory card files (memory_card.c), "" for pc/save/cardN.mcd. */
 void pc_memory_card_set_path(int slot, const char* path);
 const char* pc_memory_card_path_setting(int slot);
+/* Native save folder (memory_card.c). */
+void pc_save_dir_set(const char* path);
+const char* pc_save_dir_setting(void);
 }
 static const char* const window_mode_names[3] = { "windowed", "borderless", "fullscreen" };
 
@@ -293,6 +426,88 @@ extern "C" int pc_gim_text; /* gim_text.cpp */
 extern "C" float pc_gim_text_size, pc_gim_text_gradient, pc_gim_text_caps, pc_gim_text_glow;
 extern "C" char pc_gim_text_fill[1024];
 extern "C" int pc_gim_text_fill_force;
+
+const char* const pc_blend_names[PC_BLEND_STYLE_COUNT] = { "classic", "linear", "modern", "opaque", "alpha" };
+static std::mutex blend_mutex;
+static pc_blend_settings blend_settings = { { PC_BLEND_MODERN, PC_BLEND_CLASSIC }, 0.5f, 1.0f, 1.0f };
+
+pc_blend_settings pc_blend_get(void)
+{
+    const std::lock_guard<std::mutex> lock(blend_mutex);
+    return blend_settings;
+}
+
+void pc_blend_set(pc_blend_settings settings)
+{
+    const std::lock_guard<std::mutex> lock(blend_mutex);
+    blend_settings = settings;
+}
+
+namespace {
+struct BlendOverride {
+    int style = -1;
+    float add_gain = -1.0f, half_alpha = -1.0f, sub_strength = -1.0f;
+};
+
+struct BlendOverrides {
+    BlendOverride effects[PC_BLEND_EFFECT_COUNT];
+
+    BlendOverrides()
+    {
+        const char* path = getenv("ROOD_BLEND_OVERRIDES");
+        FILE* file = fopen(path && *path ? path : "pc/assets/blend/overrides.txt", "r");
+        if (!file)
+            return;
+        const char* const names[] = { "", "save_point" };
+        static_assert(sizeof names / sizeof names[0] == PC_BLEND_EFFECT_COUNT);
+        char line[256];
+        while (fgets(line, sizeof line, file)) {
+            char effect[32], key[32], value[32];
+            if (sscanf(line, "%31s %31s %31s", effect, key, value) != 3 || effect[0] == '#')
+                continue;
+            int id = 1;
+            while (id < PC_BLEND_EFFECT_COUNT && strcmp(effect, names[id]))
+                ++id;
+            if (id == PC_BLEND_EFFECT_COUNT)
+                continue;
+            BlendOverride& entry = effects[id];
+            if (!strcmp(key, "style")) {
+                for (int style = 0; style < PC_BLEND_STYLE_COUNT; ++style)
+                    if (!strcmp(value, pc_blend_names[style]))
+                        entry.style = style;
+                continue;
+            }
+            char* end;
+            const float number = strtof(value, &end);
+            if (end == value || *end || !(number >= 0.0f))
+                continue;
+            if (!strcmp(key, "add_gain") && number <= PC_BLEND_ADD_GAIN_MAX)
+                entry.add_gain = number;
+            else if (!strcmp(key, "half_alpha") && number <= 1.0f)
+                entry.half_alpha = number;
+            else if (!strcmp(key, "sub_strength") && number <= 1.0f)
+                entry.sub_strength = number;
+        }
+        fclose(file);
+    }
+};
+}
+
+void pc_blend_apply_effect(pc_blend_effect effect, int* style, pc_blend_settings* settings)
+{
+    if (*style != PC_BLEND_MODERN || effect <= PC_BLEND_EFFECT_NONE || effect >= PC_BLEND_EFFECT_COUNT)
+        return;
+    static const BlendOverrides overrides;
+    const BlendOverride& entry = overrides.effects[effect];
+    if (entry.style >= 0)
+        *style = entry.style;
+    if (entry.add_gain >= 0.0f)
+        settings->add_gain = entry.add_gain;
+    if (entry.half_alpha >= 0.0f)
+        settings->half_alpha = entry.half_alpha;
+    if (entry.sub_strength >= 0.0f)
+        settings->sub_strength = entry.sub_strength;
+}
 
 namespace {
 struct Entry {
@@ -308,23 +523,76 @@ struct Entry {
 #define IN(key, var, n) { key, var, nullptr, n, nullptr }
 #define B(key, var) { key, nullptr, nullptr, 1, &(var) }
 const Entry entries[] = {
+    I("internal_resolution_hold", pc_hw_scale_hold), /* presents a lower need must hold before the targets shrink */
     I("filter", pc_gl_filter),
+    I("pause_unfocused", pc_pause_unfocused), /* 1 (default): the game holds, its sound stopped, while the window has lost the focus; 0 runs on */
+    I("movie_filter", pc_movie_filter),
+    B("disc_log_reads", pc_disc_log_reads),
     I("aspect", pc_gl_aspect),
-    I("widescreen", pc_gte_widescreen),
+    I("view_square", pc_view_square), /* 1: the internal resolution also meets the picture's width (square pixels at any shape); 0: the height alone */
+    F("view_aspect_min", pc_view_aspect_min), /* the picture is never narrower than this shape (4:3 or more; bars below it) */
+    F("view_aspect_max", pc_view_aspect_max), /* ... nor wider (a wider window shows bars at the sides) */
     I("perspective_textures", pc_hw_perspective),
     I("subpixel", pc_hw_subpixel),
     I("interpolate", pc_hw_interpolate),
-    I("interp_skeleton", pc_interp_skeleton),
-    I("interp_holds", pc_interp_holds),
-    I("interp_uv", pc_interp_uv),
     I("present_rate", pc_present_rate),
-    I("render_thread", pc_render_thread), // 0 off, 1 the renderer thread (lockstep: the game thread waits for each call; render_thread.h)
+    I("render_thread", pc_render_thread), // 2 (default) the renderer on its own thread, async; 1 lockstep (the game thread waits for each call); 0 the renderer on the game's thread (render_thread.h)
     I("present_pacing", pc_present_pacing), // 0 classic (59.94 Hz deadlines), 1 display (default) (the display's vblank, real-time phase)
     I("smooth_textures", pc_hw_texture_filter),
     I("ui_subpixel", pc_ui_subpixel),
     I("ui_outline_boost", pc_ui_outline_boost),
     F("ui_bubble_outline", pc_ui_bubble_outline),
     F("ui_wire_width", pc_ui_wire_width),
+    /* The battle range disk as a decal (range_disk.c; "range_disk classic | decal" is parsed above): colour, the ramp down the screen, the rim's
+     * softness, how far above the plane a surface still takes it (world units) and its fade, the up-facing surface. */
+    FN("range_disk_color", pc_range_disk_color, 3),
+    F("range_disk_top", pc_range_disk_top),
+    F("range_disk_bottom", pc_range_disk_bottom),
+    F("range_disk_rim", pc_range_disk_rim),
+    F("range_disk_above", pc_range_disk_above),
+    F("range_disk_below", pc_range_disk_below),
+    F("range_disk_soft", pc_range_disk_soft),
+    F("range_disk_up", pc_range_disk_up),
+    /* The battle HUD's figure as Ashley's shaded model ("hud_figure sprite | model | auto" is parsed above; hud_figure.c): his pose (animation, frame), the bone of
+     * each of 32 that moves each part (the game's limb: 0 and 1 the arms, 2 head, 3 body, 4 legs), the view (turn, tilt, size), the offset in game pixels, the lights
+     * (azimuth, elevation, strength), the rim (strength, sharpness), the light everywhere, and the game's condition colours' saturation and brightness. */
+    FN("hud_figure_pose", pc_hud_figure_pose, 2),
+    FN("hud_figure_bones", pc_hud_figure_bones, PC_FIGURE_BONES),
+    FN("hud_figure_view", pc_hud_figure_view, 3),
+    FN("hud_figure_offset", pc_hud_figure_offset, 2),
+    FN("hud_figure_key", pc_hud_figure_key, 3),
+    FN("hud_figure_fill", pc_hud_figure_fill, 3),
+    FN("hud_figure_fill_color", pc_hud_figure_fill_color, 3),
+    FN("hud_figure_rim", pc_hud_figure_rim, 2),
+    F("hud_figure_ambient", pc_hud_figure_ambient),
+    F("hud_figure_wrap", pc_hud_figure_wrap),
+    F("hud_figure_saturation", pc_hud_figure_saturation),
+    F("hud_figure_brightness", pc_hud_figure_brightness),
+    F("hud_figure_edge", pc_hud_figure_edge),
+    F("hud_figure_outline", pc_hud_figure_outline),
+    FN("hud_figure_outline_color", pc_hud_figure_outline_color, 3),
+    F("hud_figure_hem", pc_hud_figure_hem),
+    FN("hud_figure_color_critical", pc_hud_figure_colors[0], 3),
+    FN("hud_figure_color_damaged", pc_hud_figure_colors[1], 3),
+    FN("hud_figure_color_wounded", pc_hud_figure_colors[2], 3),
+    FN("hud_figure_color_good", pc_hud_figure_colors[3], 3),
+    FN("hud_figure_color_excellent", pc_hud_figure_colors[4], 3),
+    I("native_sphere", pc_native_sphere), /* the battle targeting sphere drawn from the game's state as a world object (draw_items.h), 0 the game's stepped lines */
+    F("sky_dome_scale", pc_sky_dome_scale), /* the sky's gradient dome (the renderer's: pc/assets/environment/sky_dome.txt): its size about the eye, 1 the game's */
+    F("weather_density", pc_weather_density), /* the weather's sparkles the renderer draws: the share of them (1: all, the game's) */
+    F("weather_size", pc_weather_size),       /* their size (1: the game's) */
+    F("weather_brightness", pc_weather_brightness), /* and their brightness (1: the game's) */
+    F("effect_brightness", pc_effect_brightness), /* the effect primitives' colour scale (1: as the plugins built it) */
+    I("effect_hidden_by_surfaces", pc_effect_hidden_by_surfaces), /* the effect patches (rings, grids, trails) hidden behind nearer surfaces of the room: 0 never (the game's), 1 as the particles are */
+    F("weather_box_size", pc_weather_box_size),       /* the box of rain, snow and streaks about a free camera: its edge in world units */
+    F("weather_box_density", pc_weather_box_density), /* its density per volume as a multiple of the game's at the game's camera */
+    F("weather_box_fade", pc_weather_box_fade),       /* the frames the game's particles take to give way to the box's when a free camera starts, and back */
+    I("bubble_shadow_dx", pc_bubble_shadow_dx),     /* the talk bubbles' shadows the renderer draws: their offset in pixels (2, 2: the game's) */
+    I("bubble_shadow_dy", pc_bubble_shadow_dy),
+    I("bubble_shadow_color", pc_bubble_shadow_color),   /* their colour, 0xRRGGBB as a number (0: black, the game's) */
+    I("bubble_outline_color", pc_bubble_outline_color), /* the colour of their outline (0: black, the game's) */
+    I("bubble_outline_width", pc_bubble_outline_width), /* and its width in pixels (1: the game's lines) */
+    F("sky_dome_lift", pc_sky_dome_lift),   /* and the screen pixels it is moved down, 0 the game's */
     I("gim_text", pc_gim_text),
     I("gim_text_fill_force", pc_gim_text_fill_force), /* GIM pictures of text as real text (gim_text.cpp), 0 off */
     F("gim_text_size", pc_gim_text_size),
@@ -333,6 +601,7 @@ const Entry entries[] = {
     F("gim_text_caps", pc_gim_text_caps),
     I("native_occlusion", pc_native_occlusion),
     I("native_room_order", pc_native_room_order),
+    I("vertex_snap", pc_vertex_snap),
     I("room_texture_lod", pc_room_texture_lod),
     I("cutscene_mark_interval", pc_take_interval),
     I("cutscene_marks_max", pc_take_marks_max),
@@ -346,6 +615,7 @@ const Entry entries[] = {
     F("native_actor_window", pc_native_actor_window),
     I("baked_estimate", pc_baked_estimate),
     F("shadow_history", pc_shadow_history),
+    F("shadow_motion_clip", pc_shadow_motion_clip),
     I("haze_steps", pc_fog_steps),
     /* Probe GI's own settings (probe_gi.h; gi_method, probe_spacing and probe_rays are lighting quality keys). */
     F("probe_hysteresis", pc_probe_hysteresis),
@@ -386,9 +656,23 @@ const Entry entries[] = {
     I("particles_glow_shadows", pc_particles_glow_shadows),
     I("particles_cpu_rays", pc_particles_cpu_rays),
     F("normal_smoothing", pc_normal_smoothing),
-    I("gameplay_walls_ghost", pc_gameplay_walls_ghost),
-    F("gameplay_walls_opacity", pc_gameplay_walls_opacity),
-    F("gameplay_walls_radius", pc_gameplay_walls_radius),
+    F("gameplay_walls_angle", pc_gameplay_walls_angle), /* degrees, 0..45: 45 the game's cutaway */
+    /* See-through cut walls (gameplay_walls fade: gameplay_walls.h; gameplay_walls_see_style below). */
+    F("gameplay_walls_see_radius", pc_gameplay_walls_see_radius), /* world units at Ashley */
+    F("gameplay_walls_see_softness", pc_gameplay_walls_see_softness), /* the edge's share of the radius */
+    F("gameplay_walls_see_opacity", pc_gameplay_walls_see_opacity), /* the wall in the region's middle */
+    F("gameplay_walls_see_whole", pc_gameplay_walls_see_whole), /* a piece in the way, whole (1: the window only) */
+    F("gameplay_walls_see_dither_scale", pc_gameplay_walls_see_dither_scale), /* internal pixels */
+    I("gameplay_walls_see_dither_noise", pc_gameplay_walls_see_dither_noise), /* 0 Bayer, 1 noise */
+    I("gameplay_walls_see_enemies", pc_gameplay_walls_see_enemies),
+    F("gameplay_walls_radius", pc_gameplay_walls_radius), /* world units around Ashley: in the way */
+    F("gameplay_walls_near", pc_gameplay_walls_near), /* world units from the eye: near pieces over the view */
+    F("gameplay_walls_play_radius", pc_gameplay_walls_play_radius), /* world units: the play floor around Ashley */
+    F("gameplay_walls_play_share", pc_gameplay_walls_play_share), /* of it a piece may hide and stay */
+    F("gameplay_walls_mount_distance", pc_gameplay_walls_mount_distance), /* world units: a mount this near its wall */
+    F("gameplay_walls_mount_size", pc_gameplay_walls_mount_size), /* world units: a mount's extent at most (0 none) */
+    F("gameplay_walls_mount_gap", pc_gameplay_walls_mount_gap), /* world units: standing on a surface this near below */
+    I("gameplay_walls_outside_shade", pc_gameplay_walls_outside_shade), /* 0..255: a wall's dark outside */
     I("gameplay_walls_fade_out", pc_gameplay_walls_fade_out), /* game frames */
     I("gameplay_walls_fade_in", pc_gameplay_walls_fade_in),
     I("gameplay_walls_clear", pc_gameplay_walls_clear),
@@ -433,11 +717,23 @@ const Entry entries[] = {
     I("camera_stick_r3_reset", pc_camera_stick_r3),
     F("camera_stick_idle_reset", pc_camera_stick_idle_reset),
     I("camera_stick_keys", pc_camera_stick_keys),
+    F("camera_stick_action_speed", pc_camera_stick_action_speed), /* degrees per second: the free view during an action */
+    F("camera_stick_action_zoom_min", pc_camera_stick_action_zoom_min),
+    F("camera_stick_action_zoom_max", pc_camera_stick_action_zoom_max),
+    F("camera_stick_action_release", pc_camera_stick_action_release), /* seconds: easing back to the game's view */
+    F("camera_stick_action_edge_inset", pc_camera_stick_action_edge_inset), /* the border samples' place, 1 the screen's edge */
+    I("camera_stick_action_edge_slack", pc_camera_stick_action_edge_slack), /* samples past the room beyond the game view's */
+    I("cursor_autohide", pc_cursor_autohide), /* 0 off, 1 controller: hidden while the gamepad was the last device */
+    I("cursor_motion_px", pc_cursor_motion_px), /* mouse travel (pixels) that brings the cursor back */
+    I("cursor_pad_axis", pc_cursor_pad_axis), /* stick travel (of 32767) that counts as the gamepad */
     I("qol_map_invert", pc_qol_map_invert),
     I("qol_map_controls", pc_qol_map_controls),
     I("qol_fp_invert_y", pc_qol_fp_invert_y),
     I("rumble_strength", pc_rumble_strength), /* percent, 0..100 */
     I("audio_latency_ms", pc_audio_latency_ms), /* 10..500 */
+    I("gi_tex_pairs_max", pc_gi_tex_pairs_max), /* 16..4096 */
+    B("xa_replace", pc_xa_replace),
+    B("sample_replace", pc_sample_replace),
     I("sound_autopan_quirk", pc_sound_autopan_quirk), /* 1: the original's auto pan of types 16 and up; 0: flat */
     I("analog_move", pc_analog_move),
     I("tails_mode", pc_tails_mode), /* 1: a second gamepad brings in a second player (tails.c) */
@@ -448,21 +744,56 @@ const Entry entries[] = {
     I("analog_min_speed", pc_analog_min_speed), /* percent of the run at the dead zone's edge: 0..50 */
     I("analog_anim_rate", pc_analog_anim_rate), /* percent: the stride follows the speed, 0..100 */
     I("analog_hysteresis", pc_analog_hysteresis), /* degrees: interaction's tile direction, 0..44 */
-    I("anim_blend", pc_anim_blend), /* percent: her slowed stride drawn between its ticks, 0..100 */
+    I("anim_blend", pc_anim_blend), /* percent: his slowed stride drawn between its ticks, 0..100 */
     I("enemy_free_angle", pc_enemy_free_angle), /* the enemies' free-angle steps carry their lost fraction */
     I("hud_label_opaque", pc_hud_label_opaque), /* the stat bars' label opaque (1) or the original's 0x180 (0) */
+    F("ui_preview_fade", pc_ui_preview_fade), /* the Option pages' preview: seconds the room's menu dim takes to fade out and back (0 at once) */
+    /* ... its readout in the classic look: capitals' height (PS1 pixels) until ui_text measures the game's, the baseline
+     * above the picture's bottom (the game's pixels), red, green, blue */
+    F("ui_preview_label_cap", pc_option_peek_classic_cap),
+    F("ui_preview_label_margin", pc_option_peek_classic_margin),
+    IN("ui_preview_label_color", pc_option_peek_classic_rgb, 3),
     F("menu_fade_dip", pc_menu_fade_dip), /* menu_fade plain: where the field is black, 0.05..0.95 of the fade */
     I("opacity_2d", pc_opacity_2d), /* 2D at an opacity as primitives (1) or the game's read-back (0; ROOD_OPACITY_2D wins) */
-    I("screen_owner", pc_screen_owner), /* 16:9: a screen of opaque 2D clears the scene from the view's sides (1) or leaves them (0) */
+    I("screen_owner", pc_screen_owner), /* enable the matte declared by fullscreen artwork */
     IN("screen_owner_fill", pc_screen_owner_fill, 3), /* ... to this colour: red green blue, 0..255 */
     F("menu_end_fade", pc_menu_end_fade), /* 0..1: how far a menu list's end rows fade out toward the list's edge; 0 is the game's own twelve stepped lines */
     F("menu_end_fade_length", pc_menu_end_fade_length), /* the lines (of 240) that take to fade out (the row is 12 high) */
+    I("list_page_step", pc_list_page_step), /* L1 / R1 page a list this many rows (0 off); list_paging.h */
     I("menu_slide", pc_menu_slide), /* 16:9: the menus' rows slide in from the view's edges (1) or from the 4:3 screen's (0, the original's clip) */
+    F("ui_glide_curve", pc_ui_glide_curve), /* the pointing hand's glide between two cells: the ease-out's exponent (1 linear, 2 default, 3 sharper) */
+    F("ui_glide_max", pc_ui_glide_max),     /* and the farthest it glides in game pixels (a longer move, a new screen, jumps) */
+    F("info_box_feather_min", pc_info_box_feather_min), /* the text boxes' band: its feather's least length in game lines */
+    F("info_box_feather_max", pc_info_box_feather_max), /* ... and its greatest (a box still growing) */
+    F("info_box_alpha_near", pc_info_box_alpha_near),   /* the band's opacity (0..1) where the feather starts */
+    F("info_box_alpha_far", pc_info_box_alpha_far),     /* ... and where it ends (solid black past it) */
+    F("info_box_cover", pc_info_box_cover),             /* game pixels the band reaches past the screen's sides (the view's whatever its shape) */
+    F("info_box_inset", pc_info_box_inset),             /* the header's distance from the viewport's left edge, in game pixels */
+    F("info_box_body_indent", pc_info_box_body_indent), /* a menu's information text, past the inset */
+    F("info_box_header_dy", pc_info_box_header_dy),     /* the header's top from the box's settled top */
+    F("info_box_body_dy", pc_info_box_body_dy),         /* the text's first line from the same top */
     I("qol_confirm_cross", pc_qol_confirm_cross),
     I("qol_field_cross_attack", pc_qol_field_cross_attack),
     /* Gameplay. */
     I("qol_weapon_slots", pc_qol_weapon_slots),
+    I("container_capacity", pc_container_capacity), /* the storage container: items per category, 1..999 */
     I("qol_file_flash_fix", pc_qol_file_flash_fix),
+    I("file_cue_extra_ms", pc_file_cue_extra_ms), /* after the file screens' select sound: ms before the file is read or written */
+    I("file_cue_max_ms", pc_file_cue_max_ms),     /* the longest that wait may be */
+    I("title_menu_panel", pc_title_menu_panel),
+    I("title_menu_feather", pc_title_menu_feather),
+    /* The picture a save keeps of its room (save_picture.h). */
+    I("save_picture", pc_save_picture),
+    I("save_picture_ashley", pc_save_picture_ashley),
+    IN("save_picture_size", pc_save_picture_size, 2), /* width, height of the stored picture */
+    I("save_picture_hold", pc_save_picture_hold),
+    I("save_picture_settle", pc_save_picture_settle),
+    F("save_picture_light_radius", pc_save_picture_light_radius), /* world units */
+    F("save_picture_light_strength", pc_save_picture_light_strength),
+    F("save_picture_zoom", pc_save_picture_zoom),
+    F("save_picture_dx", pc_save_picture_dx),
+    F("save_picture_dy", pc_save_picture_dy),
+    IN("save_picture_vram", pc_save_picture_vram, 2),
     I("qol_weapon_slots_name_ticks", pc_qol_weapon_slots_name_ticks), /* game ticks */
     IN("qol_weapon_slots_label0", pc_qol_weapon_slots_label[0], 4), /* text x y, bullet x y */
     IN("qol_weapon_slots_label1", pc_qol_weapon_slots_label[1], 4),
@@ -508,6 +839,8 @@ const Entry entries[] = {
     F("ui_prompt_tracking", pc_ui_prompt_tracking), /* em */
     I("skip_intro", pc_skip_intro),
     I("ui_menus", pc_ui_menus),
+    I("ui_container_split", pc_ui_container_split),
+    I("quick_sort_hint", pc_quick_sort_hint),
     I("hud_classic_override", pc_hud_classic_override), /* HUD claims honoured with ui_menus 0 too (hud.h) */
     /* the classic look drawn in Lua per kind (a claim made for the classic flavour: rood.classic; hud.h);
      * on for the kinds through the parity gate (pc/src/classic/classic_parity.h) */
@@ -553,12 +886,16 @@ const Entry entries[] = {
     I("hud_classic_file_element", pc_hud_classic_file_element),
     I("hud_classic_menuf", pc_hud_classic_menuf),
     I("hud_classic_menuf_load", pc_hud_classic_menuf_load),
+    I("hud_classic_map_rooms", pc_hud_classic_map_rooms),
+    I("hud_classic_minimap", pc_hud_classic_minimap),
     I("save_states", pc_save_states), /* the save state slots (savestate_slots.c), 0 off */
 #ifdef ROOD_VULKAN
     I("shader_reload", pc_shader_reload), /* shader hot reload (shader_reload.cpp), 0 off */
     I("shader_reload_poll_ms", pc_shader_reload_poll_ms),
 #endif
     F("ui_menu_opacity", pc_ui_menu_opacity),
+    I("ui_scale", pc_ui_scale),
+    F("ui_text_min", pc_ui_text_min),
 };
 const char* path()
 {
@@ -633,6 +970,41 @@ int apply_line(const char* line, int* scale, bool now)
         return 1;
     if (pc_post_settings_parse(key, rest))
         return 1;
+    if (!strcmp(key, "blend_style") || !strcmp(key, "blend_style_2d")) {
+        char name[32] = "";
+        sscanf(rest, "%31s", name);
+        for (int i = 0; i < PC_BLEND_STYLE_COUNT; i++) {
+            if (!strcmp(name, pc_blend_names[i])) {
+                pc_blend_settings settings = pc_blend_get();
+                settings.style[!strcmp(key, "blend_style_2d")] = i;
+                pc_blend_set(settings);
+                return 1;
+            }
+        }
+        fprintf(stderr, "[settings] %s: unknown value '%s'\n", key, name);
+        return 1;
+    }
+    if (!strcmp(key, "blend_modern_add_gain")) {
+        float value;
+        if (sscanf(rest, "%f", &value) == 1 && value >= 0.0f && value <= PC_BLEND_ADD_GAIN_MAX) {
+            pc_blend_settings settings = pc_blend_get();
+            settings.add_gain = value;
+            pc_blend_set(settings);
+        }
+        return 1;
+    }
+    if (!strcmp(key, "blend_modern_half_alpha") || !strcmp(key, "blend_modern_sub_strength")) {
+        float value;
+        if (sscanf(rest, "%f", &value) == 1 && value >= 0.0f && value <= 1.0f) {
+            pc_blend_settings settings = pc_blend_get();
+            if (!strcmp(key, "blend_modern_half_alpha"))
+                settings.half_alpha = value;
+            else
+                settings.sub_strength = value;
+            pc_blend_set(settings);
+        }
+        return 1;
+    }
     if (!strcmp(key, "aa")) { /* off | fxaa | smaa, msaa2/4/8, ssaa[factor], joined by '+' */
         char text[64] = "";
         sscanf(rest, "%63s", text);
@@ -643,6 +1015,12 @@ int apply_line(const char* line, int* scale, bool now)
     }
     if (!strcmp(key, "antialiasing")) { /* before aa: 1 FXAA, 0 off */
         pc_gl_aa = atoi(rest) ? PC_AA_FXAA : PC_AA_OFF;
+        return 1;
+    }
+    if (!strcmp(key, "aa_device_lost")) { /* the aa value the last session lost the graphics device with (antialias.h) */
+        char text[64] = "";
+        sscanf(rest, "%63s", text);
+        snprintf(pc_aa_lost_note, sizeof pc_aa_lost_note, "%s", text);
         return 1;
     }
     if (!strcmp(key, "aa_downsample")) { /* area | lanczos | bilinear */
@@ -677,17 +1055,12 @@ int apply_line(const char* line, int* scale, bool now)
         return 1;
     if (pc_occlusion_setting(key, rest)) /* occlusion off | fade | fade_silhouette | silhouette, occlusion_* */
         return 1;
+    if (pc_actor_rim_setting(key, rest)) /* actor_rim_strength, _width, _softness, _side */
+        return 1;
+    if (pc_see_player_setting(key, rest)) /* see_player off | auto | on, see_player_* */
+        return 1;
     if (pc_lua_settings_parse(key, rest))
         return 1;
-    if (!strcmp(key, "screen_copy")) { /* ps1 | native (or 0 / 1) */
-        char name[32] = "";
-        sscanf(rest, "%31s", name);
-        if (!strcmp(name, "ps1") || !strcmp(name, "0"))
-            pc_hw_screen_copy = 0;
-        else if (!strcmp(name, "native") || !strcmp(name, "1"))
-            pc_hw_screen_copy = 1;
-        return 1;
-    }
     if (!strcmp(key, "menu_fade")) { /* original | plain (or 0 / 1) */
         char name[32] = "";
         sscanf(rest, "%31s", name);
@@ -697,13 +1070,113 @@ int apply_line(const char* line, int* scale, bool now)
             pc_menu_fade = 1;
         return 1;
     }
-    if (!strcmp(key, "gameplay_walls")) { /* original | smart (or 0 / 1) */
+    if (!strcmp(key, "load_screen")) { /* auto | always */
         char name[32] = "";
         sscanf(rest, "%31s", name);
-        if (!strcmp(name, "original") || !strcmp(name, "0"))
-            pc_gameplay_walls = 0;
-        else if (!strcmp(name, "smart") || !strcmp(name, "1"))
-            pc_gameplay_walls = 1;
+        if (!strcmp(name, "auto") || !strcmp(name, "0"))
+            pc_load_screen = 0;
+        else if (!strcmp(name, "always") || !strcmp(name, "1"))
+            pc_load_screen = 1;
+        return 1;
+    }
+    if (!strcmp(key, "load_screen_delay")) { /* seconds */
+        float seconds = pc_load_screen_delay;
+        if (sscanf(rest, "%f", &seconds) == 1)
+            pc_load_screen_delay = seconds < 0 ? 0 : seconds > 30 ? 30 : seconds;
+        return 1;
+    }
+    if (!strcmp(key, "ui_modern_phases")) { /* 0 (auto) | 2 .. 8 */
+        int n = 0;
+        if (sscanf(rest, "%d", &n) == 1)
+            pc_ui_modern_phases = n <= 0 ? 0 : n < 2 ? 2 : n > 8 ? 8 : n;
+        return 1;
+    }
+    if (!strcmp(key, "movie_scale")) {
+        char name[16] = "";
+        sscanf(rest, "%15s", name);
+        if (!strcmp(name, "fit"))
+            pc_movie_scale = 0;
+        else if (!strcmp(name, "fill"))
+            pc_movie_scale = 1;
+        else
+            fprintf(stderr, "[settings] movie_scale expects fit or fill\n");
+        return 1;
+    }
+    if (!strcmp(key, "view_aspect") || !strcmp(key, "widescreen")) { /* 4:3 | 16:9 | auto | W:H | a number; the old widescreen 0 | 1 is 4:3 | 16:9 */
+        char name[40] = "";
+        sscanf(rest, "%39s", name);
+        if (!strcmp(key, "widescreen") && (name[0] == '0' || name[0] == '1') && !name[1])
+            pc_view_set_env(name);
+        else if (!pc_view_parse(name))
+            fprintf(stderr, "[settings] %s: expected 4:3, 16:9, auto or a ratio such as 21:9\n", key);
+        return 1;
+    }
+    if (!strcmp(key, "shortcut_menu")) { /* hold | tap (or 0 / 1) */
+        char name[16] = "";
+        sscanf(rest, "%15s", name);
+        for (int k = 0; k < 2; k++)
+            if (!strcmp(name, shortcut_menu_names[k]) || (name[0] == '0' + k && !name[1]))
+                pc_shortcut_menu = k;
+        return 1;
+    }
+    if (!strcmp(key, "gameplay_walls_see_style")) { /* soft | dither (or 0 / 1) */
+        char name[32] = "";
+        sscanf(rest, "%31s", name);
+        for (int k = 0; k < 2; k++)
+            if (!strcmp(name, pc_gameplay_walls_see_style_names[k]) || (name[0] == '0' + k && !name[1]))
+                pc_gameplay_walls_see_style = k;
+        return 1;
+    }
+    /* The ghost walls these replaced (smart walls' dithered ghosts with their edges): ghosts on become see-through
+     * cut walls (gameplay_walls fade), their opacity the wall's in the region. */
+    if (!strcmp(key, "gameplay_walls_ghost")) {
+        if (atoi(rest))
+            pc_gameplay_walls = PC_WALLS_FADE;
+        return 1;
+    }
+    /* The retired see-through switch: on is gameplay_walls fade. */
+    if (!strcmp(key, "gameplay_walls_see_through")) {
+        if (atoi(rest))
+            pc_gameplay_walls = PC_WALLS_FADE;
+        return 1;
+    }
+    if (!strcmp(key, "gameplay_walls_opacity")) {
+        float opacity = (float)atof(rest);
+        pc_gameplay_walls_see_opacity = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
+        return 1;
+    }
+    /* How walls in the way are kept out of it (gameplay_walls.h): classic | cut | fade | hole | circle (or 0..4; the
+     * retired original | smart: classic | fade, pc_settings_load sets smart's angle). */
+    if (!strcmp(key, "gameplay_walls")) {
+        char name[32] = "";
+        sscanf(rest, "%31s", name);
+        int mode = pc_gameplay_walls_mode(name);
+        if (mode >= 0)
+            pc_gameplay_walls = mode;
+        return 1;
+    }
+    if (!strcmp(key, "range_disk")) { /* classic | decal (or 0 / 1): the battle range disk's fill (range_disk.c) */
+        char name[32] = "";
+        sscanf(rest, "%31s", name);
+        if (!strcmp(name, "classic") || !strcmp(name, "0"))
+            pc_range_disk = 0;
+        else if (!strcmp(name, "decal") || !strcmp(name, "1"))
+            pc_range_disk = 1;
+        else
+            fprintf(stderr, "[settings] range_disk: expected classic or decal\n");
+        return 1;
+    }
+    if (!strcmp(key, "hud_figure")) { /* sprite | model | auto (the game's sprites, Ashley's model, or the model when the modern menus are on) */
+        char name[32] = "";
+        sscanf(rest, "%31s", name);
+        if (!strcmp(name, "auto"))
+            pc_hud_figure_mode = PC_FIGURE_AUTO;
+        else if (!strcmp(name, "sprite") || !strcmp(name, "0"))
+            pc_hud_figure_mode = PC_FIGURE_SPRITE;
+        else if (!strcmp(name, "model") || !strcmp(name, "1"))
+            pc_hud_figure_mode = PC_FIGURE_MODEL;
+        else
+            fprintf(stderr, "[settings] hud_figure: expected sprite, model or auto\n");
         return 1;
     }
     if (!strcmp(key, "lighting_packs") || !strcmp(key, "lighting_active_pack")) {
@@ -786,6 +1259,10 @@ int apply_line(const char* line, int* scale, bool now)
         pc_memory_card_set_path(key[4] - '1', rest);
         return 1;
     }
+    if (!strcmp(key, "save_dir")) { /* the rest of the line: a folder, spaces allowed */
+        pc_save_dir_set(rest);
+        return 1;
+    }
     if (rood_library::parse_setting(key, rest)) /* editor state: the library's view, place and favourites */
         return 1;
     if (rood_fit::parse_setting(key, rest)) /* editor tools: fit to window's offset and colour */
@@ -796,6 +1273,13 @@ int apply_line(const char* line, int* scale, bool now)
         return 1;
     if (pc_emissive_view_setting(key, rest)) /* editor tools: the emissive texture view's look */
         return 1;
+    if (!strcmp(key, "render_thread")) {
+        char* end;
+        long mode = strtol(rest, &end, 10);
+        if (end != rest && mode >= 0 && mode <= 2)
+            pc_rt_set_mode((int)mode);
+        return 1;
+    }
     if (!strcmp(key, "qol_skip_charging")) { /* 0 off, else skip (older settings: 1 fast, 2 skip) */
         char* end;
         long v = strtol(rest, &end, 10);
@@ -987,7 +1471,7 @@ extern "C" void pc_settings_load(void)
     char line[512];
     rood_selection::clear_hidden(); /* the file's sets replace them */
     pc_lua_settings_begin(); /* the file's plugin lines replace them */
-    int applied = 0, scale = 0, aa_seen = 0;
+    int applied = 0, scale = 0, aa_seen = 0, walls_smart = 0, walls_angle = 0;
     file_lines.clear();
     while (fgets(line, sizeof line, f)) {
         std::string text = line;
@@ -997,7 +1481,14 @@ extern "C" void pc_settings_load(void)
             file_lines[line_key(text)] = text; /* the environment overrides' saved values (above) */
         applied += apply_line(line, &scale, false);
         aa_seen |= !strncmp(line, "aa ", 3) || !strncmp(line, "antialiasing ", 13);
+        char walls[32] = "";
+        walls_smart |= sscanf(line, "gameplay_walls %31s", walls) == 1 && !strcmp(walls, "smart");
+        walls_angle |= !strncmp(line, "gameplay_walls_angle ", 21);
     }
+    /* Smart walls' players move to fading wall pieces (apply_line: gameplay_walls smart is fade) at the angle that
+     * suits them (20 degrees: the owner's pick with smart walls retired), unless the file sets the angle itself. */
+    if (walls_smart && !walls_angle)
+        pc_gameplay_walls_angle = 20;
     if (!aa_seen && !loaded_once)
         pc_aa_autodetect_pending = 1;
     loaded_once = true;
@@ -1017,7 +1508,13 @@ extern "C" void pc_settings_write(FILE* f)
         fprintf(f, "internal_resolution auto\n");
     else
         fprintf(f, "internal_resolution %d\n", pc_hw_scale_setting);
+    const pc_blend_settings blend = pc_blend_get();
+    fprintf(f, "blend_style %s\nblend_style_2d %s\n", pc_blend_names[blend.style[0]], pc_blend_names[blend.style[1]]);
+    fprintf(f, "blend_modern_add_gain %g\n", blend.add_gain);
+    fprintf(f, "blend_modern_half_alpha %g\nblend_modern_sub_strength %g\n", blend.half_alpha, blend.sub_strength);
     fprintf(f, "aa %s\n", pc_aa_string());
+    if (pc_aa_lost_note[0])
+        fprintf(f, "aa_device_lost %s\n", pc_aa_lost_note);
     fprintf(f, "aa_downsample %s\n", pc_aa_downsample_names[pc_aa_downsample]);
     if (&pc_drop_shadow_mode)
         fprintf(f, "drop_shadows %d\n", pc_drop_shadow_mode);
@@ -1028,9 +1525,22 @@ extern "C" void pc_settings_write(FILE* f)
     fprintf(f, "ui_bubbles %s\n", pc_ui_bubbles_names[pc_ui_bubbles ? 1 : 0]);
     pc_button_prompts_settings_write(f);
     fprintf(f, "menu_fade %s\n", pc_menu_fade ? "plain" : "original");
-    fprintf(f, "screen_copy %s\n", pc_hw_screen_copy ? "native" : "ps1");
-    fprintf(f, "gameplay_walls %s\n", pc_gameplay_walls ? "smart" : "original");
+    fprintf(f, "load_screen %s\nload_screen_delay %g\n", pc_load_screen ? "always" : "auto", pc_load_screen_delay);
+    fprintf(f, "ui_modern_phases %d\n", pc_ui_modern_phases);
+    {
+        char view[40];
+        pc_view_text(view, sizeof view);
+        fprintf(f, "view_aspect %s\n", view);
+    }
+    fprintf(f, "movie_scale %s\n", pc_movie_scale ? "fill" : "fit");
+    fprintf(f, "gameplay_walls %s\n", pc_gameplay_walls_names[(unsigned)pc_gameplay_walls % PC_WALLS_MODES]);
+    fprintf(f, "gameplay_walls_see_style %s\n", pc_gameplay_walls_see_style_names[pc_gameplay_walls_see_style ? 1 : 0]);
+    fprintf(f, "shortcut_menu %s\n", shortcut_menu_names[pc_shortcut_menu ? 1 : 0]);
+    fprintf(f, "range_disk %s\n", pc_range_disk ? "decal" : "classic");
+    fprintf(f, "hud_figure %s\n", pc_hud_figure_mode == PC_FIGURE_MODEL ? "model" : pc_hud_figure_mode == PC_FIGURE_SPRITE ? "sprite" : "auto");
     pc_occlusion_settings_write(f);
+    pc_actor_rim_settings_write(f);
+    pc_see_player_settings_write(f);
     fprintf(f, "gim_text_fill %s\n", *pc_gim_text_fill ? pc_gim_text_fill : "-");
     fprintf(f, "ui_menu_tint %s\n", pc_ui_tint_id(pc_ui_tint_current()));
     fprintf(f, "ui_menu_tint_custom %d %d %d\n", pc_ui_menu_tint_custom[0], pc_ui_menu_tint_custom[1],
@@ -1045,8 +1555,8 @@ extern "C" void pc_settings_write(FILE* f)
         fprintf(f, "display %s\n", pc_display_setting());
     if (pc_fullscreen_mode_setting)
         fprintf(f, "fullscreen_mode %s\n", pc_fullscreen_mode_setting());
-    if (pc_vsync_get)
-        fprintf(f, "vsync %d\n", pc_vsync_get());
+    if (pc_vsync_wanted)
+        fprintf(f, "vsync %d\n", pc_vsync_wanted()); // the player's choice, not what display pacing holds
     if (pc_window_remember_get) {
         int r[4];
         fprintf(f, "remember_window %d\n", pc_window_remember_get());
@@ -1059,6 +1569,7 @@ extern "C" void pc_settings_write(FILE* f)
         const char* card = pc_memory_card_path_setting(slot);
         fprintf(f, "card%d %s\n", slot + 1, *card ? card : "default");
     }
+    fprintf(f, "save_dir %s\n", *pc_save_dir_setting() ? pc_save_dir_setting() : "default");
     pc_post_settings_write(f);
     fprintf(f, "lighting_packs %s\n", lighting::packs_setting().c_str());
     fprintf(f, "lighting_active_pack %s\n", lighting::active_pack_setting().c_str());

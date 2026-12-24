@@ -17,11 +17,18 @@
  * bilinear) and writes the same G-buffer: colour, view-space normal, albedo,
  * shade. */
 #define _POSIX_C_SOURCE 200809L
+#include "view.h"
 #include "render_gl.h"
 #include "draw_items.h"
 #include "render_state.h"
+#include "photo_projection.h"
+#include "photo_actor_pose.h"
+#include "photo_room.h"
 #include "room_editor.h"
 #include "occlusion.h" /* fading what hides the characters in play */
+#include "gameplay_walls.h" /* see-through cut walls (render_rules.see_through) */
+#include "actor_rim.h" /* a character's rim light: its slot */
+#include "see_player.h" /* seeing Ashley through walls (render_rules.hole) */
 #include "emissive.h"
 #include "hw_cmd.h" /* the emissive matcher's inputs travel as records (T1 R4d) */
 #include "gl_shaders.h" /* PC_GLSL_EMISSIVE (pc/shaders/vulkan/emissive.glsl) */
@@ -33,6 +40,7 @@ int pc_hw_emissive(unsigned* texture);
 #include <stdlib.h>
 #include <string.h>
 #ifdef ROOD_VULKAN
+#include "render_thread.h" /* a destroyed or replaced mesh part is freed on the renderer thread (mesh_retire) */
 #include "vk_hooks.h" /* ROOD_RENDERER=vulkan: vk_render.inc, included at the end */
 static int vk_draw_list(uint32_t id, const render_target* target);
 static int vk_draw_translucent(uint32_t id, int first, int count, const render_target* target);
@@ -55,6 +63,8 @@ int pc_native_room_order = 1;
 int pc_room_texture_lod = 0;
 float pc_native_room_slack[2] = { 0.004f, 2.0f };
 int pc_native_occlusion = 1;
+/* Vertex positions: 1 the PS1's (view positions floored to whole units, the game's whole-unit camera), 0 smooth. */
+int pc_vertex_snap = 0;
 
 /* ---- meshes ---- */
 
@@ -74,18 +84,89 @@ typedef struct {
     render_polygon* cpu; /* the polygons (world-space triangles for the path tracer) */
     uint16_t* scope; /* per polygon: emissive scope bits (NULL: none) */
     uint16_t* variant; /* per polygon: its material variant (NULL: none) */
+    float (*rest)[3]; /* per bone: its place in the bind pose (render_mesh_rest; NULL: none) */
+    int rest_bones;
+    int retiring; /* a destroyed mesh whose parts the renderer thread has yet to free: the slot is not reused until then */
 } mesh_slot;
-static mesh_slot* meshes;
+/* The slots live in pages that never move: the renderer thread looks a handle up while the game thread creates meshes, and a growing
+ * array (realloc) moved under it. A page is published before the count that covers it. */
+enum { MESH_PAGE = 256, MESH_PAGES = 0x10000 / MESH_PAGE };
+static mesh_slot* mesh_pages[MESH_PAGES];
 static int mesh_count, live_meshes, live_polygons, mesh_updates;
+static mesh_slot* slot_at(int index) { return &mesh_pages[index / MESH_PAGE][index % MESH_PAGE]; }
 static render_stats counting, finished; /* this frame's, the last finished frame's */
 
 static mesh_slot* lookup(render_mesh mesh)
 {
     uint32_t index = mesh & 0xffff, generation = mesh >> 16;
-    if (!mesh || (int)index > mesh_count || !index)
+    if (!mesh || (int)index > __atomic_load_n(&mesh_count, __ATOMIC_ACQUIRE) || !index)
         return NULL;
-    mesh_slot* slot = &meshes[index - 1];
-    return (slot->generation & 0xffff) == generation && (slot->generation & 1) ? slot : NULL;
+    mesh_slot* slot = slot_at((int)index - 1);
+    uint32_t live = __atomic_load_n(&slot->generation, __ATOMIC_ACQUIRE); /* (a slot is read only through a live generation: its parts are set before it is published) */
+    return (live & 0xffff) == generation && (live & 1) ? slot : NULL;
+}
+/* The parts of a mesh the renderer thread may still be reading (the polygons the path tracer's movers walk, the vertex range a frame in
+ * flight draws) are never freed where the game thread replaces or destroys them: they queue here and the renderer thread frees them with a
+ * message, which runs after every frame posted before it. A destroyed slot is reused only once its message ran. */
+typedef struct {
+    mesh_slot* slot; /* a destroyed mesh's slot (cleared and released at the end), NULL for a part replaced on a live one */
+    void* part[4]; /* malloc'd: polygons, scopes, variants, bind pose */
+    uint32_t vbo; /* a Vulkan vertex range (pc_vk_mesh_destroy), 0: none */
+} mesh_retired;
+enum { RETIRE_BATCH = 64 };
+static mesh_retired retire_pending[RETIRE_BATCH];
+static int retire_count;
+typedef struct {
+    mesh_retired* items;
+    int count;
+} retire_post;
+static void retire_apply(mesh_retired* items, int count)
+{
+    for (int i = 0; i < count; i++) {
+        mesh_retired* r = &items[i];
+        for (int k = 0; k < 4; k++)
+            free(r->part[k]);
+#ifdef ROOD_VULKAN
+        if (r->vbo)
+            pc_vk_mesh_destroy(r->vbo);
+#endif
+        if (r->slot) {
+            r->slot->cpu = NULL, r->slot->scope = NULL, r->slot->variant = NULL, r->slot->rest = NULL;
+            r->slot->rest_bones = 0, r->slot->vao = r->slot->vbo = 0;
+            __atomic_store_n(&r->slot->retiring, 0, __ATOMIC_RELEASE);
+        }
+    }
+}
+static void retire_run(void* arg)
+{
+    retire_post* post = *(retire_post**)arg;
+    retire_apply(post->items, post->count);
+    free(post->items);
+    free(post);
+}
+static void mesh_retire_flush(void)
+{
+    if (!retire_count)
+        return;
+    retire_post* post = malloc(sizeof *post);
+    mesh_retired* items = malloc((size_t)retire_count * sizeof *items);
+    if (!post || !items) { /* (out of memory: wait until the thread is done with everything posted, then free here) */
+        free(post), free(items);
+        pc_rt_drain();
+        retire_apply(retire_pending, retire_count);
+        retire_count = 0;
+        return;
+    }
+    memcpy(items, retire_pending, (size_t)retire_count * sizeof *items);
+    post->items = items, post->count = retire_count;
+    retire_count = 0;
+    pc_rt_post(retire_run, &post, sizeof post);
+}
+static void mesh_retire(const mesh_retired* item)
+{
+    if (retire_count == RETIRE_BATCH)
+        mesh_retire_flush();
+    retire_pending[retire_count++] = *item;
 }
 static void face_normal(const render_polygon* p, float n[3])
 {
@@ -105,6 +186,83 @@ static void face_normal(const render_polygon* p, float n[3])
     for (int k = 0; k < 3; k++)
         n[k] = length > 0 ? n[k] / length : 0;
 }
+/* The vertex normals of the polygons marked RENDER_POLY_SMOOTH (render.h): welded by position (a hash of the rounded corner), each corner the sum of the area-weighted face
+ * normals of the marked polygons at that point within the crease angle of its own face. */
+void render_polygons_smooth(render_polygon* polygons, int count, float crease_degrees)
+{
+    typedef struct { int x, y, z, next; float n[3]; } corner_t;
+    int marked = 0;
+    for (int i = 0; i < count; i++)
+        marked += (polygons[i].flags & RENDER_POLY_SMOOTH) != 0;
+    if (!marked)
+        return;
+    /* every marked polygon's corners (and its face normal, unnormalised: its length is twice the area for a triangle) */
+    int cap = 1, corners = 0;
+    while (cap < marked * 8)
+        cap <<= 1;
+    int* head = malloc((size_t)cap * sizeof *head);
+    corner_t* list = malloc((size_t)marked * 4 * sizeof *list);
+    float(*face)[3] = malloc((size_t)count * sizeof *face);
+    if (!head || !list || !face) {
+        free(head), free(list), free(face);
+        return;
+    }
+    memset(head, 0xff, (size_t)cap * sizeof *head);
+    for (int i = 0; i < count; i++) {
+        render_polygon* p = &polygons[i];
+        if (!(p->flags & RENDER_POLY_SMOOTH))
+            continue;
+        float f[3];
+        face_normal(p, f);
+        /* face_normal returns a unit vector: the area weight is the polygon's size */
+        const float *a = p->position[0], *b = p->position[1], *c = p->position[2];
+        float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
+        float cx = e1[1] * e2[2] - e1[2] * e2[1], cy = e1[2] * e2[0] - e1[0] * e2[2], cz = e1[0] * e2[1] - e1[1] * e2[0];
+        float area = 0.5f * sqrtf(cx * cx + cy * cy + cz * cz);
+        if (p->flags & RENDER_POLY_QUAD) {
+            const float* d = p->position[3];
+            float e3[3] = { d[0] - a[0], d[1] - a[1], d[2] - a[2] };
+            float qx = e2[1] * e3[2] - e2[2] * e3[1], qy = e2[2] * e3[0] - e2[0] * e3[2], qz = e2[0] * e3[1] - e2[1] * e3[0];
+            area += 0.5f * sqrtf(qx * qx + qy * qy + qz * qz);
+        }
+        memcpy(face[i], f, sizeof f);
+        for (int k = 0; k < ((p->flags & RENDER_POLY_QUAD) ? 4 : 3); k++) {
+            corner_t* q = &list[corners];
+            q->x = (int)lroundf(p->position[k][0]), q->y = (int)lroundf(p->position[k][1]), q->z = (int)lroundf(p->position[k][2]);
+            q->n[0] = f[0] * area, q->n[1] = f[1] * area, q->n[2] = f[2] * area;
+            unsigned h = ((unsigned)q->x * 73856093u ^ (unsigned)q->y * 19349663u ^ (unsigned)q->z * 83492791u) & (unsigned)(cap - 1);
+            q->next = head[h];
+            head[h] = corners++;
+        }
+    }
+    float cosine = cosf(crease_degrees * 3.14159265f / 180.0f);
+    for (int i = 0; i < count; i++) {
+        render_polygon* p = &polygons[i];
+        if (!(p->flags & RENDER_POLY_SMOOTH))
+            continue;
+        for (int k = 0; k < 4; k++) {
+            int s = (p->flags & RENDER_POLY_QUAD) || k < 3 ? k : 2;
+            int x = (int)lroundf(p->position[s][0]), y = (int)lroundf(p->position[s][1]), z = (int)lroundf(p->position[s][2]);
+            unsigned h = ((unsigned)x * 73856093u ^ (unsigned)y * 19349663u ^ (unsigned)z * 83492791u) & (unsigned)(cap - 1);
+            float sum[3] = { 0, 0, 0 };
+            for (int j = head[h]; j >= 0; j = list[j].next) {
+                const corner_t* q = &list[j];
+                if (q->x != x || q->y != y || q->z != z)
+                    continue;
+                float len = sqrtf(q->n[0] * q->n[0] + q->n[1] * q->n[1] + q->n[2] * q->n[2]);
+                float d = len > 0 ? (q->n[0] * face[i][0] + q->n[1] * face[i][1] + q->n[2] * face[i][2]) / len : 0;
+                if (len <= 0 || fabsf(d) < cosine)
+                    continue;
+                float sign = d < 0 ? -1.0f : 1.0f; /* (a face wound the other way is the same surface: the normal that points the same way as this polygon's) */
+                sum[0] += sign * q->n[0], sum[1] += sign * q->n[1], sum[2] += sign * q->n[2];
+            }
+            float len = sqrtf(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
+            for (int a = 0; a < 3; a++)
+                p->vnormal[k][a] = len > 0 ? sum[a] / len : face[i][a];
+        }
+    }
+    free(head), free(list), free(face);
+}
 /* Four vertices per polygon (triangles repeat their last). */
 static mesh_vertex* mesh_vertices(const render_polygon* polygons, int count, const uint16_t* scope, const uint16_t* variant)
 {
@@ -114,14 +272,16 @@ static mesh_vertex* mesh_vertices(const render_polygon* polygons, int count, con
     for (int i = 0; i < count; i++) {
         const render_polygon* p = &polygons[i];
         float n[3] = { p->normal[0], p->normal[1], p->normal[2] };
-        int sprite = (p->flags & RENDER_POLY_SPRITE) != 0;
-        if (!sprite && n[0] == 0 && n[1] == 0 && n[2] == 0)
+        int sprite = (p->flags & RENDER_POLY_SPRITE) != 0, ribbon = (p->flags & RENDER_POLY_RIBBON) != 0;
+        if (!sprite && !ribbon && n[0] == 0 && n[1] == 0 && n[2] == 0)
             face_normal(p, n);
         for (int k = 0; k < 4; k++) {
             int s = (p->flags & RENDER_POLY_QUAD) || k < 3 ? k : 2;
             mesh_vertex* v = &vertices[i * 4 + k];
             memcpy(v->position, p->position[sprite ? 0 : s], sizeof v->position);
-            memcpy(v->normal, n, sizeof n);
+            memcpy(v->normal, (p->flags & RENDER_POLY_SMOOTH) && !sprite ? p->vnormal[s] : n, sizeof n);
+            if (ribbon) /* the sample's jitter, width and the joins, in place of the normal */
+                memcpy(v->normal, p->vnormal[s], sizeof v->normal);
             if (sprite) {
                 /* The vertex's screen offset and the depth it was measured
                  * at, in place of the normal (sprites face the camera). */
@@ -143,6 +303,26 @@ static mesh_vertex* mesh_vertices(const render_polygon* polygons, int count, con
     }
     return vertices;
 }
+static void mesh_attributes(void)
+{
+    gl_EnableVertexAttribArray(0);
+    gl_VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, position));
+    gl_EnableVertexAttribArray(1);
+    gl_VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, normal));
+    gl_EnableVertexAttribArray(2);
+    gl_VertexAttribIPointer(2, 4, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, r));
+    gl_EnableVertexAttribArray(3);
+    gl_VertexAttribIPointer(3, 4, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, u));
+    gl_EnableVertexAttribArray(4);
+    gl_VertexAttribIPointer(4, 2, GL_UNSIGNED_SHORT, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, tpage));
+    gl_EnableVertexAttribArray(5);
+    gl_VertexAttribIPointer(5, 1, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, bias));
+    gl_EnableVertexAttribArray(6);
+    gl_VertexAttribIPointer(6, 1, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, uv_effect));
+    gl_EnableVertexAttribArray(7);
+    gl_VertexAttribIPointer(7, 1, GL_UNSIGNED_SHORT, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, emissive_scope));
+}
+
 render_mesh render_mesh_create(const render_polygon* polygons, int count)
 {
     if (!pc_hw_active || count <= 0)
@@ -152,16 +332,18 @@ render_mesh render_mesh_create(const render_polygon* polygons, int count)
             if (polygons[i].bone[k] >= RENDER_MAX_BONES)
                 return 0;
     int index = 0;
-    while (index < mesh_count && (meshes[index].generation & 1))
+    while (index < mesh_count && ((slot_at(index)->generation & 1) || __atomic_load_n(&slot_at(index)->retiring, __ATOMIC_ACQUIRE)))
         ++index;
     if (index == mesh_count) {
         if (mesh_count == 0xffff)
             return 0;
-        mesh_slot* grown = realloc(meshes, (size_t)(mesh_count + 1) * sizeof *meshes);
-        if (!grown)
-            return 0;
-        meshes = grown;
-        memset(&meshes[mesh_count++], 0, sizeof *meshes);
+        if (!mesh_pages[mesh_count / MESH_PAGE]) {
+            mesh_slot* page = calloc(MESH_PAGE, sizeof *page);
+            if (!page)
+                return 0;
+            __atomic_store_n(&mesh_pages[mesh_count / MESH_PAGE], page, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&mesh_count, mesh_count + 1, __ATOMIC_RELEASE);
     }
     mesh_vertex* vertices = mesh_vertices(polygons, count, NULL, NULL);
     render_polygon* cpu = malloc((size_t)count * sizeof *cpu);
@@ -171,7 +353,7 @@ render_mesh render_mesh_create(const render_polygon* polygons, int count)
         return 0;
     }
     memcpy(cpu, polygons, (size_t)count * sizeof *cpu);
-    mesh_slot* slot = &meshes[index];
+    mesh_slot* slot = slot_at(index);
 #ifdef ROOD_VULKAN
     if (pc_vk_on()) {
         slot->vao = 0;
@@ -189,39 +371,27 @@ render_mesh render_mesh_create(const render_polygon* polygons, int count)
     gl_BindVertexArray(slot->vao);
     gl_BindBuffer(GL_ARRAY_BUFFER, slot->vbo);
     gl_BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)count * 4 * sizeof *vertices), vertices, GL_STATIC_DRAW);
-    gl_EnableVertexAttribArray(0);
-    gl_VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, position));
-    gl_EnableVertexAttribArray(1);
-    gl_VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, normal));
-    gl_EnableVertexAttribArray(2);
-    gl_VertexAttribIPointer(2, 4, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, r));
-    gl_EnableVertexAttribArray(3);
-    gl_VertexAttribIPointer(3, 4, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, u));
-    gl_EnableVertexAttribArray(4);
-    gl_VertexAttribIPointer(4, 2, GL_UNSIGNED_SHORT, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, tpage));
-    gl_EnableVertexAttribArray(5);
-    gl_VertexAttribIPointer(5, 1, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, bias));
-    gl_EnableVertexAttribArray(6);
-    gl_VertexAttribIPointer(6, 1, GL_UNSIGNED_BYTE, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, uv_effect));
-    gl_EnableVertexAttribArray(7);
-    gl_VertexAttribIPointer(7, 1, GL_UNSIGNED_SHORT, sizeof(mesh_vertex), (void*)offsetof(mesh_vertex, emissive_scope));
+    mesh_attributes();
     gl_BindVertexArray(0);
     gl_BindBuffer(GL_ARRAY_BUFFER, 0);
 #ifdef ROOD_VULKAN
 created:
 #endif
     free(vertices);
-    slot->generation = ((slot->generation + 1) | 1) & 0xffff;
     slot->polygons = count;
     slot->cpu = cpu;
     slot->scope = NULL;
     slot->variant = NULL;
+    slot->rest = NULL;
+    slot->rest_bones = 0;
     slot->triangles = 0;
     for (int i = 0; i < count; i++)
         slot->triangles += polygons[i].flags & RENDER_POLY_QUAD ? 2 : 1;
     ++live_meshes;
     live_polygons += count;
-    return (slot->generation << 16) | (uint32_t)(index + 1);
+    uint32_t generation = ((slot->generation + 1) | 1) & 0xffff;
+    __atomic_store_n(&slot->generation, generation, __ATOMIC_RELEASE); /* published last: the renderer thread sees a whole slot or none */
+    return (generation << 16) | (uint32_t)(index + 1);
 }
 /* New contents for a live mesh with the same polygon count (the game
  * rewrote its data: room texture animations change UVs in place). The
@@ -246,9 +416,15 @@ int render_mesh_update(render_mesh mesh, const render_polygon* polygons, int cou
         free(vertices);
         if (!vbo)
             return 0;
-        pc_vk_mesh_destroy(slot->vbo);
-        slot->vbo = vbo;
-        memcpy(slot->cpu, polygons, (size_t)count * sizeof *slot->cpu);
+        render_polygon* fresh = malloc((size_t)count * sizeof *fresh);
+        if (!fresh) {
+            mesh_retire(&(mesh_retired) { .vbo = vbo });
+            return 0;
+        }
+        memcpy(fresh, polygons, (size_t)count * sizeof *fresh);
+        /* new polygons and a new vertex range, the old ones freed once the frames posted before this have run */
+        mesh_retire(&(mesh_retired) { .part = { __atomic_exchange_n(&slot->cpu, fresh, __ATOMIC_ACQ_REL) }, .vbo = slot->vbo });
+        __atomic_store_n(&slot->vbo, vbo, __ATOMIC_RELEASE);
         ++mesh_updates;
         return 1;
     }
@@ -294,8 +470,8 @@ static int mesh_rebuild(mesh_slot* slot)
         free(vertices);
         if (!vbo)
             return 0;
-        pc_vk_mesh_destroy(slot->vbo);
-        slot->vbo = vbo;
+        mesh_retire(&(mesh_retired) { .vbo = slot->vbo });
+        __atomic_store_n(&slot->vbo, vbo, __ATOMIC_RELEASE);
         return 1;
     }
 #endif
@@ -326,6 +502,29 @@ int render_mesh_variants(render_mesh mesh, const uint16_t* ids)
     }
     return mesh_rebuild(slot);
 }
+/* A skinned model's bind pose (material detail's object frame): where each bone's origin is in the model's own frame at rest, in the
+ * vertices' units. A vertex's position in that frame is its bone-local one plus its bone's entry: one continuous frame across the seams
+ * between bones (a triangle's corners sit on different bones, in different local frames). NULL or 0 clears it. */
+int render_mesh_rest(render_mesh mesh, const float (*offset)[3], int bones)
+{
+    mesh_slot* slot = lookup(mesh);
+    if (!slot)
+        return 0;
+    /* (a reader takes the pointer and the count in two loads, so every array holds the most bones there can be: any pair it sees is in range) */
+    float(*fresh)[3] = NULL;
+    if (offset && bones > 0) {
+        if (bones > RENDER_MAX_BONES)
+            bones = RENDER_MAX_BONES;
+        if (!(fresh = calloc(RENDER_MAX_BONES, sizeof *fresh)))
+            return 0;
+        memcpy(fresh, offset, (size_t)bones * sizeof *fresh);
+    } else {
+        bones = 0;
+    }
+    mesh_retire(&(mesh_retired) { .part = { __atomic_exchange_n(&slot->rest, fresh, __ATOMIC_ACQ_REL) } });
+    __atomic_store_n(&slot->rest_bones, bones, __ATOMIC_RELEASE);
+    return 1;
+}
 /* A polygon's texture as the mesh holds it now: page and depth (tpage & 0x19f), CLUT and UV box (u0, v0, u1, v1);
  * 0 for a polygon without a texture or an index out of range. */
 int render_mesh_polygon_texture(render_mesh mesh, int index, unsigned* tpage, unsigned* clut, unsigned char box[4])
@@ -351,25 +550,23 @@ void render_mesh_destroy(render_mesh mesh)
     if (!slot)
         return;
     pc_hwc_emissive_mesh_gone(mesh);
+    mesh_retired gone = { .slot = slot, .part = { slot->cpu, slot->scope, slot->variant, slot->rest } };
 #ifdef ROOD_VULKAN
     if (pc_vk_on())
-        pc_vk_mesh_destroy(slot->vbo);
+        gone.vbo = slot->vbo;
     else
 #endif
     {
         gl_DeleteBuffers(1, &slot->vbo);
         gl_DeleteVertexArrays(1, &slot->vao);
+        slot->vao = slot->vbo = 0;
     }
-    slot->vao = slot->vbo = 0;
-    free(slot->cpu);
-    slot->cpu = NULL;
-    free(slot->scope);
-    slot->scope = NULL;
-    free(slot->variant);
-    slot->variant = NULL;
-    slot->generation = (slot->generation + 1) & 0xffff; /* even: free */
+    /* The slot keeps its parts (a frame the renderer thread is drawing may still read them) until the retire message frees them. */
+    __atomic_store_n(&slot->retiring, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&slot->generation, (slot->generation + 1) & 0xffff, __ATOMIC_RELEASE); /* even: free */
     --live_meshes;
     live_polygons -= slot->polygons;
+    mesh_retire(&gone);
 }
 /* Transient meshes: destroyed once no replayable list can name them (the
  * list ring keeps a few frames; replays redraw the newest). */
@@ -380,6 +577,7 @@ static struct {
 } *transient;
 static int transient_count, transient_capacity;
 static uint32_t frame_serial;
+static int frame_drawn; /* the game drew a frame since the last field's present (render_frame_drawn) */
 render_mesh render_mesh_transient(const render_polygon* polygons, int count)
 {
     render_mesh mesh = render_mesh_create(polygons, count);
@@ -420,12 +618,23 @@ int render_mesh_polygons(render_mesh mesh)
  * A ring of recent lists: frame interpolation redraws the newest frame's
  * lists (with an interpolated camera and blended palettes) after the game
  * has begun the next. A frame has one room list and a list per drawn model,
- * so the ring holds several frames' worth. */
+ * so the ring holds several frames' worth.
+ * Why 1024 when only a few frames are read: it went from 8 to 1024 when every drawn model got a list of its own; rooms begin 3 to 11
+ * lists a frame, so the ring is 90 to 340 game frames. What holds a list id from an earlier frame: the hardware renderer's recordings
+ * (three game frames, and the kept frames' composes) through the markers in their packets; a photo checkpoint copies the whole ring
+ * (render_photo_mark_from) and looks its lists up by id % LIST_RING (render_photo.inc, photo_room_keys.inc). A smaller ring must still
+ * cover the lists of the frames those hold. */
 
 #define LIST_RING 1024
 typedef struct {
-    render_mesh mesh;
+    render_mesh mesh, previous_mesh;
     int bias, subdivision_level;
+    int actor_bucket_shift;
+    int actor_slot, actor_attachment;
+    int actor_matrix_first;
+    int actor_pose_first, actor_pose_inherited;
+    int actor_vertex_first, actor_vertex_count;
+    photo_projection actor_projection;
     int first, bones; /* palette in the list's transforms; the previous one follows when has_previous */
     int has_previous;
     int override;
@@ -442,9 +651,24 @@ typedef struct {
     uint16_t carrier_instance;
     uint8_t carrier_bone;
     float blend_offset, blend_scale; /* render_instance's (scale 1 when 0) */
-    float cut, cut_previous; /* render_instance's dithered share left out */
-    int cut_ghost;
+    float cut, cut_previous; /* render_instance's dithered share left out (see-through walls: the region's share) */
+    int see_faces, blend_effect;
+    int wave; /* render_instance.wave: its index in the list's waves, -1 none */
+    float rim[4], rim_offset[4]; /* render_instance's rim light */
 } list_instance;
+typedef struct {
+    unsigned group, flags, traits;
+    photo_room_pose pose;
+    render_mesh mesh;
+    render_transform transform;
+    int bias, subdivision_level;
+} room_candidate;
+typedef struct {
+    render_mesh mesh;
+    render_transform transform;
+    int actor;
+    photo_bone_pose pose[2];
+} shadow_candidate;
 typedef struct {
     uint32_t id;
     uint32_t serial; /* render_frame_serial() when begun: the game frame */
@@ -453,8 +677,20 @@ typedef struct {
     int tint[4];
     list_instance* instances;
     int count, capacity;
+    room_candidate* room_candidates;
+    int room_candidate_count, room_candidate_capacity;
+    shadow_candidate* shadow_candidates;
+    int shadow_candidate_count, shadow_candidate_capacity;
+    photo_matrix* actor_matrices;
+    int actor_matrix_count, actor_matrix_capacity;
+    photo_bone_pose* actor_poses;
+    int actor_pose_count, actor_pose_capacity;
+    photo_model_vertex* actor_vertices;
+    int actor_vertex_count, actor_vertex_capacity;
     render_transform* transforms;
     int transform_count, transform_capacity;
+    render_wave* waves; /* the wave grids' states (render_instance.wave) */
+    int wave_count, wave_capacity;
     uint32_t* order; /* PS1 draw order: instance << 16 | polygon */
     int order_used, order_capacity;
     uint32_t* translucent; /* translucent sequence: instance << 16 | polygon */
@@ -462,17 +698,48 @@ typedef struct {
     int translucent_used, translucent_capacity;
     render_uv_effect uv_effects[RENDER_MAX_UV_EFFECTS]; /* animated materials (render_list_uv_effects) */
     int uv_effect_count;
+    render_texture_motion texture_motion[RENDER_MAX_UV_EFFECTS];
+    int texture_motion_count;
 } draw_list;
-static draw_list lists[LIST_RING];
-#include "render_photo.inc"
+/* Candidate-only actor lists rotate with the rendered frame. Their IDs
+ * are renderer-local and never occupy a native marker. */
+#define PHOTO_ACTOR_FRAMES 4
+#define PHOTO_ACTOR_LIST (UINT32_C(1) << 24)
+#define STUDIO_LIST_FIRST (PHOTO_ACTOR_LIST + PHOTO_ACTOR_FRAMES)
+#define STUDIO_LIST_COUNT 4
+#define PHOTO_LIST_COUNT (LIST_RING + PHOTO_ACTOR_FRAMES + STUDIO_LIST_COUNT)
+static draw_list lists[PHOTO_LIST_COUNT];
+
+static unsigned list_slot(uint32_t id)
+{
+    if (id >= PHOTO_ACTOR_LIST && id < STUDIO_LIST_FIRST + STUDIO_LIST_COUNT)
+        return LIST_RING + id - PHOTO_ACTOR_LIST;
+    return id % LIST_RING;
+}
+static draw_list* photo_lists;
+static draw_list photo_moved_room, photo_moved_shadows;
+static draw_list* photo_moved_actors[PHOTO_LIST_COUNT];
+static int photo_scene_active;
 static GLuint program;
 static int program_failed;
 
 static draw_list* find_list(uint32_t id)
 {
-    draw_list* list = &lists[id % LIST_RING];
+    draw_list* list = &lists[list_slot(id)];
+    if (photo_scene_active) {
+        if (id == photo_moved_room.id)
+            list = &photo_moved_room;
+        else if (id == photo_moved_shadows.id)
+            list = &photo_moved_shadows;
+        else if (photo_moved_actors[list_slot(id)])
+            list = photo_moved_actors[list_slot(id)];
+        else
+            list = &photo_lists[list_slot(id)];
+    }
     return id && list->id == id ? list : NULL;
 }
+static void list_add_instance(draw_list*, const render_instance*, int);
+#include "render_photo.inc"
 static int ensure_program(void);
 int render_list_camera(uint32_t id, render_camera* out)
 {
@@ -482,6 +749,95 @@ int render_list_camera(uint32_t id, render_camera* out)
     *out = list->camera;
     return 1;
 }
+/* A slot's array keeps at most 4 times what the list before it in the slot used (or 64 entries), and none when that list used none: over a long play every slot is reached by
+ * the largest lists (a big room's room list lands in another slot each frame as the number of model lists varies), and keeping each slot's
+ * largest held about 1024 times the largest list (71 MB after 22 room changes and growing at each big room). Shrunk to twice the use, so
+ * the next list of the same size does not grow it again. */
+static void trim_array(void** array, int* capacity, int used, size_t size)
+{
+    if (!used && *capacity) { /* (a kind of list the slot's last was not: 64 entries of each kind in every slot held about 40 MB) */
+        free(*array);
+        *array = NULL, *capacity = 0;
+        return;
+    }
+    if (*capacity <= 64 || *capacity <= 4 * used)
+        return;
+    int keep = 64;
+    while (keep < 2 * used)
+        keep *= 2;
+    void* shrunk = realloc(*array, (size_t)keep * size);
+    if (shrunk)
+        *array = shrunk, *capacity = keep;
+}
+static void trim_list(draw_list* list)
+{
+#define TRIM(member, used, capacity) trim_array((void**)&list->member, &list->capacity, list->used, sizeof *list->member)
+    TRIM(instances, count, capacity);
+    TRIM(room_candidates, room_candidate_count, room_candidate_capacity);
+    TRIM(shadow_candidates, shadow_candidate_count, shadow_candidate_capacity);
+    TRIM(transforms, transform_count, transform_capacity);
+    TRIM(waves, wave_count, wave_capacity);
+    TRIM(actor_matrices, actor_matrix_count, actor_matrix_capacity);
+    TRIM(actor_poses, actor_pose_count, actor_pose_capacity);
+    TRIM(actor_vertices, actor_vertex_count, actor_vertex_capacity);
+    TRIM(order, order_used, order_capacity);
+#undef TRIM
+    if (!list->translucent_used && list->translucent_capacity) {
+        free(list->translucent);
+        free(list->translucent_flags);
+        list->translucent = NULL, list->translucent_flags = NULL, list->translucent_capacity = 0;
+    } else if (list->translucent_capacity > 64 && list->translucent_capacity > 4 * list->translucent_used) {
+        int keep = 64;
+        while (keep < 2 * list->translucent_used)
+            keep *= 2;
+        /* (the capacity counts for both: it drops only once the entries hold `keep`, and the flags then hold at least that,
+         * shrunk or not) */
+        uint32_t* entries = realloc(list->translucent, (size_t)keep * sizeof *entries);
+        if (!entries)
+            return;
+        list->translucent = entries;
+        uint8_t* flags = realloc(list->translucent_flags, (size_t)keep);
+        if (flags)
+            list->translucent_flags = flags;
+        list->translucent_capacity = keep;
+    }
+}
+/* The bytes the ring's lists hold for their arrays (render_stats list_bytes). */
+static long long list_bytes(void)
+{
+    long long n = 0;
+    for (int i = 0; i < PHOTO_LIST_COUNT; ++i) {
+        const draw_list* l = &lists[i];
+        n += (long long)l->capacity * sizeof *l->instances + (long long)l->room_candidate_capacity * sizeof *l->room_candidates
+            + (long long)l->shadow_candidate_capacity * sizeof *l->shadow_candidates + (long long)l->transform_capacity * sizeof *l->transforms
+            + (long long)l->wave_capacity * sizeof *l->waves + (long long)l->actor_matrix_capacity * sizeof *l->actor_matrices
+            + (long long)l->actor_pose_capacity * sizeof *l->actor_poses + (long long)l->actor_vertex_capacity * sizeof *l->actor_vertices
+            + (long long)l->order_capacity * sizeof *l->order
+            + (long long)l->translucent_capacity * (sizeof *l->translucent + sizeof *l->translucent_flags);
+    }
+    return n;
+}
+static void begin_list(draw_list* list, uint32_t id, const render_camera* camera, const render_rules* rules)
+{
+    trim_list(list); /* (by what the slot's last list used: its counts are reset below) */
+    list->id = id;
+    list->serial = frame_serial;
+    list->camera = *camera;
+    list->rules = *rules;
+    memset(list->tint, 0, sizeof list->tint);
+    list->count = 0;
+    list->room_candidate_count = 0;
+    list->shadow_candidate_count = 0;
+    list->transform_count = 0;
+    list->wave_count = 0;
+    list->actor_matrix_count = 0;
+    list->actor_pose_count = 0;
+    list->actor_vertex_count = 0;
+    list->order_used = 0;
+    list->translucent_used = 0;
+    list->uv_effect_count = list->texture_motion_count = 0;
+}
+
 uint32_t render_list_begin(const render_camera* camera, const render_rules* rules)
 {
     if (!pc_hw_active || !ensure_program())
@@ -490,20 +846,37 @@ uint32_t render_list_begin(const render_camera* camera, const render_rules* rule
     pc_render_next_id = (pc_render_next_id + 1) & 0xffffff;
     if (!pc_render_next_id)
         pc_render_next_id = 1;
-    draw_list* list = &lists[id % LIST_RING];
-    list->id = id;
-    list->serial = frame_serial;
-    list->camera = *camera;
-    list->rules = *rules;
-    memset(list->tint, 0, sizeof list->tint);
-    list->count = 0;
-    list->transform_count = 0;
-    list->order_used = 0;
-    list->translucent_used = 0;
-    list->uv_effect_count = 0;
+    begin_list(&lists[list_slot(id)], id, camera, rules);
     return id;
 }
-int pc_interp_uv = 1;
+
+uint32_t render_list_studio_begin(int slot, const render_camera* camera, const render_rules* rules)
+{
+    if ((unsigned)slot >= STUDIO_LIST_COUNT || !pc_hw_active || !ensure_program())
+        return 0;
+    uint32_t id = STUDIO_LIST_FIRST + (unsigned)slot;
+    begin_list(&lists[list_slot(id)], id, camera, rules);
+    return id;
+}
+
+void render_list_studio_clear(void)
+{
+    for (unsigned slot = 0; slot < STUDIO_LIST_COUNT; ++slot)
+        photo_list_free(&lists[list_slot(STUDIO_LIST_FIRST + slot)]);
+}
+
+uint32_t render_list_rejected_actors(const render_camera* camera)
+{
+    if (!pc_hw_active || !ensure_program())
+        return 0;
+    uint32_t id = PHOTO_ACTOR_LIST + frame_serial % PHOTO_ACTOR_FRAMES;
+    draw_list* list = &lists[list_slot(id)];
+    if (list->id != id || list->serial != frame_serial) {
+        const render_rules rules = { .objects = 1, .far_bucket = 1 << 20, .lod_bucket = INT32_MAX };
+        begin_list(list, id, camera, &rules);
+    }
+    return id;
+}
 void render_list_uv_effects(uint32_t id, const render_uv_effect* effects, int count)
 {
     draw_list* list = find_list(id);
@@ -516,6 +889,15 @@ void render_list_uv_effects(uint32_t id, const render_uv_effect* effects, int co
         memcpy(list->uv_effects, effects, (size_t)count * sizeof *effects);
     counting.uv_effects += list->uv_effect_count;
 }
+void render_list_texture_motion(uint32_t id, const render_texture_motion* parts, int count)
+{
+    draw_list* list = find_list(id);
+    if (list && count > 0 && count <= RENDER_MAX_UV_EFFECTS) {
+        memcpy(list->texture_motion, parts, (size_t)count * sizeof *parts);
+        list->texture_motion_count = count;
+    }
+}
+
 /* The shaders' table of animated materials for a draw at blend t (entry 0:
  * none; entry i + 1: the list's effect i): integer offsets, the window
  * (base, size) and, while interpolating, the part of the offset still to
@@ -525,13 +907,11 @@ typedef struct {
     int32_t window[4]; /* base u, base v, size u, size v */
     float shift[4]; /* fractional offset u, v (texels), period u, v */
 } uv_effect_gpu;
-extern int pc_hw_draw_interpolate; /* the renderer's copy of the interpolate setting (gpu_hw.c) */
-static int uv_effect_table(const draw_list* list, float t, uv_effect_gpu* out)
+static int uv_effect_table(const draw_list* list, float t, int interp_effects, uv_effect_gpu* out)
 {
     memset(out, 0, sizeof *out);
     int n = list->uv_effect_count;
-    float back = pc_interp_uv && t < 1.0f ? 1.0f - (t > 0 ? t : 0) : 0;
-    int smooth = pc_interp_uv == 2 && pc_hw_draw_interpolate;
+    float back = t < 1.0f ? 1.0f - (t > 0 ? t : 0) : 0;
     for (int i = 0; i < n; i++) {
         const render_uv_effect* e = &list->uv_effects[i];
         uv_effect_gpu* g = &out[i + 1];
@@ -540,8 +920,24 @@ static int uv_effect_table(const draw_list* list, float t, uv_effect_gpu* out)
             g->offset[a] = e->offset[a];
             g->window[a] = e->base[a];
             g->window[a + 2] = e->size[a];
-            g->shift[a] = smooth ? e->lead[a] - back * e->smooth[a] : -back * e->shift[a];
+            g->shift[a] = -back * e->shift[a];
             g->shift[a + 2] = e->period[a];
+        }
+    }
+    if (interp_effects && t > 0 && t < 1 && list->texture_motion_count) {
+        out[0].offset[0] = n + 1; /* first atlas entry, after the polygon UV offsets */
+        for (int i = 0; i < list->texture_motion_count && n < RENDER_MAX_UV_EFFECTS; i++) {
+            const render_texture_motion* part = &list->texture_motion[i];
+            if (!part->destination[2])
+                continue;
+            uv_effect_gpu* g = &out[++n];
+            memset(g, 0, sizeof *g);
+            for (int k = 0; k < 4; k++) {
+                g->offset[k] = part->destination[k];
+                g->window[k] = part->source[k];
+            }
+            g->shift[0] = t;
+            g->shift[3] = part->period_y;
         }
     }
     return n + 1;
@@ -558,7 +954,7 @@ static void uv_trace_record(const draw_list* list, float t)
     uv_effect_gpu table[2];
     draw_list one = *list; /* (only the first entry) */
     one.uv_effect_count = 1;
-    uv_effect_table(&one, t, table);
+    uv_effect_table(&one, t, 0, table);
     float* r = uv_trace[uv_trace_count++ % UV_TRACE];
     r[0] = t;
     r[1] = (float)table[1].offset[0] + table[1].shift[0];
@@ -616,8 +1012,7 @@ static void blend_transform(const render_transform* a, const render_transform* b
  * each bone's parent is the earlier bone in whose frame its offset stays
  * the same in both palettes. Both palettes are reproduced exactly at t = 0
  * and 1 whatever the parents found, since offsets and relative rotations
- * come from the palettes themselves. pc_interp_skeleton 0: linear. */
-int pc_interp_skeleton = 1;
+ * come from the palettes themselves. */
 #define SKELETON_ROOT 0xff
 static int inverse3(const float m[3][3], float out[3][3])
 {
@@ -826,8 +1221,6 @@ static void blend_skeleton(const render_transform* was, const render_transform* 
 static void find_carrier(const draw_list* self, list_instance* in, const render_transform* now,
     const render_transform* was)
 {
-    if (!pc_interp_skeleton)
-        return;
     float best = 0;
     for (uint32_t back = 0; back < 64; back++) {
         uint32_t id = (self->id - back) & 0xffffff;
@@ -877,20 +1270,12 @@ void render_blend_palette(const render_transform* was, const render_transform* n
 {
     if (bones <= 0 || bones > RENDER_MAX_BONES)
         return;
-    if (!pc_interp_skeleton) {
-        for (int b = 0; b < bones; b++)
-            blend_transform(&was[b], &now[b], t, &out[b]);
-        return;
-    }
     uint8_t parent[RENDER_MAX_BONES];
     find_parents(now, was, bones, parent);
     blend_skeleton(was, now, parent, bones, t, NULL, out);
 }
-void render_list_add(uint32_t id, const render_instance* instance)
+static void list_add_instance(draw_list* list, const render_instance* instance, int note_emissive)
 {
-    draw_list* list = find_list(id);
-    if (!list)
-        return;
     if (list->count == list->capacity) {
         int capacity = list->capacity ? list->capacity * 2 : 64;
         list_instance* grown = realloc(list->instances, (size_t)capacity * sizeof *grown);
@@ -917,7 +1302,7 @@ void render_list_add(uint32_t id, const render_instance* instance)
     }
     /* Emissive texels: the textures this instance draws (not effects:
      * transient meshes rebuilt every frame). */
-    if (!list->rules.effects) {
+    if (!list->rules.effects && note_emissive) {
         mesh_slot* slot = lookup(instance->mesh);
         if (slot && slot->cpu)
             pc_hwc_emissive_note(instance->mesh, slot->cpu, slot->polygons, instance->override, instance->tpage,
@@ -925,7 +1310,17 @@ void render_list_add(uint32_t id, const render_instance* instance)
     }
     list_instance* in = &list->instances[list->count++];
     in->mesh = instance->mesh;
+    in->previous_mesh = instance->previous_mesh;
     in->bias = instance->bias;
+    in->actor_bucket_shift = 0;
+    in->actor_slot = -1;
+    in->actor_attachment = 0;
+    in->actor_matrix_first = -1;
+    in->actor_pose_first = -1;
+    in->actor_pose_inherited = 0;
+    in->actor_vertex_first = 0;
+    in->actor_vertex_count = 0;
+    in->actor_projection = (photo_projection){0};
     in->subdivision_level = instance->subdivision_level;
     in->first = first;
     in->bones = bones;
@@ -939,9 +1334,25 @@ void render_list_add(uint32_t id, const render_instance* instance)
     in->blend_offset = instance->blend_offset;
     in->cut = instance->cut;
     in->cut_previous = instance->cut_previous;
-    in->cut_ghost = instance->cut_ghost;
+    in->see_faces = instance->see_faces;
+    in->blend_effect = instance->blend_effect;
+    memcpy(in->rim, instance->rim, sizeof in->rim);
+    memcpy(in->rim_offset, instance->rim_offset, sizeof in->rim_offset);
     in->blend_scale = instance->blend_scale > 0 ? instance->blend_scale : 1.0f;
     in->carrier_list = 0;
+    in->wave = -1;
+    if (previous && instance->wave) {
+        if (list->wave_count == list->wave_capacity) {
+            int capacity = list->wave_capacity ? list->wave_capacity * 2 : 16;
+            render_wave* grown = realloc(list->waves, (size_t)capacity * sizeof *grown);
+            if (grown)
+                list->waves = grown, list->wave_capacity = capacity;
+        }
+        if (list->wave_count < list->wave_capacity) {
+            list->waves[list->wave_count] = *instance->wave;
+            in->wave = list->wave_count++;
+        }
+    }
     if (previous && list->rules.objects) {
         find_parents(palette, palette + bones, bones, in->parent);
         if (in->parent[0] == SKELETON_ROOT)
@@ -949,6 +1360,13 @@ void render_list_add(uint32_t id, const render_instance* instance)
     } else
         memset(in->parent, SKELETON_ROOT, sizeof in->parent); /* each entry on its own (particles) */
 }
+void render_list_add(uint32_t id, const render_instance* instance)
+{
+    draw_list* list = find_list(id);
+    if (list)
+        list_add_instance(list, instance, id >= STUDIO_LIST_FIRST || (id < PHOTO_ACTOR_LIST && !photo_scene_active));
+}
+
 void render_list_order(uint32_t id, const uint32_t* order, int count)
 {
     draw_list* list = find_list(id);
@@ -965,6 +1383,12 @@ void render_list_order(uint32_t id, const uint32_t* order, int count)
     if (count > 0)
         memcpy(list->order, order, (size_t)count * sizeof *order);
     list->order_used = count > 0 ? count : 0;
+}
+static float list_gain[4] = { 1.0f, 1.0f, 1.0f, 0.0f };
+void render_gain(const float* rgb)
+{
+    for (int i = 0; i < 3; i++)
+        list_gain[i] = rgb ? rgb[i] : 1.0f;
 }
 void render_list_tint(uint32_t id, int dr, int dg, int db, int fade)
 {
@@ -1078,6 +1502,32 @@ static int instance_jumps(const draw_list* list, const list_instance* in)
             jump = fmaxf(jump, fabsf(now[b].translation[k] - was[b].translation[k]));
     return jump > 512.0f;
 }
+/* A wave grid's points at blend t (render_wave): its parameters blended, the waves evaluated at their blended phases, the grid's transform
+ * blended as a bone is (a slerp of its rotation, a lerp of the rest). */
+static void wave_palette(const render_wave* w, int bones, float t, render_transform* out)
+{
+    static const uint8_t root = SKELETON_ROOT;
+    const render_wave_state *a = &w->was, *b = &w->now;
+    render_transform frame;
+    blend_skeleton(&a->transform, &b->transform, &root, 1, t, NULL, &frame);
+#define WAVE_LERP(f) (a->f + (b->f - a->f) * t)
+    const double turn = 6.283185307179586 / 4096.0;
+    float ax = WAVE_LERP(amplitude[0]), az = WAVE_LERP(amplitude[1]), y = WAVE_LERP(y);
+    float px = WAVE_LERP(phase[0]), pz = WAVE_LERP(phase[1]), rx = WAVE_LERP(row_step[0]), rz = WAVE_LERP(row_step[1]);
+    float cx = WAVE_LERP(column_step[0]), cz = WAVE_LERP(column_step[1]);
+    for (int i = 0; i < bones; i++) {
+        int r = w->row0 + i / w->cols, c = i % w->cols;
+        r = r > 8 ? 8 : r, c = c > 8 ? 8 : c; /* (a grid has 9 x 9 points) */
+        double p[3] = { WAVE_LERP(x[c]) + ax * sin((px + r * (double)rx + c * (double)cx) * turn), y,
+            WAVE_LERP(z[r]) + az * cos((pz + r * (double)rz + c * (double)cz) * turn) };
+        memset(&out[i], 0, sizeof out[i]);
+        for (int k = 0; k < 3; k++) {
+            out[i].rotation[k][k] = 1;
+            out[i].translation[k] = (float)(frame.rotation[k][0] * p[0] + frame.rotation[k][1] * p[1] + frame.rotation[k][2] * p[2]) + frame.translation[k];
+        }
+    }
+#undef WAVE_LERP
+}
 /* The palette to draw `in` with at blend t into `out`; returns 1 when it
  * was blended. A jump (teleport, respawn into the same slot) is not. */
 static int instance_palette(const draw_list* list, const list_instance* in, float t, render_transform* out)
@@ -1090,23 +1540,22 @@ static int instance_palette(const draw_list* list, const list_instance* in, floa
         return 0;
     }
     const render_transform* was = now + in->bones;
-    if (pc_interp_skeleton) {
-        /* the carrier's bone (was, now, blended at t) */
-        render_transform carrier[3], palette[RENDER_MAX_BONES];
-        const draw_list* holder = in->carrier_list ? find_list(in->carrier_list) : NULL;
-        const list_instance* c = holder && in->carrier_instance < holder->count ? &holder->instances[in->carrier_instance] : NULL;
-        int carried = c && c->has_previous && in->carrier_bone < c->bones && !instance_jumps(holder, c)
-                   && instance_palette(holder, c, t, palette);
-        if (carried) {
-            carrier[1] = holder->transforms[c->first + in->carrier_bone];
-            carrier[0] = holder->transforms[c->first + c->bones + in->carrier_bone];
-            carrier[2] = palette[in->carrier_bone];
-        }
-        blend_skeleton(was, now, in->parent, in->bones, t, carried ? carrier : NULL, out);
+    if (in->wave >= 0 && in->wave < list->wave_count) {
+        wave_palette(&list->waves[in->wave], in->bones, t, out);
+        return 1;
     }
-    else
-        for (int b = 0; b < in->bones; b++)
-            blend_transform(&was[b], &now[b], t, &out[b]);
+    /* the carrier's bone (was, now, blended at t) */
+    render_transform carrier[3], palette[RENDER_MAX_BONES];
+    const draw_list* holder = in->carrier_list ? find_list(in->carrier_list) : NULL;
+    const list_instance* c = holder && in->carrier_instance < holder->count ? &holder->instances[in->carrier_instance] : NULL;
+    int carried = c && c->has_previous && in->carrier_bone < c->bones && !instance_jumps(holder, c)
+               && instance_palette(holder, c, t, palette);
+    if (carried) {
+        carrier[1] = holder->transforms[c->first + in->carrier_bone];
+        carrier[0] = holder->transforms[c->first + c->bones + in->carrier_bone];
+        carrier[2] = palette[in->carrier_bone];
+    }
+    blend_skeleton(was, now, in->parent, in->bones, t, carried ? carrier : NULL, out);
     return 1;
 }
 /* A model as it stands in the newest list that draws `mesh`: the scene dump's format (scene_capture.c pc_scene_dump: "v x y z r g b",
@@ -1124,14 +1573,15 @@ static int posed_instance(render_mesh mesh, mesh_slot** slot_out, const list_ins
         return 0;
     const draw_list* list = NULL;
     const list_instance* in = NULL;
-    /* In a photo hold, the lists the picture on show is made of (a photo render runs on a few game frames past the one it keeps, so
-     * the newest list is a later pose than the picture's): the newest drawing the mesh among them, else the newest of all. A running
-     * game's newest list is the one its actors' state belongs to. */
+    /* In a photo hold, prefer lists belonging to the presented picture. Otherwise
+     * a running game's newest list is the one its actor state belongs to. */
     uint32_t shown[64];
     float shown_t;
     int shown_count = pc_hw_present_lists && pc_photo_holding && pc_photo_holding() ? pc_hw_present_lists(shown, 64, &shown_t) : 0;
     for (int pass = shown_count > 0 ? 0 : 1; pass < 2 && !list; pass++)
-        for (int i = 0; i < LIST_RING; i++) {
+        for (int i = 0; i < PHOTO_LIST_COUNT; i++) {
+            if (i >= LIST_RING && i < LIST_RING + PHOTO_ACTOR_FRAMES)
+                continue;
             const draw_list* l = &lists[i];
             if (!l->id || (list && l->id < list->id))
                 continue;
@@ -1189,7 +1639,7 @@ int render_mesh_dump(render_mesh mesh, const char* path)
         int v = 0;
         for (int i = 0; i < slot->polygons; i++) {
             const render_polygon* p = &slot->cpu[i];
-            if (p->flags & RENDER_POLY_SPRITE)
+            if (p->flags & (RENDER_POLY_SPRITE | RENDER_POLY_RIBBON))
                 continue;
             int quad = (p->flags & RENDER_POLY_QUAD) != 0;
             for (int t = 0; t < (quad ? 2 : 1); t++) {
@@ -1238,7 +1688,7 @@ int render_mesh_reference(render_mesh mesh, const char* path)
 }
 /* The same triangles as render_mesh_dump, in memory (the model studio's texel locator): up to `max`; returns how many (the whole model's
  * count is more than `max` when it is cut off: the return is then max), -1 when no list draws the mesh. Textured polygons only. */
-int render_mesh_posed(render_mesh mesh, render_posed_triangle* out, int max)
+static int mesh_triangles(render_mesh mesh, render_posed_triangle* out, int max, int bind)
 {
     mesh_slot* slot;
     const list_instance* in;
@@ -1248,25 +1698,63 @@ int render_mesh_posed(render_mesh mesh, render_posed_triangle* out, int max)
     int n = 0;
     for (int i = 0; i < slot->polygons && n < max; i++) {
         const render_polygon* p = &slot->cpu[i];
-        if ((p->flags & RENDER_POLY_SPRITE) || !(p->code & 4))
+        if ((p->flags & (RENDER_POLY_SPRITE | RENDER_POLY_RIBBON)) || (!bind && !(p->code & 4)))
             continue;
         int quad = (p->flags & RENDER_POLY_QUAD) != 0;
         for (int t = 0; t < (quad ? 2 : 1) && n < max; t++, n++) {
             render_posed_triangle* o = &out[n];
             for (int k = 0; k < 3; k++) {
                 int c = quad_order[t][k];
-                posed_vertex(p, c, palette, in->bones, o->position[k]);
+                if (bind) {
+                    int bone = p->bone[c] < slot->rest_bones ? p->bone[c] : 0;
+                    for (int a = 0; a < 3; ++a)
+                        o->position[k][a] = p->position[c][a] + (slot->rest ? slot->rest[bone][a] : 0);
+                } else {
+                    posed_vertex(p, c, palette, in->bones, o->position[k]);
+                }
                 o->uv[k][0] = p->uv[c][0], o->uv[k][1] = p->uv[c][1];
             }
             unsigned page, clut;
             posed_texture(p, in, &page, &clut);
-            o->tpage = (uint16_t)page, o->clut = (uint16_t)clut;
+            o->tpage = p->code & 4 ? (uint16_t)page : UINT16_MAX, o->clut = (uint16_t)clut;
             o->polygon = i;
             o->quad = quad ? 1 + t : 0;
         }
     }
     return n;
 }
+int render_mesh_posed(render_mesh mesh, render_posed_triangle* out, int max)
+{
+    return mesh_triangles(mesh, out, max, 0);
+}
+int render_mesh_bind_triangles(render_mesh mesh, render_posed_triangle* out, int max)
+{
+    return mesh_triangles(mesh, out, max, 1);
+}
+static float surface_material(int objects)
+{
+    const float object_surface = 0.75f;
+    return objects ? object_surface : 1.0f;
+}
+
+/* A list carries the viewport's horizontal projection at submission. An
+ * interpolated or held camera can replace the lens and pose for the draw. */
+static float viewport_focal_x(const render_camera* viewport, float focal_length)
+{
+    return focal_length * pc_view_k(viewport->view_n);
+}
+
+/* Both rasterizers and bounds projection use the same lens and target offset. */
+static const render_camera* list_projection(const draw_list* list, const render_target* target, float projection[4])
+{
+    const render_camera* cam = target->camera ? target->camera : &list->camera;
+    projection[0] = viewport_focal_x(&list->camera, cam->h);
+    projection[1] = cam->h;
+    projection[2] = cam->ofx + (float)target->ox;
+    projection[3] = cam->ofy + (float)target->oy;
+    return cam;
+}
+
 /* Where list `id` draws in `target` (native VRAM pixels x, y, w, h within
  * its drawing area; MSAA copies and syncs only that much): each instance's
  * per-bone boxes of its polygons through the palette it is drawn with,
@@ -1278,8 +1766,9 @@ int render_list_screen_bounds(uint32_t id, const render_target* target, int out[
     draw_list* list = find_list(id);
     if (!list)
         return 0;
-    const render_camera* cam = target->camera ? target->camera : &list->camera;
-    float hx = cam->h * (list->camera.widescreen ? 0.75f : 1.0f);
+    float projection[4];
+    const render_camera* cam = list_projection(list, target, projection);
+    float hx = projection[0];
     float lo[2] = { 1e30f, 1e30f }, hi[2] = { -1e30f, -1e30f };
     static float box[RENDER_MAX_BONES][6];
     render_transform palette[RENDER_MAX_BONES];
@@ -1353,23 +1842,10 @@ static unsigned effective_clut(const list_instance* in, const render_polygon* po
 {
     return in->override & RENDER_OVERRIDE_TEXTURE ? (in->clut + poly->clut) & 0xffffu : poly->clut;
 }
-/* A sprite's corners in world space: as the geometry shader places them
- * (facing the list's camera at the centre's depth), back through the camera. */
-static int sprite_corners(const draw_list* list, const render_polygon* poly, const render_transform* x,
-    float world[4][3])
+/* The inverse of the list's camera rotation (0: it has none). */
+int render_camera_inverse(const render_camera* cam, double inv[3][3])
 {
-    const render_camera* cam = &list->camera;
-    float c[3], view[3];
-    for (int k = 0; k < 3; k++)
-        c[k] = x->rotation[k][0] * poly->position[0][0] + x->rotation[k][1] * poly->position[0][1]
-             + x->rotation[k][2] * poly->position[0][2] + x->translation[k];
-    for (int a = 0; a < 3; a++)
-        view[a] = cam->rotation[a][0] * c[0] + cam->rotation[a][1] * c[1] + cam->rotation[a][2] * c[2]
-                + cam->translation[a];
-    float z = floorf(view[2]);
-    if (z < 1.0f || cam->h <= 0)
-        return 0;
-    double r[3][3], inv[3][3];
+    double r[3][3];
     for (int a = 0; a < 3; a++)
         for (int b = 0; b < 3; b++)
             r[a][b] = cam->rotation[a][b];
@@ -1382,12 +1858,134 @@ static int sprite_corners(const draw_list* list, const render_polygon* poly, con
             int a1 = (b + 1) % 3, a2 = (b + 2) % 3, b1 = (a + 1) % 3, b2 = (a + 2) % 3;
             inv[a][b] = (r[a1][b1] * r[a2][b2] - r[a1][b2] * r[a2][b1]) / det;
         }
-    float hx = cam->h * (cam->widescreen ? 0.75f : 1.0f);
-    float k = poly->offset_depth ? (float)poly->offset_depth / z : 1.0f;
+    return 1;
+}
+
+/* The point of the world `c` projects to, moved on the screen by (dx, dy) pixels (scaled by `k`), at its depth, in the world: as the geometry shader
+ * places a sprite's or a ribbon's corner (facing the list's camera). 0: behind the camera. */
+static int screen_offset_corner(const render_camera* cam, const double inv[3][3], const float c[3], float dx, float dy, float k, float world[3])
+{
+    float view[3];
+    for (int a = 0; a < 3; a++)
+        view[a] = cam->rotation[a][0] * c[0] + cam->rotation[a][1] * c[1] + cam->rotation[a][2] * c[2] + cam->translation[a];
+    float z = floorf(view[2]);
+    if (z < 1.0f || cam->h <= 0)
+        return 0;
+    float hx = viewport_focal_x(cam, cam->h);
     float sx = floorf(hx * floorf(view[0]) / z), sy = floorf(cam->h * floorf(view[1]) / z);
+    float q[3] = { (sx + dx * k * (hx / cam->h)) * z / hx, (sy + dy * k) * z / cam->h, z };
+    for (int a = 0; a < 3; a++) {
+        double sum = 0;
+        for (int b = 0; b < 3; b++)
+            sum += inv[a][b] * (q[b] - cam->translation[b]);
+        world[a] = (float)sum;
+    }
+    return 1;
+}
+
+static void posed_point(const render_transform* x, const float position[3], float out[3])
+{
+    for (int k = 0; k < 3; k++)
+        out[k] = x->rotation[k][0] * position[0] + x->rotation[k][1] * position[1] + x->rotation[k][2] * position[2] + x->translation[k];
+}
+
+/* A sprite's corners in world space: as the geometry shader places them
+ * (facing the list's camera at the centre's depth), back through the camera. */
+static int sprite_corners(const draw_list* list, const render_polygon* poly, const render_transform* x,
+    float world[4][3])
+{
+    const render_camera* cam = &list->camera;
+    double inv[3][3];
+    float c[3], view_z;
+    posed_point(x, poly->position[0], c);
+    view_z = floorf(cam->rotation[2][0] * c[0] + cam->rotation[2][1] * c[1] + cam->rotation[2][2] * c[2] + cam->translation[2]);
+    if (view_z < 1.0f || !render_camera_inverse(cam, inv))
+        return 0;
+    float k = poly->offset_depth ? (float)poly->offset_depth / view_z : 1.0f;
+    for (int v = 0; v < 4; v++)
+        if (!screen_offset_corner(cam, inv, c, poly->offset[v][0], poly->offset[v][1], k, world[v]))
+            return 0;
+    return 1;
+}
+
+#define RIBBON_PI 3.14159265358979323846
+/* (the geometry stage's snap: whole units and pixels when vertex snapping is on) */
+static double snapped(double x)
+{
+    return pc_vertex_snap ? floor(x) : x;
+}
+/* A ribbon's edge angle at a segment on the screen (x in the game's pixels: `k` the widescreen narrowing): the game's, the segment's atan2 less a quarter
+ * turn (no segment: atan2's 0). The difference is taken to 1/256 of a pixel, so samples the game drew on one row or column, or one pixel, keep their exact
+ * angle at its camera (the same row going left: a half turn, as the game's). */
+static double ribbon_angle(const double a[2], const double b[2], double k)
+{
+    double dx = round((b[0] - a[0]) / k * 256.0) / 256.0, dy = round((b[1] - a[1]) * 256.0) / 256.0;
+    /* (on one row the game's angle is a half turn when going left, whatever the sign of a zero: a difference that rounds to 0 from below is -0) */
+    return (dy == 0 ? (dx < 0 ? RIBBON_PI : 0.0) : atan2(dy, dx)) - RIBBON_PI / 2;
+}
+/* The edge angle where two segments meet (PC_RIBBON_SHORTER: the mean the shorter way round; PC_RIBBON_MEAN: the plain mean). */
+static double ribbon_join(double first, double second, unsigned bits)
+{
+    double mean = (first + second) / 2, turn = second - first;
+    if ((bits & 1u) && fabs(turn) >= RIBBON_PI * 2047.5 / 2048.0) /* (the game's: a turn of 2048 4096ths or more, either way) */
+        mean += RIBBON_PI;
+    return mean;
+}
+/* A ribbon quad's edge offsets (screen pixels) at its two samples, from the four samples' screen positions (`on`: in front of the camera), the widths and
+ * the join bits (render.h RENDER_POLY_RIBBON; native.geom ribbon_main is the same). */
+/* PC_RIBBON_WHOLE: the join in the game's fixed point, angles in 4096ths of a turn: the mean rounded toward zero, the shorter way a half turn more
+ * when the turn is 2048 or more either way. */
+static double ribbon_join_whole(double first, double second, unsigned bits)
+{
+    double a = round(first * 2048.0 / RIBBON_PI), b = round(second * 2048.0 / RIBBON_PI), mean = trunc((a + b) / 2);
+    if ((bits & 1u) && fabs(b - a) >= 2048)
+        mean += 2048;
+    return mean * RIBBON_PI / 2048.0;
+}
+static void ribbon_edges(const double screen[4][2], const int on[4], const float width[2], unsigned bits, double k, double edge[2][2])
+{
+    double (*join)(double, double, unsigned) = (bits & 16u) ? ribbon_join_whole : ribbon_join;
+    double segment = ribbon_angle(screen[0], screen[1], k), at[2] = { segment, segment };
+    if ((bits & 3u) && (bits & 4u) && on[2])
+        at[0] = join(ribbon_angle(screen[2], screen[0], k), segment, bits);
+    if ((bits & 3u) && (bits & 8u) && on[3])
+        at[1] = join(segment, ribbon_angle(screen[1], screen[3], k), bits);
+    for (int i = 0; i < 2; i++) {
+        double x = cos(at[i]) * width[i], y = sin(at[i]) * width[i];
+        if (bits & 16u) { /* (as the game's fixed point: the angle in 4096ths, its sine and cosine to 1/4096 (the game's table), the products rounded down) */
+            double units = round(at[i] * 2048.0 / RIBBON_PI) * RIBBON_PI / 2048.0;
+            x = floor(round(cos(units) * 4096.0) * width[i] / 4096.0), y = floor(round(sin(units) * 4096.0) * width[i] / 4096.0);
+        }
+        edge[i][0] = x * k, edge[i][1] = y;
+    }
+}
+/* A ribbon's corners in world space: each sample's projection (whole units and pixels, as the geometry stage snaps them) moved by its jitter, plus and
+ * minus its edge, at the sample's depth. */
+static int ribbon_corners(const draw_list* list, const render_polygon* poly, const render_transform* palette, int bones, float world[4][3])
+{
+    const render_camera* cam = &list->camera;
+    double inv[3][3], view[4][3], screen[4][2], edge[2][2];
+    int on[4];
+    if (cam->h <= 0 || !render_camera_inverse(cam, inv))
+        return 0;
+    const double hx = viewport_focal_x(cam, cam->h), k = hx / cam->h;
     for (int v = 0; v < 4; v++) {
-        float q[3] = { (sx + poly->offset[v][0] * k * (hx / cam->h)) * z / hx, (sy + poly->offset[v][1] * k) * z / cam->h,
-            z };
+        float c[3];
+        posed_point(&palette[poly->bone[v] < bones ? poly->bone[v] : 0], poly->position[v], c);
+        for (int a = 0; a < 3; a++)
+            view[v][a] = snapped(cam->rotation[a][0] * c[0] + cam->rotation[a][1] * c[1] + cam->rotation[a][2] * c[2] + cam->translation[a]);
+        on[v] = view[v][2] >= 1.0;
+        if (on[v])
+            screen[v][0] = snapped(hx * view[v][0] / view[v][2]) + poly->vnormal[v][0] * k, screen[v][1] = snapped(cam->h * view[v][1] / view[v][2]) + poly->vnormal[v][1];
+    }
+    if (!on[0] || !on[1])
+        return 0;
+    const float width[2] = { poly->vnormal[0][2], poly->vnormal[1][2] };
+    ribbon_edges(screen, on, width, (unsigned)poly->vnormal[2][2], k, edge);
+    for (int v = 0; v < 4; v++) {
+        int at = v & 1;
+        double sign = v < 2 ? 1.0 : -1.0, z = view[at][2];
+        double q[3] = { (screen[at][0] + sign * edge[at][0]) * z / hx, (screen[at][1] + sign * edge[at][1]) * z / cam->h, z };
         for (int a = 0; a < 3; a++) {
             double sum = 0;
             for (int b = 0; b < 3; b++)
@@ -1411,8 +2009,8 @@ static int emit_triangles(uint32_t id, int translucent, int (*keep)(void*, uint3
     void* context)
 {
     draw_list* list = find_list(id);
-    if (!list)
-        return 0;
+    if (!list || list->rules.see_through || list->rules.hole == 2)
+        return 0; /* (see-through walls, the hole's region list: the room's own polygons, already the scene's) */
     int emitted = 0;
     render_transform palette[RENDER_MAX_BONES];
     for (int i = 0; i < list->count; i++) {
@@ -1428,7 +2026,10 @@ static int emit_triangles(uint32_t id, int translucent, int (*keep)(void*, uint3
                 continue;
             float world[4][3];
             int count = poly->flags & RENDER_POLY_QUAD ? 4 : 3;
-            if (poly->flags & RENDER_POLY_SPRITE) {
+            if (poly->flags & RENDER_POLY_RIBBON) {
+                if (!ribbon_corners(list, poly, palette, in->bones, world))
+                    continue;
+            } else if (poly->flags & RENDER_POLY_SPRITE) {
                 if (!sprite_corners(list, poly, &palette[poly->bone[0] < in->bones ? poly->bone[0] : 0], world))
                     continue;
                 count = 4;
@@ -1526,6 +2127,19 @@ int render_anim_trace(const char* path, int count)
     trace_left = count;
     return 0;
 }
+int render_effect_lists(uint32_t* ids, int max)
+{
+    uint32_t newest = 0;
+    int n = 0;
+    for (int i = 0; i < PHOTO_LIST_COUNT; i++)
+        if (lists[i].rules.effects && lists[i].count > 0 && lists[i].serial - newest < 0x80000000u)
+            newest = lists[i].serial;
+    for (int i = 0; i < PHOTO_LIST_COUNT && n < max; i++)
+        if (lists[i].rules.effects && lists[i].count > 0 && lists[i].serial == newest)
+            ids[n++] = lists[i].id;
+    return n;
+}
+int render_anim_trace_effects; /* RPC anim_trace `effects`: the lists that are not object lists too (the effects' world-space polygons) */
 int render_anim_trace_remaining(void) { return trace_left; }
 static void trace_palette(const render_transform* p, int bones)
 {
@@ -1561,10 +2175,10 @@ void render_anim_trace_present(unsigned vsync, int replayed, float t, const uint
             int blended = instance_palette(list, in, t, drawn);
             /* instance: mesh, owner, list id, list serial, index in list,
              * bones | has_previous << 8 | jumped << 9 | blended << 10 |
-             * blend << 12, carrier list id, carrier instance << 8 | bone */
+             * wave << 11 | blend << 12, carrier list id, carrier instance << 8 | bone */
             uint32_t head[8] = { in->mesh, in->owner, list->id, list->serial, (uint32_t)i,
                 (uint32_t)in->bones | (uint32_t)in->has_previous << 8 | (uint32_t)instance_jumps(list, in) << 9
-                    | (uint32_t)blended << 10 | (uint32_t)(in->blend & 7) << 12,
+                    | (uint32_t)blended << 10 | (uint32_t)(in->wave >= 0) << 11 | (uint32_t)(in->blend & 7) << 12,
                 in->carrier_list, (uint32_t)in->carrier_instance << 8 | in->carrier_bone };
             fwrite(head, sizeof head, 1, trace_file);
             const render_transform* now = &list->transforms[in->first];
@@ -1580,6 +2194,88 @@ void render_anim_trace_present(unsigned vsync, int replayed, float t, const uint
     }
 }
 
+/* ---- vertex trace (RPC vertex_trace) ---- */
+static FILE* vtrace_file;
+static int vtrace_left;
+int render_vertex_trace(const char* path, int count)
+{
+    if (vtrace_file)
+        fclose(vtrace_file);
+    vtrace_file = NULL;
+    vtrace_left = 0;
+    if (count <= 0)
+        return 0;
+    vtrace_file = fopen(path, "w");
+    if (!vtrace_file)
+        return -1;
+    fprintf(vtrace_file, "# vsync mesh occurrence polygon corner objects raw(x y z) floored(x y z) raw_screen(x y) floored_screen(x y)\n");
+    vtrace_left = count;
+    return 0;
+}
+int render_vertex_trace_remaining(void) { return vtrace_left; }
+void render_vertex_trace_present(unsigned vsync, float t, const uint32_t* ids, int count)
+{
+    extern int pc_hw_view_camera_now(float r[3][3], float tr[3], float* h, float* ofx, float* ofy) __attribute__((weak));
+    if (!vtrace_file || vtrace_left <= 0)
+        return;
+    render_camera cam;
+    memset(&cam, 0, sizeof cam);
+    if (!pc_hw_view_camera_now || !pc_hw_view_camera_now(cam.rotation, cam.translation, &cam.h, &cam.ofx, &cam.ofy))
+        return;
+    fprintf(vtrace_file, "# camera %u %g %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.5f %.4f %.4f %.4f\n", vsync, t, cam.rotation[0][0], cam.rotation[0][1],
+        cam.rotation[0][2], cam.rotation[1][0], cam.rotation[1][1], cam.rotation[1][2], cam.rotation[2][0], cam.rotation[2][1], cam.rotation[2][2],
+        cam.translation[0], cam.translation[1], cam.translation[2]);
+    for (int l = 0; l < count; l++) {
+        const draw_list* list = find_list(ids[l]);
+        if (!list)
+            continue;
+        const float hx = viewport_focal_x(&list->camera, cam.h);
+        for (int i = 0; i < list->count; i++) {
+            const list_instance* in = &list->instances[i];
+            mesh_slot* slot = lookup(in->mesh);
+            if (!slot || !slot->cpu || in->blend)
+                continue;
+            int occurrence = l * 1000; /* the list's place in the frame, then the instance among those of its mesh */
+            for (int k = 0; k < i; k++)
+                occurrence += list->instances[k].mesh == in->mesh;
+            render_transform palette[RENDER_MAX_BONES];
+            if (in->bones > 0)
+                instance_palette(list, in, t, palette);
+            /* the instance's first palette entry (world): a room group's origin, a character's root */
+            fprintf(vtrace_file, "# origin %u %d %d %d %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %.4f\n", vsync, list->rules.objects != 0, l, i,
+                in->bones > 0 ? palette[0].translation[0] : 0.0f, in->bones > 0 ? palette[0].translation[1] : 0.0f,
+                in->bones > 0 ? palette[0].translation[2] : 0.0f, palette[0].rotation[0][0], palette[0].rotation[1][1], palette[0].rotation[2][2],
+                palette[0].rotation[0][1], palette[0].rotation[0][2], palette[0].rotation[1][2]);
+            int step = slot->polygons / 24 + 1;
+            for (int pi = 0; pi < slot->polygons; pi += step) {
+                const render_polygon* p = &slot->cpu[pi];
+                if (p->flags & (RENDER_POLY_SPRITE | RENDER_POLY_RIBBON))
+                    continue;
+                for (int c = 0; c < 1; c++) {
+                    float w[3], v[3], f[3], a[2], b[2];
+                    posed_vertex(p, c, palette, in->bones, w);
+                    for (int k = 0; k < 3; k++)
+                        v[k] = cam.rotation[k][0] * w[0] + cam.rotation[k][1] * w[1] + cam.rotation[k][2] * w[2] + cam.translation[k];
+                    for (int k = 0; k < 3; k++)
+                        f[k] = floorf(v[k]);
+                    if (v[2] < 64 || f[2] < 1)
+                        continue;
+                    a[0] = cam.ofx + hx * v[0] / v[2], a[1] = cam.ofy + cam.h * v[1] / v[2];
+                    b[0] = cam.ofx + hx * f[0] / f[2], b[1] = cam.ofy + cam.h * f[1] / f[2];
+                    if (a[0] < 8 || a[0] > 312 || a[1] < 8 || a[1] > 232)
+                        continue; /* (a path that leaves the picture ends: only vertices in view) */
+                    fprintf(vtrace_file, "%u %u %d %d %d %d %.4f %.4f %.4f %.0f %.0f %.0f %.4f %.4f %.4f %.4f\n", vsync, in->mesh, occurrence, pi, c,
+                        list->rules.objects != 0, v[0], v[1], v[2], f[0], f[1], f[2], a[0], a[1], b[0], b[1]);
+                }
+            }
+        }
+    }
+    if (--vtrace_left <= 0) {
+        fclose(vtrace_file);
+        vtrace_file = NULL;
+    }
+}
+
 /* ---- statistics ---- */
 
 void render_frame_end(const render_stats* hardware)
@@ -1592,9 +2288,28 @@ void render_frame_end(const render_stats* hardware)
     finished.vram_syncs = hardware->vram_syncs;
     finished.stale_rects = hardware->stale_rects;
     memset(&counting, 0, sizeof counting);
+}
+/* The game drew a frame (an ordering table: hw_cmd.c pc_hwc_begin_ot), on the game thread. */
+void render_frame_drawn(void)
+{
+    if (!pc_rt_on_thread())
+        frame_drawn = 1;
+}
+/* A field's present (boot_runtime.c pc_field_present): when the game drew a frame in it, the frame serial advances and the meshes no list can
+ * name any more go. The serial counts the game's frames, on the game thread, whatever the renderer has done by then: game-side code keys "this
+ * frame" on it (a list begun this frame is still the frame's), so it must move once per drawn frame. Counting the frames the renderer closed
+ * made it move by none or by two when the renderer had not closed the last frame yet, and a frame then added to the one before (its platform
+ * shadows into a list already drawn). The transient and restored meshes and the retire queue are the game thread's too (a destroy is a record
+ * in its stream, after the frames that drew the mesh): destroying from the renderer thread wrote into the batch the game thread was filling. */
+void render_frame_sync(void)
+{
+    if (pc_rt_on_thread() || !frame_drawn)
+        return;
+    frame_drawn = 0;
     ++frame_serial;
     expire_transient();
     photo_meshes_expire();
+    mesh_retire_flush(); /* (after the frames this game frame posted: the renderer thread frees what the frame's meshes had) */
 }
 uint32_t render_frame_serial(void) { return frame_serial; }
 /* Game-side code counts its mesh builds here (actor_native.c). */
@@ -1602,9 +2317,13 @@ void render_count_object_mesh_built(void) { counting.object_meshes_built++; }
 void render_stats_get(render_stats* stats)
 {
     *stats = finished;
+    if (photo_presented_instances >= 0)
+        stats->instances = photo_presented_instances;
     stats->meshes = live_meshes;
     stats->mesh_polygons = live_polygons;
     stats->mesh_updates = mesh_updates;
+    stats->list_bytes = list_bytes();
+    stats->lists_begun = pc_render_next_id;
 }
 
 /* ---- the editor's cutaway ---- */
@@ -1674,6 +2393,9 @@ static void cutaway_params(const draw_list* list, const render_camera* cam, floa
  * lists: its hidden pixels drawn in a dither of `tint`), z rim weight. */
 typedef struct {
     float subject[PC_OCCLUSION_SUBJECTS][4], shape[PC_OCCLUSION_SUBJECTS][4], params[4];
+    /* style: x the look (0 dither, 1 soft), y the dither's cell (internal pixels), z its density, w the animated
+     * pattern's offset this game frame (0: fixed). Set for every draw (a silhouette reads it with no fade). */
+    float style[4];
     /* up: the world's up in the same view space (xyz); feet: each subject's
      * middle above its feet (world units). A fragment more than a little
      * above a subject's feet, nearer than it and inside its ellipse is in
@@ -1681,9 +2403,35 @@ typedef struct {
      * a blade, the cap on a post); the floor it stands on never is. */
     float up[4], feet[4];
 } occlusion_draw;
+/* Subjects whose meshes have been drawn in this 3D picture (bits; the room list begins one): in the soft look a
+ * prop in front of such a subject blends over it, and one drawn before a subject is solid (the subject's hidden
+ * pixels blend through it instead: whichever is drawn second blends). */
+static unsigned occlusion_drawn;
+static void occlusion_list_drawn(const draw_list* list)
+{
+    if (!list->rules.objects) {
+        if (!list->rules.layered && !list->rules.effects)
+            occlusion_drawn = 0;
+        return;
+    }
+    const pc_occlusion_subject* s;
+    if (!pc_occlusion_subjects_get(&s))
+        return;
+    for (int i = 0; i < list->count; i++) {
+        int subject;
+        if (!list->instances[i].blend && pc_occlusion_character(list->transforms[list->instances[i].first].translation, &subject)
+            && subject >= 0)
+            occlusion_drawn |= 1u << subject;
+    }
+}
 static void occlusion_params(const draw_list* list, const render_camera* cam, float t, occlusion_draw* o)
 {
     memset(o, 0, sizeof *o);
+    o->style[0] = pc_occlusion_style == PC_OCCLUSION_SOFT ? 1.0f : 0.0f;
+    o->style[1] = pc_occlusion_dither_scale < 1 ? 1.0f : pc_occlusion_dither_scale > 16 ? 16.0f : floorf(pc_occlusion_dither_scale + 0.5f);
+    o->style[2] = pc_occlusion_dither_density < 0 ? 0.0f : pc_occlusion_dither_density > 2 ? 2.0f : pc_occlusion_dither_density;
+    /* Animated: every threshold steps on by the golden ratio each game frame, so a pixel's share over frames is the cover. */
+    o->style[3] = pc_occlusion_dither_animate ? (float)fmod((double)render_frame_serial() * 0.6180339887, 1.0) : 0.0f;
     const pc_occlusion_subject* s;
     int n = pc_occlusion_subjects_get(&s);
     if (!n || list->rules.effects || cutaway_on)
@@ -1728,8 +2476,108 @@ static void occlusion_params(const draw_list* list, const render_camera* cam, fl
     for (int a = 0; a < 3; a++)
         o->up[a] = length > 1e-9f ? up[a] / length : 0;
 }
+/* See-through cut walls (render_rules.see_through; Native_Rendering.md "See-through cut walls"): per subject (Ashley,
+ * and in battle the enemies near him) a capsule from its feet (a) to its head (b) in the list camera's view space with
+ * the rows' scales divided out (as the shaders' v_view), a.w the region's radius at the subject (world units), b.w how
+ * far in front of its middle a wall must stand to be seen through (its body); params: the wall's opacity in the
+ * middle of the region, the edge's share of the radius, the dither's cell (pixels) and pattern (0 Bayer, 1 noise).
+ * count 0: nothing to see through (the wall solid everywhere). */
+typedef struct {
+    int count, style; /* style: PC_WALLS_SEE_SOFT or _DITHER */
+    float a[4][4], b[4][4], params[4];
+} walls_draw;
+static void walls_params(const render_camera* cam, float t, walls_draw* w)
+{
+    memset(w, 0, sizeof *w);
+    w->style = pc_gameplay_walls_see_style == PC_WALLS_SEE_DITHER ? PC_WALLS_SEE_DITHER : PC_WALLS_SEE_SOFT;
+    float opacity = pc_gameplay_walls_see_opacity, soft = pc_gameplay_walls_see_softness, cell = pc_gameplay_walls_see_dither_scale;
+    w->params[0] = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
+    w->params[1] = soft < 0.01f ? 0.01f : soft > 1 ? 1 : soft;
+    w->params[2] = cell < 1 ? 1.0f : cell > 16 ? 16.0f : floorf(cell + 0.5f);
+    w->params[3] = pc_gameplay_walls_see_dither_noise ? 1.0f : 0.0f;
+    float radius = pc_gameplay_walls_see_radius;
+    if (!(radius > 0) || w->params[0] >= 1)
+        return;
+    pc_occlusion_body bodies[4];
+    int n = pc_occlusion_bodies(bodies, 4, pc_gameplay_walls_see_enemies);
+    t = t < 0 ? 0 : t > 1 ? 1 : t;
+    float scale[3];
+    for (int a = 0; a < 3; a++) {
+        float length = sqrtf(cam->rotation[a][0] * cam->rotation[a][0] + cam->rotation[a][1] * cam->rotation[a][1]
+            + cam->rotation[a][2] * cam->rotation[a][2]);
+        scale[a] = length > 1e-9f ? 1.0f / length : 1.0f;
+    }
+    for (int i = 0; i < n; i++) {
+        float c[3], ends[2][3];
+        for (int a = 0; a < 3; a++)
+            c[a] = bodies[i].previous[a] + (bodies[i].center[a] - bodies[i].previous[a]) * t;
+        memcpy(ends[0], c, sizeof c), memcpy(ends[1], c, sizeof c);
+        ends[0][1] += bodies[i].height * 0.5f; /* the feet (y is down) */
+        ends[1][1] -= bodies[i].height * 0.45f; /* the head */
+        float* out[2] = { w->a[w->count], w->b[w->count] };
+        int behind = 0;
+        for (int e = 0; e < 2; e++) {
+            for (int a = 0; a < 3; a++)
+                out[e][a] = (cam->rotation[a][0] * ends[e][0] + cam->rotation[a][1] * ends[e][1]
+                                + cam->rotation[a][2] * ends[e][2] + cam->translation[a])
+                    * scale[a];
+            behind |= out[e][2] < 16;
+        }
+        if (behind)
+            continue; /* (at or behind the eye) */
+        w->a[w->count][3] = radius * bodies[i].scale;
+        w->b[w->count][3] = 28.0f * bodies[i].scale; /* its body's half width (occlusion.c BODY) */
+        w->count++;
+    }
+}
+/* Seeing Ashley through walls (render_rules.hole; see_player.c): his chest in the list camera's view space with the
+ * rows' scales divided out (as the shaders' v_view; the eye is the origin, so any camera that draws the room), w
+ * the tube's radius; the world's up there, w the floor's height above his feet; params: the surface's opacity in
+ * the middle, the edge's share of the radius, how far in front of his chest the cut ends, the strength; look: the
+ * dither's cell and pattern, his chest's height above his feet, the taper toward the eye. Returns 0 when nothing is cut in this draw. */
+typedef struct {
+    float axis[4], up[4], params[4], look[4];
+} hole_draw;
+static int hole_params(const draw_list* list, const render_camera* cam, float t, hole_draw* h)
+{
+    memset(h, 0, sizeof *h);
+    float chest[3], feet[3];
+    if (!list->rules.hole || !(list->rules.hole_strength > 0) || !pc_see_player_body(t, chest, feet))
+        return 0;
+    float scale[3], up[3], length = 0;
+    for (int a = 0; a < 3; a++) {
+        float l = sqrtf(cam->rotation[a][0] * cam->rotation[a][0] + cam->rotation[a][1] * cam->rotation[a][1]
+            + cam->rotation[a][2] * cam->rotation[a][2]);
+        scale[a] = l > 1e-9f ? 1.0f / l : 1.0f;
+    }
+    for (int a = 0; a < 3; a++) {
+        h->axis[a] = (cam->rotation[a][0] * chest[0] + cam->rotation[a][1] * chest[1] + cam->rotation[a][2] * chest[2]
+                         + cam->translation[a])
+            * scale[a];
+        up[a] = -cam->rotation[a][1] * scale[a]; /* (y is down) */
+        length += up[a] * up[a];
+    }
+    if (h->axis[2] < 16)
+        return 0; /* his chest at or behind the eye */
+    length = sqrtf(length);
+    for (int a = 0; a < 3; a++)
+        h->up[a] = length > 1e-9f ? up[a] / length : 0;
+    h->axis[3] = pc_see_player_radius;
+    h->up[3] = pc_see_player_floor;
+    float opacity = pc_see_player_opacity, soft = pc_see_player_softness, cell = pc_see_player_dither_scale;
+    float strength = list->rules.hole_strength;
+    h->params[0] = opacity < 0 ? 0 : opacity > 1 ? 1 : opacity;
+    h->params[1] = soft < 0.01f ? 0.01f : soft > 1 ? 1 : soft;
+    h->params[2] = pc_see_player_stop;
+    h->params[3] = strength > 1 ? 1 : strength;
+    h->look[0] = cell < 1 ? 1.0f : cell > 16 ? 16.0f : floorf(cell + 0.5f);
+    h->look[1] = pc_see_player_dither_noise ? 1.0f : 0.0f;
+    h->look[2] = feet[1] - chest[1];
+    h->look[3] = pc_see_player_taper < 0 ? 0 : pc_see_player_taper > 1 ? 1 : pc_see_player_taper;
+    return pc_see_player_radius > 0 && h->params[0] < 1;
+}
 /* The instance's occl_instance and occl_tint (see above). */
-static void occlusion_instance(const draw_list* list, const list_instance* in, int painter, float out[4], float tint[4])
+static void occlusion_instance(const draw_list* list, const list_instance* in, int ordered, float out[4], float tint[4])
 {
     memset(out, 0, 4 * sizeof *out);
     memset(tint, 0, 4 * sizeof *tint);
@@ -1740,14 +2588,16 @@ static void occlusion_instance(const draw_list* list, const list_instance* in, i
     int subject = -1;
     int character = n && pc_occlusion_character(list->transforms[in->first].translation, &subject);
     out[0] = character || !pc_occlusion_props ? 1.0f : 0.0f;
-    if (!character || subject < 0 || subject >= n || !painter || in->blend)
+    if (!character || subject < 0 || subject >= n || !ordered || in->blend)
         return;
+    out[3] = (float)(subject + 1); /* its subject (the soft look's fade share) */
     float strength = s[subject].enemy ? pc_occlusion_silhouette_enemy : pc_occlusion_silhouette_ashley;
     out[1] = s[subject].hidden * (strength < 0 ? 0 : strength > 1 ? 1 : strength);
     out[2] = pc_occlusion_silhouette_rim < 0 ? 0 : pc_occlusion_silhouette_rim > 1 ? 1 : pc_occlusion_silhouette_rim;
     const float* c = s[subject].enemy ? pc_occlusion_tint_enemy : pc_occlusion_tint_ashley;
+    float bright = pc_occlusion_silhouette_brightness < 0 ? 0 : pc_occlusion_silhouette_brightness > 4 ? 4 : pc_occlusion_silhouette_brightness;
     for (int a = 0; a < 3; a++)
-        tint[a] = c[a] < 0 ? 0 : c[a] > 1 ? 1 : c[a];
+        tint[a] = (c[a] < 0 ? 0 : c[a] > 1 ? 1 : c[a]) * bright;
     tint[3] = 1;
 }
 
@@ -1763,8 +2613,10 @@ static const char* vertex_source =
     "layout(location = 5) in uint a_bias;\n" /* ordering-table bias (objects) */
     "layout(location = 6) in uint a_effect;\n" /* animated material (uv_offset entry, 0: none) */
     "layout(location = 7) in uint a_scope;\n" /* emissive scope bits (render_mesh_emissive_scope) */
-    "uniform mat3 bone_rotation[64];\n" /* model -> GTE view, per bone */
+    "uniform mat3 bone_rotation[64];\n" /* model -> world, per bone */
     "uniform vec3 bone_translation[64];\n"
+    "uniform mat3 cam_rotation;\n" /* world -> GTE view (the camera; world first so coincident vertices of different groups transform alike) */
+    "uniform vec3 cam_translation;\n"
     "out vec3 g_pos;\n" /* GTE view space, before the GTE's truncation */
     "out vec3 g_normal;\n"
     "flat out uvec4 g_color;\n"
@@ -1775,7 +2627,7 @@ static const char* vertex_source =
     "flat out uint g_scope;\n"
     "void main() {\n"
     "    uint b = min(a_uvf.w, 63u);\n"
-    "    g_pos = bone_rotation[b] * a_pos + bone_translation[b];\n"
+    "    g_pos = cam_rotation * (bone_rotation[b] * a_pos + bone_translation[b]) + cam_translation;\n"
     "    g_normal = a_normal; g_color = a_color; g_uvf = a_uvf; g_page = a_page; g_bias = a_bias; g_effect = a_effect;\n"
     "    g_scope = a_scope;\n"
     "}\n";
@@ -1794,14 +2646,16 @@ static const char* geometry_source =
     "uniform ivec4 uv_offset[65];\n" /* animated materials: the UV offset per entry (render_list_uv_effects) */
     "uniform int uv_count;\n" /* entries (0 is none) */
     "uniform mat3 normal_matrix;\n" /* room: inverse transpose of the model-view rotation */
-    "uniform vec4 projection;\n" /* H * (3/4 in widescreen), H, OFX + draw x, OFY + draw y */
+    "uniform vec4 projection;\n" /* horizontal focal length, vertical focal length, target-space centre */
     "uniform vec2 offset;\n" /* OFX, OFY (screen space, for the PS1 area test) */
     "uniform ivec4 rules;\n" /* near bucket, far bucket, LOD bucket, instance bias */
     "uniform ivec2 split;\n" /* subdivision switch, instance subdivision level */
+    "uniform vec3 palette_gain;\n"
     "uniform vec4 tint;\n" /* dr, dg, db, fade (vs_render_tintRoomGeometryPrimitives) */
     "uniform vec2 clip_z;\n" /* near, far planes (view z) */
     "uniform int objects;\n" /* object rules (characters) */
     "uniform int zsf3;\n"
+    "uniform int vertex_snap;\n"
     "uniform ivec4 override_color;\n" /* rgb, on */
     "uniform ivec4 override_texture;\n" /* tpage, clut, on */
     "uniform ivec2 instance_blend;\n" /* on, tpage blend bits (render_instance.blend) */
@@ -1954,9 +2808,9 @@ static const char* geometry_source =
      * in widescreen like everything the GTE projects), all at the centre's
      * depth; tested against the surfaces at the sprite's nearest point. */
     "void sprite_main() {\n"
-    "    vec3 c = floor(g_pos[0]);\n"
+    "    vec3 c = vertex_snap != 0 ? floor(g_pos[0]) : g_pos[0];\n"
     "    if (c.z < 1.0) return;\n"
-    "    vec2 sc = floor(screen(c));\n"
+    "    vec2 sc = vertex_snap != 0 ? floor(screen(c)) : screen(c);\n"
     "    float k = g_normal[0].z > 0.0 ? g_normal[0].z / c.z : 1.0, r = 0.0;\n"
     "    for (int i = 0; i < 4; i++) {\n"
     "        vec2 d = g_normal[i].xy * k;\n"
@@ -1979,7 +2833,7 @@ static const char* geometry_source =
     "    pcode = code;\n"
     "    bool quad = (flags & 1u) != 0u, twosided = (flags & 2u) != 0u;\n"
     "    for (int i = 0; i < 4; i++) {\n"
-    "        p[i] = floor(g_pos[i]);\n"
+    "        p[i] = vertex_snap != 0 ? floor(g_pos[i]) : g_pos[i];\n"
     "        uv[i] = vec2(g_uvf[i].xy);\n"
     "        col[i] = vec3(g_color[i].rgb);\n"
     "    }\n"
@@ -2018,7 +2872,8 @@ static const char* geometry_source =
     "    } else {\n"
     "    float a0 = facing(0, 1, 2, zmin);\n"
     "    float a1 = !quad ? a0 : facing(3, 2, 1, zmin);\n"
-    "    if (!twosided && a0 < 0.0 && (!quad || a1 < 0.0)) return;\n"
+    "    if (!twosided && a0 < 0.0 && (!quad || a1 < 0.0)\n"
+    "        && (vertex_snap != 0 || (facing_exact(0, 1, 2, zmin) < 0.0 && (!quad || facing_exact(3, 2, 1, zmin) < 0.0)))) return;\n"
     /* Ordering-table range. */
     "    int bucket = sz >> 2;\n"
     "    if (bucket < rules.x) return;\n"
@@ -2053,6 +2908,12 @@ static const char* geometry_source =
     "            col[i] = clamp(c + tint.xyz, 0.0, 255.0);\n"
     "        }\n"
     "    }\n"
+    "    uint clut_row = (clut >> 6) & 511u;\n"
+    "    if (palette_gain != vec3(1.0) && (pcode & 5u) == 4u && ((tpage >> 7) & 3u) < 2u\n"
+    "        && clut_row >= 224u && clut_row < 227u && (clut & 63u) >= 48u) {\n"
+    "        for (int i = 0; i < 4; i++)\n"
+    "            col[i] = clamp(col[i] * palette_gain, 0.0, 255.0);\n"
+    "    }\n"
     /* View-space normal facing the camera, as gpu_hw.c reconstructs it. */
     "    n = normal_matrix * g_normal[0];\n"
     "    float length_ = length(n);\n"
@@ -2081,7 +2942,7 @@ static const char* fragment_source =
     "noperspective in vec3 v_bary;\n"
     "uniform vec4 cut_focus;\n"
     "uniform vec4 cut_scale;\n"
-    "uniform vec4 instance_cut;\n" /* render_instance.cut: share left out (x), ghost edges (y) */
+    "uniform vec4 instance_cut;\n" /* render_instance.cut: share left out (x) */
     "uniform vec4 occl_subject[4];\n" /* occlusion (occlusion_params): subject (view space), fade */
     "uniform vec4 occl_shape[4];\n" /* ellipse half axes, depth margin (world units), silhouette strength */
     "uniform vec4 occl_params;\n" /* visibility, softness, subject count, dither */
@@ -2089,6 +2950,7 @@ static const char* fragment_source =
     "uniform vec4 occl_tint;\n" /* its silhouette's colour */
     "uniform vec4 occl_up;\n" /* the world's up in view space (occlusion_draw) */
     "uniform vec4 occl_feet;\n" /* each subject's middle above its feet */
+    "uniform vec4 occl_style;\n" /* the dither's cell, density, animated offset (y, z, w; occlusion_draw.style; the soft look is Vulkan's) */
     "uniform int perspective;\n"
     "uniform int filtering;\n"
     "uniform uint window;\n"
@@ -2114,7 +2976,10 @@ static const char* fragment_source =
     "uniform usampler2D emissive_map;\n" /* emissive texels' slot map (emissive.glsl) */
     "uniform int emissive_on;\n"
     "uniform ivec4 uv_window[65];\n" /* animated materials: base u, v, size u, v */
+    "uniform ivec4 uv_offset[65];\n"
+    "uniform int uv_count, objects;\n"
     "uniform vec4 uv_shift[65];\n" /* interpolated offset still to come u, v; wrap period u, v */
+    "uniform float actor_rim;\n" /* a character's rim light (actor_rim.h): its slot's tag / 255, 0 none */
     "layout(location = 0) out vec4 color;\n"
     "layout(location = 1) out vec4 normal_out;\n"
     "layout(location = 2) out vec4 albedo_out;\n"
@@ -2147,20 +3012,71 @@ static const char* fragment_source =
     "    }\n"
     "    return t;\n"
     "}\n"
+    "// An actor scroll samples the atlas at the source window's position at\n"
+    "// image time. The original texel still determines coverage and blend mode.\n"
+    "uint atlas_texel(ivec2 p, int texels_per_word, uint clut) {\n"
+    "    uint word = fetch(p.x / texels_per_word, p.y);\n"
+    "    if (texels_per_word == 1) return word;\n"
+    "    int bits = 16 / texels_per_word;\n"
+    "    int index = int((word >> ((p.x % texels_per_word) * bits)) & ((1u << bits) - 1u));\n"
+    "    return fetch(int(clut & 63u) * 16 + index, int((clut >> 6) & 511u));\n"
+    "}\n"
+    "vec3 atlas_motion(vec3 color, uvec2 at, uint tpage, uint clut, uint texel) {\n"
+    "    int first = uv_offset[0].x;\n"
+    "    if (first == 0 || (window & 0xfffffu) != 0u || texel == 0u) return color;\n"
+    "    int depth = int((tpage >> 7) & 3u);\n"
+    "    if (depth > 2) return color;\n"
+    "    int pack = 4 >> depth;\n"
+    "    ivec2 p = ivec2(int(tpage & 15u) * 64 * pack, int((tpage >> 4) & 1u) * 256) + ivec2(at & 255u);\n"
+    "    for (int i = first; i < uv_count; i++) {\n"
+    "        float phase = uv_shift[i].x;\n"
+    "        ivec4 dest = uv_offset[i];\n"
+    "        ivec2 rel = p - dest.xy * ivec2(pack, 1);\n"
+    "        if (phase == 0.0 || any(lessThan(rel, ivec2(0))) || any(greaterThanEqual(rel, dest.zw * ivec2(pack, 1))))\n"
+    "            continue;\n"
+    "        ivec4 sources = uv_window[i];\n"
+    "        int period = int(uv_shift[i].w);\n"
+    "        vec2 src;\n"
+    "        if (period > 0) {\n"
+    "            src = vec2(sources.x * pack + rel.x, mod(float(rel.y) + mix(float(sources.z), float(sources.w), phase), float(period)));\n"
+    "        } else {\n"
+    "            src = mix(vec2(sources.xy), vec2(sources.zw), phase) * vec2(pack, 1) + vec2(rel);\n"
+    "        }\n"
+    "        ivec2 base = ivec2(floor(src));\n"
+    "        vec2 f = fract(src);\n"
+    "        vec3 sum = vec3(0.0);\n"
+    "        for (int j = 0; j < 4; j++) {\n"
+    "            ivec2 axis = ivec2(j & 1, j >> 1);\n"
+    "            float w = (axis.x == 0 ? 1.0 - f.x : f.x) * (axis.y == 0 ? 1.0 - f.y : f.y);\n"
+    "            if (w == 0.0) continue;\n"
+    "            ivec2 sample_at = base + axis;\n"
+    "            if (period > 0) sample_at.y = sources.y + sample_at.y % period;\n"
+    "            uint sample_texel = atlas_texel(sample_at, pack, clut);\n"
+    "            if (sample_texel == 0u || ((sample_texel ^ texel) & 0x8000u) != 0u) return color;\n"
+    "            sum += rgb(sample_texel) * w;\n"
+    "        }\n"
+    "        return sum;\n"
+    "    }\n"
+    "    return color;\n"
+    "}\n"
     /* 4 x 4 ordered dither threshold (Bayer) in [0, 1). */
     "float bayer4(ivec2 q) {\n"
     "    int a = (q.x ^ q.y) & 3, b = q.y & 3;\n"
     "    return float(((a & 1) << 3) | ((b & 1) << 2) | ((a >> 1) << 1) | (b >> 1)) / 16.0 + 1.0 / 32.0;\n"
     "}\n"
     /* Occlusion's dither (fixed to the screen's pixels, the same every
-     * frame): 8 x 8 Bayer, or interleaved gradient noise. */
+     * frame unless animated): 8 x 8 Bayer, or interleaved gradient noise,
+     * in cells of occl_style.y pixels. */
     "float bayer8(ivec2 q) {\n"
     "    int a = (q.x ^ q.y) & 7, b = q.y & 7;\n"
     "    return float(((a & 1) << 5) | ((b & 1) << 4) | ((a & 2) << 2) | ((b & 2) << 1) | ((a & 4) >> 1) | ((b & 4) >> 2)) / 64.0 + 1.0 / 128.0;\n"
     "}\n"
     "float occl_threshold(ivec2 q) {\n"
-    "    return occl_params.w > 0.5 ? fract(52.9829189 * fract(dot(vec2(q) + 0.5, vec2(0.06711056, 0.00583715)))) : bayer8(q);\n"
+    "    if (occl_style.y > 1.0) q = ivec2(floor(vec2(q) / occl_style.y));\n"
+    "    float t = occl_params.w > 0.5 ? fract(52.9829189 * fract(dot(vec2(q) + 0.5, vec2(0.06711056, 0.00583715)))) : bayer8(q);\n"
+    "    return occl_style.w > 0.0 ? fract(t + occl_style.w) : t;\n"
     "}\n"
+    "float occl_dense(float cover) { return occl_style.z == 1.0 ? cover : clamp(1.0 - (1.0 - cover) * occl_style.z, 0.0, 1.0); }\n"
     "void main() {\n"
     /* The editor's cutaway: inside the cone from the eye to the focus (its
      * radius at the focus cut_focus.w: a circle of constant size on
@@ -2183,18 +3099,8 @@ static const char* fragment_source =
     "        ghost = keep < 0.5;\n"
     "    }\n"
     /* A dithered share of the whole instance left out (gameplay smart
-     * walls fading, or ghosts with their edges kept). */
-    "    if (instance_cut.x > 0.0) {\n"
-    "        float cover = 1.0 - instance_cut.x;\n"
-    "        if (instance_cut.y > 0.0) {\n"
-    "            vec3 d = v_bary / max(bary_step, vec3(1e-6));\n"
-    "            int e = v_cut >> 1;\n"
-    "            float near_edge = min(min((e & 1) != 0 ? d.x : 1e9, (e & 2) != 0 ? d.y : 1e9), (e & 4) != 0 ? d.z : 1e9);\n"
-    "            if (near_edge < 1.0) cover = 1.0;\n"
-    "            ghost = true;\n"
-    "        }\n"
-    "        if (cover < bayer4(ivec2(gl_FragCoord.xy))) discard;\n"
-    "    }\n"
+     * walls fading). */
+    "    if (instance_cut.x > 0.0 && 1.0 - instance_cut.x < bayer4(ivec2(gl_FragCoord.xy))) discard;\n"
     /* Occlusion in play: a polygon between the eye and a subject, nearer
      * than it, inside its ellipse on the screen, keeps occl_params.x of
      * its pixels at the centre, more toward the rim, all beyond it.
@@ -2213,7 +3119,7 @@ static const char* fragment_source =
     "            vec2 d = (sp - s.xy / s.z) * s.z / max(occl_shape[i].xy, vec2(1.0));\n"
     "            fade = max(fade, (1.0 - smoothstep(1.0 - occl_params.y, 1.0, length(d))) * s.w);\n"
     "        }\n"
-    "        occl_cover = 1.0 - fade * (1.0 - occl_params.x);\n"
+    "        occl_cover = occl_dense(1.0 - fade * (1.0 - occl_params.x));\n"
     "    }\n"
     "    float depth = clamp(v_z / 65536.0, 0.0, 1.0);\n"
     /* Objects and other room blocks are painted after the room surfaces
@@ -2240,6 +3146,7 @@ static const char* fragment_source =
     "            if (occl_instance.y <= 0.0 || depth_pass != 0 || v_z < before * 65536.0 + 8.0) discard;\n"
     "            float rim = smoothstep(0.25, 0.9, 1.0 - abs(dot(normalize(v_normal), normalize(-v_view))));\n"
     "            float cover = occl_instance.y * mix(1.0, rim, occl_instance.z);\n"
+    "            if (occl_style.z != 1.0) cover = clamp(cover * occl_style.z, 0.0, 1.0);\n"
     "            if (cover < occl_threshold(ivec2(gl_FragCoord.xy) + ivec2(3, 5))) discard;\n"
     "            silhouette = true;\n"
     "            silhouette_depth = before;\n"
@@ -2296,6 +3203,7 @@ static const char* fragment_source =
     "            texel = sum / cover;\n"
     "            if (t == 0u) t = 0x7fffu;\n"
     "        }\n"
+    "        texel = atlas_motion(texel, at, tpage, clut, t);\n"
     "        if (t == 0u) discard;\n"
     /* Only texels with the STP bit are semi-transparent. */
     "        semi = semi && (t & 0x8000u) != 0u;\n"
@@ -2320,16 +3228,18 @@ static const char* fragment_source =
     "    }\n"
     "    color = vec4(c, float(mask));\n"
     "    normal_out = vec4(normalize(v_normal) * 0.5 + 0.5, ghost ? 0.55 : surface);\n"
-    "    albedo_out = vec4(albedo, 1.0);\n"
+    /* A character with the game's rim light: its slot's tag in the albedo's alpha (1 elsewhere); the present pass
+     * lights the band (gl_present.c actor_rim, as Vulkan's scaled.frag). */
+    "    albedo_out = vec4(albedo, actor_rim > 0.0 && objects != 0 ? actor_rim : 1.0);\n"
     "    shade_out = shade;\n"
     "    gl_FragDepth = room_order != 0 ? float(v_order) / 16777215.0 : layer_slack == 2 ? tested : depth;\n"
     "}\n";
-static GLint u_bone_rotation, u_bone_translation, u_normal_matrix, u_projection, u_offset, u_rules, u_split, u_tint,
+static GLint u_bone_rotation, u_bone_translation, u_normal_matrix, u_projection, u_offset, u_rules, u_split, u_tint, u_palette_gain,
     u_clip_z, u_perspective, u_filtering, u_window, u_mask_set, u_vram, u_objects, u_zsf3, u_override_color,
     u_override_texture, u_surface, u_depth_pass, u_surface_depth, u_painter, u_surface_before, u_instance_blend,
     u_translucent, u_forced, u_semi_pass, u_surface_test, u_order, u_room_slack, u_room_order, u_layer_slack,
-    u_room_key, u_room_only, u_actor_window, u_cut_focus, u_cut_scale, u_instance_cut, u_occl_subject, u_occl_shape, u_occl_params, u_occl_instance, u_occl_tint, u_occl_up, u_occl_feet, u_uv_offset, u_uv_count, u_uv_window,
-    u_uv_shift, u_emissive_map, u_emissive_on;
+    u_room_key, u_room_only, u_actor_window, u_cut_focus, u_cut_scale, u_instance_cut, u_occl_subject, u_occl_shape, u_occl_params, u_occl_instance, u_occl_tint, u_occl_up, u_occl_feet, u_occl_style, u_uv_offset, u_uv_count, u_uv_window,
+    u_uv_shift, u_actor_rim, u_emissive_map, u_emissive_on, u_cam_rotation, u_cam_translation, u_vertex_snap;
 static GLuint element_buffer; /* PS1 draw order, streamed per list */
 
 static int ensure_program(void)
@@ -2357,6 +3267,7 @@ static int ensure_program(void)
     U(rules);
     U(split);
     U(tint);
+    U(palette_gain);
     U(clip_z);
     U(perspective);
     U(filtering);
@@ -2367,6 +3278,9 @@ static int ensure_program(void)
     U(emissive_on);
     U(objects);
     U(zsf3);
+    U(cam_rotation);
+    U(cam_translation);
+    U(vertex_snap);
     U(override_color);
     U(override_texture);
     U(surface);
@@ -2393,9 +3307,11 @@ static int ensure_program(void)
     U(occl_shape);
     U(occl_params);
     U(occl_instance);
+    U(actor_rim);
     U(occl_tint);
     U(occl_up);
     U(occl_feet);
+    U(occl_style);
 #undef U
     gl_GenBuffers(1, &element_buffer);
     u_bone_rotation = gl_GetUniformLocation(program, "bone_rotation[0]");
@@ -2415,28 +3331,47 @@ static void upload_palette(const render_camera* cam, const render_transform* pal
     double r0[3][3];
     for (int b = 0; b < bones; b++) {
         const render_transform* w = &palette[b];
-        double r[3][3], t[3];
-        for (int a = 0; a < 3; a++) {
-            for (int c = 0; c < 3; c++) {
-                r[a][c] = 0;
+        if (pc_vertex_snap) {
+            /* the PS1's: one camera-composed matrix per bone, as the GTE had it (the same floats the vertex stage always summed;
+             * a whole-unit position then floors the same way), the camera stage the identity */
+            for (int a = 0; a < 3; a++) {
+                double t = cam->translation[a];
+                for (int c = 0; c < 3; c++) {
+                    double r = 0;
+                    for (int k = 0; k < 3; k++)
+                        r += (double)cam->rotation[a][k] * w->rotation[k][c];
+                    rot[b * 9 + c * 3 + a] = (float)r;
+                }
                 for (int k = 0; k < 3; k++)
-                    r[a][c] += (double)cam->rotation[a][k] * w->rotation[k][c];
+                    t += (double)cam->rotation[a][k] * w->translation[k];
+                tr[b * 3 + a] = (float)t;
             }
-            t[a] = cam->translation[a];
-            for (int k = 0; k < 3; k++)
-                t[a] += (double)cam->rotation[a][k] * w->translation[k];
+            continue;
         }
         for (int a = 0; a < 3; a++) {
             for (int c = 0; c < 3; c++)
-                rot[b * 9 + c * 3 + a] = (float)r[a][c]; /* column-major */
-            tr[b * 3 + a] = (float)t[a];
+                rot[b * 9 + c * 3 + a] = w->rotation[a][c]; /* column-major */
+            tr[b * 3 + a] = w->translation[a];
         }
-        if (!b)
-            memcpy(r0, r, sizeof r0);
     }
     gl_UniformMatrix3fv(u_bone_rotation, bones, GL_FALSE, rot);
     gl_Uniform3fv(u_bone_translation, bones, tr);
-    if (room) {
+    float cr[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 }, ct[3] = { 0, 0, 0 };
+    for (int a = 0; a < 3 && !pc_vertex_snap; a++) {
+        for (int c = 0; c < 3; c++)
+            cr[c * 3 + a] = cam->rotation[a][c];
+        ct[a] = cam->translation[a];
+    }
+    gl_UniformMatrix3fv(u_cam_rotation, 1, GL_FALSE, cr);
+    gl_Uniform3fv(u_cam_translation, 1, ct);
+    gl_Uniform1i(u_vertex_snap, pc_vertex_snap);
+    if (room && bones > 0) {
+        for (int a = 0; a < 3; a++)
+            for (int c = 0; c < 3; c++) {
+                r0[a][c] = 0;
+                for (int k = 0; k < 3; k++)
+                    r0[a][c] += (double)cam->rotation[a][k] * palette[0].rotation[k][c];
+            }
         /* Normals: the inverse transpose (the cofactor matrix; scale does
          * not matter, the shader normalises). */
         float cof[9];
@@ -2457,6 +3392,67 @@ static float instance_cut(const list_instance* in, float t)
     float cut = in->cut_previous + (in->cut - in->cut_previous) * t;
     return cut < 0 ? 0 : cut > 1 ? 1 : cut;
 }
+/* Evaluate continuous vertex attributes before applying the image's palette.
+ * Both versions have the same faces. The endpoint uses the tick mesh verbatim. */
+static mesh_vertex* morph_vertices(const list_instance* in, const mesh_slot* now, const render_target* target)
+{
+    if (!target->interp_effects || target->t <= 0.0f || target->t >= 1.0f || !in->previous_mesh)
+        return NULL;
+    const mesh_slot* old = lookup(in->previous_mesh);
+    if (!old || !old->cpu || !now->cpu || old->polygons != now->polygons)
+        return NULL;
+    mesh_vertex* vertices = mesh_vertices(now->cpu, now->polygons, now->scope, now->variant);
+    if (!vertices)
+        return NULL;
+    for (int i = 0; i < now->polygons; i++) {
+        const render_polygon* was = &old->cpu[i];
+        for (int j = 0; j < 4; j++) {
+            int corner = (was->flags & RENDER_POLY_QUAD) || j < 3 ? j : 2;
+            mesh_vertex* v = &vertices[i * 4 + j];
+            if (was->flags & RENDER_POLY_SPRITE) {
+                v->r = (uint8_t)lroundf(was->rgb[corner][0] + (v->r - was->rgb[corner][0]) * target->t);
+                v->g = (uint8_t)lroundf(was->rgb[corner][1] + (v->g - was->rgb[corner][1]) * target->t);
+                v->b = (uint8_t)lroundf(was->rgb[corner][2] + (v->b - was->rgb[corner][2]) * target->t);
+                /* Both offsets are measured at their own tick's depth.
+                 * Put them in the same units before blending, then let the
+                 * sprite shader scale to the image's depth as usual. */
+                float depth_ratio = was->offset_depth / v->normal[2];
+                for (int axis = 0; axis < 2; axis++) {
+                    float before = was->offset[corner][axis] * depth_ratio;
+                    v->normal[axis] = before + (v->normal[axis] - before) * target->t;
+                }
+                corner = 0; /* every sprite vertex shares the centre */
+            }
+            float* pos = v->position;
+            for (int k = 0; k < 3; k++)
+                pos[k] = was->position[corner][k] + (pos[k] - was->position[corner][k]) * target->t;
+        }
+    }
+    return vertices;
+}
+
+static void gl_bind_instance_mesh(const list_instance* in, const mesh_slot* mesh, const render_target* target)
+{
+    mesh_vertex* vertices = morph_vertices(in, mesh, target);
+    if (!vertices) {
+        gl_BindVertexArray(mesh->vao);
+        return;
+    }
+    static GLuint vao, vbo;
+    if (!vao) {
+        gl_GenVertexArrays(1, &vao);
+        gl_GenBuffers(1, &vbo);
+        gl_BindVertexArray(vao);
+        gl_BindBuffer(GL_ARRAY_BUFFER, vbo);
+        mesh_attributes();
+    } else {
+        gl_BindVertexArray(vao);
+        gl_BindBuffer(GL_ARRAY_BUFFER, vbo);
+    }
+    gl_BufferData(GL_ARRAY_BUFFER, (GLsizeiptr)((size_t)mesh->polygons * 4 * sizeof *vertices), vertices, GL_STREAM_DRAW);
+    free(vertices);
+}
+
 /* Uniforms and vertex array for one instance; returns its mesh. */
 static mesh_slot* use_instance(const draw_list* list, const list_instance* in, const render_target* target,
     const render_camera* cam, int pass, int* interpolated)
@@ -2473,12 +3469,21 @@ static mesh_slot* use_instance(const draw_list* list, const list_instance* in, c
     gl_Uniform4i(u_override_color, in->color[0], in->color[1], in->color[2], in->override & RENDER_OVERRIDE_COLOR ? 1 : 0);
     gl_Uniform4i(u_override_texture, in->tpage, in->clut, in->override & RENDER_OVERRIDE_TEXTURE ? 1 : 0, 0);
     gl_Uniform2i(u_instance_blend, in->blend != 0, in->blend ? ((in->blend - 1) & 3) << 5 : 0);
-    gl_Uniform4f(u_instance_cut, instance_cut(in, target->t), in->cut_ghost ? 1.0f : 0.0f, 0, 0);
+    gl_Uniform4f(u_instance_cut, instance_cut(in, target->t), 0, 0, 0);
     float occl[4], tint[4];
     occlusion_instance(list, in, list->order_used > 0 && list->rules.objects && target->surface_before, occl, tint);
     gl_Uniform4fv(u_occl_instance, 1, occl);
     gl_Uniform4fv(u_occl_tint, 1, tint);
-    gl_BindVertexArray(mesh->vao);
+    float rim = 0;
+    if (in->rim[3] > 0) { /* the rim's slot, its offset through this camera (view = rotation x world; vk_render.inc the same) */
+        float view[3];
+        for (int a = 0; a < 3; a++)
+            view[a] = cam->rotation[a][0] * in->rim_offset[0] + cam->rotation[a][1] * in->rim_offset[1]
+                + cam->rotation[a][2] * in->rim_offset[2];
+        rim = (float)pc_actor_rim_slot(in->rim, in->rim_offset, view) / 255.0f;
+    }
+    gl_Uniform1f(u_actor_rim, rim);
+    gl_bind_instance_mesh(in, mesh, target);
     return mesh;
 }
 /* The room order key's sequence (within a bucket): the list's polygons in
@@ -2579,19 +3584,20 @@ static void draw_instances(const draw_list* list, const render_target* target, c
  * 1 when they test with the slack. */
 static int layer_slack(const draw_list* list)
 {
-    return pc_native_room_order && (list->rules.objects || list->rules.layered) && !list->rules.effects;
+    return pc_hwc_native_draw_settings()->room_order && (list->rules.objects || list->rules.layered) && !list->rules.effects;
 }
 /* State shared by list and translucent draws: framebuffer, viewport,
  * drawing area, program and the list's uniforms. */
 static const render_camera* begin_draw(const draw_list* list, const render_target* target, GLuint fbo)
 {
-    const render_camera* cam = target->camera ? target->camera : &list->camera;
-    int scale = target->scale;
+    float projection[4];
+    const render_camera* cam = list_projection(list, target, projection);
+    int sx = target->scale_x, sy = target->scale_y;
     const int* clip = target->clip;
     gl_BindFramebuffer(GL_FRAMEBUFFER, fbo);
-    gl_Viewport(0, 0, 1024 * scale, 512 * scale);
+    gl_Viewport(0, 0, 1024 * sx, 512 * sy);
     gl_Enable(GL_SCISSOR_TEST);
-    gl_Scissor(clip[0] * scale, clip[1] * scale, clip[2] > 0 ? clip[2] * scale : 0, clip[3] > 0 ? clip[3] * scale : 0);
+    gl_Scissor(clip[0] * sx, clip[1] * sy, clip[2] > 0 ? clip[2] * sx : 0, clip[3] > 0 ? clip[3] * sy : 0);
     gl_DepthMask(GL_TRUE);
     gl_Enable(GL_DEPTH_TEST);
     gl_DepthFunc(GL_LESS);
@@ -2627,14 +3633,14 @@ static const render_camera* begin_draw(const draw_list* list, const render_targe
     gl_Uniform1i(u_filtering, target->filtering);
     gl_Uniform1ui(u_window, target->window);
     gl_Uniform1i(u_mask_set, target->mask_set);
-    float hx = cam->h * (list->camera.widescreen ? 0.75f : 1.0f);
-    gl_Uniform4f(u_projection, hx, cam->h, cam->ofx + (float)target->ox, cam->ofy + (float)target->oy);
+    gl_Uniform4fv(u_projection, 1, projection);
     gl_Uniform2f(u_offset, cam->ofx, cam->ofy);
+    gl_Uniform3fv(u_palette_gain, 1, list_gain);
     gl_Uniform4f(u_tint, (float)list->tint[0], (float)list->tint[1], (float)list->tint[2], (float)list->tint[3]);
     gl_Uniform2f(u_clip_z, 1.0f, 65536.0f);
     gl_Uniform1i(u_objects, list->rules.objects != 0);
     gl_Uniform1i(u_zsf3, list->rules.zsf3);
-    gl_Uniform1f(u_surface, list->rules.objects ? 0.75f : 1.0f);
+    gl_Uniform1f(u_surface, surface_material(list->rules.objects));
     float cut_focus[4], cut_scale[4];
     cutaway_params(list, cam, cut_focus, cut_scale);
     gl_Uniform4fv(u_cut_focus, 1, cut_focus);
@@ -2646,11 +3652,12 @@ static const render_camera* begin_draw(const draw_list* list, const render_targe
     gl_Uniform4fv(u_occl_params, 1, occl.params);
     gl_Uniform4fv(u_occl_up, 1, occl.up);
     gl_Uniform4fv(u_occl_feet, 1, occl.feet);
+    gl_Uniform4fv(u_occl_style, 1, occl.style);
     /* Animated materials (render_list_uv_effects). */
     static uv_effect_gpu table[RENDER_MAX_UV_EFFECTS + 1];
     static GLint offsets[(RENDER_MAX_UV_EFFECTS + 1) * 4], windows[(RENDER_MAX_UV_EFFECTS + 1) * 4];
     static GLfloat shifts[(RENDER_MAX_UV_EFFECTS + 1) * 4];
-    int entries = uv_effect_table(list, target->t, table);
+    int entries = uv_effect_table(list, target->t, target->interp_effects, table);
     for (int i = 0; i < entries; i++)
         for (int k = 0; k < 4; k++) {
             offsets[i * 4 + k] = table[i].offset[k];
@@ -2677,8 +3684,8 @@ static int room_keyed;
 /* The target's depth over its drawing area into `to` (a room key framebuffer). */
 static void keep_room_depth(const render_target* target, GLuint to)
 {
-    int s = target->scale, x0 = target->clip[0] * s, y0 = target->clip[1] * s;
-    int x1 = x0 + target->clip[2] * s, y1 = y0 + target->clip[3] * s;
+    int x0 = target->clip[0] * target->scale_x, y0 = target->clip[1] * target->scale_y;
+    int x1 = x0 + target->clip[2] * target->scale_x, y1 = y0 + target->clip[3] * target->scale_y;
     gl_Disable(GL_SCISSOR_TEST);
     gl_BindFramebuffer(GL_READ_FRAMEBUFFER, target->fbo);
     gl_BindFramebuffer(GL_DRAW_FRAMEBUFFER, to);
@@ -2752,6 +3759,8 @@ int render_draw_list(uint32_t id, const render_target* target)
     draw_list* list = find_list(id);
     if (!list || !program)
         return -1;
+    if (list->rules.see_through || list->rules.hole == 2)
+        return 0; /* see-through cut walls, seeing Ashley through walls: Vulkan only (OpenGL keeps the game's look) */
     int layered = list->rules.objects || list->rules.layered;
     if (layered && (!target->object_fbo || !target->surface_depth))
         return -1;
@@ -2897,7 +3906,7 @@ int render_draw_translucent(uint32_t id, int first, int count, const render_targ
     gl_ActiveTexture(GL_TEXTURE0);
     int effects = list->rules.effects;
     gl_Uniform1i(u_translucent, effects ? 2 : 1);
-    gl_Uniform1i(u_surface_test, list->rules.objects ? 1 : effects ? 3 : 2);
+    gl_Uniform1i(u_surface_test, list->rules.objects ? 1 : effects == RENDER_EFFECTS_OVERLAY ? 0 : effects ? 3 : 2);
     if (effects)
         gl_Uniform1f(u_surface, 0.0f); /* unlit: effects light nothing up themselves */
     int interpolated = 0, drawn = 0, current = -1;

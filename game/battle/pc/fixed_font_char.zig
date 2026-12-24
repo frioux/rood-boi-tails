@@ -5,6 +5,13 @@ const common = @import("common");
 const psx = common.psx;
 const sprite_item = common.sprite_item;
 
+const DialogueGlyph = *const fn (c_int, c_int, c_int, c_uint, c_int, c_int, c_int, c_int) callconv(.c) void;
+fn publish(character: c_int, x: c_uint, y: c_uint, advance: c_uint, scale: c_uint, style: c_int) void {
+    if (psx.weak(DialogueGlyph, "pc_dialogue_glyph")) |glyph| {
+        glyph(character, v.g.vs_battle_fontBank().*, style, @bitCast(v.g._fontBrightness().*),
+            @bitCast(x), @bitCast(y), @bitCast(advance), @bitCast(scale));
+    }
+}
 const PreciseQuad = *const fn (?*const anyopaque, [*c]const f32) callconv(.c) void;
 const TextGlyph = *const fn (?*const ?*anyopaque, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) void;
 
@@ -17,7 +24,9 @@ const TextGlyph = *const fn (?*const ?*anyopaque, c_int, c_int, c_int, c_int, c_
 pub fn fixedFontChar(cursor: *?*anyopaque, character: c_int, x: c_uint, y: c_uint, width: c_uint, height: c_uint, scale: c_uint) callconv(.c) c_int {
     // The cursor, the table and the packets are guest addresses the C uses as-is (any alignment).
     @setRuntimeSafety(false);
+    const style: c_int = v.g.vs_render_fontPaletteStyle().*;
     if (character == 0x8f) {
+        publish(character, x, y, 6, scale, style);
         if (psx.weak(TextGlyph, "pc_text_glyph")) |glyph_hook| {
             glyph_hook(null, 0, -1, @bitCast(x), @bitCast(y), @bitCast(x +% scale *% 6), 6);
         }
@@ -25,9 +34,9 @@ pub fn fixedFontChar(cursor: *?*anyopaque, character: c_int, x: c_uint, y: c_uin
     }
     const glyph: c_uint = @bitCast(character +% @as(c_int, v.g.vs_battle_fontBank().*) *% 189);
     // The text boxes' table: the glyph is a draw item placed at its box's slot (a box's slots are four apiece, the glyphs' the fourth).
-    const table: [*]c_uint = @ptrFromInt(@as(usize, v.g.vs_menu_activeTextBoxOrderingTable().*));
-    const slot: *c_uint = &table[@as(usize, v.g.D_800F4E80().*) *% 4 +% 3];
-    const clut: c_uint = (((@as(c_uint, v.g.D_800F4CB8().*) *% 16 +% 0x340) >> 4) & 63) | 0x3780;
+    const table = psx.Global(?[*]c_uint, "vs_menu_activeTextBoxOrderingTable").ptr().*.?;
+    const slot: *c_uint = &table[@as(usize, v.g.vs_render_activeTextBoxIndex().*) *% 4 +% 3];
+    const clut: c_uint = (((@as(c_uint, @intCast(style)) *% 16 +% 0x340) >> 4) & 63) | 0x3780;
     const row = glyph / 21;
     const column = glyph % 21;
     const left = column *% 12;
@@ -59,12 +68,13 @@ pub fn fixedFontChar(cursor: *?*anyopaque, character: c_int, x: c_uint, y: c_uin
         var commands = [1]?*anyopaque{@constCast(command)};
         glyph_hook(@ptrCast(&commands), 1, @bitCast(glyph), @bitCast(x), @bitCast(y), @bitCast(x +% advance *% scale), @bitCast(advance));
     }
-    _ = cursor; // (the packet cursor is the items' markers': vs_scratch.unk0)
+    _ = cursor; // (the packet cursor is the items' markers': vs_scratch.nextPrim)
+    publish(character, x, y, advance, scale, style);
     return @bitCast(x +% advance *% scale);
 }
 
 /// orig: _printFixedWidthFontChar (pc/src/fixed_font.c)
 /// One glyph at x, y into the packets at the cursor.
 pub fn printFixedWidthFontChar(character: c_int, x: c_int, y: c_int, width: c_int, height: c_int, scale: c_int) callconv(.c) c_int {
-    return c.pc_fixed_font_char(&common.scratch.get().unk0, character, @bitCast(x), @bitCast(y), @bitCast(width), @bitCast(height), @bitCast(scale));
+    return c.pc_fixed_font_char(&common.scratch.get().nextPrim, character, @bitCast(x), @bitCast(y), @bitCast(width), @bitCast(height), @bitCast(scale));
 }

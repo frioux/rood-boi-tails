@@ -13,15 +13,15 @@ pub fn vs_battle_applyActionSourceEffects(arg0: c_int, _: ?*v.func_8006CE70_t) c
     }
 
     const base = v.g.vs_battle_actionState().*.?;
-    const t: *v.vs_battle_ActionRequest = &base.queue[@as(usize, base.unk0 & 3)];
+    const t: *v.vs_battle_ActionRequest = &base.queue[@as(usize, base.queueIndex & 3)];
 
-    if (@as(c_int, t.primaryTarget.target.targetActor) == arg0 and t.primaryTarget.unk40 == 0) {
-        switch (@as(c_int, t.primaryTarget.target.unk3)) {
+    if (@as(c_int, t.primaryTarget.target.targetActor) == arg0 and t.primaryTarget.kind == 0) {
+        switch (@as(c_int, t.primaryTarget.target.impactKind)) {
             2, 3, 4 => {},
-            0, 1 => c.func_8009EA14(arg0, psx.cptr(c.SVECTOR, &t.unk844)),
+            0, 1 => c.vs_battle_playActorDamageReaction(arg0, psx.cptr(c.SVECTOR, &t.focusPosition)),
             5 => {
                 if (arg0 == 0) {
-                    c.func_8009E070(0, null, 6);
+                    c.vs_actors_playActorActionPose(0, null, 6);
                 }
             },
             else => {},

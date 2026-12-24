@@ -9,7 +9,7 @@ const Site = *const fn (c_int, ?*anyopaque, c_int, c_int, ?*anyopaque, ?*anyopaq
 
 /// The packet cursor (PC_CLASSIC's first and end).
 fn cursor() ?*anyopaque {
-    return v.g.vs_scratch().unk0;
+    return v.g.vs_scratch().nextPrim;
 }
 
 /// PC_CLASSIC_SITE_ABILITY_ICONS after a draw: the classic-site record of what it drew.
@@ -18,7 +18,7 @@ fn classic(icons: *c.pc_classic_ability_icons, first: ?*anyopaque) void {
 }
 
 fn menuOt() [*c]c_uint {
-    return @ptrCast(@alignCast(psx.get(v.g.vs_scratch().unk8)));
+    return @ptrCast(@alignCast(psx.get(v.g.vs_scratch().frontOt)));
 }
 
 /// orig: vs_battle_drawShortcutHud (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c)
@@ -44,8 +44,8 @@ pub fn vs_battle_drawShortcutHud() callconv(.c) void {
             icons.availability = label;
             const first = cursor();
             if (label != 0) {
-                c.func_800C9F98(((offset +% v.g.D_800EBC98()[i]) & 0xFFFF) | (@as(c_int, v.g.D_800EBC98()[i + 4]) << 0x10), label);
-                _ = sprite_item.sprite(menuOt(), label, ((offset +% v.g.D_800EBCA0()[i]) & 0xFFFF) | (@as(c_int, v.g.D_800EBCA0()[i + 4]) << 0x10), v.g.D_800EBCA8()[i], @bitCast(@as(c_uint, 0xE1000017)), @bitCast(@as(c_uint, v.g.D_800EBCB8()[i]) | 0x373D0000));
+                c.vs_battle_drawShortcutButtonMarker(((offset +% v.g.vs_battle_secondShortcutMarkerPositions()[i]) & 0xFFFF) | (@as(c_int, v.g.vs_battle_secondShortcutMarkerPositions()[i + 4]) << 0x10), label);
+                _ = sprite_item.sprite(menuOt(), label, ((offset +% v.g.vs_battle_secondShortcutIconPositions()[i]) & 0xFFFF) | (@as(c_int, v.g.vs_battle_secondShortcutIconPositions()[i + 4]) << 0x10), v.g.vs_battle_secondShortcutIconSizes()[i], @bitCast(@as(c_uint, 0xE1000017)), @bitCast(@as(c_uint, v.g.vs_battle_secondShortcutIconTexCoords()[i]) | 0x373D0000));
             }
             classic(&icons, first);
         }
@@ -64,10 +64,10 @@ pub fn vs_battle_drawShortcutHud() callconv(.c) void {
             icons.availability = label;
             const first = cursor();
             if (label != 0) {
-                c.func_800C9F98(((offset +% v.g.D_800EBCC0()[i]) & 0xFFFF) | (@as(c_int, v.g.D_800EBCC0()[i + 4]) << 0x10), label);
-                _ = sprite_item.sprite(menuOt(), label, (((offset +% v.g.D_800EBCC8()[i]) -% 2) & 0xFFFF) | (@as(c_int, v.g.D_800EBCC8()[i + 4]) << 0x10), v.g.D_800EBCD0()[i], @bitCast(@as(c_uint, 0xE1000017)), @bitCast(@as(c_uint, v.g.D_800EBCE0()[i]) | 0x373D0000));
+                c.vs_battle_drawShortcutButtonMarker(((offset +% v.g.vs_battle_firstShortcutMarkerPositions()[i]) & 0xFFFF) | (@as(c_int, v.g.vs_battle_firstShortcutMarkerPositions()[i + 4]) << 0x10), label);
+                _ = sprite_item.sprite(menuOt(), label, (((offset +% v.g.vs_battle_firstShortcutIconPositions()[i]) -% 2) & 0xFFFF) | (@as(c_int, v.g.vs_battle_firstShortcutIconPositions()[i + 4]) << 0x10), v.g.vs_battle_firstShortcutIconSizes()[i], @bitCast(@as(c_uint, 0xE1000017)), @bitCast(@as(c_uint, v.g.vs_battle_firstShortcutIconTexCoords()[i]) | 0x373D0000));
             }
-            _ = sprite_item.sprite(menuOt(), 0x80, offset +% v.g.D_800EBC88()[3 - i], 0x100010, sprite_item.page, @bitCast(@as(c_uint, @intCast((3 - i) * 0x10)) | 0x37FB8000));
+            _ = sprite_item.sprite(menuOt(), 0x80, offset +% v.g.vs_battle_firstShortcutDigitOffsets()[3 - i], 0x100010, sprite_item.page, @bitCast(@as(c_uint, @intCast((3 - i) * 0x10)) | 0x37FB8000));
             classic(&icons, first);
         }
     }

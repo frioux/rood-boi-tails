@@ -1,9 +1,9 @@
 // Emissive texels (emissive.h, pc/docs/Emissive.md): the catalog, texture
 // uses and their content keys, the slot map the draw shaders read, the CPU
 // evaluation for glows, and the RPC. The editor panel is emissive_editor.cpp.
-#include "vram_texels.h"
 #include "tex_provider.h"
 #include "emissive.h"
+#include "hw_cmd.h"
 #include "emissive_internal.h"
 
 #include <map>
@@ -19,6 +19,7 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <chrono>
 
 #include "pc_paths.h"
 #include "platform.h"
@@ -56,9 +57,7 @@ float pc_relief_overhead = 0.6f;
 int pc_key_light = 0;  /* off by default: the owner prefers the bake without it (2026-11-22) */
 float pc_key_light_strength = 1.0f;
 int pc_auto_height_preview = 0;
-const uint16_t* pc_native_vram(void);
-const uint16_t* pc_hw_emissive_vram(int renderer_side) __attribute__((weak));
-pc_tex_view pc_hw_emissive_tex_view(int renderer_side) __attribute__((weak));
+pc_tex_view pc_renderer_tex_view(int renderer_side);
 int pc_hw_present_all_lists(uint32_t* lists, int max) __attribute__((weak));
 }
 /* The emissive state the game side samples (T1 R4d): the renderer publishes it once per frame at the end of its sync (a copy of
@@ -111,12 +110,8 @@ static pc_tex_view emissive_view(void)
         pc_tex_view view = { pub.vram.data(), pub.has_versions ? &pub.versions : nullptr };
         return view;
     }
-    if (pc_hw_emissive_tex_view)
-        return pc_hw_emissive_tex_view(in_renderer_sync);
-    pc_tex_view view = { pc_native_vram(), nullptr };
-    return view;
+    return pc_renderer_tex_view(in_renderer_sync);
 }
-static const uint16_t* emissive_vram(void) { return emissive_view().image; }
 
 using prefab::Json;
 
@@ -206,11 +201,6 @@ struct Md5 {
 
 /* ---------------------------------------------------------------- VRAM */
 
-uint16_t vram_at(int x, int y)
-{
-    const uint16_t* v = emissive_vram();
-    return v ? pc_vram_at(v, x, y) : 0;
-}
 /* The sampling a page, CLUT and box name, over the view now (tex_provider.h); without versions in the view, handles with version 0. */
 static pc_tex_sampling sampling_of(const pc_tex_view& view, unsigned tpage, unsigned clut, const int box[4])
 {
@@ -222,7 +212,7 @@ uint16_t texel(unsigned u, unsigned v, unsigned tpage, unsigned clut, unsigned* 
 {
     pc_tex_view view = emissive_view();
     u &= 255, v &= 255;
-    if (!view.image) {
+    if (!pc_tex_view_valid(view)) {
         if (index)
             *index = 0;
         return 0;
@@ -230,7 +220,7 @@ uint16_t texel(unsigned u, unsigned v, unsigned tpage, unsigned clut, unsigned* 
     int box[4] = { (int)u, (int)v, (int)u, (int)v };
     pc_tex_sampling s = sampling_of(view, tpage, clut, box);
     if (index)
-        *index = pc_tex_index(view.image, tpage, (int)u, (int)v);
+        *index = pc_tex_layer(view, tpage)[(v & 255) * 256 + (u & 255)];
     return (uint16_t)pc_tex_texel(view, &s, (int)u, (int)v);
 }
 /* What a key is computed from, with the versions of what it read: while they are current the key is the same (the provider's content lookup). */
@@ -271,7 +261,7 @@ std::string content_key(unsigned tpage, unsigned clut, int u0, int v0, int u1, i
     Md5 m;
     std::vector<uint16_t> indices;
     int width = u1 - u0 + 1, height = v1 - v0 + 1;
-    if (width > 0 && height > 0 && view.image) {
+    if (width > 0 && height > 0 && pc_tex_view_valid(view)) {
         indices.resize((size_t)width * (size_t)height);
         indices.resize(pc_tex_box_indices(view, &s, indices.data(), indices.size()));
     }
@@ -307,7 +297,7 @@ std::string clut_key(unsigned tpage, unsigned clut)
     if (view.versions && s.palette.version && memo_get(at, s, true, &cached))
         return cached;
     uint16_t colours[256] = {};
-    if (view.image)
+    if (pc_tex_view_valid(view))
         pc_tex_palette_colours(view, &s, colours, 256); /* (without an image the entries read as zero, as vram_at did) */
     int n = depth == 0 ? 16 : 256;
     Md5 m;
@@ -322,13 +312,78 @@ std::string clut_key(unsigned tpage, unsigned clut)
     return hex;
 }
 
+/* How much of a 256-colour CLUT a texture really uses: the highest palette index of any texel in the box, plus one (0 for any other depth).
+ * A model's palette is a few dozen entries laid in a 256-wide CLUT row; the rest of the row is whatever the game keeps next to it (an actor's
+ * shield palette, another model's) and zeros in the studio, so only the used entries say which palette it is. */
+int palette_extent(unsigned tpage, unsigned clut, const uint8_t box[4])
+{
+    if (((tpage >> 7) & 3) != 1)
+        return 0;
+    pc_tex_view view = emissive_view();
+    if (!pc_tex_view_valid(view))
+        return 0;
+    int b[4] = { box[0], box[1], box[2], box[3] };
+    pc_tex_sampling s = sampling_of(view, tpage, clut, b);
+    int width = b[2] - b[0] + 1, height = b[3] - b[1] + 1;
+    if (width <= 0 || height <= 0)
+        return 0;
+    std::vector<uint16_t> indices((size_t)width * (size_t)height);
+    indices.resize(pc_tex_box_indices(view, &s, indices.data(), indices.size()));
+    unsigned most = 0;
+    for (uint16_t i : indices)
+        most = i > most ? i : most;
+    return (int)most + 1;
+}
+/* The palette key of a model's palette (what object entries name in `clut`): the key of its first `extent` colours (palette_extent: the most
+ * any texture of the model uses), the same whether the model is shown alone or drawn in a room beside other palettes. Without an extent, or
+ * at another depth than 256 colours, the CLUT's own key (clut_key). */
+std::string object_palette_key(unsigned tpage, unsigned clut, int extent)
+{
+    if (((tpage >> 7) & 3) != 1 || extent <= 0 || extent >= 256)
+        return clut_key(tpage, clut);
+    pc_tex_view view = emissive_view();
+    static const int whole[4] = { 0, 0, 255, 255 };
+    pc_tex_sampling s = sampling_of(view, tpage, clut, whole);
+    std::array<uint32_t, 8> at = { 3, s.palette.id, (uint32_t)extent, 0, 0, 0, 0, 0 };
+    std::string cached;
+    if (view.versions && s.palette.version && memo_get(at, s, true, &cached))
+        return cached;
+    uint16_t colours[256] = {};
+    if (pc_tex_view_valid(view))
+        pc_tex_palette_colours(view, &s, colours, 256);
+    Md5 m;
+    for (int i = 0; i < extent; i++) {
+        uint8_t b[2] = { (uint8_t)colours[i], (uint8_t)(colours[i] >> 8) };
+        m.add(b, 2);
+    }
+    char hex[11];
+    m.hex(hex, 10);
+    if (view.versions && s.palette.version)
+        memo_put(at, s, hex);
+    return hex;
+}
+
 /* ---------------------------------------------------------------- catalog */
 
 namespace {
-Catalog curated, user, merged;
+Catalog curated, user, merged, renderer_catalog;
+uint32_t renderer_catalog_generation;
+struct CatalogPublication {
+    Catalog catalog;
+    uint32_t generation;
+};
+void adopt_catalog(void* arg)
+{
+    CatalogPublication* value;
+    memcpy(&value, arg, sizeof value);
+    const std::unique_ptr<CatalogPublication> publication(value);
+    renderer_catalog = std::move(publication->catalog);
+    renderer_catalog_generation = publication->generation;
+}
 bool loaded;
 long long curated_stamp, user_stamp;
 int frames_since_check;
+std::chrono::steady_clock::time_point files_checked; /* the catalog files' last look (ensure_loaded) */
 uint32_t catalog_generation = 1;
 std::string status_text;
 } // namespace
@@ -343,13 +398,8 @@ std::string user_path()
     const char* e = getenv("ROOD_EMISSIVE_USER");
     return e && *e ? e : pc_path_join("ROOD_LIGHTS", "pc/user/lighting", "emissive.json");
 }
-static long long stamp(const std::string& path)
-{
-    struct stat st;
-    if (stat(path.c_str(), &st))
-        return 0;
-    return PC_MTIME_NS(st) + st.st_size;
-}
+/* (pc_file_stamp: msvcrt's stat is a FindFirstFile on Windows, several times slower) */
+static long long stamp(const std::string& path) { return pc_file_stamp(path.c_str()); }
 static bool read_text(const std::string& path, std::string& out)
 {
     FILE* f = fopen(path.c_str(), "rb");
@@ -735,16 +785,39 @@ static void ensure_loaded()
 {
     if (!loaded)
         reload();
-    /* Files edited by hand reload live (unsaved editor changes win). */
+    /* Files edited by hand reload live (unsaved editor changes win). This
+     * runs per call, not per frame: pc_emissive_sync calls it for each palette
+     * texture, many times a frame. The files are looked at twice a second at
+     * most (two file stats, slow on Windows). */
     if (++frames_since_check >= 60) {
         frames_since_check = 0;
         materials::poll();
-        if (!user_dirty() && (stamp(catalog_path()) != curated_stamp || stamp(user_path()) != user_stamp))
-            reload();
+        auto now = std::chrono::steady_clock::now();
+        if (!user_dirty() && now - files_checked >= std::chrono::milliseconds(500)) {
+            files_checked = now;
+            if (stamp(catalog_path()) != curated_stamp || stamp(user_path()) != user_stamp)
+                reload();
+        }
     }
+}
+extern "C" void pc_emissive_catalog_publish(void)
+{
+    if (pc_rt_on_thread()) {
+        pc_render_guard_refuse("[emissive] error: publication called from the renderer thread (refused)\n");
+        return;
+    }
+    ensure_loaded();
+    static uint32_t sent_generation;
+    if (sent_generation == catalog_generation)
+        return;
+    sent_generation = catalog_generation;
+    auto* publication = new CatalogPublication{merged, catalog_generation};
+    pc_rt_post(adopt_catalog, &publication, sizeof publication);
 }
 const Catalog& catalog()
 {
+    if (pc_rt_on_thread())
+        return renderer_catalog;
     if (!loaded)
         reload();
     return merged;
@@ -756,7 +829,7 @@ const Catalog& curated_catalog()
     return curated;
 }
 const std::string& status() { return status_text; }
-uint32_t generation() { return catalog_generation; }
+uint32_t generation() { return pc_rt_on_thread() ? renderer_catalog_generation : catalog_generation; }
 
 bool user_dirty() { return dirty_user; }
 const Entry* find(const std::string& id)
@@ -940,6 +1013,8 @@ static const uint8_t* map_src()
     return the_map.data();
 }
 int dirty_row0 = 0, dirty_row1 = PC_EMISSIVE_MAP_H; /* the first upload clears the GPU image */
+bool colours_in_map;    /* the colour planes hold some emissive_rgb texel (write_marks) */
+bool colours_cleared;   /* ... and were cleared since the last upload (upload them again) */
 uint32_t map_generation = 1;
 int marked_uses, marked_cells;
 /* The Material review's highlight (set_highlight). */
@@ -983,7 +1058,8 @@ uint32_t light_pages, marked_pages; /* bit per texture page (tpage & 31): a ligh
  * specular, metal; emissive.h PC_MATERIAL_*), cell for cell like the slots. */
 std::vector<uint8_t> material_planes;
 bool materials_changed = true, any_material, material_dirty = true;
-bool material_recheck; /* some use's palette grew a variant: update_materials resolves the uses again */
+bool material_recheck; /* some use's palette grew a variant an entry names: update_materials resolves the uses again */
+bool object_recheck; /* ... a use whose key an object entry could match: the objects' variants are made again too */
 uint32_t applied_material_catalog, applied_material_maps;
 int material_zone = -1, material_room = -1, material_on = -1;
 float applied_relief[5] = { -1, -1, -1, -1, -1 }; /* the estimate's switch, strength, preview the planes have */
@@ -1024,6 +1100,10 @@ struct PaletteKey {
     std::vector<uint32_t> frames; /* per variant: the frames it was drawn in (track_palettes) */
     std::string variants_id; /* the variants, joined (the resolve cache's id) */
     bool grew = false; /* a variant after its first was added since track_palettes last looked */
+    bool grew_named = false; /* ... and one of them is a palette some material entry names (materials::catalog_names_clut) */
+    mutable bool named = false; /* some variant is */
+    mutable size_t named_checked = 0; /* the variants looked at for that, at the catalog generation named_generation */
+    mutable uint32_t named_generation = 0;
 };
 enum { PALETTE_VARIANTS = 64 };
 std::unordered_map<uint32_t, PaletteKey> palette_keys;
@@ -1039,7 +1119,13 @@ struct Resolved {
 std::unordered_map<std::string, Resolved> resolved;
 uint32_t resolved_serial;
 int material_row0 = 0, material_row1 = 512; /* rows of each plane changed since the upload */
-int pub_row0 = 0, pub_row1 = 512; /* ... and since the published copy was made (publish) */
+/* ... and since the published copy was made (publish), each row of the planes: the rows of two far-apart boxes are not the rows between */
+bool pub_dirty[512];
+void pub_rows(int row0, int row1)
+{
+    for (int r = std::max(row0, 0); r < std::min(row1, 512); r++)
+        pub_dirty[r] = true;
+}
 
 uint64_t use_key(unsigned page, unsigned clut, const uint8_t box[4])
 {
@@ -1059,7 +1145,12 @@ extern "C" void pc_emissive_frame_room(int valid, int zone, int room)
 }
 bool current_room(int* zone, int* room)
 {
-    if (frame_room_known) {
+    if (pc_rt_on_thread()) {
+        *zone = frame_room_known ? frame_room[1] : -1;
+        *room = frame_room_known ? frame_room[2] : -1;
+        return frame_room_known && frame_room[0] != 0;
+    }
+    if (!pc_rt_active() && frame_room_known) {
         *zone = frame_room[1], *room = frame_room[2];
         return frame_room[0] != 0;
     }
@@ -1276,6 +1367,11 @@ static void write_marks()
 {
     memset(the_map.data(), 0, (size_t)512 * PC_EMISSIVE_MAP_W);
     memset(&the_map[(size_t)PC_EMISSIVE_AMOUNT_ROW * PC_EMISSIVE_MAP_W], 0, (size_t)512 * PC_EMISSIVE_MAP_W);
+    if (colours_in_map) {
+        memset(&the_map[(size_t)PC_EMISSIVE_COLOR_ROW * PC_EMISSIVE_MAP_W], 0, (size_t)3 * 512 * PC_EMISSIVE_MAP_W);
+        colours_cleared = true;
+    }
+    colours_in_map = false;
     problems.clear();
     applied_materials = materials::generation();
     const Catalog& c = catalog();
@@ -1319,6 +1415,14 @@ static void write_marks()
                 continue; /* nothing glows without its map */
             }
         }
+        /* A painted colour (emissive_rgb, RGB8): each texel's glow colour; absent, or not the texture's size: the entry's. */
+        const materials::Channel* colours = materials::channel(u->key, "emissive_rgb");
+        if (colours && (colours->w != w || colours->h != h || colours->comp != 3)) {
+            char text[96];
+            snprintf(text, sizeof text, "its emissive_rgb map is %d x %d, the texture %d x %d", colours->w, colours->h, w, h);
+            problems.push_back({ e.id, u->key, text });
+            colours = nullptr;
+        }
         ++marked_uses;
         marked_pages |= 1u << (u->page & 31);
         if (e.light > 0)
@@ -1335,6 +1439,16 @@ static void write_marks()
                 marked_cells += cell == 0;
                 cell = slot;
                 the_map[(size_t)PC_EMISSIVE_AMOUNT_ROW * PC_EMISSIVE_MAP_W + at] = amount;
+                if (colours || colours_in_map) {
+                    const uint8_t* c = colours ? &colours->values[((size_t)(v - u->box[1]) * w + (x - u->box[0])) * 3] : nullptr;
+                    /* (all 0 reads as "the entry's colour": a painted black is 0, 0, 1) */
+                    uint8_t rgb[3] = { c ? c[0] : (uint8_t)0, c ? c[1] : (uint8_t)0, c ? c[2] : (uint8_t)0 };
+                    if (c && !(rgb[0] | rgb[1] | rgb[2]))
+                        rgb[2] = 1;
+                    colours_in_map = true;
+                    for (int k = 0; k < 3; k++)
+                        the_map[(size_t)(PC_EMISSIVE_COLOR_ROW + k * 512) * PC_EMISSIVE_MAP_W + at] = rgb[k];
+                }
             }
     }
     any_marks = marked_uses > 0;
@@ -1362,33 +1476,66 @@ static void write_marks()
                 highlight.cells += the_map[at] != HIGHLIGHT_SLOT;
                 the_map[at] = HIGHLIGHT_SLOT;
                 the_map[(size_t)PC_EMISSIVE_AMOUNT_ROW * PC_EMISSIVE_MAP_W + at] = 255;
+                if (colours_in_map)
+                    for (int k = 0; k < 3; k++)
+                        the_map[(size_t)(PC_EMISSIVE_COLOR_ROW + k * 512) * PC_EMISSIVE_MAP_W + at] = 0;
             }
     }
     any_marks |= highlight.cells > 0;
 }
+static Highlight requested_highlight;
+
+static void adopt_highlight(void* arg)
+{
+    Highlight* value;
+    memcpy(&value, arg, sizeof value);
+    const std::unique_ptr<Highlight> update(value);
+    marks_changed |= update->clut != highlight.clut || update->key != highlight.key
+        || update->w != highlight.w || update->h != highlight.h;
+    params_changed |= memcmp(update->rgb, highlight.rgb, sizeof highlight.rgb) != 0
+        || update->strength != highlight.strength || update->flat != highlight.flat
+        || update->dim != highlight.dim || update->grey != highlight.grey;
+    update->cells = highlight.cells;
+    highlight = std::move(*update);
+}
+
+static void post_highlight()
+{
+    auto* update = new Highlight(requested_highlight);
+    pc_rt_post(adopt_highlight, &update, sizeof update);
+}
+
 void set_highlight(const std::string& clut, const std::string& key, int w, int h, const float rgb[3], float strength,
     bool flat)
 {
-    if (clut != highlight.clut || key != highlight.key || w != highlight.w || h != highlight.h)
-        marks_changed = true;
-    for (int k = 0; k < 3; k++)
-        if (rgb[k] != highlight.rgb[k])
-            params_changed = true;
-    if (strength != highlight.strength || flat != highlight.flat)
-        params_changed = true;
-    highlight.clut = clut, highlight.key = key, highlight.w = w, highlight.h = h;
-    for (int k = 0; k < 3; k++)
-        highlight.rgb[k] = rgb[k];
-    highlight.strength = strength;
-    highlight.flat = flat;
+    Highlight& next = requested_highlight;
+    if (clut == next.clut && key == next.key && w == next.w && h == next.h
+        && memcmp(rgb, next.rgb, sizeof next.rgb) == 0 && strength == next.strength && flat == next.flat)
+        return;
+    next.clut = clut, next.key = key, next.w = w, next.h = h;
+    memcpy(next.rgb, rgb, sizeof next.rgb);
+    next.strength = strength;
+    next.flat = flat;
+    post_highlight();
 }
 void set_isolate(float dim, float grey)
 {
-    if (dim != highlight.dim || grey != highlight.grey)
-        params_changed = true;
-    highlight.dim = dim, highlight.grey = grey;
+    Highlight& next = requested_highlight;
+    if (dim == next.dim && grey == next.grey)
+        return;
+    next.dim = dim, next.grey = grey;
+    post_highlight();
 }
-int highlight_cells() { return highlight.cells; }
+static void get_highlight_cells(void* arg)
+{
+    *static_cast<int*>(arg) = highlight.cells;
+}
+int highlight_cells()
+{
+    int cells;
+    pc_rt_call(get_highlight_cells, &cells);
+    return cells;
+}
 
 /* The Material review's Focus: the captured room's triangles drawn with the
  * palette (its CLUT's colours, any texture) or with the 15-bit texture `key`
@@ -1449,7 +1596,7 @@ static std::vector<uint16_t> use_clut(const Use& u)
     std::vector<uint16_t> out;
     pc_tex_view view = emissive_view();
     int depth = (int)((u.page >> 7) & 3);
-    if (!view.image || depth >= 2)
+    if (!pc_tex_view_valid(view) || depth >= 2)
         return out;
     int box[4] = { u.box[0], u.box[1], u.box[2], u.box[3] };
     pc_tex_sampling sampling = sampling_of(view, u.page, u.clut, box);
@@ -1461,7 +1608,7 @@ static std::vector<uint16_t> use_clut(const Use& u)
 static void remember_vram(Use& u)
 {
     pc_tex_view view = emissive_view();
-    u.has_seen = view.image && view.versions;
+    u.has_seen = pc_tex_view_valid(view) && view.versions;
     if (u.has_seen) {
         int box[4] = { u.box[0], u.box[1], u.box[2], u.box[3] };
         u.seen = sampling_of(view, u.page, u.clut, box);
@@ -1480,7 +1627,7 @@ static void remember_clut(Use& u)
 static bool texels_unchanged(const Use& u)
 {
     pc_tex_view view = emissive_view();
-    return u.has_seen && view.image && view.versions && pc_tex_box_current(view.versions, &u.seen);
+    return u.has_seen && pc_tex_view_valid(view) && view.versions && pc_tex_box_current(view.versions, &u.seen);
 }
 static bool vram_unchanged(const Use& u)
 {
@@ -1497,8 +1644,10 @@ static bool material_check()
     return on;
 }
 /* A use's cells changed (its key, or it is gone): update_materials. */
-static void note_material(const Use& u)
+static bool material_objects_touched; /* a noted use's key is one an object entry could match (the objects' variants follow it) */
+static void note_material(const Use& u, bool object_relevant = true)
 {
+    material_objects_touched |= object_relevant;
     MaterialArea a;
     a.page = u.page;
     memcpy(a.box, u.box, 4);
@@ -1512,13 +1661,18 @@ struct KeyMatches {
 };
 static const KeyMatches& key_index_lookup(const Catalog& c, const std::string& key)
 {
-    static std::unordered_map<std::string, KeyMatches> index;
-    static uint32_t made_for;
-    static const Catalog* made_from;
+    /* By side (the game thread's, the renderer thread's): not thread_local, whose destructor would keep a reloaded engine library loaded. */
+    static std::unordered_map<std::string, KeyMatches> indexes[2];
+    static uint32_t made_fors[2];
+    static const Catalog* made_froms[2];
     static const KeyMatches none;
-    if (made_for != catalog_generation || made_from != &c) {
+    const int side = pc_rt_on_thread() ? 1 : 0;
+    std::unordered_map<std::string, KeyMatches>& index = indexes[side];
+    uint32_t& made_for = made_fors[side];
+    const Catalog*& made_from = made_froms[side];
+    if (made_for != generation() || made_from != &c) {
         index.clear();
-        made_for = catalog_generation, made_from = &c;
+        made_for = generation(), made_from = &c;
         for (size_t i = 0; i < c.entries.size(); i++) {
             if (!c.entries[i].enabled)
                 continue;
@@ -1544,7 +1698,7 @@ static void match_use(Use& u)
     int w1 = u.box[2] - u.box[0], h1 = u.box[3] - u.box[1];
     if (!sizes.count(w1 << 8 | h1) && !materials::catalog_has_palette_entries()) {
         if (!u.key.empty())
-            note_material(u);
+            note_material(u, materials::catalog_object_key_possible(u.key));
         u.key.clear();
         remember_vram(u); /* (an unmatched use is tried again when the texels under it change) */
         return;
@@ -1566,7 +1720,7 @@ static void match_use(Use& u)
     } else if (material_check() && u.key != content_key(u.page, u.clut, u.box[0], u.box[1], u.box[2], u.box[3]))
         fprintf(stderr, "[materials] check: a kept key differs\n");
     if (u.key != was && materials::catalog_has_size(w1 + 1, h1 + 1))
-        note_material(u); /* (the material planes: update_materials) */
+        note_material(u, materials::catalog_object_key_possible(u.key) || materials::catalog_object_key_possible(was)); /* (the material planes: update_materials) */
     if (kept)
         remember_clut(u);
     else
@@ -1597,9 +1751,10 @@ static void match_use(Use& u)
 /* The height estimate's settings changed since the planes were written. */
 static bool relief_changed()
 {
-    return applied_relief[0] != (float)pc_auto_height || applied_relief[1] != pc_auto_height_strength
-        || applied_relief[2] != (float)pc_auto_height_preview || applied_relief[3] != pc_baked_texture_relief
-        || applied_relief[4] != pc_painted_texture_relief;
+    const auto& settings = *pc_hwc_native_draw_settings();
+    return applied_relief[0] != (float)settings.auto_height || applied_relief[1] != settings.auto_height_strength
+        || applied_relief[2] != (float)settings.auto_height_preview || applied_relief[3] != settings.baked_texture_relief
+        || applied_relief[4] != settings.painted_texture_relief;
 }
 /* How much of the texture's own estimate goes on top of a height map, 0..1: the baked layer's and the painted ones (the user's layer, and
  * maps set live: what the Aseprite paint loop writes) have a share each; a shipped map is the whole relief. A painted map starts as the
@@ -1608,7 +1763,8 @@ static float estimate_share(const materials::Channel& map)
 {
     if (map.shipped)
         return 0.0f;
-    return std::clamp(map.baked ? pc_baked_texture_relief : pc_painted_texture_relief, 0.0f, 1.0f);
+    const auto& settings = *pc_hwc_native_draw_settings();
+    return std::clamp(map.baked ? settings.baked_texture_relief : settings.painted_texture_relief, 0.0f, 1.0f);
 }
 /* A use's relief (pc/docs/Materials.md "Height and normals"): heights in
  * height units (one unit: bump_strength texels of depth) per texel of its
@@ -1645,8 +1801,9 @@ static int estimate_heights(const Use* u, const materials::Surface& value, int w
 {
     out.clear();
     float bump = value.bump;
-    float strength = std::clamp(pc_auto_height_strength, 0.0f, 2.0f);
-    if (!((value.auto_height && pc_auto_height) || pc_auto_height_preview) || strength <= 0 || bump <= 0)
+    const auto& settings = *pc_hwc_native_draw_settings();
+    float strength = std::clamp(settings.auto_height_strength, 0.0f, 2.0f);
+    if (!((value.auto_height && settings.auto_height) || settings.auto_height_preview) || strength <= 0 || bump <= 0)
         return 0;
     out.assign((size_t)w * h, -1.0f);
     std::vector<float> seen;
@@ -1730,9 +1887,21 @@ static PaletteKey& palette_slot(unsigned tpage, unsigned clut, const std::vector
         if (!k.key.empty() && k.variants.size() < PALETTE_VARIANTS
             && std::find(k.variants.begin(), k.variants.end(), k.key) == k.variants.end())
             k.variants.push_back(k.key), k.frames.push_back(0), k.variants_id += k.key,
-                k.grew = k.grew || k.variants.size() > 1;
+                k.grew = k.grew || k.variants.size() > 1,
+                k.grew_named = k.grew_named || (k.variants.size() > 1 && materials::catalog_names_clut(k.key));
     }
     return k;
+}
+/* Whether any palette of the slot (its colours now, or a variant) is one a material entry names: if none is, the slot's uses
+ * resolve as they do with no palette at all (materials::find_match compares the entries' palettes with these keys and nothing else). */
+static bool palette_named(const PaletteKey& k)
+{
+    uint32_t generation = materials::catalog_generation();
+    if (k.named_generation != generation)
+        k.named_generation = generation, k.named = false, k.named_checked = 0;
+    for (; !k.named && k.named_checked < k.variants.size(); k.named_checked++)
+        k.named = materials::catalog_names_clut(k.variants[k.named_checked]);
+    return k.named || materials::catalog_names_clut(k.key);
 }
 /* The slot's identity: the variant drawn in the most frames this room (the
  * first of those: a palette that only flashes or cycles now and then is its
@@ -1746,16 +1915,15 @@ static std::string palette_identity_of(const PaletteKey& k)
     return k.variants.empty() ? k.key : k.variants[best];
 }
 /* A CLUT's colours now (16 or 256; none at 16 bits). */
-static std::vector<uint16_t> clut_colours(unsigned tpage, unsigned clut)
+std::vector<uint16_t> clut_colours(unsigned tpage, unsigned clut)
 {
     std::vector<uint16_t> out;
     int depth = (int)((tpage >> 7) & 3);
-    if (depth >= 2 || !emissive_vram())
+    pc_tex_view view = emissive_view();
+    if (depth >= 2 || !pc_tex_view_valid(view))
         return out;
-    int cx = (int)(clut & 63) * 16, cy = (int)((clut >> 6) & 511), n = depth == 0 ? 16 : 256;
-    out.resize((size_t)n);
-    for (int i = 0; i < n; i++)
-        out[(size_t)i] = vram_at(cx + i, cy);
+    out.resize(depth == 0 ? 16 : 256);
+    pc_tex_clut(view, clut, depth != 0, out.data());
     return out;
 }
 static const PaletteKey& palette_key(const Use& u, const std::vector<uint16_t>& colours)
@@ -1771,31 +1939,37 @@ static const PaletteKey& palette_key(const Use& u, const std::vector<uint16_t>& 
  * too, the last matching entry winning as ever). */
 static void track_palettes()
 {
-    std::unordered_map<uint32_t, bool> seen; /* slot -> it grew a variant this frame */
+    std::unordered_map<uint32_t, std::pair<bool, bool>> seen; /* slot -> it grew a variant this frame; one a material entry names */
     sync_palette_room();
     for (auto& kv : uses) {
         Use& u = kv.second;
         int depth = (u.page >> 7) & 3;
         if (depth >= 2)
             continue;
-        auto in = seen.emplace((uint32_t)depth << 16 | u.clut, false);
+        auto in = seen.emplace((uint32_t)depth << 16 | u.clut, std::make_pair(false, false));
         if (in.second) {
             /* (grew: whoever looked at the slot first since, match_use or an
              * RPC between frames, the growth is this frame's) */
             PaletteKey& k = palette_slot(u.page, u.clut, clut_colours(u.page, u.clut));
-            in.first->second = k.grew, k.grew = false;
+            in.first->second = { k.grew, k.grew_named }, k.grew = k.grew_named = false;
             auto at = std::find(k.variants.begin(), k.variants.end(), k.key);
             if (at != k.variants.end())
                 k.frames[(size_t)(at - k.variants.begin())]++;
         }
-        if (in.first->second && !u.key.empty()) {
+        if (in.first->second.first && !u.key.empty()) {
             /* (only a use an emissive entry of a palette variant can match is matched again; only one whose size a material
              * entry names, and that reads the palette, has cells that may change) */
             bool emissive = key_index_lookup(catalog(), u.key).palette;
             bool material = materials::catalog_has_size(u.box[2] - u.box[0] + 1, u.box[3] - u.box[1] + 1)
                 && materials::catalog_needs_clut(u.key);
-            if (material)
-                u.mat_serial = 0, material_recheck = true; /* (resolved again by update_materials: it notes the cells only if they changed) */
+            /* (a variant no entry names changes no use's entry; an object entry may still name the palette the object's own
+             * textures' colours make: its variants follow any growth of a use an object entry could match) */
+            const bool object = material && materials::catalog_object_key_possible(u.key);
+            if (material && (in.first->second.second || object)) {
+                if (in.first->second.second)
+                    u.mat_serial = 0; /* (resolved again by update_materials: it notes the cells only if they changed) */
+                material_recheck = true, object_recheck |= object;
+            }
             if (emissive)
                 u.state = 0;
         }
@@ -1812,6 +1986,14 @@ static bool resolve_material(Use& u, bool fresh, bool* changed)
     if (!fresh && u.mat_serial == material_serial && u.mat_key == u.key
         && ((!u.mat_found && !u.mat_palette) || clut_unchanged(u))) /* (a use no palette entry can match ignores its CLUT) */
         return u.mat_found;
+    /* A use with no entry whose palettes (the slot's variants, tracked this frame) no entry names stays without one, whatever its colours
+     * do; its colours are not kept (stamp_use, which they key, only reads a use that has an entry, and a use that gains one is resolved
+     * in full, with its colours). */
+    if (!fresh && u.mat_serial == material_serial && u.mat_key == u.key && !u.mat_found && ((u.page >> 7) & 3) < 2) {
+        auto slot = palette_keys.find((uint32_t)((u.page >> 7) & 3) << 16 | (u.clut & 0xffff));
+        if (slot != palette_keys.end() && slot->second.set && !palette_named(slot->second))
+            return false;
+    }
     int w = u.box[2] - u.box[0] + 1, h = u.box[3] - u.box[1] + 1;
     std::vector<uint16_t> clut = use_clut(u);
     if (resolved_serial != material_serial)
@@ -1822,6 +2004,8 @@ static bool resolve_material(Use& u, bool fresh, bool* changed)
         bool palette = materials::catalog_needs_clut(u.key); /* (palette entries too) */
         u.mat_palette = palette;
         const PaletteKey* k = palette ? &palette_key(u, clut) : nullptr;
+        if (k && !palette_named(*k))
+            k = nullptr; /* no entry names any of its palettes: as with none (and the id is not one that grows with its variants) */
         std::string id = u.key + (char)(w - 1) + (char)(h - 1);
         if (k)
             id += k->key + '/' + k->variants_id;
@@ -1870,6 +2054,11 @@ static void make_stamp(const Use& u, MaterialStamp& out)
     if (metal_map && (metal_map->w != w || metal_map->h != h))
         metal_map = nullptr;
     const materials::Channel* height_map = materials::channel(u.key, "height", u.mat_object);
+    /* Material detail (material_detail.h): the binding's id and its coverage, baked by the layer stack; both or neither. */
+    const materials::Channel* detail_map = materials::channel(u.key, "detail", u.mat_object);
+    const materials::Channel* cover_map = materials::channel(u.key, "detail_cover", u.mat_object);
+    if (!detail_map || !cover_map || detail_map->w != w || detail_map->h != h || cover_map->w != w || cover_map->h != h)
+        detail_map = cover_map = nullptr;
     std::vector<float> heights;
     int relief = use_heights(&u, v, w, h, heights);
     /* A normal map painted over in a painter (paint_roundtrip.py writes normal_x.png and normal_y.png, 8 bits: 128 + n x 127.5, beside
@@ -1886,12 +2075,12 @@ static void make_stamp(const Use& u, MaterialStamp& out)
     }
     /* (anything but a painted height map, when the estimate was tried) */
     out.colours = (!(height_map && height_map->w == w && height_map->h == h) || estimate_share(*height_map) > 0)
-        && ((v.auto_height && pc_auto_height) || pc_auto_height_preview);
+        && ((v.auto_height && pc_hwc_native_draw_settings()->auto_height) || pc_hwc_native_draw_settings()->auto_height_preview);
     uint8_t s = (uint8_t)std::clamp((int)lroundf(v.specular * 255.0f), 0, 255);
     uint8_t m = (uint8_t)std::clamp((int)lroundf(v.metal * 255.0f), 0, 255);
     uint8_t r = (uint8_t)std::clamp((int)lroundf(v.roughness * 255.0f), 0, 255);
     int slot = u.mat_slot;
-    if (!s && !m && !metal_map && !relief && !slot)
+    if (!s && !m && !metal_map && !relief && !slot && !detail_map)
         return;
     out.listed = true;
     out.painted = map != nullptr;
@@ -1911,6 +2100,8 @@ static void make_stamp(const Use& u, MaterialStamp& out)
              * full whatever the entry's dielectric one (a 0.3 made the iron a dull third of itself). */
             c[1] = std::max(s, c[2]);
             c[6] = (uint8_t)slot;
+            if (detail_map)
+                c[7] = detail_map->values[i], c[8] = cover_map->values[i];
             if (relief && painted_normal) {
                 /* the inverse of room_blender.py maps(): n = (-gx s, -gy s, 1) normalised, s = the strength the map was made with
                  * (normal.json beside it: materials::normal_strength) */
@@ -2017,8 +2208,8 @@ static std::vector<Use*> material_order(bool fresh, bool note)
             if (&a == &b || (a.listed == b.listed && a.cells == b.cells))
                 changed = false;
         }
-        if (note && changed && (found || was))
-            note_material(u);
+        if (note && changed && (found || was)) /* (the objects' variants follow only a use an object entry could match) */
+            note_material(u, materials::catalog_object_key_possible(u.key));
         if (found)
             order.push_back(&u);
     }
@@ -2054,9 +2245,10 @@ static void write_materials(bool fresh = false)
         stamp_cache.clear(), stamp_cache_bytes = 0;
     }
     applied_material_maps = materials::generation();
-    applied_relief[0] = (float)pc_auto_height, applied_relief[1] = pc_auto_height_strength;
-    applied_relief[2] = (float)pc_auto_height_preview, applied_relief[3] = pc_baked_texture_relief;
-    applied_relief[4] = pc_painted_texture_relief;
+    const auto& settings = *pc_hwc_native_draw_settings();
+    applied_relief[0] = (float)settings.auto_height, applied_relief[1] = settings.auto_height_strength;
+    applied_relief[2] = (float)settings.auto_height_preview, applied_relief[3] = settings.baked_texture_relief;
+    applied_relief[4] = settings.painted_texture_relief;
     current_room(&material_zone, &material_room);
     uint32_t catalog = materials::catalog_generation();
     if (catalog != resolved_catalog || zone != material_zone || room != material_room)
@@ -2078,21 +2270,21 @@ static void write_materials(bool fresh = false)
             int row0 = (int)((w.page >> 4) & 1) * 256 + w.box[1];
             rows0 = std::min(rows0, row0), rows1 = std::max(rows1, row0 + w.box[3] - w.box[1] + 1);
         }
-        pub_row0 = std::min(pub_row0, rows0), pub_row1 = std::max(pub_row1, rows1); /* (the published copy: those rows) */
+        pub_rows(rows0, rows1); /* (the published copy: those rows) */
         material_written.clear();
     } else {
         material_planes.assign((size_t)PC_MATERIAL_MAP_H * PC_EMISSIVE_MAP_W, 0);
         memset(material_planes.data(), 255, plane);
         material_count.assign(plane, 0);
         material_written.clear();
-        pub_row0 = 0, pub_row1 = 512;
+        pub_rows(0, 512);
     }
     material_uses = material_cells = 0;
     material_list.clear();
     any_material = false;
     material_areas.clear();
     material_row0 = 0, material_row1 = 512;
-    material_on = pc_specular != 0;
+    material_on = pc_hwc_native_draw_settings()->specular != 0;
     if (!material_on)
         return;
     std::vector<Use*> order = material_order(fresh, false);
@@ -2102,7 +2294,7 @@ static void write_materials(bool fresh = false)
     }
     for (const WrittenBox& w : material_written) { /* (the published copy: the rows just written) */
         int row0 = (int)((w.page >> 4) & 1) * 256 + w.box[1];
-        pub_row0 = std::min(pub_row0, row0), pub_row1 = std::max(pub_row1, row0 + w.box[3] - w.box[1] + 1);
+        pub_rows(row0, row0 + w.box[3] - w.box[1] + 1);
     }
     list_materials(order);
 }
@@ -2139,8 +2331,7 @@ static void update_materials()
         int row0 = (int)((a.page >> 4) & 1) * 256 + a.box[1];
         material_row0 = std::min(material_row0, row0);
         material_row1 = std::max(material_row1, row0 + a.box[3] - a.box[1] + 1);
-        pub_row0 = std::min(pub_row0, row0);
-        pub_row1 = std::max(pub_row1, row0 + a.box[3] - a.box[1] + 1);
+        pub_rows(row0, row0 + a.box[3] - a.box[1] + 1);
     }
     for (Use* u : order) {
         bool meets = false;
@@ -2300,7 +2491,7 @@ extern "C" void pc_emissive_note_instance(uint32_t mesh, const void* polygons, i
 {
     if (!mesh || !polygons || count <= 0)
         return;
-    if (!loaded)
+    if (!pc_rt_on_thread() && !loaded)
         reload();
     int texture = (override & RENDER_OVERRIDE_TEXTURE) != 0;
     uint64_t ik = (uint64_t)mesh << 32 | (texture ? ((uint64_t)(tpage & 0xffff) << 16 | (clut & 0xffff)) : 0xffffffffu);
@@ -2337,6 +2528,8 @@ extern "C" void pc_emissive_note_instance(uint32_t mesh, const void* polygons, i
         it->second.refs++;
     }
 }
+static std::atomic<int> forget_unused_palettes{ 0 };
+extern "C" void pc_emissive_forget_unused_palettes(int on) { forget_unused_palettes = on; }
 extern "C" void pc_emissive_mesh_gone(uint32_t mesh)
 {
     mesh_info.erase(mesh);
@@ -2354,13 +2547,20 @@ extern "C" void pc_emissive_mesh_gone(uint32_t mesh)
                 continue;
             if (it->second.entry >= 0)
                 marks_changed = true;
-            if (!it->second.key.empty())
-                note_material(it->second);
+            if (!it->second.key.empty()) /* (the objects' variants follow only a use an object entry could match) */
+                note_material(it->second, materials::catalog_object_key_possible(it->second.key));
             uses.erase(it);
         }
         instance_uses.erase(ii);
     }
     mesh_instances.erase(mi);
+    if (forget_unused_palettes) { /* (the studio: a slot nothing draws has no animation to keep) */
+        std::unordered_set<uint32_t> used;
+        for (const auto& kv : uses)
+            used.insert((uint32_t)((kv.second.page >> 7) & 3) << 16 | kv.second.clut);
+        for (auto it = palette_keys.begin(); it != palette_keys.end();)
+            it = used.count(it->first) ? std::next(it) : palette_keys.erase(it);
+    }
 }
 extern "C" void pc_emissive_room_mesh(uint32_t mesh, unsigned offset, unsigned tris, unsigned quads)
 {
@@ -2373,10 +2573,15 @@ extern "C" void pc_emissive_room_mesh(uint32_t mesh, unsigned offset, unsigned t
     m.applied.clear();
     scope_pending.insert(mesh);
 }
-extern "C" void pc_emissive_model_mesh(uint32_t mesh, uint32_t model, uint64_t key)
+struct ModelMesh {
+    uint32_t mesh, model;
+    uint64_t key;
+};
+static void adopt_model_mesh(void* arg)
 {
-    if (!mesh)
-        return;
+    ModelMesh record;
+    memcpy(&record, arg, sizeof record);
+    auto [mesh, model, key] = record;
     MeshInfo& m = mesh_info[mesh];
     m.kind = SURFACE_MODEL;
     m.model = model;
@@ -2388,6 +2593,14 @@ extern "C" void pc_emissive_model_mesh(uint32_t mesh, uint32_t model, uint64_t k
     }
     m.applied.clear();
     scope_pending.insert(mesh);
+}
+
+extern "C" void pc_emissive_model_mesh(uint32_t mesh, uint32_t model, uint64_t key)
+{
+    if (mesh) {
+        ModelMesh record{mesh, model, key};
+        pc_rt_post(adopt_model_mesh, &record, sizeof record);
+    }
 }
 
 /* The scope bits of a mesh's polygons (empty: none set). */
@@ -2471,11 +2684,13 @@ struct VariantBlock {
     std::vector<uint8_t> cells; /* w * h * PC_MATERIAL_PLANES, as a stamp's */
 };
 /* The palette keys a use's entry lookup reads (as resolve_material). */
-std::vector<std::string> use_palette_keys(const Use& u)
+std::vector<std::string> use_palette_keys(const Use& u, int extent = 0)
 {
     std::vector<std::string> cluts;
     if (!materials::catalog_needs_clut(u.key))
         return cluts;
+    if (extent > 0) /* a model's palette: the colours its textures use (object_palette_key), the key the studio gives it too */
+        cluts.push_back(object_palette_key(u.page, u.clut, extent));
     std::vector<uint16_t> clut = use_clut(u);
     const PaletteKey& k = palette_key(u, clut);
     cluts.push_back(k.key);
@@ -2488,7 +2703,7 @@ std::vector<std::string> use_palette_keys(const Use& u)
 static void rebuild_variants()
 {
     variant_dirty = false;
-    bool objects = materials::catalog_has_objects() && pc_specular != 0;
+    bool objects = materials::catalog_has_objects() && pc_hwc_native_draw_settings()->specular != 0;
     if (!objects && !variants_live)
         return;
     int zone = -1, room = -1;
@@ -2514,6 +2729,28 @@ static void rebuild_variants()
             for (uint64_t ik : mi->second)
                 if (!over && (uint32_t)ik != 0xffffffffu)
                     over = true, over_page = (unsigned)(ik >> 16) & 0xffff, over_clut = (unsigned)ik & 0xffff;
+        /* A model's palettes are told by the colours its textures use (object_palette_key): per (page, CLUT), the most any of its textures index. */
+        std::map<uint32_t, int> extents;
+        bool extents_made = false; /* (made at the first polygon an object entry could match: most meshes have none) */
+        auto make_extents = [&]() {
+            if (extents_made || info.kind != SURFACE_MODEL)
+                return;
+            extents_made = true;
+            std::unordered_set<uint64_t> counted;
+            for (int i = 0; i < n; i++) {
+                unsigned page, clut;
+                unsigned char box[4];
+                if (!render_mesh_polygon_texture(kv.first, i, &page, &clut, box))
+                    continue;
+                if (over)
+                    page = (page | over_page) & 0x19f, clut = (over_clut + clut) & 0xffff;
+                uint64_t k = use_key(page, clut, box);
+                if (uses.find(k) == uses.end() || !counted.insert(k).second)
+                    continue;
+                int& most = extents[(uint32_t)((page >> 7) & 3) << 16 | clut];
+                most = std::max(most, palette_extent(page, clut, box));
+            }
+        };
         for (int i = 0; i < n; i++) {
             unsigned page, clut;
             unsigned char box[4];
@@ -2526,6 +2763,9 @@ static void rebuild_variants()
             if (found == uses.end() || found->second.key.empty())
                 continue;
             Use& u = found->second;
+            if (!materials::catalog_object_key_possible(u.key))
+                continue; /* (no object entry can match this key: nothing to look up) */
+            make_extents();
             materials::ObjectId id;
             if (info.kind == SURFACE_ROOM) {
                 id.group = (int)info.offset;
@@ -2541,7 +2781,8 @@ static void rebuild_variants()
                 }
             }
             int w = u.box[2] - u.box[0] + 1, h = u.box[3] - u.box[1] + 1;
-            const materials::Entry* e = materials::find_object_match(id, u.key, w, h, use_palette_keys(u), zone, room);
+            const materials::Entry* e = materials::find_object_match(id, u.key, w, h,
+                use_palette_keys(u, extents[(uint32_t)((page >> 7) & 3) << 16 | clut]), zone, room);
             if (!e)
                 continue;
             auto key = std::make_pair(e->id, k);
@@ -2553,7 +2794,7 @@ static void rebuild_variants()
                 }
                 Use tmp = u; /* the use as if the object's entry were its entry */
                 tmp.mat_value = e->value, tmp.mat_slot = pc_material_graph_slot(e->id.c_str());
-                tmp.mat_object = e->object.text();
+                tmp.mat_object = materials::entry_maps_object(*e);
                 MaterialStamp st;
                 make_stamp(tmp, st);
                 VariantBlock b;
@@ -2696,10 +2937,12 @@ static void publish(int r0, int r1)
         memcpy(&pub.map[(size_t)r0 * PC_EMISSIVE_MAP_W], &the_map[(size_t)r0 * PC_EMISSIVE_MAP_W], (size_t)(r1 - r0) * PC_EMISSIVE_MAP_W);
     {
         pc_tex_view view = emissive_view();
-        if (view.image)
-            memcpy(pub.vram.data(), view.image, 1024 * 512 * sizeof(uint16_t));
+        /* (the copy and its versions only when a write has happened since the last one: the epoch counts them all) */
+        bool same = view.versions && pub.has_versions && pub.versions.epoch == view.versions->epoch;
+        if (pc_tex_view_valid(view) && !same)
+            pc_tex_read(view, 0, 0, 1024, 512, pub.vram.data());
         pub.has_versions = view.versions != nullptr;
-        if (view.versions)
+        if (view.versions && !same)
             pub.versions = *view.versions;
     }
     pub.any_marks = any_marks;
@@ -2708,18 +2951,38 @@ static void publish(int r0, int r1)
     pub.material_cells = material_cells, pub.marked_pages = marked_pages;
     pub.problems = problems;
     pub.map_generation = map_generation, pub.scope_zone = scope_zone, pub.scope_room = scope_room;
-    pub.palettes.clear();
-    for (const auto& kv : palette_keys)
-        pub.palettes[kv.first] = { kv.second.key, palette_identity_of(kv.second), kv.second.variants };
+    /* (each slot's entry changed only where it differs: copying every slot's variants every frame was a millisecond) */
+    for (auto it = pub.palettes.begin(); it != pub.palettes.end();)
+        it = palette_keys.count(it->first) ? std::next(it) : pub.palettes.erase(it);
+    for (const auto& kv : palette_keys) {
+        auto at = pub.palettes.find(kv.first);
+        std::string identity = palette_identity_of(kv.second);
+        if (at == pub.palettes.end())
+            pub.palettes[kv.first] = { kv.second.key, identity, kv.second.variants };
+        else if (at->second.key != kv.second.key || at->second.identity != identity || at->second.variants != kv.second.variants) {
+            at->second.key = kv.second.key, at->second.identity = identity;
+            if (at->second.variants != kv.second.variants)
+                at->second.variants = kv.second.variants;
+        }
+    }
     if (pub.planes.size() != material_planes.size()) {
         pub.planes = material_planes;
-        pub_row0 = 512, pub_row1 = 0;
-    } else if (pub_row1 > pub_row0) { /* (only the rows of each plane that changed: the planes are 14 MB) */
+        memset(pub_dirty, 0, sizeof pub_dirty);
+    } else { /* (only the rows of each plane that changed: the planes are 14 MB) */
         const size_t plane = (size_t)512 * PC_EMISSIVE_MAP_W;
-        for (int k = 0; k < PC_MATERIAL_PLANES; k++)
-            memcpy(&pub.planes[k * plane + (size_t)pub_row0 * PC_EMISSIVE_MAP_W], &material_planes[k * plane + (size_t)pub_row0 * PC_EMISSIVE_MAP_W],
-                (size_t)(pub_row1 - pub_row0) * PC_EMISSIVE_MAP_W);
-        pub_row0 = 512, pub_row1 = 0;
+        for (int r = 0; r < 512;) {
+            if (!pub_dirty[r]) {
+                ++r;
+                continue;
+            }
+            int e = r;
+            while (e < 512 && pub_dirty[e])
+                pub_dirty[e++] = false;
+            for (int k = 0; k < PC_MATERIAL_PLANES; k++)
+                memcpy(&pub.planes[k * plane + (size_t)r * PC_EMISSIVE_MAP_W], &material_planes[k * plane + (size_t)r * PC_EMISSIVE_MAP_W],
+                    (size_t)(e - r) * PC_EMISSIVE_MAP_W);
+            r = e;
+        }
     }
     pub.material_list = material_list;
     pub_uses.clear();
@@ -2740,14 +3003,15 @@ extern "C" int pc_emissive_sync(int* row0, int* row1)
 }
 static int emissive_sync_body(int* row0, int* row1)
 {
-    ensure_loaded();
-    float strength = std::clamp(pc_emissive, 0.0f, 4.0f);
+    if (!pc_rt_on_thread())
+        ensure_loaded();
+    float strength = std::clamp(pc_hwc_native_draw_settings()->emissive, 0.0f, 4.0f);
     /* Uses are noted and matched whatever the setting (cheap: only textures
      * of a catalogued size are hashed), so switching it on shows the marks at
      * once, even in a paused game; with 0 nothing is written into the map. */
     uint32_t material_catalog = materials::catalog_generation();
-    if (applied_generation != catalog_generation || applied_material_catalog != material_catalog) {
-        applied_generation = catalog_generation;
+    if (applied_generation != generation() || applied_material_catalog != material_catalog) {
+        applied_generation = generation();
         applied_material_catalog = material_catalog;
         materials_changed = true;
         sizes.clear();
@@ -2758,6 +3022,8 @@ static int emissive_sync_body(int* row0, int* row1)
         for (const materials::Entry& e : materials::catalog_entries())
             if (e.w > 0) /* palette entries: every size (match_use) */
                 sizes.insert((e.w - 1) << 8 | (e.h - 1));
+        for (const auto& wh : materials::generated_sizes()) /* (the shipped weapon materials) */
+            sizes.insert((wh.first - 1) << 8 | (wh.second - 1));
         for (auto& kv : uses)
             kv.second.state = 0;
         marks_changed = params_changed = true;
@@ -2793,8 +3059,12 @@ static int emissive_sync_body(int* row0, int* row1)
         if (budget <= 0)
             break;
         int was = u.entry;
-        variant_dirty = true; /* (a key computed: an object's polygons may now match) */
+        const std::string was_key = u.key;
         match_use(u);
+        /* (a key that changed, to or from one an object entry could match: an object's polygons may now match; the same key
+         * matches the same, and a key no object entry names changes no object's variants: the animated textures of a spell) */
+        if (u.entry != was || (u.key != was_key && (materials::catalog_object_key_possible(u.key) || materials::catalog_object_key_possible(was_key))))
+            variant_dirty = true;
         budget -= (long)(u.box[2] - u.box[0] + 1) * (u.box[3] - u.box[1] + 1);
         if (u.entry != was)
             marks_changed = true;
@@ -2802,7 +3072,9 @@ static int emissive_sync_body(int* row0, int* row1)
     if (marks_changed) {
         marks_on = strength > 0;
         write_marks();
-        dirty_row0 = std::min(dirty_row0, 0), dirty_row1 = std::max(dirty_row1, PC_EMISSIVE_MAP_H);
+        dirty_row0 = std::min(dirty_row0, 0);
+        dirty_row1 = std::max(dirty_row1, colours_in_map || colours_cleared ? PC_EMISSIVE_MAP_H : PC_EMISSIVE_BASE_H);
+        colours_cleared = false;
         ++map_generation;
         params_changed = true; /* the slots' scope bits */
         apply_scopes(true);
@@ -2819,12 +3091,15 @@ static int emissive_sync_body(int* row0, int* row1)
     {
         int zone, room;
         current_room(&zone, &room);
-        if (zone != material_zone || room != material_room || (pc_specular != 0) != material_on
+        if (zone != material_zone || room != material_room || (pc_hwc_native_draw_settings()->specular != 0) != material_on
             || materials::generation() != applied_material_maps || relief_changed())
             materials_changed = true;
     }
     if (materials_changed || material_recheck || !material_areas.empty()) {
+        const bool objects_follow = materials_changed || object_recheck || material_objects_touched;
+        material_objects_touched = false;
         material_recheck = false;
+        object_recheck = false;
         if (materials_changed)
             write_materials();
         else
@@ -2833,37 +3108,108 @@ static int emissive_sync_body(int* row0, int* row1)
             check_materials();
         material_dirty = true;
         materials_changed = false;
-        variant_dirty = true;
+        variant_dirty |= objects_follow;
     }
     if (variant_dirty)
         rebuild_variants();
     marks_changed = params_changed = false;
     *row0 = dirty_row0, *row1 = dirty_row1;
     dirty_row0 = PC_EMISSIVE_MAP_H, dirty_row1 = 0;
-    return any_marks && (strength > 0 || highlight.cells > 0);
+    return (any_marks && (strength > 0 || highlight.cells > 0) ? 1 : 0) | (pc_tint_active() ? 2 : 0); /* bit 2: the studio's tint */
 }
 extern "C" const uint8_t* pc_emissive_map(void) { return the_map.data(); }
+static int tint_changed();
 extern "C" int pc_emissive_pending(void)
 {
-    float strength = std::clamp(pc_emissive, 0.0f, 4.0f);
+    if (tint_changed())
+        return 1;
+    float strength = std::clamp(pc_hwc_native_draw_settings()->emissive, 0.0f, 4.0f);
     if (strength != applied_strength)
         return 1;
-    static int calls;
-    if (loaded && ++calls >= 30) {
+    const bool have_catalog = pc_rt_on_thread() ? renderer_catalog_generation != 0 : loaded;
+    static thread_local int calls;
+    if (have_catalog && ++calls >= 30) {
         calls = 0;
         materials::poll(); /* maps painted outside (a paused game's redraws show them) */
     }
-    if (loaded && materials::generation() != applied_materials)
+    if (have_catalog && materials::generation() != applied_materials)
         return 1;
-    if (loaded && ((pc_specular != 0) != material_on || materials::generation() != applied_material_maps
+    if (have_catalog && ((pc_hwc_native_draw_settings()->specular != 0) != material_on || materials::generation() != applied_material_maps
                       || relief_changed()))
         return 1;
-    if (loaded && (marks_changed || params_changed))
+    if (have_catalog && (marks_changed || params_changed))
         return 1; /* (the review's highlight) */
     /* (the material catalog: two stat calls; edits in the editor bump it at once) */
-    if (loaded && materials::catalog_generation() != applied_material_catalog)
+    if (have_catalog && materials::catalog_generation() != applied_material_catalog)
         return 1;
-    return loaded && (applied_generation != catalog_generation || (strength > 0) != marks_on);
+    return have_catalog && (applied_generation != generation() || (strength > 0) != marks_on);
+}
+/* ---- the studio's display-only tint (emissive.h PC_TINT_ROW) ---- */
+namespace {
+std::mutex tint_lock;
+std::vector<uint8_t> tint_planes; /* PC_TINT_H x PC_EMISSIVE_MAP_W, allocated by the first pc_tint_rows */
+int tint_row0 = 512, tint_row1 = 0, tint_used0 = 512, tint_used1 = 0; /* the rows to upload; the rows holding some tint */
+long tint_cells = 0;
+bool tint_fresh = true, tint_pending = false;
+} // namespace
+extern "C" void pc_tint_set(unsigned tpage, int x, int y, int w, int h, const uint8_t* rgba)
+{
+    std::lock_guard<std::mutex> g(tint_lock);
+    if (tint_planes.empty())
+        tint_planes.assign((size_t)PC_TINT_H * PC_EMISSIVE_MAP_W, 0);
+    int tx = (int)(tpage & 15) * 64, ty = (int)((tpage >> 4) & 1) * 256;
+    int depth = std::min((int)((tpage >> 7) & 3), 2);
+    for (int j = 0; j < h; j++) {
+        int row = ty + y + j;
+        if (row < 0 || row >= 512)
+            continue;
+        for (int i = 0; i < w; i++) {
+            int col = (tx * 4 + ((x + i) << depth)) & 4095;
+            const uint8_t* c = rgba + ((size_t)j * w + i) * 4;
+            size_t at = (size_t)row * PC_EMISSIVE_MAP_W + col;
+            tint_cells += (tint_planes[(size_t)3 * 512 * PC_EMISSIVE_MAP_W + at] == 0) - (c[3] == 0);
+            for (int k = 0; k < 4; k++)
+                tint_planes[(size_t)k * 512 * PC_EMISSIVE_MAP_W + at] = c[k];
+        }
+        tint_row0 = std::min(tint_row0, row), tint_row1 = std::max(tint_row1, row + 1);
+        tint_used0 = std::min(tint_used0, row), tint_used1 = std::max(tint_used1, row + 1);
+    }
+    tint_pending = true;
+}
+extern "C" void pc_tint_clear(void)
+{
+    std::lock_guard<std::mutex> g(tint_lock);
+    if (tint_planes.empty() || tint_used1 <= tint_used0)
+        return;
+    for (int k = 0; k < 4; k++)
+        memset(&tint_planes[((size_t)k * 512 + tint_used0) * PC_EMISSIVE_MAP_W], 0, (size_t)(tint_used1 - tint_used0) * PC_EMISSIVE_MAP_W);
+    tint_row0 = std::min(tint_row0, tint_used0), tint_row1 = std::max(tint_row1, tint_used1);
+    tint_used0 = 512, tint_used1 = 0, tint_cells = 0, tint_pending = true;
+}
+extern "C" int pc_tint_rows(const uint8_t** planes, int* row0, int* row1)
+{
+    std::lock_guard<std::mutex> g(tint_lock);
+    if (tint_planes.empty())
+        tint_planes.assign((size_t)PC_TINT_H * PC_EMISSIVE_MAP_W, 0);
+    if (tint_fresh) { /* (the GPU image starts undefined: the first upload writes all of it) */
+        tint_fresh = false;
+        tint_row0 = 0, tint_row1 = 512;
+    }
+    *planes = tint_planes.data();
+    *row0 = tint_row0, *row1 = tint_row1;
+    const int dirty = tint_row1 > tint_row0;
+    tint_row0 = 512, tint_row1 = 0, tint_pending = false;
+    return dirty;
+}
+extern "C" int pc_tint_active(void)
+{
+    std::lock_guard<std::mutex> g(tint_lock);
+    return tint_cells > 0;
+}
+static int tint_changed()
+{
+    std::lock_guard<std::mutex> g(tint_lock);
+    return tint_pending;
 }
 extern "C" int pc_emissive_active(void) { PC_PRESENT_GUARD("pc_emissive_active"); return any_marks && pc_emissive > 0; }
 extern "C" int pc_material_rows(const uint8_t** planes, int* row0, int* row1)
@@ -2878,7 +3224,7 @@ extern "C" int pc_material_rows(const uint8_t** planes, int* row0, int* row1)
         material_row0 = 512, material_row1 = 0;
     return dirty;
 }
-extern "C" int pc_material_active(void) { return (any_material && pc_specular != 0) || variant_count_now > 0; }
+extern "C" int pc_material_active(void) { return (any_material && pc_hwc_native_draw_settings()->specular != 0) || variant_count_now > 0; }
 /* Materials by object: the variants' map (rows of PC_EMISSIVE_MAP_W bytes); nonzero when it changed since the last call. */
 extern "C" int pc_material_variants(const uint8_t** map, int* rows)
 {
@@ -2895,6 +3241,22 @@ int slot_at(unsigned u, unsigned v, unsigned tpage)
     int tx = (int)(tpage & 15) * 64, ty = (int)((tpage >> 4) & 1) * 256;
     int depth = std::min((int)((tpage >> 7) & 3), 2);
     return map_src()[(size_t)(ty + (int)(v & 255)) * PC_EMISSIVE_MAP_W + ((tx * 4 + (int)((u & 255) << depth)) & 4095)];
+}
+/* The painted glow colour of a texel (an emissive_rgb map's), 0..1: 0 where there is none (the slot's own). */
+int colour_at(unsigned u, unsigned v, unsigned tpage, float rgb[3])
+{
+    int tx = (int)(tpage & 15) * 64, ty = (int)((tpage >> 4) & 1) * 256;
+    int depth = std::min((int)((tpage >> 7) & 3), 2);
+    size_t at = (size_t)(ty + (int)(v & 255)) * PC_EMISSIVE_MAP_W + ((tx * 4 + (int)((u & 255) << depth)) & 4095);
+    const uint8_t* m = map_src();
+    int c[3];
+    for (int k = 0; k < 3; k++)
+        c[k] = m[(size_t)(PC_EMISSIVE_COLOR_ROW + k * 512) * PC_EMISSIVE_MAP_W + at];
+    if (!(c[0] | c[1] | c[2]))
+        return 0;
+    for (int k = 0; k < 3; k++)
+        rgb[k] = c[k] / 255.0f;
+    return 1;
 }
 int amount_at(unsigned u, unsigned v, unsigned tpage)
 {
@@ -2974,6 +3336,7 @@ bool sampling_stale(const pc_tex_sampling& seen)
 }
 } // namespace
 
+static bool want_tint; /* pc_emissive_key_tint: emission_at answers the glow colour itself (painted, else the entry's) */
 /* The emission of texel (u, v) under slot s (its entry's filters; the scope
  * not tested): 1 when it glows. */
 int emission_at(unsigned u, unsigned v, unsigned tpage, unsigned clut, int s, float rgb[3])
@@ -2992,9 +3355,16 @@ int emission_at(unsigned u, unsigned v, unsigned tpage, unsigned clut, int s, fl
     float k = p[3] / 63.75f * amount_at(u, v, tpage) / 255.0f;
     if (k <= 0)
         return 0;
-    rgb[0] = (t & 31) / 31.0f * p[0] / 255.0f * k;
-    rgb[1] = ((t >> 5) & 31) / 31.0f * p[1] / 255.0f * k;
-    rgb[2] = ((t >> 10) & 31) / 31.0f * p[2] / 255.0f * k;
+    float tint[3] = { p[0] / 255.0f, p[1] / 255.0f, p[2] / 255.0f };
+    if (!(p[12] & 8))
+        colour_at(u, v, tpage, tint); /* (a painted colour replaces the entry's; the tint stays where none is painted) */
+    if (want_tint) {
+        memcpy(rgb, tint, sizeof tint);
+        return 1;
+    }
+    rgb[0] = (t & 31) / 31.0f * tint[0] * k;
+    rgb[1] = ((t >> 5) & 31) / 31.0f * tint[1] * k;
+    rgb[2] = ((t >> 10) & 31) / 31.0f * tint[2] * k;
     return 1;
 }
 /* A triangle's light texels (entries with light > 0 that `allowed`), with
@@ -3052,6 +3422,14 @@ extern "C" int pc_emissive_texel(unsigned u, unsigned v, unsigned tpage, unsigne
     if (light)
         *light = catalog().entries[(size_t)s - 1].light;
     return 1;
+}
+
+extern "C" int pc_emissive_key_tint(const char* key, float u, float v, float rgb[3])
+{
+    want_tint = true;
+    int found = pc_emissive_key_texel(key, u, v, rgb);
+    want_tint = false;
+    return found;
 }
 
 extern "C" int pc_emissive_key_texel(const char* key, float u, float v, float rgb[3])
@@ -3560,7 +3938,7 @@ extern "C" void pc_emissive_published_check_json(char* out, int size)
     /* Publish now, as the sync does (with the pending commands applied): the copy is the live state's at this moment, so what is
      * compared is the readers, not the copy's age (it is a frame old by design). */
     force_live = true;
-    (void)emissive_vram();
+    (void)emissive_view();
     force_live = false;
     in_renderer_sync = true;
     publish(0, PC_EMISSIVE_MAP_H);

@@ -8,13 +8,13 @@ const c = @import("c_146C");
 /// Returns the distance between the current action's source point and its target point.
 pub fn vs_battle_actionTargetDistance() callconv(.c) c_int {
     const d = v.g.vs_battle_actionState().*.?;
-    const temp_s0 = psx.at(&d.queue, d.unk0);
+    const temp_s0 = psx.at(&d.queue, d.queueIndex);
     var from: v.SVECTOR = undefined;
     var to: v.SVECTOR = undefined;
 
-    _ = c.func_800A1AF8(@as(c_int, temp_s0.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &from), 0);
+    _ = c.vs_actors_getBoneEndpointByIndex(@as(c_int, temp_s0.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &from), 0);
     if (temp_s0.targetCount != 0) {
-        if (temp_s0.targets[0].unk40 == 0) {
+        if (temp_s0.targets[0].kind == 0) {
             _ = c.vs_battle_actionTargetLimbPosition(
                 @as(c_int, temp_s0.targets[0].target.targetActor),
                 @as(c_int, temp_s0.targets[0].target.targetLimb),
@@ -24,7 +24,7 @@ pub fn vs_battle_actionTargetDistance() callconv(.c) c_int {
             to = @as(*align(1) v.SVECTOR, @ptrCast(&temp_s0.targets[0].target)).*;
         }
     } else {
-        _ = c.func_800A1AF8(@as(c_int, temp_s0.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &to), 0);
+        _ = c.vs_actors_getBoneEndpointByIndex(@as(c_int, temp_s0.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &to), 0);
     }
 
     // Differences of two i16 values fit in an int: no overflow to wrap.

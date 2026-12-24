@@ -13,17 +13,17 @@ pub fn vs_field_placeAshleyAtRoomEntrance() callconv(.c) void {
     var sp28: v.vs_field_ActorPlacement = undefined;
     const door = v.g.vs_field_pendingDestinationDoor();
 
-    c.func_8009D458();
+    c.vs_field_afterAshleyPlacedHook();
 
-    sp28.unk0_0 = psx.conv(u8, psx.getBits(door, "unk4_8"));
-    sp28.unk0_16 = psx.conv(u8, psx.getBits(door, "unk6_10"));
-    sp28.unk0_8 = psx.conv(u8, psx.getBits(&door.tileLocation, "unk0_13"));
+    sp28.tileX = psx.conv(u8, psx.getBits(door, "entryTileX"));
+    sp28.tileZ = psx.conv(u8, psx.getBits(&door.entryWord.entry, "entryTileZ"));
+    sp28.surface = psx.conv(u8, psx.getBits(&door.tileLocation, "entrySurface"));
     // unk4_13 is 0..3, so the product is 0..192 and fits the 8-bit field.
-    psx.setBits(&sp28, "unk0_24", psx.conv(u8, @as(c_int, psx.getBits(door, "unk4_13")) *% 64));
+    psx.setBits(&sp28, "facing", psx.conv(u8, @as(c_int, psx.getBits(door, "entryFacing")) *% 64));
     c.vs_actors_placeActorInRoom(0, @ptrCast(&sp28), -0x800, 2);
 
-    if (psx.getBits(door, "unk4_15") != 0) {
-        switch (@as(c_int, psx.getBits(door, "unk4_13"))) {
+    if (psx.getBits(door, "hasEntryStep") != 0) {
+        switch (@as(c_int, psx.getBits(door, "entryFacing"))) {
             0, 2 => {
                 sp10.vx = 0x40;
                 sp10.vz = 0;
@@ -43,8 +43,8 @@ pub fn vs_field_placeAshleyAtRoomEntrance() callconv(.c) void {
     }
 
     _ = c.vs_actors_actorPlacement(0, &sp18);
-    c.func_8009E5C4(0);
-    c.func_800A4828(0, psx.cptr(c.MATRIX, &v.g.vs_view().viewMatrix));
+    c.vs_actors_restoreActorIdlePose(0);
+    c.vs_actors_drawActorModelWhileHidden(0, psx.cptr(c.MATRIX, &v.g.vs_view().viewMatrix));
     c.vs_field_setActorCollisionBypass(0, 0);
     c.vs_battle_aiInitializeRoomNavigation();
 }

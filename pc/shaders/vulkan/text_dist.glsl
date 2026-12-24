@@ -25,11 +25,40 @@ float text_distance(usampler2D atlas, vec2 p, ivec2 lo, ivec2 hi) {
     return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
 }
 
+// Stem darkening (ui_text_stem_darkening; pc_ui_text_darken_shift is the CPU twin): the distance (PS1 pixels) added to text texel t drawn with edges w PS1
+// pixels wide, so its strokes grow by `p.x` output pixels (half on each side) at `p.y` pixels per em and below, by none from `p.z` up, linearly between.
+// The texel's em (PS1 pixels, bits 18-14 of a ramp, outlined or label texel; 0: not lettering) over w is its size on screen in pixels per em.
+float text_darken(uint t, float w, vec3 p) {
+    uint em = (t >> 14) & 31u;
+    if ((t & 0x40000000u) != 0u || ((t >> 28) & 3u) == 3u || em == 0u || p.x <= 0.0) return 0.0;
+    float k = clamp((p.z - float(em) / w) / max(p.z - p.y, 1.0e-3), 0.0, 1.0);
+    return 0.5 * p.x * k * w;
+}
+
+// CLUT entry i of the glyph's palette: from the palette resource when `res` (and the including shader defined TEXT_DIST_RESOURCE, having included
+// tex_pages.glsl: gpu_hw.c sets WINDOW_RESOURCE on a glyph only when the CLUT's palette is a current resource), else from the VRAM image.
+uint text_palette(bool res, uint clut, int cx, int cy, uint i) {
+#ifdef TEXT_DIST_RESOURCE
+    if (res) return texel_palette(i, 0u, clut);
+#endif
+    return fetch(cx + int(i), cy);
+}
+
+// The PS1 word of an outlined glyph's pixel: `picked` (the outline's CLUT entry or the lettering's) for the colour key, the lettering's `body`
+// word for the semi-transparency bit. The outline is a band of the glyph, not texels of its own: the original's outline entries carry the STP bit
+// (the info CLUT's black, index 1, is 0x8000) so that black is not the colour key, and a semi-transparent sprite (the MISS pop-up) blended that
+// outline half and half, while the fill stayed solid. As the CPU twin (pc_ui_dist_colour's blend555), the lettering decides.
+uint outline_word(uint picked, uint body) {
+    if (picked == 0u) return 0u;
+    uint word = (picked & 0x7fffu) | (body & 0x8000u);
+    return word == 0u ? 1u : word; // (black without the bit is still not the colour key)
+}
+
 // Texel t at distance d drawn with edges w PS1 pixels wide (a pixel's
 // footprint) through CLUT `clut`: its coverage (returned), its colour (5-bit
 // rgb, blended between the CLUT's) and the PS1 word that stands for it
 // (semi-transparency bit; 0: the colour key, nothing drawn).
-float text_colour(uint t, float d, float w, uint clut, out vec3 colour, out uint word) {
+float text_colour(uint t, float d, float w, uint clut, bool res, out vec3 colour, out uint word) {
     float body = clamp(0.5 + d / w, 0.0, 1.0), outer = clamp(0.5 + (d + 1.0) / w, 0.0, 1.0);
     if ((t & 0x40000000u) != 0u) { // a direct colour (icons)
         word = ((t >> 14) & 0x7fffu) | (((t >> 29) & 1u) << 15);
@@ -45,26 +74,26 @@ float text_colour(uint t, float d, float w, uint clut, out vec3 colour, out uint
     }
     int cx = int(clut & 63u) * 16, cy = int((clut >> 6) & 511u);
     if (mode == 2u) { // a label: its outline colour (lo) into its lettering's (hi)
-        uint b = fetch(cx + int(hi), cy);
+        uint b = text_palette(res, clut, cx, cy, hi);
         if ((t & 0x08000000u) == 0u) {
             word = b;
             colour = rgb(b);
             return b == 0u ? 0.0 : body;
         }
-        uint o = fetch(cx + int(lo), cy);
-        word = body >= 0.5 ? b : o;
+        uint o = text_palette(res, clut, cx, cy, lo);
+        word = outline_word(body >= 0.5 ? b : o, b);
         colour = mix(rgb(o), rgb(b), body);
         return word == 0u ? 0.0 : outer;
     }
     // The original glyph's ramp: index lo at the edge up to hi inside.
-    uint b = fetch(cx + int(lo + uint(floor(body * float(hi - lo) + 0.5))), cy);
+    uint b = text_palette(res, clut, cx, cy, lo + uint(floor(body * float(hi - lo) + 0.5)));
     if (mode == 0u) {
         word = b;
         colour = rgb(b);
         return b == 0u ? 0.0 : body;
     }
-    uint o = fetch(cx + 1, cy); // outlined: CLUT index 1 around it
-    word = body >= 0.5 ? b : o;
+    uint o = text_palette(res, clut, cx, cy, 1u); // outlined: CLUT index 1 around it
+    word = outline_word(body >= 0.5 ? b : o, b);
     colour = mix(rgb(o), rgb(b), body);
     return word == 0u ? 0.0 : outer;
 }

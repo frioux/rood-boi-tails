@@ -64,6 +64,71 @@ void pc_scene_uv_refresh(void);
 int pc_uv_effects_enabled = -1;
 static pc_uv_effect effects[PC_UV_EFFECTS_MAX];
 static int effect_count;
+
+/* The type 1 circular image copies are still issued by the room update.
+ * Capture their source phase for the room's render list in the same frame. */
+static struct {
+    uint32_t frame;
+    int count;
+    render_texture_motion strip[RENDER_MAX_UV_EFFECTS];
+} copies;
+
+static void room_texture_strip(int dx, int dy, int sx, int sy, int width, int height,
+    int period, int previous, int current)
+{
+    if (width <= 0 || height <= 0 || dx < 0 || sx < 0 || dy < 0 || sy < 0
+        || dx + width > 1024 || sx + width > 1024 || dy + height > 512 || sy + period > 512)
+        return;
+    if (current < previous)
+        current += period;
+    /* Room updates can advance more than once per submitted frame. Keep
+     * the first source and the last source for a continuing strip. */
+    for (int i = 0; i < copies.count; i++) {
+        render_texture_motion* s = &copies.strip[i];
+        if (s->destination[0] != dx || s->destination[1] != dy)
+            continue;
+        if (s->source[0] == sx && s->source[1] == sy && s->period_y == period
+            && s->destination[2] == width && s->source[3] % period == previous) {
+            s->source[3] += (int16_t)(current - previous);
+            if (height < s->destination[3])
+                s->destination[3] = (int16_t)height;
+            return;
+        }
+        /* A different writer to the same origin has no continuing source. */
+        s->destination[2] = 0;
+        return;
+    }
+    if (previous != current && copies.count < RENDER_MAX_UV_EFFECTS) {
+        copies.strip[copies.count++] = (render_texture_motion){
+            .destination = { dx, dy, width, height },
+            .source = { sx, sy, previous, current },
+            .period_y = period
+        };
+    }
+}
+
+void pc_room_texture_scroll(int x, int y, int width, int height, int previous, int current,
+    int half_dest_x, int half_dest_y, int half_source_x, int half_source_y)
+{
+    if (height <= 0 || previous >= height || current >= height)
+        return;
+    uint32_t frame = render_frame_serial();
+    if (copies.frame != frame)
+        copies.frame = frame, copies.count = 0;
+    room_texture_strip(x, y, x + width, y, width, height, height, previous, current);
+    /* The small copy rounds lengths and rows down. With an odd split, its
+     * last destination row retains the old word, so leave that row alone. */
+    if ((y & 1) == 0 && (height & 1) == 0)
+        room_texture_strip(half_dest_x, half_dest_y, half_source_x, half_source_y,
+            width / 2, height / 2 - ((previous | current) & 1), height / 2,
+            previous / 2, current / 2);
+}
+
+void pc_room_texture_motion(unsigned list)
+{
+    if (copies.frame == render_frame_serial())
+        render_list_texture_motion(list, copies.strip, copies.count);
+}
 static const void* parsed_data;
 static unsigned parsed_signature;
 static unsigned generation = 1;
@@ -251,30 +316,18 @@ static void update(const unsigned char* data)
                 "otherwise\n", i + 1, x->slot);
             continue;
         }
-        float d[2] = { 0, 0 }, lead[2] = { 0, 0 };
+        float d[2] = { 0, 0 };
         if (x->type == 2 && mode[i])
             for (int a = 0; a < 2; a++)
                 d[a] = motion(x, a, x->game_offset[a], now[a]);
-        /* The tick counter's way to the next step (a scroll stepping every
-         * delay + 1 ticks moves step / (delay + 1) per tick). */
-        if (x->type == 2 && e && x->tick <= x->delay)
-            for (int a = 0; a < 2; a++)
-                lead[a] = (float)x->step[a] * (float)x->tick / (float)(x->delay + 1);
         if (!mode[i])
             x->offset[0] = now[0], x->offset[1] = now[1]; /* the first frame: nothing drawn before */
         x->game_offset[0] = now[0], x->game_offset[1] = now[1];
         x->speed = overrides[i].set ? overrides[i].speed : 1;
         x->freeze = overrides[i].set && overrides[i].freeze;
-        for (int a = 0; a < 2; a++) {
-            /* (a jump the scroll's motion does not explain: no motion) */
-            int moved = mode[i] == 1 && (d[a] != 0 || now[a] == x->offset[a]);
-            x->smooth[a] = moved ? d[a] + lead[a] - x->lead[a] : 0;
-            x->lead[a] = lead[a];
-        }
         if (x->freeze) {
             /* The offset drawn stays. */
             x->shift[0] = x->shift[1] = 0;
-            x->lead[0] = x->lead[1] = x->smooth[0] = x->smooth[1] = 0;
             mode[i] = 3;
         } else if (x->speed != 1 && x->type == 2) {
             /* Its own phase (texels from the window base), advanced by the
@@ -293,7 +346,6 @@ static void update(const unsigned char* data)
                     phase[i][a] += (float)x->period[a];
                 x->offset[a] = (x->base[a] + (int)floorf(phase[i][a])) & 255;
                 x->shift[a] = m;
-                x->lead[a] = 0, x->smooth[a] = m;
             }
             mode[i] = 2;
         } else {
@@ -311,8 +363,6 @@ static void update(const unsigned char* data)
         for (int a = 0; a < 2; a++) {
             t->offset[a] = (int16_t)x->offset[a];
             t->shift[a] = x->shift[a];
-            t->lead[a] = x->lead[a];
-            t->smooth[a] = x->smooth[a];
             t->base[a] = (uint8_t)x->base[a];
             if (x->type == 2 && x->step[a] && x->period[a]) {
                 t->size[a] = (uint16_t)x->size[a];

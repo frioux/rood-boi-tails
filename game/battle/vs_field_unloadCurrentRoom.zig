@@ -5,27 +5,25 @@ const psx = common.psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
 
+fn transitionTable(frame: c_int) [*]u32 {
+    return @ptrCast(@alignCast(psx.at(v.g.vs_render_legacyOrderingTables(), frame).*.?));
+}
+
+pub fn prepareFade() void {
+    const slots = transitionTable(v.g.vs_main_frameBuf().*) + 4;
+    psx.put(&v.g.vs_scratch().depthOt, slots);
+    c.pc_frame_table_clear(slots, 0x800, 1);
+    _ = c.vs_field_emptyRoomUnloadHook();
+    c._drawScreenTransition(slots);
+}
+
+pub fn fadeOrderingTable() [*c]u32 {
+    return transitionTable(1 - v.g.vs_main_frameBuf().*) + 0x803;
+}
+
 /// orig: vs_field_unloadCurrentRoom (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
-/// Clears and transitions both frame buffers, then tears down the battle's heap and scene state.
+/// Release the room after the transition has covered both frame buffers.
 pub fn vs_field_unloadCurrentRoom() callconv(.c) void {
-    var i: c_int = 0;
-    while (i < 2) : (i += 1) {
-        const frame: ?*anyopaque = psx.at(v.g.vs_render_legacyOrderingTables(), v.g.vs_main_frameBuf().*).*;
-        const frame_addr: usize = @intFromPtr(frame);
-        psx.put(&v.g.vs_scratch().unk4, @as(?*anyopaque, @ptrFromInt(frame_addr +% 0x10)));
-
-        // The scratch slot holds a guest address; it is passed on as the C's pointer value.
-        const slot = psx.get(v.g.vs_scratch().unk4);
-        const slot_addr: usize = @intFromPtr(slot);
-        c.pc_frame_table_clear(@ptrFromInt(slot_addr), 0x800, 1);
-        _ = c.func_8007DF40();
-        c._drawScreenTransition(@ptrFromInt(slot_addr));
-
-        _ = c.vs_render_presentFieldFrame(@ptrFromInt(slot_addr +% 0x1FFC));
-    }
-
-    _ = c.DrawSync(0);
-    _ = c.vs_main_gametimeUpdate(0);
     c.vs_event_freeRoomEventSections();
     c._setRoomSeen();
     _ = c.vs_field_releaseOwnedRoomSections(0);
@@ -34,7 +32,7 @@ pub fn vs_field_unloadCurrentRoom() callconv(.c) void {
         c.vs_main_freeHeap(mpd);
     }
 
-    if (v.g.D_800F192C().*) |actor| {
+    if (v.g.vs_field_auxiliaryActor().*) |actor| {
         c.vs_battle_aiFreeActorAiState(@ptrCast(actor));
     }
     // ROOD_PC: the second player's helper leaves with the room's actors (pc/src/tails.c).

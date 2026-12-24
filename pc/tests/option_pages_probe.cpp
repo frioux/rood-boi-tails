@@ -67,7 +67,7 @@ static std::string join(const std::vector<std::string>& v)
 static void fallback_tree()
 {
     CHECK(pc_option_pages_fallback_active());
-    CHECK(pc_option_pages_count() == 7);
+    CHECK(pc_option_pages_count() == 11);
     CHECK(join(top_ids()) == "rood.options/gameplay,rood.options/display,rood.options/graphics,rood.options/audio,"
                              "rood.options/interface,rood.options/controls");
     int controls = pc_option_pages_index("rood.options/controls");
@@ -81,8 +81,17 @@ static void fallback_tree()
     int children[4];
     CHECK(pc_option_pages_children(controls, children, 4) == 1 && children[0] == bindings);
     CHECK(pc_option_pages_children(bindings, children, 4) == 0);
+    // Hole around Ashley (see_player) under Gameplay
+    int gameplay = pc_option_pages_index("rood.options/gameplay");
+    int hole = pc_option_pages_index("rood.options/see_player");
+    // Gameplay's sub-pages: one per Walls choice but Classic (Hole around Ashley = see_player)
+    int cut = pc_option_pages_index("rood.options/walls_cut"), fade = pc_option_pages_index("rood.options/walls_fade"),
+        circle = pc_option_pages_index("rood.options/walls_circle");
+    CHECK(pc_option_pages_info(hole, &p) && p.parent == gameplay && p.depth == 1 && hole == gameplay + 3);
+    CHECK(pc_option_pages_children(gameplay, children, 4) == 4 && children[0] == cut && children[1] == fade
+        && children[2] == hole && children[3] == circle && cut == gameplay + 1);
     CHECK(pc_option_pages_index("rood.options/nothing") == -1);
-    CHECK(!pc_option_pages_info(7, &p) && !pc_option_pages_info(-1, &p));
+    CHECK(!pc_option_pages_info(11, &p) && !pc_option_pages_info(-1, &p));
 }
 
 // Each catalog home (the System pages before the page model), row by row: the
@@ -91,7 +100,7 @@ static void fallback_tree()
 // (pc_ui_settings_*, the page model's since B1) show the same.
 static void fallback_matches_settings()
 {
-    CHECK(pc_ui_settings_catalog_homes() == 7);
+    CHECK(pc_ui_settings_catalog_homes() == 11);
     for (int home = 0; home < pc_ui_settings_catalog_homes(); home++) {
         const char* title = nullptr;
         std::string id = pc_ui_settings_catalog_home(home, &title);
@@ -179,13 +188,13 @@ static void catalog()
 {
     int n = pc_ui_settings_catalog_count();
     CHECK(n > 50);
-    int i = pc_ui_settings_catalog_index("widescreen");
+    int i = pc_ui_settings_catalog_index("view_aspect");
     pc_ui_setting_row r;
     CHECK(i >= 0 && pc_ui_settings_catalog_row(i, &r));
-    CHECK(same(r.id, "widescreen") && same(r.home, "rood.options/display") && r.where == PC_UI_WHERE_ALL);
+    CHECK(same(r.id, "view_aspect") && same(r.home, "rood.options/display") && r.where == PC_UI_WHERE_ALL);
     CHECK(pc_ui_settings_catalog_where(i) == PC_UI_WHERE_ALL && pc_ui_settings_catalog_where(n) == 0);
     CHECK(pc_ui_settings_catalog_where(pc_ui_settings_catalog_index("vibration")) == PC_UI_WHERE_MODERN);
-    CHECK(same(pc_ui_settings_catalog_id(i), "widescreen"));
+    CHECK(same(pc_ui_settings_catalog_id(i), "view_aspect"));
     CHECK(pc_ui_settings_catalog_index("nonsense") == -1 && pc_ui_settings_catalog_index(nullptr) == -1);
     CHECK(!pc_ui_settings_catalog_row(n, &r) && pc_ui_settings_catalog_id(-1) == nullptr);
     // the game's own options: the modern screen only
@@ -211,11 +220,13 @@ static void catalog()
     // only the exclusive mode asks "Keep these settings?": the window mode and the display apply at once
     CHECK(pc_ui_settings_catalog_row(pc_ui_settings_catalog_index("window_mode"), &r) && !r.confirm);
     CHECK(pc_ui_settings_catalog_row(pc_ui_settings_catalog_index("display"), &r) && !r.confirm);
-    CHECK(pc_ui_settings_catalog_row(pc_ui_settings_catalog_index("widescreen"), &r) && !r.confirm);
+    CHECK(pc_ui_settings_catalog_row(pc_ui_settings_catalog_index("view_aspect"), &r) && !r.confirm);
     // the homes, in the catalog's order
     const char* title = nullptr;
     CHECK(same(pc_ui_settings_catalog_home(0, &title), "rood.options/graphics") && same(title, "Graphics"));
-    CHECK(pc_ui_settings_catalog_home(7, &title) == nullptr);
+    CHECK(same(pc_ui_settings_catalog_home(7, &title), "rood.options/see_player") && same(title, "Hole around Ashley"));
+    CHECK(same(pc_ui_settings_catalog_home(10, &title), "rood.options/walls_circle") && same(title, "See-through circle"));
+    CHECK(pc_ui_settings_catalog_home(11, &title) == nullptr);
     // a binding by its button
     const char *bid = nullptr, *blabel = nullptr;
     CHECK(pc_ui_settings_binding(PC_PROMPT_CIRCLE, &bid, &blabel) == pc_ui_settings_catalog_index("bind_circle")
@@ -254,14 +265,14 @@ static void classic_view()
 static void live_values()
 {
     int display = pc_option_pages_index("rood.options/display");
-    int row = pc_option_page_find_row(display, PC_UI_WHERE_ALL, "widescreen");
+    int row = pc_option_page_find_row(display, PC_UI_WHERE_ALL, "view_aspect");
     pc_option_row r;
     unsigned gen = pc_option_pages_generation();
-    CHECK(pc_option_page_row(display, PC_UI_WHERE_ALL, row, &r) && same(r.row.value, "Off"));
+    CHECK(pc_option_page_row(display, PC_UI_WHERE_ALL, row, &r) && same(r.row.value, "4:3"));
     int page = -1, legacy_row = -1;
-    CHECK(pc_ui_settings_find("widescreen", &page, &legacy_row) == 1);
+    CHECK(pc_ui_settings_find("view_aspect", &page, &legacy_row) == 1);
     CHECK(pc_ui_settings_change(page, legacy_row, 1) == 1);
-    CHECK(pc_option_page_row(display, PC_UI_WHERE_ALL, row, &r) && same(r.row.value, "On"));
+    CHECK(pc_option_page_row(display, PC_UI_WHERE_ALL, row, &r) && same(r.row.value, "16:9"));
     CHECK(pc_ui_settings_change(page, legacy_row, 1) == 1);
     CHECK(pc_option_pages_generation() == gen); // values are not page changes
     pc_ui_settings_flush();
@@ -414,7 +425,7 @@ static void rows_of_every_form()
     CHECK(define(sub_def) == PC_OPT_OK);
     const pc_option_row_def rows[] = {
         {PC_OPT_HEADER, nullptr, "Picture", nullptr, 0, 0},
-        {PC_OPT_SETTING, "widescreen", nullptr, nullptr, 0, 0},
+        {PC_OPT_SETTING, "view_aspect", nullptr, nullptr, 0, 0},
         {PC_OPT_SETTING, "aspect", "Fill", "How it fills.", 0, 0},
         {PC_OPT_SETTING, "plugin:gone/speed", "Speed", nullptr, 0, 0},
         {PC_OPT_NOTE, nullptr, "Restart to apply.", nullptr, 0, 0},
@@ -430,14 +441,14 @@ static void rows_of_every_form()
     int main_page = pc_option_pages_index("t/main"), sub = pc_option_pages_index("t/sub");
     CHECK(pc_option_page_rows(main_page, PC_UI_WHERE_ALL) == 10);
     CHECK(join(row_ids(main_page, PC_UI_WHERE_MODERN))
-        == "t/main#0,widescreen,aspect,plugin:gone/speed,t/main#4,settings.save,t/sub,t/later,vibration");
+        == "t/main#0,view_aspect,aspect,plugin:gone/speed,t/main#4,settings.save,t/sub,t/later,vibration");
     CHECK(join(row_ids(main_page, PC_UI_WHERE_CLASSIC))
-        == "t/main#0,widescreen,aspect,plugin:gone/speed,t/main#4,settings.save,t/sub,t/later,skip_intro");
+        == "t/main#0,view_aspect,aspect,plugin:gone/speed,t/main#4,settings.save,t/sub,t/later,skip_intro");
     pc_option_row r;
     CHECK(pc_option_page_row(main_page, PC_UI_WHERE_ALL, 0, &r));
     CHECK(r.form == PC_OPT_HEADER && r.row.kind == PC_UI_SET_HEADER && same(r.row.label, "Picture") && !r.row.enabled);
     CHECK(pc_option_page_row(main_page, PC_UI_WHERE_ALL, 1, &r));
-    CHECK(r.row.kind == PC_UI_SET_TOGGLE && same(r.row.label, "Widescreen 16:9") && same(r.row.home, "rood.options/display"));
+    CHECK(r.row.kind == PC_UI_SET_CHOICE && same(r.row.label, "Aspect ratio") && same(r.row.home, "rood.options/display"));
     CHECK(pc_option_page_row(main_page, PC_UI_WHERE_ALL, 2, &r));
     CHECK(r.row.kind == PC_UI_SET_CHOICE && same(r.row.label, "Fill") && same(r.row.help, "How it fills.")
         && same(r.row.value, "Keep aspect"));
@@ -445,7 +456,7 @@ static void rows_of_every_form()
     CHECK(r.catalog == -1 && !r.row.enabled && r.row.reason[0] && same(r.row.label, "Speed")
         && r.row.kind == PC_UI_SET_INFO);
     CHECK(pc_option_page_row(main_page, PC_UI_WHERE_ALL, 4, &r));
-    CHECK(r.row.kind == PC_UI_SET_NOTE && same(r.row.label, "Restart to apply.") && !r.row.enabled);
+    CHECK(r.row.kind == PC_UI_SET_NOTE && same(r.row.label, "Restart to apply.") && r.row.enabled); // a note is a row the cursor reaches
     CHECK(pc_option_page_row(main_page, PC_UI_WHERE_ALL, 5, &r));
     // a core action (option_actions.h): its own label and help unless the row gives them; greyed with its reason
     CHECK(r.form == PC_OPT_ACTION && r.row.kind == PC_UI_SET_ACTION && same(r.row.label, "Save")
@@ -473,17 +484,17 @@ static void rows_of_every_form()
     CHECK(pc_option_page_rows(pc_option_pages_index("t/hidden"), PC_UI_WHERE_ALL) == 0);
     pc_hw_interpolate = 1;
     CHECK(pc_option_page_rows(pc_option_pages_index("t/hidden"), PC_UI_WHERE_ALL) == 1);
-    // the preview (option_peek.h): a setting's own (every Graphics row) unless the page's row says
+    // the preview (option_peek.h): a setting's own (every value row but the menus' own look) unless the page's row says
     pc_option_row_def preview_rows[] = {{PC_OPT_SETTING, "emissive", nullptr, nullptr, 0, 0},
-        {PC_OPT_SETTING, "dust", nullptr, nullptr, 0, -1}, {PC_OPT_SETTING, "widescreen", nullptr, nullptr, 0, 0},
+        {PC_OPT_SETTING, "dust", nullptr, nullptr, 0, -1}, {PC_OPT_SETTING, "ui_menus", nullptr, nullptr, 0, 0},
         {PC_OPT_SETTING, "aspect", nullptr, nullptr, 0, 1}, {PC_OPT_ACTION, "settings.save", nullptr, nullptr, 0, 1}};
     pc_option_page_def pv = page("t/preview", "Preview");
     pv.rows = preview_rows, pv.row_count = 5;
     CHECK(define(pv) == PC_OPT_OK);
     int pvi = pc_option_pages_index("t/preview");
-    CHECK(pc_option_page_row(pvi, PC_UI_WHERE_ALL, 0, &r) && r.row.preview);  // Graphics: its own
+    CHECK(pc_option_page_row(pvi, PC_UI_WHERE_ALL, 0, &r) && r.row.preview);  // a value row: its own
     CHECK(pc_option_page_row(pvi, PC_UI_WHERE_ALL, 1, &r) && !r.row.preview); // the page says no
-    CHECK(pc_option_page_row(pvi, PC_UI_WHERE_ALL, 2, &r) && !r.row.preview); // Display's widescreen: none
+    CHECK(pc_option_page_row(pvi, PC_UI_WHERE_ALL, 2, &r) && !r.row.preview); // the menus' own look: none
     CHECK(pc_option_page_row(pvi, PC_UI_WHERE_ALL, 3, &r) && r.row.preview);  // the page says yes
     CHECK(pc_option_page_row(pvi, PC_UI_WHERE_ALL, 4, &r) && !r.row.preview); // an action never
 }
@@ -520,7 +531,7 @@ static void generation_and_sources()
     CHECK(pc_option_pages_generation() != g3);
     // the fallback back: today's pages; off: gone, others' pages stay
     pc_option_pages_fallback(1);
-    CHECK(pc_option_pages_fallback_active() && pc_option_pages_count() == 7);
+    CHECK(pc_option_pages_fallback_active() && pc_option_pages_count() == 11);
     pc_option_page_def mine = page("c/mine", "Mine");
     mine.group = "plugins"; // after the core pages, even when those are defined again later
     CHECK(define(mine, "c") == PC_OPT_OK);
@@ -530,7 +541,7 @@ static void generation_and_sources()
     pc_option_pages_fallback(0);
     CHECK(!pc_option_pages_fallback_active() && pc_option_pages_count() == 1 && pc_option_pages_generation() != g4);
     pc_option_pages_fallback(1);
-    CHECK(pc_option_pages_count() == 8);
+    CHECK(pc_option_pages_count() == 12);
     CHECK(join(top_ids()) == "rood.options/gameplay,rood.options/display,rood.options/graphics,rood.options/audio,"
                              "rood.options/interface,rood.options/controls,c/mine");
 }

@@ -83,45 +83,53 @@ typedef struct {
 
 /* The GIM image loader's record: three in a row, shared with 4A0A8.c's view of them. */
 typedef struct {
-    u_int unk0_0 : 1;
-    u_int unk0_1 : 1;
-    u_int unk0_2 : 1;
-    u_int unk0_3 : 3;
-    u_int unk0_6 : 3;
-    u_int unk0_9 : 3;
-    u_int unk0_12 : 1;
+    u_int visible : 1;
+    u_int loading : 1;
+    u_int is8Bit : 1;
+    u_int drawMode : 3;
+    u_int loadState : 3;
+    u_int pageCount : 3;
+    u_int slotClut : 1;
     u_int unk0_13 : 3;
-    char unk2;
-    char unk3;
-    short unk4;
+    char vramSlot;
+    char brightness;
+    short tileDimensions;
     short id;
-    short unk8;
-    short unkA;
-    short unkC;
-    short unkE;
+    short x;
+    short y;
+    short scale;
+    short backdropColor;
     u_short* data;
     vs_main_CdQueueSlot* cdQueueSlot;
-    short unk18[240];
+    short scanlineWipeWidths[240];
     u_short imageTable[254];
     int unk3F4;
 } gim_t;
 
-typedef struct {
-    u_int unk0_0 : 4;
-    u_int unk0_4 : 2;
-    u_int unk0_6 : 2;
-    u_int unk0_8 : 4;
-    u_int unk0_12 : 4;
-    u_int arrowAnimFrame : 8;
-    u_int unk0_24 : 6;
-    u_int done : 1;
-    u_int unk0_31 : 1;
+typedef union {
+    struct {
+        u_int kind : 4;
+        u_int openStyle : 2;
+        u_int alignment : 2;
+        u_int frameShape : 4;
+        u_int framePart : 4;
+        u_int arrowAnimFrame : 8;
+        u_int speakerTexture : 6;
+        u_int done : 1;
+        u_int frozen : 1;
+    } frame;
+    struct {
+        u_int beforeHeader : 8;
+        u_int headerIcon : 4;
+        u_int afterHeader : 20;
+    } information;
+    u_int word;
 } vs_battle_textBox_fields;
 
 typedef struct {
     vs_battle_textBox_fields flags;
-    short unk4;
-    short unk6;
+    short opaque4;
+    short opaque6;
     char* string;
     u_short speed;
     u_short prevChunksPrinted;
@@ -133,22 +141,22 @@ typedef struct {
     short centerY;
     short state;
     u_char brightness;
-    u_char unk1F;
+    u_char reserved1f;
     char charsPerLine;
     char lineCount;
-    char unk22;
-    char unk23;
-    short unk24;
-    short unk26;
-    short unk28;
-    short unk2A;
-    short unk2C;
-    short unk2E;
+    char animationDuration;
+    char reserved23;
+    short frameX;
+    short frameY;
+    short frameWidth;
+    short frameHeight;
+    short speakerPause;
+    short speakerAnimation;
 } vs_battle_textBox;
 
 typedef struct {
     char cursorMemories[52];
-    char unk34[6];
+    char abilityUnlockCursors[6];
     struct {
         char currentItemCategory;
         char unk1;
@@ -158,21 +166,21 @@ typedef struct {
                 u_char page;
             } cursor;
             u_short value;
-        } unk2[8];
-    } unk3A;
+        } byCategory[8];
+    } inventoryCursors;
     char unk4C[4];
     char unk50;
-    char unk51[51];
+    char limbSelectionAndDimming[51];
     char selectedEquipment;
-    char unk85[25];
-    u_short unk9E;
-    char unkA0[0x12];
-    char unkB2[0x40];
+    char optionsRow[25];
+    u_short directionSelection;
+    char containerCursors[0x12];
+    char reservedB2[0x40];
 } D_800F4EE8_t;
 
 typedef struct {
-    short unk0;
-    short unk2;
+    short menuStatus;
+    short selectionKind;
     union {
         struct {
             u_int unk0_0 : 9;
@@ -191,15 +199,15 @@ typedef struct {
 } vs_battle_stringContext_t;
 
 typedef struct {
-    short unk0[6];
-    short unkC[2];
+    short gravityRange[6];
+    short dragRange[2];
     u_char unk10;
     u_char unk11;
-    u_char unk12;
-    u_char unk13;
-    u_char unk14;
-    u_char unk15;
-    u_char unk16[4];
+    u_char gravityCurve;
+    u_char dragCurve;
+    u_char trackCount;
+    u_char transformCount;
+    u_char timelineIds[4];
 } pFileBlock9;
 
 typedef struct {
@@ -214,65 +222,65 @@ typedef struct {
 } func_800CFE1C_t;
 
 typedef struct {
-    u_short unk0;
+    u_short tileCount;
     u_short dataIndex;
 } pFileBlock1Indices;
 
 typedef struct {
-    int unk0;
-    short unk4;
-    u_char unk6;
-    u_char unk7;
-    short unk8;
-    short unkA;
-    short unkC;
-    u_short unkE;
-    int unk10;
-    short unk14;
-    u_char unk16;
-    u_char unk17;
-    u_char* unk18;
-    pFileBlock1Indices* unk1C;
+    int reserved0;
+    short reserved4;
+    u_char frameTimer;
+    u_char frameFlags;
+    short frameOffsetX;
+    short frameOffsetY;
+    short reservedC;
+    u_short cursor;
+    int reserved10;
+    short rotation;
+    u_char textureIndex;
+    u_char reserved17;
+    u_char* program;
+    pFileBlock1Indices* textureInfo;
 } func_800D6CF_t;
 
 typedef struct {
-    u_char unk0;
-    u_char unk1;
-    u_char unk2;
-    u_char unk3;
+    u_char animationId;
+    u_char textureIndex;
+    u_char endEvent;
+    u_char tickEvent;
     u_int flags : 26;
     u_int transparencyCurve : 6;
-    u_char unk8;
-    u_char unk9;
-    u_char unkA;
-    u_char unkB;
-    u_char unkC;
-    u_char unkD;
-    u_char unkE;
-    u_char unkF;
-    u_char unk10;
-    u_char unk11;
-    u_char unk12;
-    u_char unk13;
-    u_char unk14;
-    u_char unk15;
-    u_char unk16;
-    u_char unk17;
-    short unk18[6];
-    short unk24[6];
-    short unk30[2];
-    short unk34[8][6];
+    u_char positionCurve;
+    u_char extentCurve;
+    u_char directionCurve;
+    u_char directionJitterCurve;
+    u_char speedCurve;
+    u_char forceCurve;
+    u_char accelerationCurve;
+    u_char attractionOffsetCurve;
+    u_char attractionJitterCurve;
+    u_char attractionCurve;
+    u_char massCurve;
+    u_char gravityScaleCurve;
+    u_char lifetimeCurve;
+    u_char countCurve;
+    u_char intervalCurve;
+    u_char innerExtentCurve;
+    short positionRange[6];
+    short extentRange[6];
+    short innerExtentRange[2];
+    short vectorRanges[8][6];
     short pairRanges[5][4];
-    short unkBC[2];
-    short unkC0[2];
+    short countRange[2];
+    short intervalRange[2];
     u_char rCurve;
     u_char gCurve;
     u_char bCurve;
-    u_char unkC7;
-    u_char unkC8;
-    u_char unkC9;
-    u_char unkCA;
-    u_char unkCB;
+    u_char reservedC7;
+    u_char transformIndex;
+    u_char attractionTransform;
+    u_char ringSegments;
+    u_char ringPositions;
 } vs_effects_ParticleDefinition;
 
 typedef union {
@@ -286,45 +294,45 @@ typedef union {
 } func_800D2904_curves;
 
 typedef struct {
-    VECTOR unk0;
-    VECTOR unk10;
-    int unk20;
+    VECTOR reserved0;
+    VECTOR reserved10;
+    int reserved20;
     u_int flags;
-    u_short unk28;
-    u_short unk2A;
-    SVECTOR unk2C;
-    VECTOR unk34;
-    VECTOR unk44;
-    u_char unk54[0x10];
-    MATRIX unk64;
-    u_char unk84[0x14];
-    VECTOR unk98;
-    VECTOR unkA8;
-    VECTOR unkB8;
-    VECTOR unkC8;
-    VECTOR unkD8;
-    VECTOR unkE8;
+    u_short savedFlags;
+    u_short reserved2a;
+    SVECTOR vector;
+    VECTOR aimPoint;
+    VECTOR spawnPoint;
+    u_char reserved54[0x10];
+    MATRIX aimMatrix;
+    u_char reserved84[0x14];
+    VECTOR position;
+    VECTOR extent;
+    VECTOR direction;
+    VECTOR directionJitter;
+    VECTOR innerExtent;
+    VECTOR baseDirection;
     SVECTOR forceMin;
-    SVECTOR unk100;
+    SVECTOR forceMax;
     SVECTOR accelerationMin;
     SVECTOR accelerationMax;
     int speedRange[2];
-    int unk120;
-    int unk124[2];
-    int unk12C[2];
-    int unk134[2];
+    int speed;
+    int massRange[2];
+    int gravityScaleRange[2];
+    int lifetimeRange[2];
     SVECTOR attractionOffset;
     SVECTOR attractionJitter;
     int attractionRange[2];
     func_800D2904_curves colorCurves;
-    u_char unk158[0x10];
-    int unk168;
-    int unk16C;
-    int unk170;
-    int unk174;
-    int unk178;
-    int unk17C;
-    u_char unk180;
+    u_char reserved158[0x10];
+    int transformIndex;
+    int attractionTransform;
+    int sinAngle0;
+    int sinAngle1;
+    int cosAngle0;
+    int cosAngle1;
+    u_char transparencyCurve;
     int ringSegments;
     int ringPositions;
 } vs_effects_ParticleEmitterScratch;
@@ -367,17 +375,20 @@ typedef struct {
     u_char* block11Data;
     void* block12Data;
     void* block13Data;
-    int unkCC;
-    void* unkD0;
+    int auxiliarySoundHandle;
+    union {
+        void* request;
+        void* soundTargets;
+    } targetData;
 } D_800F569C_t;
 
 typedef struct {
     VECTOR position;
     VECTOR lookAt;
-    int unk20;
-    int unk24;
-    int unk28;
-    int unk2C;
+    int shakeLateral;
+    int shakeVertical;
+    int shakeDepth;
+    int shakeRoll;
     int roll;
     int nearClip;
     int projectionDistance;
@@ -387,59 +398,59 @@ typedef struct {
 typedef struct func_800D2904_t {
     struct func_800D2904_t* previous;
     struct func_800D2904_t* next;
-    short unk8;
-    short unkA;
-    int unkC;
-    int unk10;
-    int unk14;
-    int unk18[3];
-    int unk24[3];
-    int unk30[3];
+    short mass;
+    short gravityScale;
+    int positionX;
+    int positionY;
+    int positionZ;
+    int velocity[3];
+    int force[3];
+    int acceleration[3];
     func_800D6CF_t sprite; /* the sprite state (the PS1's int unk3C[8]) */
-    int unk5C;
-    u_int unk60_0 : 8;
-    u_int unk60_8 : 4;
-    u_int unk60_12 : 4;
-    short unk62[3];
+    int flags;
+    u_int transparencyCurve : 8;
+    u_int variant : 4;
+    u_int reserved61High : 4;
+    short attractionTarget[3];
     short lifetime;
-    u_char unk6A;
-    u_char unk6B;
+    u_char transformIndex;
+    u_char attractionTransform;
     u_char endEvent;
     u_char tickEvent;
-    char unk6E[2];
-    int unk70;
-    func_800D2904_curves unk74;
+    char reserved6e[2];
+    int attraction;
+    func_800D2904_curves colorCurves;
 } func_800D2904_t;
 
 typedef struct {
-    int unk0;
-    int unk4;
-    int unk8;
-    int unkC;
-    int unk10;
-    int unk14;
-    int unk18;
-    int unk1C;
-    int unk20;
-    int unk24;
-    int unk28;
-    int unk2C;
-    int unk30;
-    u_char unk34;
-    u_char unk35;
-    u_char unk36;
-    u_char unk37;
-    MATRIX unk38;
-    MATRIX unk58;
-    u_char unk78[0x46];
-    short unkBE;
-    u_char unkC0[0x10];
+    int rotationXY;
+    int rotationZAndFlags;
+    int reserved8;
+    int reservedAndFrame;
+    int reserved10;
+    int reserved14;
+    int reserved18;
+    int positionX;
+    int positionY;
+    int positionZ;
+    int positionPad;
+    int reserved2C;
+    int reserved30;
+    u_char actor;
+    u_char bone;
+    u_char targetActor;
+    u_char targetBone;
+    MATRIX world;
+    MATRIX view;
+    u_char attachmentFacingAndSavedXYZ[0x46];
+    short savedPad;
+    u_char splineControls[0x10];
 } func_800CE714_t2_2;
 
 typedef struct {
-    u_short unk0;
-    u_short unk2;
-    func_8006CE70_t unk4;
+    u_short type;
+    u_short colorPreset;
+    func_8006CE70_t value;
 } D_800F53B8_t3_2;
 
 typedef struct {
@@ -451,56 +462,56 @@ typedef struct {
     /* 0x0 */ u_long* keys;
     /* 0x4 */ func_800D5780_t2 header;
     /* 0x6 */ short keyIndex;
-    /* 0x8 */ short unk8;
-    /* 0xA */ short unkA;
-    /* 0xC */ int unkC;
+    /* 0x8 */ short curveFrame;
+    /* 0xA */ short keyTimer;
+    /* 0xC */ int keyParameter;
 } func_800D5780_t;
 
 typedef struct {
     char trackCount;
-    char unk1;
+    char flags;
     short frame;
     int activeTracks;
     func_800D5780_t tracks[0];
 } vs_effects_EffectTimeline;
 
 typedef struct {
-    D_800F53B8_t3_2 unk0;
-    D_800F53B8_t3_2 unkC;
-    D_800F53B8_t3_2 unk18;
-    D_800F53B8_t3_2 unk24;
-    vs_effects_EffectTimeline* unk30;
-    func_800D4910_t* unk34;
+    D_800F53B8_t3_2 source;
+    D_800F53B8_t3_2 emitFrom;
+    D_800F53B8_t3_2 target;
+    D_800F53B8_t3_2 emitTo;
+    vs_effects_EffectTimeline* timeline;
+    func_800D4910_t* renderer;
     short effectId;
-    short unk3A;
-    int unk3C;
+    short phase;
+    int parameter;
 } D_800F53B8_t3;
 
 typedef struct vs_effects_EffectInstance {
     struct vs_effects_EffectInstance* next;
     struct vs_effects_EffectInstance* previous;
-    char unk8;
-    char unk9;
+    char particleCount;
+    char priority;
     u_short cursor; /* the script cursor: offset of the next command byte */
-    char* unkC;
-    char unk10[4];
-    u_int unk14_0 : 8;
-    u_int unk14_8 : 3;
-    u_int unk14_11 : 5;
-    u_int unk14_16 : 16;
-    func_800D2904_t* unk18;
-    func_800CE714_t2_2 unk1C[16];
+    char* script;
+    char registers[4];
+    u_int token : 8;
+    u_int busyBits : 3;
+    u_int childCount : 5;
+    u_int frame : 16;
+    func_800D2904_t* particles;
+    func_800CE714_t2_2 transforms[16];
     D_800F53B8_t3 context;
 } vs_effects_EffectInstance;
 
 typedef struct {
-    u_char unk0[0xC];
-    VECTOR unkC;
-    u_char unk1C[0x44];
-    u_int unk60 : 8;
-    u_int unk60_8 : 4;
-    u_int unk60_12 : 20;
-    u_char unk64[20];
+    u_char reserved0[0xC];
+    VECTOR position;
+    u_char reserved1C[0x44];
+    u_int transparency : 8;
+    u_int variant : 4;
+    u_int reserved61Bit4 : 20;
+    u_char reserved64[20];
 } func_800FB4C0_t;
 
 enum vs_battle_limbStatus {
@@ -616,12 +627,12 @@ void vs_menu_frameworkOpenLootEntryMenu(vs_battle_loot*);
 void vs_menu_frameworkOpenChestStorageMenu(int);
 void _setArtAndAbilityToUnlock(int art, int battleAbility);
 void vs_battle_displaySceneMessage(int, int, int);
-int func_800CB45C(void);
-void func_800CB50C(void);
+int vs_menu_pollSceneMessage(void);
+void vs_menu_closeSceneMessage(void);
 void vs_battle_showPuzzleTimer(void);
 void vs_battle_hidePuzzleTimer(void);
 void vs_battle_setHudHidden(int);
-void func_800CB7DC(void);
+void vs_effects_screenDistortionReleaseScreenOverlay(void);
 void vs_battle_rMemzero(void* arg0, int arg1);
 void vs_battle_rMemcpy(void* dest, void const* src, int size);
 
@@ -640,31 +651,31 @@ vs_battle_textBox* vs_battle_getTextBox(int arg0);
 void vs_battle_initTextBox(
     int id, int flags, int x, int y, int w, int h, int centerX, int centerY);
 int vs_battle_dismissTextBox(int);
-void vs_battle_renderImage(int xy, void* buffer, int wh);
+void vs_battle_renderImage(int xy, void* buffer, int wh, int kind, const char* name); /* kind: pc_image_kind; name: the image table's */
 void vs_effects_initEffectRuntime(void);
-int func_800CEEBC(void);
+int vs_effects_canStartTrack(void);
 int vs_effects_startEffectTrack(int);
 int vs_effects_beginActionEffect(func_800CF0E8_t*, int, int);
 void vs_effects_clearPrimaryEffects(void);
 int vs_effects_beginSecondaryEffects(func_800CF0E8_t*, int);
-int func_800CF48C(void);
-void func_800CF7A8(int, int, int, int);
-void func_800CF830(int, int);
-void func_800CF920(void);
+int vs_effects_primaryEffectPhaseOf(void);
+void vs_effects_makeBoneTrailRequest(int, int, int, int);
+void vs_fadeOutTrails(int, int);
+void vs_effects_clearActionEffectMode(void);
 int vs_battle_getTextLineLength(char* str);
 int vs_battle_validateShortcutSelection(int shortcut);
 void vs_render_updateGimImageSet(void);
 void vs_battle_showShortcutHud(void);
 void vs_battle_drawBattleHud(void);
 int vs_menu_frameworkOpenGameMenu(int menuState, int arg1);
-void func_800CB83C(void);
+void vs_menu_updateTextBoxes(void);
 int vs_effects_updateEffectRuntime(void);
 void vs_battle_addVecToSvec(VECTOR* arg0, SVECTOR* arg1, VECTOR* arg2);
 void vs_battle_lerp2DVector(short* src, int t, int* vec);
 void vs_battle_lerpSvector(short* src, int t, SVECTOR* vec);
 void vs_battle_lerpVector(short* src, int t, VECTOR* vec);
 int vs_battle_randUniformInt(int, int);
-int func_800CFE1C(short* arg0, int arg1);
+int vs_core_mathInterpolateShortPairQ7(short* arg0, int arg1);
 void vs_effects_advanceTextureAnimation(func_800D6CF_t* arg0);
 
 /**
@@ -693,7 +704,7 @@ void vs_battle_splineInterpolate(
 
 void vs_battle_svecToVec(SVECTOR* arg0, VECTOR* arg1);
 void vs_battle_vecToSvec(VECTOR* arg0, SVECTOR* arg1);
-void func_800D2ADC(vs_effects_EffectInstance*, int, int, int, func_800FB4C0_t*);
+void vs_effects_emitParticleEvent(vs_effects_EffectInstance*, int, int, int, func_800FB4C0_t*);
 void vs_effects_clearTextureAnimation(void* sprite); /* a func_800D6CF_t, cleared whole */
 void vs_effects_restartTextureAnimation(func_800D6CF_t* arg0, int arg1, int arg2);
 
@@ -701,7 +712,7 @@ extern u_short vs_battle_menuStrings[];
 extern char* vs_battle_limbNames[20]; /* the 20 limb names, by name index */
 extern char vs_battle_characterWidths[];
 extern u_short vs_battle_statusStrings[];
-extern char D_800EB9AE;
+extern char vs_battle_hudStatusIconsHidden;
 extern char vs_battle_hudHidden;
 extern int vs_battle_hudSlideOffset;
 extern vs_battle_lootListNode* vs_menu_frameworkLootLists;
@@ -710,7 +721,7 @@ extern vs_battle_menuItem_t* vs_battle_menuItems;
 extern char vs_battle_rowAnimationSteps[];
 extern int vs_battle_hudGaugeLabelPositions[];
 extern char vs_battle_hudGaugeLabelWidths[];
-extern char D_800EBC00[];
+extern char vs_battle_hudGaugeLabelTextureOffsets[];
 extern u_short vs_battle_statusIconTexOffsets[];
 extern u_int vs_battle_limbStatusColors[];
 extern char vs_battle_animationIndices[];
@@ -722,7 +733,7 @@ extern char vs_battle_cursorBrightnessAnimation[];
 extern char vs_battle_chainAbilityOffsets[16];
 extern char vs_battle_defenseAbilityOffsets[16];
 extern char vs_battle_shortcutInvoked;
-extern char D_800F4E6B;
+extern char vs_menu_saveLocationId;
 extern int* vs_battle_rowTypeBuf;
 extern char vs_battle_unlockedBreakArt;
 extern char* vs_battle_stringBuf;
@@ -732,9 +743,9 @@ extern D_800F18EC_t vs_menu_frameworkActionSelection;
 extern int vs_menu_frameworkActionRestrictions;
 extern D_800F4EE8_t vs_menu_frameworkMenuMemory;
 extern char vs_battle_unlockedBattleAbility;
-extern char D_800F4FDB;
+extern char vs_menu_frameworkStateOpened_without_main_menu;
 extern D_800F569C_t* vs_effects_package;
-extern D_800F569C_t D_800F56C8;
+extern D_800F569C_t vs_effects_actionPackage;
 extern vs_battle_textBox vs_battle_textBoxes[];
 extern vs_effects_EffectInstance* vs_effects_primaryInstances; /* the effect scripts, the first of a list */
 /* The particle emitter's working record (the PS1 kept it in the scratchpad at 0x1F8001D0). */

@@ -10,6 +10,7 @@
 // lighting (scaled by `baked`). "Suggest from vertex colours" dumps the
 // captured room and runs pc/tools/estimate_lights.py, which writes the old
 // one-line light format read here.
+#include "view.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,7 @@
 #include <unordered_map>
 #include "pc_paths.h"
 #include "light_list.h"
+#include "studio.h"
 #include "window_pattern.h"
 #include "emissive.h"
 #include "emissive_internal.h"
@@ -34,6 +36,7 @@
 #include "imgui_internal.h" /* the hovered window, for drops on the view */
 #include "ui/ui_shell.h" /* pc_ui_shell_wants_mouse */
 #include "dev_state.h"
+#include "render_thread.h"
 #include "ImGuizmo.h"
 #include "editor_overlays.h"
 #include "probe_gi.h"
@@ -61,9 +64,8 @@ int pc_scene_camera_get(float rotation[3][3], float translation[3], float* h, fl
 int pc_scene_camera_inverse(float inverse[3][3]);
 int pc_scene_dump(const char* path);
 int pc_scene_triangles(void);
-int pc_hw_pick(float vram_x, float vram_y, float* sz, float normal[3]);
+int pc_hw_pick(float vram_x, float vram_y, float* sz, float normal[3], float at[2]);
 extern int pc_gl_view[4], pc_gl_display[4];
-extern int pc_gte_widescreen;
 }
 
 namespace rood_lights {
@@ -248,9 +250,17 @@ static void suggest(bool wait = false)
     }
 }
 
-/* Follow room changes (called every presented frame). */
+/* Follow room changes (called every presented frame). The room's lights, layers and fog are the game thread's: loading them
+ * from the renderer thread (async) races the game thread's own load and corrupts the heap, so a call there is refused and
+ * reported (widescreen_smoke reads the log); the renderer reads what it needs from the present header. */
 void rood_lights::track_room()
 {
+    if (pc_rt_on_thread()) {
+        static std::atomic<bool> told { false };
+        if (!told.exchange(true))
+            pc_render_guard_refuse("[lights] error: room tracking called from the renderer thread (refused)\n");
+        return;
+    }
     if (!pc_dev_state) {
         finish_suggest();
         return;
@@ -483,7 +493,7 @@ bool camera(Camera& c)
 {
     if (!pc_scene_camera_get(c.r, c.t, &c.h, &c.ox, &c.oy) || pc_gl_view[2] <= 0 || pc_gl_display[2] <= 0)
         return false;
-    c.hx = c.h * (pc_gte_widescreen ? 0.75f : 1.0f);
+    c.hx = c.h * pc_view_k(pc_view_n());
     for (int i = 0; i < 4; i++)
         c.view[i] = (float)pc_gl_view[i];
     c.display[0] = (float)pc_gl_display[2];
@@ -567,9 +577,11 @@ bool surface_at(const Camera& c, ImVec2 mouse, float world[3], float normal_worl
 {
     float sx = (mouse.x - c.view[0]) * c.display[0] / c.view[2];
     float sy = (mouse.y - c.view[1]) * c.display[1] / c.view[3];
-    float sz, n[3];
-    if (!pc_hw_pick(pc_gl_display[0] + sx, pc_gl_display[1] + sy, &sz, n))
+    float sz, n[3], at[2];
+    if (!pc_hw_pick(pc_gl_display[0] + sx, pc_gl_display[1] + sy, &sz, n, at))
         return false;
+    /* (the point the pixel under the mouse shows: its depth is that point's, not the mouse's own spot in it) */
+    sx = at[0] - pc_gl_display[0], sy = at[1] - pc_gl_display[1];
     float v[3] = { (sx - c.ox) * sz / c.hx, (sy - c.oy) * sz / c.h, sz };
     to_world(c, v, world, false);
     to_world(c, n, normal_world, true);
@@ -1680,8 +1692,10 @@ struct Candidate {
     float importance; /* higher first; < 0: always kept */
     float shadow_skip; /* extent_up.w: shadow rays stop this short of the light (its fixture) */
     std::string key; /* actor id / light index: the hysteresis */
+    bool studio = false; /* the model studio's own light (pc_lights_studio): the room's light_intensity does not scale it */
 };
 std::vector<Candidate> candidates;
+std::vector<Light> studio_lights; /* the studio look's lights and the pointer light, set by studio.cpp each render */
 int dropped_lights; /* left out by the present path's budget last frame */
 int wanted_lights; /* lights the room wants (before any budget) */
 /* Per budget: the lights it kept last frame (hysteresis). */
@@ -1732,9 +1746,25 @@ extern "C" int pc_lights_wanted(void) { return wanted_lights; }
 static int last_dropped;
 extern "C" int pc_lights_last_dropped(void) { return last_dropped; }
 extern "C" void pc_lights_set_dropped(int n) { dropped_lights = n; }
+extern "C" void pc_lights_studio(const pc_studio_light* in, int n)
+{
+    std::vector<Light> next;
+    for (int i = 0; i < n; i++) {
+        Light l;
+        l.type = in[i].type < 0 ? 0 : in[i].type > 2 ? 2 : in[i].type;
+        for (int k = 0; k < 3; k++)
+            l.position[k] = in[i].position[k], l.direction[k] = in[i].direction[k], l.color[k] = in[i].color[k];
+        l.intensity = in[i].intensity, l.radius = in[i].radius, l.size[0] = in[i].size[0], l.size[1] = in[i].size[1];
+        l.cone = in[i].cone > 0 ? in[i].cone : 45, l.inner = in[i].inner;
+        l.shadows = in[i].shadows != 0;
+        next.push_back(l);
+    }
+    studio_lights.swap(next);
+}
 extern "C" int pc_lights_world(float position[][4], float color[][4], float direction[][4],
     float extent_right[][4], float extent_up[][4], int shadows[], int max)
 {
+    PC_PRESENT_GUARD("pc_lights_world");
     last_dropped = 0;
     if (!pc_lights_enabled)
         return 0;
@@ -1799,6 +1829,8 @@ extern "C" int pc_lights_world(float position[][4], float color[][4], float dire
             if (e.enabled)
                 candidates.push_back({ from_eval(e), e.light_size, -1, e.shadow_skip, std::string() });
     }
+    for (const Light& l : studio_lights)
+        candidates.push_back({ l, 0, -1, 0, std::string(), true });
     wanted_lights = (int)candidates.size();
     if ((int)candidates.size() > max) {
         /* Over this path's budget: the most important, with hysteresis. */
@@ -1843,7 +1875,7 @@ extern "C" int pc_lights_world(float position[][4], float color[][4], float dire
         light_frame(l, forward, right, up);
         for (int i = 0; i < 3; i++) {
             position[n][i] = l.position[i];
-            color[n][i] = l.color[i] * l.intensity * pc_lights_master;
+            color[n][i] = l.color[i] * l.intensity * (c.studio ? 1.0f : pc_lights_master);
             direction[n][i] = forward[i];
             extent_right[n][i] = right[i] * l.size[0] * 0.5f;
             extent_up[n][i] = up[i] * l.size[1] * 0.5f;

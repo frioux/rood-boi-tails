@@ -8,12 +8,12 @@
  * engine starts afresh in that room (vs_main_jumpToBattle, as the load menu
  * does: MENU7 260.c), whose entry script then plays the scene as in the
  * story. From the title it is New Game with the same two things set when the
- * title exits (main.c vs_main_execTitle). The sound effect sets the scripts
+ * title exits (main.c _runTitle). The sound effect sets the scripts
  * before it loaded and left loaded (ops 0x85 / 0x88; the scenes after them
  * play those sounds without loading them) are loaded with the room. A
  * trigger's scene (a cell stepped on, something examined) starts the same
  * way and, once the room's entry script is done, its event is started as
- * the trigger starts one (vs_event_evaluateRoomEventTriggers, func_80073898). An EVT file a
+ * the trigger starts one (vs_event_evaluateRoomEventTriggers, vs_event_enterQueuedOrPreparedCutscene). An EVT file a
  * script chains to is reached by playing its script (cutscene.cpp follows
  * it). The flags, the room and the sounds come from
  * pc/assets/cutscenes/story.json (pc/tools/story_scan.py). */
@@ -24,10 +24,10 @@
 
 extern char vs_event_playbackPhase;         /* the event runner's state (0: none) */
 extern short vs_event_roomChangeState;        /* a script's room change under way */
-extern char D_800F4BA8;         /* the running event blocks the triggers */
+extern char vs_event_isDirectEventRequest;         /* the running event blocks the triggers */
 extern u_short vs_event_eventSource;      /* the event's source: 0 EVT file, 1 room script, 2 door script */
 extern short _evtFile;          /* the EVT file / door script index */
-void func_80073898(void);
+void vs_event_enterQueuedOrPreparedCutscene(void);
 extern int pc_game_phase; /* boot_runtime.c: 0 the game, 1 the title, 2 an idle demo */
 extern _mpdRoomDoorSection_t vs_field_pendingDestinationDoor; /* where the player is (the last door's destination) */
 
@@ -85,6 +85,9 @@ void pc_story_cancel(void)
 /* The take is under way (or it gave up): idle again. */
 void pc_story_done(void) { phase = STORY_IDLE; }
 
+static int roomSoundSlot;
+static int roomSoundWaits;
+
 static void apply(void)
 {
     signed char* state = (signed char*)&vs_main_stateFlags;
@@ -94,6 +97,8 @@ static void apply(void)
     memcpy(&vs_state_savedEntryDoor, door, sizeof door);
     pc_game_phase = 0; /* (an idle demo is a game now) */
     story_log("[story] starting in zone %d room %d%s", door[0], door[1], event >= 0 ? " (then its event)" : "");
+    roomSoundSlot = 0;
+    roomSoundWaits = 0;
     phase = STORY_BOOTING;
     ++boots;
 }
@@ -110,52 +115,69 @@ void pc_story_title_exit(int start_state)
  * game starts it afresh (does not return). */
 static int idle_frames; /* frames the room has had no event (a trigger's scene waits for that) */
 static void start_event(void);
+static int releasingSoundSlot;
+
+int pc_story_frame_waiting(void)
+{
+    return releasingSoundSlot != 0;
+}
+
 void pc_story_frame(void)
 {
-    int slot;
-    if (phase == STORY_LOADED && event >= 0) {
-        /* (the field's own place, pc_story_field_poll, is not reached while a room only events lead to
-         * is still dark: no script fades it in until the event runs) */
-        idle_frames = vs_event_playbackPhase == 0 && vs_event_roomChangeState == 0 ? idle_frames + 1 : 0;
-        if (idle_frames >= 60)
-            start_event();
-        return;
+    if (!releasingSoundSlot) {
+        if (phase == STORY_LOADED && event >= 0) {
+            /* Some rooms are dark until the scene event starts and never reach the field trigger. */
+            idle_frames = vs_event_playbackPhase == 0 && vs_event_roomChangeState == 0 ? idle_frames + 1 : 0;
+            if (idle_frames >= 60)
+                start_event();
+            return;
+        }
+        if (phase != STORY_PENDING || vs_event_roomChangeState != 0)
+            return;
+        apply();
+        releasingSoundSlot = 1;
     }
-    if (phase != STORY_PENDING || vs_event_roomChangeState != 0)
-        return;
-    apply();
-    /* A scene may be playing with its sound effect sets loaded: the heap they are in starts afresh, and a
-     * set still marked loaded is not loaded again (vs_main_loadSfxSlot), so they go first. */
-    for (slot = 1; slot <= 3; ++slot) {
-        while (vs_main_freeSfxQueueSlot(slot) == 1)
-            vs_main_gametimeUpdate(0);
-        vs_main_freeSfx(slot);
+
+    /* The battle restart replaces the heap. Release each sound set before
+     * rebuilding it, waiting one field when its queue still owns it. */
+    while (releasingSoundSlot <= 3) {
+        if (vs_main_freeSfxQueueSlot(releasingSoundSlot) == 1)
+            return;
+        vs_main_freeSfx(releasingSoundSlot);
+        ++releasingSoundSlot;
     }
+    releasingSoundSlot = 0;
     vs_main_freeMusic(1);
     vs_main_jumpToBattle();
 }
 
-/* room_warp.c pc_room_warp_room_loaded: the room's sections are in, its
- * entry trigger is next. The sound effect sets are loaded now (waiting as
- * the room's own loads do). */
-void pc_story_room_loaded(void)
+/* The room loader polls the scene's existing sound requests between fields. */
+int pc_story_room_load_step(void)
 {
-    int slot;
     if (phase != STORY_BOOTING)
-        return;
-    for (slot = 1; slot <= 3; ++slot) {
-        int waits = 0;
-        if (sounds[slot - 1] <= 0)
+        return 1;
+    while (roomSoundSlot < 3) {
+        int slot = roomSoundSlot + 1;
+        if (sounds[roomSoundSlot] <= 0) {
+            ++roomSoundSlot;
             continue;
-        vs_main_loadSfxSlot(sounds[slot - 1], slot);
-        while (vs_main_freeSfxQueueSlot(slot) == 1 && ++waits < 600)
-            vs_main_gametimeUpdate(0);
-        story_log("[story] sound set %d in slot %d%s", sounds[slot - 1], slot, waits >= 600 ? ": not loaded" : "");
+        }
+        if (roomSoundWaits == 0)
+            vs_main_loadSfxSlot(sounds[roomSoundSlot], slot);
+        if (vs_main_freeSfxQueueSlot(slot) == 1 && ++roomSoundWaits < 600)
+            return 0;
+
+        story_log("[story] sound set %d in slot %d%s", sounds[roomSoundSlot], slot,
+            roomSoundWaits >= 600 ? ": not loaded" : "");
+        ++roomSoundSlot;
+        roomSoundWaits = 0;
     }
     if (sounds[3] > 0)
         vs_main_setCurrentSfx(sounds[3]);
+    roomSoundSlot = 0;
     phase = STORY_LOADED;
     story_log("[story] zone %d room %d loaded", vs_field_pendingDestinationDoor.zndId, vs_field_pendingDestinationDoor.mpdId);
+    return 1;
 }
 
 /* room_warp.c pc_room_warp_poll (the field, where triggers start events):
@@ -174,9 +196,9 @@ static void start_event(void)
     _evtFile = (short)(event & 0xFFF);
     vs_event_eventSource = (u_short)(event >> 12);
     vs_event_playbackPhase = 1;
-    D_800F4BA8 = 0;
+    vs_event_isDirectEventRequest = 0;
     phase = STORY_STARTED;
     idle_frames = 0;
     story_log("[story] event %#x started", event);
-    func_80073898();
+    vs_event_enterQueuedOrPreparedCutscene();
 }

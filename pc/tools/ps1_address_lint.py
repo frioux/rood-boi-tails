@@ -46,7 +46,7 @@ RULES = {
     # pad.at(T, off) and pad.many(T, off) are the checked form and not counted
     "pad_offset": re.compile(r"\bpad\.addr\(|\bPC_PAD\(|\bSCRATCH_AT\("),
     # the overlays that stay shared after S3b (the checked form of the above): each is a place where two owners really use the
-    # same pad bytes at different times, listed in pc/docs/memory_layouts/s3b-pad-overlays.tsv; a single-owner use is a named
+    # same pad bytes at different times; a single-owner use is a named
     # native struct instead (vs_nav, vs_move) or a local, so the count falls as those are split out
     # a read or write of the pad's blocks (vs_pad, vs_xform, vs_collision) by byte offset from C, where the typed Zig views cannot be
     # followed: a host unit that reads by offset goes stale when the writers move (memory lane S3b, actor_native.c); counted so a
@@ -78,12 +78,30 @@ RULES = {
         r"|->(?:poly\.)?tag\s*=(?!=)|\.tag\s*=(?!=)|\bdrawMode\s*=(?!=)|\|\s*0[xX]0[0-9a-fA-F]000000\b"
         # a command or link byte shifted into a packet's top byte as a constant (the Zig printers: (96 << 24), (0xE1 << 24))
         r"|\(\s*(?:0[xX](?:[2-7][0-9a-fA-F]|[eE][1-6])|(?:3[2-9]|[4-9][0-9]|1[01][0-9]|12[0-7]))\s*<<\s*24\s*\)"),
+    # T16: named SDK/BIOS entry points in PC code, including declarations and
+    # definitions. The VRAM transfers and packet macros have their own rules.
+    "sdk_bios_entry": re.compile(
+        r"\bpsx_long\s+erase\b|"
+        r"\b(?:__main|VSync(?:Callback)?|ResetCallback|SetVideoMode|GetVideoMode"
+        r"|Fnt(?:Load|Open|Flush|Print)|DrawPrim|GetTPage|GetClut|SetDrawArea"
+        r"|TermPrim|Set(?:Poly|Sprt|Line|Tile|SemiTrans|Draw(?:Mode|Move|Stp|TPage))\w*"
+        r"|DrawSync(?:Callback)?|ResetGraph|SetGraphDebug|SetDumpFnt|SetDispMask|PutDrawEnv|PutDispEnv"
+        r"|EnterCriticalSection|ExitCriticalSection|PadInitDirect|PadGetState|PadSetAct"
+        r"|InitGeom|(?:Init|Start)CARD|_bu_init|SystemError"
+        r"|(?:Open|Close|Enable|Disable|Test|Deliver|UnDeliver)Event"
+        r"|(?:Set|Get|Start|Stop|Reset)RCnt|_card_(?:clear|format|info|load)"
+        r"|pc_psx_(?:open|read|write|close|rename)|firstfile|nextfile"
+        r"|ApplyMatrixLV|CompMatrix(?:LV)?|NormalClip|OuterProduct0|RotMatrix(?:YXZ)?(?:_gte)?"
+        r"|ScaleMatrix|SetFogNear|SetGeom(?:Offset|Screen)|SetRotMatrix"
+        r"|SquareRoot12|TransMatrix|VectorNormal(?:SS)?|ratan2|rcos|rsin"
+        r"|Cd[A-Z]\w*|Ds[A-Z]\w*|Spu(?:Get|Set|Start|Quit|Init|Read|Write|Malloc|Free|Transfer|Is)\w*|SsUt[A-Z]\w*|DecDCT\w*)\b"),
+    # The deterministic game RNG was exposed under the SDK's libc names.
+    "sdk_random": re.compile(r"\b(?:srand|rand)\s*\("),
     # Ordering tables (PS1_Ties.md T4): the frame is typed draw items ordered by their slot (pc/src/draw_items.c), not packets the host walks. The calls
     # that made, linked and drew a table by the SDK's names, and the libgpu macros that link a packet: nothing in the game or the engine uses them
     # (the frame's tables are pc_frame_table_clear and pc_frame_table_draw, boot_sdk.c). Baseline 0: it is not allowed to rise.
     "ordering_table": re.compile(r"\b(?:ClearOTagR?|DrawOTag\w*|AddPrims?|catPrim|termPrim|setaddr|getaddr|pc_frame_splice)\b"),
-    # The packet-to-item decoder (pc_frame_add_packets, the claims' word commands in hud_bridge.c): it only shrinks, as the
-    # printers and the screens that need it move to items.
+    # The retired GP0-to-item decoder. Game and classic claim drawing submit typed items.
     "lift_bridge": re.compile(r"\bpc_frame_add_packets\s*\("),
     # The VRAM lane (pc/docs/plans/2026-11-17-vram.md, T5): the game's 1024 x 512 array and the calls that move pixels in and out of it.
     # vram_direct: a reader that indexes a VRAM image by hand (`vram[...]`, `vram + y * 1024`): the readers go through pc/src/vram_texels.h (T5-1);
@@ -105,27 +123,61 @@ RULES = {
     # game publishes and the game never reads the renderer; what is left are hints going one way (the widescreen anchors, the opacity setting)
     # that become fields of what the game publishes. Counted so that it only falls.
     "renderer_symbol": re.compile(r"\b(?:pc_hw_\w+|pc_hwc_\w+|pc_vk_\w+|pc_rq_\w+|pc_native_(?:vram|room|actors|objects|shadows|effects|blend)\w*|render_(?:list|mesh|instance|scene)\w*|pc_gpu_\w+)\b"),
+    # vram_reader (native renderer plan, K6b): a reader that indexes a VRAM image through the raw-texel helpers (vram_texels.h) instead of the provider's
+    # resources (tex_provider.h: pc_tex_layer, pc_tex_clut, pc_tex_colour_at, the box and palette readers). Only the provider, the renderer's own module
+    # and the sync/diagnostic readers of the VRAM module itself are left out; counted so that it only falls.
+    "vram_reader": re.compile(r"\b(?:pc_vram_(?:at|row|clut)|pc_tex_(?:index_at|index|colour))\s*\("),
+    # The display's 4:3 assumptions (T6, pc/docs/plans/2026-12-05-t6-display.md): the widescreen flag read where a viewport record belongs (the flag,
+    # the renderer's copies of it), the 3/4 squeeze and the 54-pixel culling margin written as numbers, the 1280-or-960 layout width and the
+    # 427-or-320 / 16-or-4 picture shapes, and the anchoring hints that patch single pieces to an edge (PC_ANCHOR_*, PC_MENU_EDGE*,
+    # PC_GTE_UNNARROWED, PC_UPLOAD_AS, the anchor calls). One viewport record (aspect, squeeze, margin, half width) carried with the frame replaces
+    # them; counted so that it only falls.
+    "display_4x3": re.compile(
+        r"\bpc_gte_widescreen(?:\(\)\.\*)?|\bgte_widescreen\b|\bhw_wide\b|\bcamera\.widescreen\b|->widescreen\b|\bsky_now\.widescreen\b"
+        r"|\bPC_WIDESCREEN_MARGIN\b|\belse 54\b|\?\s*54\s*:\s*0"
+        r"|\?\s*0\.75f\s*:\s*1\.0f|centre\)\s*\*\s*0\.75f|edge\)\s*\*\s*0\.75f|centre\s*\+\s*\([^;]*\*\s*0\.75f|\*\s*\(4\.0f\s*/\s*3\.0f\)"
+        r"|\bhh\s*\*\s*0\.75f|\bh\s*\*\s*0\.75f;"
+        r"|1280\.0f\s*:\s*960\.0f|wide\s*\?\s*427\b|\?\s*16\s*:\s*4|\?\s*9\s*:\s*3"
+        r"|\bPC_ANCHOR_[A-Z_]+|\bPC_MENU_EDGE(?:_NOW)?\s*\(|\bPC_MENU_EDGE_(?:LEFT|RIGHT|GAME)\b|\bPC_GTE_UNNARROWED\b|\bpc_gte_unnarrow_x\b"
+        r"|\bPC_UPLOAD_AS\b|\bpc_hw_anchor_packets\b|\bpc_frame_anchor\b|\bpc_menu_edge_call\b"),
     "vram_readback": re.compile(r"\b(?:pc_hw_sync(?:_store|_texture|s)?|pc_hwc_fence_sync|pc_rq_readback_apply|pc_hw_capture_read|rvram_apply|pc_hw_stale\w*|pc_hwc_stale\w*)\b"),
+    # The texture space (T5, pc/docs/plans/2026-12-22-t5-texture-space.md): no array is left, but textures and palettes are still placed and named by
+    # positions in the PS1's 1024 x 512 16-bit space. texture_space_calls: the operations that take a rectangle of that space (uploads, reads of it or
+    # of the drawn frame, copies inside it, the palette loader that writes its rows); texture_space_words: the texture page and palette (CLUT) words
+    # that name a place in it (the libgpu macros that build them, the provider's page helper, and the fields and variables that carry them);
+    # texture_window: the texture window, the PS1's wrap inside a page. The native model names textures and palettes as objects with their own
+    # sizes; counted so that they only fall.
+    "texture_space_calls": re.compile(r"\b(?:pc_texture_upload|pc_palette_upload|pc_picture_upload|pc_surface_upload|image\.upload|pc_vram_read(?:_area)?|pc_frame_read|pc_vram_transfer|pc_frame_move|vs_main_loadClut)\s*\("),
+    "texture_space_words": re.compile(r"\b(?:getTPage|GetTPage|getTPageN|getClut|GetClut|setTPage|setClut|setDrawTPage|pc_tex_tpage4)\s*\("
+                                      r"|\b(?:tpage|clut|tpageId|clutId|texPage|tpage_word|clut_word)\b"),
+    "texture_window": re.compile(r"\b(?:SetTexWindow|setTexWindow|DR_TWIN|PC_ITEM_WINDOW)\b"),
 }
+# These two consumers call the BIOS file functions through names shared by
+# native I/O. build_boot.py maps their open/read/write/close/rename at compile time.
+SDK_CARD_CLIENTS = {"pc/src/game/MENU/MENU7.PRG/260.c", "pc/src/game/TITLE/TITLE.PRG/22C.c"}
+SDK_CARD_CALLS = re.compile(r"\b(?:open|read|write|close|rename|erase)\s*\(")
+
 # Rules that count only under a path (the others count in every tree).
-ONLY_UNDER = {"renderer_symbol": ("game/", "pc/src/game/"), "vram_frame_readers": ("pc/src/game/TITLE/", "pc/src/game/MENU/MENU5.PRG/", "pc/src/game/MENU/MENU7.PRG/"),
+ONLY_UNDER = {"sdk_random": ("game/", "pc/src/game/", "pc/src/boot_sdk.c"),
+              "renderer_symbol": ("game/", "pc/src/game/"), "vram_frame_readers": ("pc/src/game/TITLE/", "pc/src/game/MENU/MENU5.PRG/", "pc/src/game/MENU/MENU7.PRG/"),
               "cpu_raster": ("pc/src/boot_polygons.inc", "pc/src/boot_lines.inc")} # (the files are gone: 0)
 # Rules that leave out paths: the SDK's own libgpu and the walker that draws the packets (they are what the game's
 # packets are for, T16), and the typed items' lowering to packets (it goes when a renderer takes items directly).
 SKIP_FOR = {# the PS1 build's own register map and SDK sources (the decompilation matches them; the PC build compiles none of them: the sound
             # driver reaches the chip through hw.h's SPU_REG and pc_spu_regs, and the root counters, pad and MDEC-DMA calls are replaced)
-            "io_register": ("pc/src/game/include/hw.h", "pc/src/game/SLUS_010.40/libapi/COUNTER.c", "pc/src/game/SLUS_010.40/libpad/PADMAIN.c",
-                            "pc/src/game/SLUS_010.40/libpad/WAITRC2.c", "pc/src/game/TITLE/TITLE.PRG/libpress/LIBPRESS.c"),
+            "io_register": ("pc/src/game/include/hw.h", "pc/src/game/TITLE/TITLE.PRG/libpress/LIBPRESS.c"),
             "ordering_table": ("pc/src/game/SLUS_010.40/libgpu/",),
             "vram_direct": ("pc/src/boot_runtime.c", "pc/src/gpu_hw.c", "pc/src/hw_cmd.c", "pc/src/renderer_rq.c", "pc/src/boot_window.c", "pc/src/vk_hw.c", "pc/src/vram_texels.h"),
             "vram_pointer": ("pc/src/boot_runtime.c", "pc/src/gpu_hw.c"),
+            "vram_reader": ("pc/src/vram_texels.h", "pc/src/tex_provider.c", "pc/src/gpu_hw.c", "pc/src/boot_runtime.c", "pc/src/hw_cmd.c", "pc/src/renderer_rq.c",
+                            "pc/src/boot_window.c", "pc/src/vk_hw.c"),
             "vram_sdk_calls": ("pc/src/game/SLUS_010.40/libgpu/", "pc/src/boot_sdk.c"),
             "gpu_packet_writes": ("pc/src/game/SLUS_010.40/libgpu/", "pc/src/boot_sdk.c", "pc/src/boot_runtime.c",
                                   "pc/src/boot_gpu_polygons.inc", "pc/src/boot_gpu_lines.inc", "pc/src/gpu_hw.c",
                                   "pc/src/draw_items.c",
                                   # not GPU packets: the SPU's registers and volume words, the movie library's data words,
                                   # and the classic layer's own records (a `.tag` field of its suppression list)
-                                  "pc/src/game/SLUS_010.40/libspu/", "pc/src/game/SLUS_010.40/25AC.c",
+                                  "pc/src/game/SLUS_010.40/25AC.c",
                                   "pc/src/game/TITLE/TITLE.PRG/libpress/", "pc/src/classic/classic_parity.c")}
 COMMENTS = re.compile(r'"(?:\\.|[^"\\\n])*"|/\*.*?\*/|//[^\n]*', re.S)
 
@@ -180,6 +232,8 @@ def scan():
                 if not name.startswith(ONLY_UNDER.get(rule, "")) or name.startswith(SKIP_FOR.get(rule, ("\0",))):
                     continue
                 found = pattern.findall(line)
+                if rule == "sdk_bios_entry" and name in SDK_CARD_CLIENTS:
+                    found += SDK_CARD_CALLS.findall(line)
                 if found:
                     counts[rule] += len(found)
                     hits[rule].append((name, number, line.strip()[:110]))

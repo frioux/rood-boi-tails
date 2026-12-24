@@ -6,12 +6,12 @@ const c = @import("c_40564");
 
 /// Reads the packet cursor from the cursor (vs_battlePacketBegin).
 fn packetBegin() *v.DR_MOVE {
-    return @ptrCast(@alignCast(common.scratch.get().unk0));
+    return @ptrCast(@alignCast(common.scratch.get().nextPrim));
 }
 
 /// Stores the packet cursor past `p` into the cursor (vs_battlePacketEnd).
 fn packetEnd(p: *v.DR_MOVE) void {
-    common.scratch.get().unk0 = psx.at(p, 1);
+    common.scratch.get().nextPrim = psx.at(p, 1);
 }
 
 /// orig: vs_actors_textureOverlayMove (pc/src/game/BATTLE/BATTLE.PRG/40564.c)
@@ -20,21 +20,18 @@ pub fn vs_actors_textureOverlayMove(index: c_int, arg: [*c]u8) callconv(.c) void
     // The actor pointer is only dereferenced inside the branch, as in the C.
     const actorPtr: ?*v.D_800F4538_t = psx.at(v.g.vs_actors_actorRecords(), index).*;
 
-    if (v.g.D_800F2450()[v.g.vs_actors_sharedSequenceBankIndex().*] != 0) {
+    if (v.g.vs_actors_sharedSequenceBankTexturePages()[v.g.vs_actors_sharedSequenceBankIndex().*] != 0) {
         const actorStruct = actorPtr.?;
-        // The part records (texMapOverlays) as bytes.
-        const actor: [*]u8 = @ptrCast(&actorStruct.texMapOverlays);
-
+        const row_offsets: *[3]u8 = @ptrCast(&actorStruct.textureRowOffsets);
+        const selected = v.g.vs_actors_sharedSequenceBankIndex().*;
+        const part = psx.at(&actorStruct.texMapOverlays, arg[1]);
         var srcX: c_int = arg[2];
-        var srcY: c_int = arg[3];
-        srcY +%= @as(c_int, psx.fieldAt(u8, &actorStruct.unk183C, @as(isize, v.g.vs_actors_sharedSequenceBankIndex().*) + 2).*);
+        const srcY: c_int = @as(c_int, arg[3]) +% @as(c_int, psx.at(row_offsets, selected).*);
+        var dstX: c_int = part.x;
+        var width: c_int = part.w;
+        const height: c_int = part.h;
 
-        const partOff: usize = @as(usize, arg[1]) * 4;
-        var dstX: c_int = actor[partOff];
-        var width: c_int = actor[partOff + 2];
-        const height: c_int = actor[partOff + 3];
-
-        if (psx.getBits(actorStruct, "unk5AC_27") == 0) {
+        if (psx.getBits(actorStruct, "is8bitTexture") == 0) {
             srcX = @divTrunc(srcX, 4);
             width = @divTrunc(width, 4);
             dstX = @divTrunc(dstX, 4);
@@ -44,14 +41,14 @@ pub fn vs_actors_textureOverlayMove(index: c_int, arg: [*c]u8) callconv(.c) void
             dstX = @divTrunc(dstX, 2);
         }
 
-        const slot: usize = actorStruct.unk5BB;
+        const slot: usize = actorStruct.textureSlot;
         if (c.pc_table_index_ok("actor texture slots", @intCast(slot), 24, "actor texture slot", slot, 0) == 0) return;
         const packet = packetBegin();
 
         var place: c.pc_nm_texture_slot = undefined;
         if (c.pc_nm_actor_texture_slot(@intCast(slot), &place) == 0) return;
-        const py: c_int = actor[partOff + 1];
-        const page: c_int = v.g.D_800F2450()[v.g.vs_actors_sharedSequenceBankIndex().*];
+        const py: c_int = part.y;
+        const page: c_int = v.g.vs_actors_sharedSequenceBankTexturePages()[v.g.vs_actors_sharedSequenceBankIndex().*];
 
         var rect: v.RECT = undefined;
         rect.y = psx.conv(i16, srcY +% 256);

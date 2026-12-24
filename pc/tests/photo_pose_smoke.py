@@ -3,17 +3,12 @@
 
     python3 pc/tests/photo_pose_smoke.py [--card pc/save/card1.mcd] [--out DIR]
 
-Photo mode's camera is the stick's, and each camera step is a render: the game run for a vsync from the held moment,
-then rewound. The game sees no buttons in a render, but analog_move.c read the left stick directly, so the render
-walked Ashley and ran her stride at the stick's pace (anim_acc, the blend's carried fraction): her pose and place changed
-with the stick, the camera step after step. Now a render sees the stick as the last live frame read it, and her stride
-stays on the tick she was drawn at with the blend fraction she had (pc_analog_anim_steps), so the held picture of her is a
-function of the held moment alone. From the save room warped to the Crumbling Market, Ashley mid-stride at 30%
-of the stick, held (rood.game.pause), the camera on one step:
+Ashley walks at 30% stick travel in the Crumbling Market. Photo mode holds
+the displayed pose, including the walking blend, while the camera moves.
 
-- the picture of her (the middle of the frame) with the stick centred, three times over, is the same
+- the picture of his (the middle of the frame) with the stick centred, three times over, is the same
 - with the stick held at four angles and pushes (RPC input left_stick, held through the renders) and the camera back on
-  the same step, the picture of her is that same one, each time
+  the same step, the picture of him is that same one, each time
 - the game state digest is the held moment's throughout
 - shots (--out): the held picture with the stick centred and held (shot_centred.png, shot_stick.png)"""
 import argparse
@@ -33,7 +28,7 @@ from photo_foundation_smoke import ppm, difference  # noqa: E402
 
 PLUGIN = "rood.photo"
 ROOM = (48, 21)
-HER = (0.3, 0.2, 0.7, 0.9)  # Ashley and what she stands on: the middle of the frame
+HER = (0.3, 0.2, 0.7, 0.9)  # Ashley and what he stands on: the middle of the frame
 SAME = 0.02  # mean difference (0..255) over HER: the same picture (a pose step is several)
 STICKS = ((90, 0.3), (200, 0.6), (10, 1.0), (300, 0.45))
 
@@ -96,14 +91,14 @@ def main():
         ref = shot("centred")
         for i in (1, 2):
             again = shot(f"centred_{i}")
-            check(difference(ref, again, HER) < SAME, f"the stick centred, again: the same picture of her "
+            check(difference(ref, again, HER) < SAME, f"the stick centred, again: the same picture of him "
                   f"({difference(ref, again, HER):.3f})")
         held = None
         for heading, travel in STICKS:
             g.call("input", vsyncs=3000, left_stick=stick_at(heading, travel))
             held = shot("stick")
             d = difference(ref, held, HER)
-            check(d < SAME, f"the stick held at {travel:.0%} toward {heading} degrees: the same picture of her ({d:.3f})")
+            check(d < SAME, f"the stick held at {travel:.0%} toward {heading} degrees: the same picture of his ({d:.3f})")
         g.call("input", vsyncs=1, left_stick=[0, 0])
         check(g.call("snapshot", action="hash") == digest, "the game state digest is the held moment's")
         if args.out:

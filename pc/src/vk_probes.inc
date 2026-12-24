@@ -203,6 +203,7 @@ static int probe_vk_bvh(void)
     const scene_triangle* room = pc_ph_scene_triangle_data(&room_count);
     pvk.bvh_serial = serial;
     pvk.bvh_triangles = 0;
+    pc_tex_resources_room_begin(serial);
     triangle_count = 0;
     for (int i = 0; i < room_count; i++) {
         const scene_triangle* t = &room[i];
@@ -294,7 +295,7 @@ static int probe_vk_surface(vk_descriptors* d, int x, int y, int w, int h, int r
     s->rect[0] = x, s->rect[1] = y, s->rect[2] = w, s->rect[3] = h;
     s->scale[0] = pc_hw_scale;
     s->gi_scale[0] = (float)gw / w, s->gi_scale[1] = (float)gh / h;
-    s->projection[0] = hh * (pc_ph()->gte_widescreen ? 0.75f : 1.0f), s->projection[1] = hh;
+    s->projection[0] = hh * pc_view_k(pc_ph()->view_n), s->projection[1] = hh;
     s->screen_offset[0] = ox, s->screen_offset[1] = oy;
     for (int col = 0; col < 3; col++)
         for (int row = 0; row < 3; row++) {
@@ -326,10 +327,6 @@ int pc_vk_probes_update(int x, int y, int w, int h, int replay)
 {
     probe.fresh = 0;
     pvk.volume.data = NULL;
-    static int checked;
-    const char* setting = getenv("ROOD_GI");
-    if (!checked++ && setting && *setting == '0')
-        pc_gi_enabled = pc_rt_shadows = pc_baked_shadows = 0; /* as ptgi.c's init() */
     if (!probe_wanted() || !probe_vk_init())
         return 0;
     int room_count;

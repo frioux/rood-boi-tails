@@ -1,5 +1,6 @@
 //! Turn angle from an actor's facing to a point, in 12-bit units
 //! (pc/src/game/BATTLE/BATTLE.PRG/30DB0.c).
+const fixed_angle = @import("common").fixed_angle;
 const v = @import("views_30DB0");
 const c = @import("c_30DB0");
 
@@ -10,15 +11,15 @@ pub fn vs_actors_actorFacingDeltaToPoint(arg0: ?*v.D_800F4538_t, arg1: ?*v.SVECT
     const target = arg1 orelse return 0;
     const self = arg0.?;
 
-    const dx: c_int = @as(c_int, target.vx) -% @as(c_int, self.unk0.position.vx);
-    const dz: c_int = @as(c_int, target.vz) -% @as(c_int, self.unk0.position.vz);
-    const facing: c_int = @as(c_int, self.unk0.facing);
+    const dx: c_int = @as(c_int, target.vx) -% @as(c_int, self.instance.position.vx);
+    const dz: c_int = @as(c_int, target.vz) -% @as(c_int, self.instance.position.vz);
+    const facing: c_int = @as(c_int, self.instance.facing);
 
     var dir: c_int = undefined;
     if (dx == 0 and dz == 0) {
         dir = facing;
     } else {
-        dir = (0xC00 -% c.ratan2(dz, dx)) & 0xFFF;
+        dir = (0xC00 -% fixed_angle.atan2Angle(dz, dx)) & 0xFFF;
     }
 
     dir -%= facing;

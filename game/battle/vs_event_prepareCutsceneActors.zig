@@ -8,7 +8,7 @@ const c = @import("c_146C");
 pub fn vs_event_prepareCutsceneActors() callconv(.c) void {
     const actors = v.g.vs_battle_actors();
 
-    v.g.D_800F196C().* = 3;
+    v.g.vs_battle_execMode().* = 3;
     v.g._cameraMode().* = 2;
     c.vs_battle_setStateFlag(0xAC, psx.conv(u8, v.g.vs_battle_characterState().*.?.weaponDrawn & 1));
     c.vs_battle_setStateFlag(
@@ -26,16 +26,16 @@ pub fn vs_event_prepareCutsceneActors() callconv(.c) void {
         const slot: usize = @intCast(i);
         if (actors[slot] != null) {
             _ = c.vs_actors_startHeadTracking(i, -2, null, -1);
-            switch (@as(c_int, actors[slot].?.unk8)) {
+            switch (@as(c_int, actors[slot].?.commandState)) {
                 0x10, 0x20 => {},
                 0x40 => {
-                    actors[slot].?.unk8 = 0x10;
+                    actors[slot].?.commandState = 0x10;
                 },
                 else => {
-                    if (@as(c_int, actors[slot].?.unk8) == 0x80) {
-                        c.func_800E6700(i);
+                    if (@as(c_int, actors[slot].?.commandState) == 0x80) {
+                        c.vs_battle_aiReleaseIdleActorReservation(i);
                     }
-                    actors[slot].?.unk8 = 0;
+                    actors[slot].?.commandState = 0;
                 },
             }
         }

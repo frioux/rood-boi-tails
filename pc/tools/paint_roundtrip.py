@@ -6,6 +6,10 @@ the maps in a painter").
     python3 pc/tools/paint_roundtrip.py export model (--model HASH|studio | --model-at X,Y) [--zone Z --room R] [--out DIR]
     python3 pc/tools/paint_roundtrip.py paint  (room|model) ...   export, then open paint.gltf in SubCraft (or Blender)
     python3 pc/tools/paint_roundtrip.py (export|paint) ... --painter aseprite   also <out>/aseprite/<material>.aseprite (a layer per channel: Height, Metal, Roughness)
+    python3 pc/tools/paint_roundtrip.py (export|paint) ... --painter photocraft   also <out>/photocraft/<material>.psd (a group per channel; PhotoCraft's masks work), and `paint` runs the live link
+    python3 pc/tools/paint_roundtrip.py layer --game SOCKET --model studio --layer N --target mask|roughness|metal|emissive|height --painter aseprite|photocraft
+                                        one layer of a model's material stack in a painter, strokes written back into the layer (paint_layer.py); a model with a stack refuses export/paint
+    python3 pc/tools/paint_roundtrip.py photocraft DIR   open the package's .psd files in PhotoCraft and run its live link (paint_photocraft.py)
     python3 pc/tools/paint_roundtrip.py watch DIR     import each .aseprite file when it is saved
     python3 pc/tools/paint_roundtrip.py palette DIR   rewrite the swatches of DIR/aseprite/*.aseprite from the preset files (pixels untouched)
     python3 pc/tools/paint_roundtrip.py live DIR      watch, and take strokes live from the Aseprite extension (pc/tools/paint_live.py)
@@ -53,12 +57,13 @@ os.environ.setdefault("ROOD_ARCH", "64")  # the 32-bit build is retired: run by 
 sys.path.insert(0, str(ROOT / "pc/tools"))
 sys.path.insert(0, str(ROOT / "pc/tests"))
 import aseprite_io as ase  # noqa: E402
+import psd_io  # noqa: E402
 import material_presets as mp  # noqa: E402
 import paint_channels as pch  # noqa: E402
 import room_blender as rb  # noqa: E402
 
-CHANNELS = ("basecolor", "metallicroughness", "normal", "occlusion", "height")  # the package's images (height: a file of its own, not in the glTF)
-NAMES = {"basecolor": "BaseColor", "metallicroughness": "MetallicRoughness", "normal": "Normal", "occlusion": "Occlusion", "height": "Height"}
+CHANNELS = ("basecolor", "metallicroughness", "normal", "occlusion", "height", "emissive")  # the package's images (height and emissive: a file of its own, not in the glTF)
+NAMES = {"basecolor": "BaseColor", "metallicroughness": "MetallicRoughness", "normal": "Normal", "occlusion": "Occlusion", "height": "Height", "emissive": "Emissive"}
 # the names painters give a map (lower case, without the material's name and the separator)
 ALIASES = {
     "basecolor": ("basecolor", "base_color", "albedo", "diffuse", "color"),
@@ -102,7 +107,7 @@ def catalog_files(user=None):
 
 def load_catalog(files):
     """({id: raw preset or entry}, [raw entries in the game's order]) of catalog files (a missing or unreadable one is empty)."""
-    byid, entries = {}, []
+    byid, entries, at = {}, [], {}  # (at: an id's place in entries, so a later file's entry replaces it in place)
     for path in files:
         try:
             data = json.loads(pathlib.Path(path).read_text())
@@ -111,8 +116,9 @@ def load_catalog(files):
         for name, preset in (data.get("presets") or {}).items():
             byid[name] = preset
         for e in data.get("entries") or []:
-            old = next((i for i, x in enumerate(entries) if x.get("id") == e.get("id")), None)
+            old = at.get(e.get("id"))
             if old is None:
+                at[e.get("id")] = len(entries)
                 entries.append(e)
             else:
                 entries[old] = e
@@ -307,6 +313,9 @@ def seed_images(layers, key, obj, rgba, surface=None):
     height = read_map(layers, key, obj, "height")
     if height is None or height.shape != (h, w):
         height = np.full((h, w), pch.blank("height"), np.uint8)
+    emissive = read_map(layers, key, obj, "emissive")
+    if emissive is None or emissive.shape != (h, w):
+        emissive = np.full((h, w), pch.blank("emissive"), np.uint8)
     normal = read_map(layers, key, obj, "normal")
     if normal is None or normal.shape[:2] != (h, w):
         normal = np.zeros((h, w, 3), np.uint8)
@@ -314,7 +323,7 @@ def seed_images(layers, key, obj, rgba, surface=None):
     occlusion = read_map(layers, key, obj, "occlusion")
     if occlusion is None or occlusion.shape != (h, w):
         occlusion = np.full((h, w), 255, np.uint8)
-    return {"basecolor": rgba, "metallicroughness": mr, "normal": normal, "occlusion": occlusion, "height": height}
+    return {"basecolor": rgba, "metallicroughness": mr, "normal": normal, "occlusion": occlusion, "height": height, "emissive": emissive}
 
 
 def game_maps(layers, key, obj, h, w):
@@ -339,7 +348,7 @@ def atlas_images(layers, obj, slices, w, h, surfaces=None):
     rest empty (transparent colour, neutral maps), so a painter has one coherent atlas to paint on."""
     out = {"basecolor": np.zeros((h, w, 4), np.uint8), "metallicroughness": np.zeros((h, w, 3), np.uint8),
            "normal": np.zeros((h, w, 3), np.uint8), "occlusion": np.full((h, w), 255, np.uint8),
-           "height": np.full((h, w), pch.blank("height"), np.uint8)}
+           "height": np.full((h, w), pch.blank("height"), np.uint8), "emissive": np.full((h, w), pch.blank("emissive"), np.uint8)}
     out["metallicroughness"][...] = (255, pch.blank("roughness"), pch.blank("metal"))
     out["normal"][...] = (128, 128, 255)
     for sl in slices:
@@ -382,7 +391,25 @@ def write_aseprite(path, images):
     ase.write(path, w, h, layers, palette=mp.palette(mp.load()))
 
 
-def write_package(out, positions, colours, tris, found, textures, labels, rgba_of, meta, layers, outward=False, aseprite=False):
+def write_photocraft(path, images, has):
+    """A material's layered .psd file for PhotoCraft (psd_io.py): the game's colour (locked), then a group per channel of the table (Height,
+    Metal, Roughness...) holding one layer, the game's map of it: gray and opaque where the game has a map (`has[channel]`: an (H, W) bool
+    array), transparent where it has none (a transparent pixel keeps the game's value). Paint in the groups; masks, fill layers and blend modes
+    inside a group are what the game gets (paint_photocraft.py reads each group alone)."""
+    h, w = images["basecolor"].shape[:2]
+    layers = [{"name": ASE_COLOUR, "pixels": images["basecolor"], "locked": True}]
+    for channel in pch.NAMES:
+        row = pch.BY_CHANNEL[channel]
+        image, plane = pch.seed_image(channel)
+        values = images[image] if plane is None else images[image][..., plane]
+        pixels = np.empty((h, w, 4), np.uint8)
+        pixels[..., :3] = values[..., None]
+        pixels[..., 3] = np.where(has[channel], 255, 0)
+        layers.append({"group": row["layer"], "open": True, "layers": [{"name": f"{row['layer']} from the game", "pixels": pixels}]})
+    psd_io.write(path, w, h, layers)
+
+
+def write_package(out, positions, colours, tris, found, textures, labels, rgba_of, meta, layers, outward=False, aseprite=False, photocraft=False):
     """paint.gltf, tex/, seed/ and seed.json in `out`. textures: {label: {w, h, box, key?, object?, ...}}, rgba_of: {key: RGBA array}."""
     shutil.rmtree(out / "tex", ignore_errors=True)
     shutil.rmtree(out / "seed", ignore_errors=True)
@@ -416,6 +443,22 @@ def write_package(out, positions, colours, tris, found, textures, labels, rgba_o
         pbr[label] = files
         if aseprite:
             write_aseprite(out / "aseprite" / f"{safe(label)}.aseprite", images)
+        if photocraft:
+            psd = out / "photocraft" / f"{safe(label)}.psd"
+            if psd.exists():
+                print(f"export: keeping {psd.name} (your layers; delete it to start from the game's maps again)")
+            else:
+                h, w = t["h"], t["w"]
+                has = {c: np.zeros((h, w), bool) for c in pch.NAMES}
+                if atlas:
+                    for sl in atlas:
+                        u0, v0, u1, v1 = sl["box"]
+                        for c in sl.get("maps") or ():
+                            has[c][v0:v1 + 1, u0:u1 + 1] = True
+                else:
+                    for c in own_maps:
+                        has[c][...] = True
+                write_photocraft(psd, images, has)
         records[label] = {"key": key, "object": obj, "w": t["w"], "h": t["h"], "group_offset": t.get("group_offset"),
                           "model": t.get("model"), "model_legacy": t.get("model_legacy"), "entry": t.get("entry", ""), "files": {c: files[c] for c in CHANNELS},
                           **({"maps": own_maps} if own_maps is not None else {}),
@@ -503,6 +546,10 @@ def export_package(args):
             model_legacy = row["legacy"] if row else (model if len(model) == 8 else "")
             if row and row["content"]:
                 model = row["content"]
+            import paint_layer
+            refusal = paint_layer.stack_mode_error(game, model)
+            if refusal:  # (a model with a stack is in stack mode: a per-channel export and a bake could overwrite each other)
+                raise SystemExit(f"paint_roundtrip: {refusal}")
             groups = []
         else:
             dump = out / "scene.obj"
@@ -548,7 +595,7 @@ def export_package(args):
         labels, textures = rb.split_shared(tris, found, groups, textures, always=True)
         meta = {"target": "room", "zone": state["zone"], "room": state["room"]}
     records = write_package(out, positions, colours, tris, found, textures, labels, rgba_of, meta, seed_layers(args.bake),
-                             outward=args.target == "model", aseprite=getattr(args, "painter", None) == "aseprite")
+                             outward=args.target == "model", aseprite=getattr(args, "painter", None) == "aseprite", photocraft=getattr(args, "painter", None) == "photocraft")
     args.out = str(out)  # (where it went: `paint` opens it)
     print(f"export: {meta['target']} {meta.get('model') or '%s-%s' % (meta['zone'], meta['room'])}: {len(tris)} triangles, "
           f"{len(records)} materials -> {out / 'paint.gltf'} (images in {out / 'tex'})")
@@ -584,6 +631,8 @@ def find_images(folder, label_safe, gltf):
     if ase_file.exists():
         for channel, rgba in read_ase_channels(ase_file).items():
             add(channel, AseSource(ase_file, rgba))
+    for channel, (path, rgba) in read_pc_channels(folder, label_safe).items():
+        add(channel, AseSource(path, rgba))
     label = re.escape(label_safe.lower())
     pattern = re.compile(rf"(?:.*[_.\- ])?{label}[_.\- ]+(.+)")
     for path in folder.rglob("*"):
@@ -696,6 +745,12 @@ def read_ase_channels(path):
         if layer is not None:
             out[channel] = layer.pixels if layer.pixels is not None else np.zeros((sprite.height, sprite.width, 4), np.uint8)
     return out
+
+
+def read_pc_channels(folder, label_safe):
+    """{channel: (file, canvas)} of what the PhotoCraft live link kept at the .psd's last save (paint_photocraft.py), else nothing."""
+    import paint_photocraft
+    return paint_photocraft.read_pc_channels(folder, label_safe)
 
 
 def over_seed(rgba, seed):
@@ -1087,14 +1142,14 @@ def unpack_package(args, say=say_now):
 
 def open_painter(out, painter):
     """Starts a painter on the package's paint.gltf, detached: SubCraft when it is on the PATH (and `painter` is auto or subcraft),
-    else Blender. Returns what it started, or None."""
+    else Blender. Returns (what it started or None, the file it opened, the Aseprite process or None)."""
     gltf = pathlib.Path(out) / "paint.gltf"
     if painter == "aseprite":
         files = sorted((pathlib.Path(out) / "aseprite").glob("*.aseprite"))
         if not shutil.which("aseprite") or not files or len(files) > 6:
-            return None, pathlib.Path(out) / "aseprite"
-        subprocess.Popen(["aseprite", *map(str, files)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        return "Aseprite", files[0]
+            return None, pathlib.Path(out) / "aseprite", None
+        proc = subprocess.Popen(["aseprite", *map(str, files)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        return "Aseprite", files[0], proc
     if painter in ("auto", "subcraft") and shutil.which("subcraft"):
         command, name = ["subcraft", str(gltf)], "SubCraft"
         try:  # a project with the game's texture already in it (subcraft_project.py); the plain glTF when its format is not known
@@ -1106,9 +1161,30 @@ def open_painter(out, painter):
     elif painter in ("auto", "blender") and shutil.which("blender"):
         command, name = ["blender", "--python-expr", f"import bpy; bpy.ops.import_scene.gltf(filepath={str(gltf)!r})"], "Blender"
     else:
-        return None, gltf
+        return None, gltf, None
     subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    return name, (pathlib.Path(command[1]) if name == "SubCraft" else gltf)
+    return name, (pathlib.Path(command[1]) if name == "SubCraft" else gltf), None
+
+
+def with_game_socket(rpc, game):
+    """The sockets to paint into with the game's socket among them once: compared by resolved path (rpc-live.sock named absolutely by the default and
+    relatively by --game is one socket)."""
+    import paint_live
+    rpc = list(rpc) if rpc is not None else paint_live.default_sockets()
+    if game and str(pathlib.Path(game).resolve()) not in {str(pathlib.Path(p).resolve()) for p in rpc}:
+        rpc.append(game)
+    return rpc
+
+
+def run_photocraft(out, args):
+    """Opens a package's .psd files in PhotoCraft (control server on) and runs the live link until its documents are closed or Ctrl+C."""
+    import paint_photocraft
+    rpc = list(args.rpc) if getattr(args, "rpc", None) else None
+    game = getattr(args, "game", None)
+    if game:  # (the running game it exported from is one of the sockets to paint into, beside the defaults)
+        rpc = with_game_socket(rpc, game)
+    link_args = argparse.Namespace(dir=str(out), layer=None, catalog=None, rpc=rpc, port=getattr(args, "photocraft_port", None))
+    return paint_photocraft.run(link_args)
 
 
 def refresh_palettes(args, say=print):
@@ -1136,15 +1212,28 @@ def main():
     e.add_argument("--out")
     e.add_argument("--game", metavar="SOCKET", help="export from this running game (its RPC socket: $ROOD_RPC, pc/build/boot/rpc-live.sock for pc/run-game.sh) instead of starting one; --model studio is the model summoned in its model studio")
     e.add_argument("--card", default=str(ROOT / "pc/build/test-card1.mcd"))
-    painters = ["auto", "subcraft", "blender", "aseprite"]
-    e.add_argument("--painter", choices=painters, default="auto", help="aseprite: also write <out>/aseprite/<material>.aseprite (Metal and Roughness layers for a pixel painter; Materials.md)")
+    painters = ["auto", "subcraft", "blender", "aseprite", "photocraft"]
+    e.add_argument("--painter", choices=painters, default="auto", help="aseprite: also write <out>/aseprite/<material>.aseprite (Metal and Roughness layers for a pixel painter; Materials.md); photocraft: <out>/photocraft/<material>.psd (a group per channel, masks welcome)")
     pt.add_argument("--painter", choices=painters, default="auto")
+    pt.add_argument("--no-live", action="store_true", help="with --painter aseprite: only open Aseprite; start the live link yourself (the live command)")
+    pt.add_argument("--photocraft-port", type=int, help="with --painter photocraft: PhotoCraft's control port (default: the first free from 47490)")
+    pt.add_argument("--port", type=int, default=47480, help="with --painter aseprite: the live link's WebSocket port (the extension's default)")
+    pt.add_argument("--rpc", action="append", metavar="SOCKET", help="with --painter aseprite: an RPC socket the live link paints into, repeatable (see live --rpc); --game's is always one")
     for flag in e._actions[1:]:
         if flag.dest == "painter":
             continue
         if flag.option_strings or flag.dest == "target":
             kwargs = {k: getattr(flag, k) for k in ("default", "help", "choices") if getattr(flag, k, None) is not None}
             pt.add_argument(*(flag.option_strings or [flag.dest]), **({"action": "append"} if flag.dest == "bake" else {}), **kwargs)
+    ly = sub.add_parser("layer", help="edit one layer of a model's material stack in an external painter: export its mask or one painted attribute (a file per page) and write the strokes back into the layer")
+    ly.add_argument("--game", metavar="SOCKET", required=True, help="the running studio's RPC socket ($ROOD_RPC, pc/build/boot/rpc-studio.sock for pc/run-studio.sh)")
+    ly.add_argument("--model", default="studio", help="studio: the model summoned in the studio")
+    ly.add_argument("--layer", type=int, required=True, help="the layer's index in the stack (0 is the bottom layer: the last row of the studio's panel, which lists the top layer first)")
+    ly.add_argument("--target", choices=["mask", "roughness", "metal", "emissive", "height"], required=True)
+    ly.add_argument("--painter", choices=["aseprite", "photocraft"], required=True)
+    ly.add_argument("--out", help="the package folder (default: pc/user/paint/layer-<model>-<layer>-<target>)")
+    ly.add_argument("--port", type=int, default=47480, help="with --painter aseprite: the live link's WebSocket port")
+    ly.add_argument("--photocraft-port", type=int, help="with --painter photocraft: PhotoCraft's control port (default: the first free from 47490)")
     i = sub.add_parser("import")
     i.add_argument("dir")
     i.add_argument("--layer", help="the maps' layer (default: the user layer, ROOD_MATERIALS or <lighting>/materials)")
@@ -1161,6 +1250,10 @@ def main():
     up.add_argument("dir")
     up.add_argument("--layer", help="the maps' layer (default: the user layer)")
     up.add_argument("--catalog", help="the user catalog file")
+    pcr = sub.add_parser("photocraft", help="open a package's .psd files (export ... --painter photocraft) in PhotoCraft and run the live link for them")
+    pcr.add_argument("dir")
+    pcr.add_argument("--port", type=int, help="PhotoCraft's control port (default: the first free from 47490)")
+    pcr.add_argument("--rpc", action="append", metavar="SOCKET", help="an RPC socket the link paints into, repeatable (see live --rpc)")
     pal = sub.add_parser("palette", help="rewrite the palette of the package's .aseprite files from the preset files (material_presets.py); pixels untouched; close the files in Aseprite first")
     pal.add_argument("dir")
     rk = sub.add_parser("rekey", help="move the user's model paint to the models' content keys: the game's ids into model_aliases.json, with --apply the entries and maps (copied)")
@@ -1183,6 +1276,8 @@ def main():
     args = parser.parse_args()
     if args.command == "watch":
         return watch_package(args)
+    if args.command == "photocraft":
+        return run_photocraft(args.dir, argparse.Namespace(rpc=args.rpc, photocraft_port=args.port))
     if args.command == "palette":
         return refresh_palettes(args)
     if args.command == "pack":
@@ -1191,6 +1286,9 @@ def main():
         return unpack_package(args)
     if args.command == "rekey":
         return rekey(args)
+    if args.command == "layer":
+        import paint_layer
+        return paint_layer.main(args)
     if args.command == "live":
         import paint_live
         return paint_live.live(args)
@@ -1199,10 +1297,25 @@ def main():
     if args.command == "import":
         return import_package(args)
     status = export_package(args)
+    if args.command == "paint" and not status and args.painter == "photocraft":
+        out = args.out or ROOT / "pc/user/paint" / (f"model-{args.model}" if args.target == "model" and args.model else
+                                                    f"room-{args.zone}-{args.room}" if args.zone is not None else args.target)
+        return run_photocraft(out, args)
     if args.command == "paint" and not status:
         out = args.out or ROOT / "pc/user/paint" / (f"model-{args.model}" if args.target == "model" and args.model else
                                                     f"room-{args.zone}-{args.room}" if args.zone is not None else args.target)
-        started, opened = open_painter(out, args.painter)
+        started, opened, proc = open_painter(out, args.painter)
+        if args.painter == "aseprite" and not args.no_live:
+            print(f"paint: Aseprite opened {opened}" if started else
+                  f"paint: Aseprite is not on the PATH (or there are more than six files); open the files in {opened} by hand")
+            print("paint: starting the live link for it (Ctrl+C stops it; it stops by itself when Aseprite closes); Ctrl+S in Aseprite keeps your work", flush=True)
+            import paint_live
+            rpc = list(args.rpc) if args.rpc else None
+            game = getattr(args, "game", None)
+            if game:  # (the running game it exported from is one of the sockets to paint into, beside the defaults)
+                rpc = with_game_socket(rpc, game)
+            live_args = argparse.Namespace(dir=str(out), layer=None, catalog=None, debounce=0.3, port=args.port, no_watch=False, rpc=rpc)
+            return paint_live.live(live_args, proc=proc)
         print((f"paint: Aseprite opened {opened}; start the live link in another terminal: python3 pc/tools/paint_roundtrip.py live {out}"
                f" (Ctrl+S in Aseprite keeps your work)" if started == "Aseprite" else
                f"paint: {started} opened {opened}; paint, export the maps into that folder, then: "

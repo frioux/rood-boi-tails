@@ -1,5 +1,7 @@
 //! Per-frame transform update of the battle's effect instances (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c).
+const fixed_angle = @import("common").fixed_angle;
 const common = @import("common");
+const gte = @import("common").gte;
 const psx = common.psx;
 const v = @import("views_5BF94");
 const c = @import("c_5BF94");
@@ -12,56 +14,56 @@ pub fn vs_effects_updateEffectTransforms(arg0: ?*v.vs_effects_EffectInstance) ca
     var work: v.func_800D0B30_t2 = undefined;
     const scratch = &work;
     var i: c_int = 0;
-    while (i < @as(c_int, psx.get(v.g.vs_effects_package().*.?.block9Data).?.unk15)) : (i +%= 1) {
+    while (i < @as(c_int, psx.get(v.g.vs_effects_package().*.?.block9Data).?.transformCount)) : (i +%= 1) {
         const defs: [*]v.func_800D0B30_t = @ptrCast(@alignCast(psx.get(v.g.vs_effects_package().*.?.block10Data).?));
         const definition = psx.at(defs, i);
-        const state: *v.effectTransformState = @ptrCast(@alignCast(psx.at(&arg0.?.unk1C, i)));
+        const state: *v.effectTransformState = @ptrCast(@alignCast(psx.at(&arg0.?.transforms, i)));
 
         c.vs_effects_buildAnimatedLocalTransform(psx.cptr(c.func_800D0B30_t, definition), @ptrCast(state), psx.cptr(c.func_800D0B30_t2, scratch));
 
-        if ((definition.unk0 & 0x80) != 0 and state.targetActor != 0xFF and
-            ((definition.unk0 & 0x100) != 0 or (state.flags & 2) == 0))
+        if ((definition.flags & 0x80) != 0 and state.targetActor != 0xFF and
+            ((definition.flags & 0x100) != 0 or (state.flags & 2) == 0))
         {
             if (state.targetActor == 0x12) {
-                state.saved.vx = v.g.vs_effects_actionRequest().unkE0.vx;
-                state.saved.vy = v.g.vs_effects_actionRequest().unkE0.vy;
-                state.saved.vz = v.g.vs_effects_actionRequest().unkE0.vz;
+                state.saved.vx = v.g.vs_effects_actionRequest().position.vx;
+                state.saved.vy = v.g.vs_effects_actionRequest().position.vy;
+                state.saved.vz = v.g.vs_effects_actionRequest().position.vz;
             } else {
-                c.func_800A1AF8(@as(c_int, state.targetActor), @as(c_int, state.targetBone), @ptrCast(&state.saved), 0);
+                c.vs_actors_getBoneEndpointByIndex(@as(c_int, state.targetActor), @as(c_int, state.targetBone), @ptrCast(&state.saved), 0);
             }
             state.flags |= 2;
         }
 
-        if (state.actor != 0xFF and ((definition.unk0 & 0x20) != 0 or (state.flags & 1) == 0)) {
+        if (state.actor != 0xFF and ((definition.flags & 0x20) != 0 or (state.flags & 1) == 0)) {
             c.vs_effects_resolveTransformAttachment(@bitCast(@as(c_uint, @truncate(@intFromPtr(arg0.?)))), @ptrCast(state));
             state.flags |= 1;
         }
 
-        if ((definition.unk0 & 2) != 0) {
-            if ((definition.unk0 & 0xC000) == 0x4000) {
+        if ((definition.flags & 2) != 0) {
+            if ((definition.flags & 0xC000) == 0x4000) {
                 const words: *align(1) [8]i32 = @ptrCast(&state.attachment);
-                const cos = c.rcos(@as(c_int, state.saved.pad));
+                const cos = fixed_angle.cosineQ12(@as(c_int, state.saved.pad));
                 words[4] = cos;
                 words[0] = cos;
-                words[1] = c.rsin(@as(c_int, state.saved.pad));
+                words[1] = fixed_angle.sineQ12(@as(c_int, state.saved.pad));
                 words[3] = -%words[1];
                 words[2] = 0x1000;
             }
-            _ = c.CompMatrix(psx.cptr(c.MATRIX, &state.attachment), psx.cptr(c.MATRIX, &scratch.unk48), psx.cptr(c.MATRIX, &state.world));
+            gte.composeLocalTransform(&state.attachment, &scratch.local, &state.world);
         } else {
-            state.world = scratch.unk48;
+            state.world = scratch.local;
         }
 
-        if ((definition.unk0 & 0x3000) == 0x2000 and (state.flags & 8) == 0) {
+        if ((definition.flags & 0x3000) == 0x2000 and (state.flags & 8) == 0) {
             c.vs_effects_buildTransformSplineControls(@ptrCast(definition), @ptrCast(state));
             state.flags |= 8;
         }
 
-        if ((definition.unk0 & 0x80) != 0) {
+        if ((definition.flags & 0x80) != 0) {
             c.vs_effects_advanceTransformMotion(@ptrCast(definition), @ptrCast(state));
         }
 
-        if ((definition.unk0 & 0x40) != 0) {
+        if ((definition.flags & 0x40) != 0) {
             state.world.t[0] = state.position.vx;
             state.world.t[1] = state.position.vy;
             state.world.t[2] = state.position.vz;
@@ -72,8 +74,8 @@ pub fn vs_effects_updateEffectTransforms(arg0: ?*v.vs_effects_EffectInstance) ca
         }
 
         // (short)unk0 & 0x8000 is bit 15 of unk0.
-        if ((definition.unk0 & 0x8000) != 0) {
-            if ((definition.unk0 & 0x4000) != 0) {
+        if ((definition.flags & 0x8000) != 0) {
+            if ((definition.flags & 0x4000) != 0) {
                 scratch.target.vx = state.saved.vx;
                 scratch.target.vy = state.saved.vy;
                 scratch.target.vz = state.saved.vz;
@@ -91,9 +93,9 @@ pub fn vs_effects_updateEffectTransforms(arg0: ?*v.vs_effects_EffectInstance) ca
                 state.facing.t[1] = state.world.t[1];
                 state.facing.t[2] = state.world.t[2];
             }
-            _ = c.CompMatrix(psx.cptr(c.MATRIX, &state.facing), psx.cptr(c.MATRIX, &scratch.unk48), psx.cptr(c.MATRIX, &state.world));
+            gte.composeLocalTransform(&state.facing, &scratch.local, &state.world);
         }
 
-        _ = c.CompMatrix(psx.cptr(c.MATRIX, &v.g.vs_view().viewMatrix), psx.cptr(c.MATRIX, &state.world), psx.cptr(c.MATRIX, &state.view));
+        gte.composeLocalTransform(&v.g.vs_view().viewMatrix, &state.world, &state.view);
     }
 }

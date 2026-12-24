@@ -1,15 +1,16 @@
+#include "pc/src/fixed_angle.h"
+#include "pc/src/game_random.h"
 #include "common.h"
 #include "pc/src/gte_value.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/5BF94.h"
 #include "pc/src/game/SLUS_010.40/32154.h"
 #include "gpu.h"
-#include <rand.h>
 #include "pc/src/game/EFFECT/effectItem.h"
 
-#define VS_ROTATING_SURFACE_FUNCTION func_800F9800
+#define VS_ROTATING_SURFACE_FUNCTION vs_effect_sanctusFlare_0
 #include "pc/src/game/EFFECT/rotatingSurfaces.h"
 
-#define VS_MIRROR_SURFACE_FUNCTION func_800FA6B8
+#define VS_MIRROR_SURFACE_FUNCTION vs_effect_sanctusFlare_1
 #define VS_MIRROR_SURFACE_VERTICES vs_effects_plg166MirrorSurfaceVertices
 #include "pc/src/game/EFFECT/mirroredSurfaces.h"
 
@@ -31,7 +32,7 @@ typedef struct {
 } vs_closedRingUV;
 extern u_char vs_effects_plg166ClosedRingColorFactors[][4];
 
-int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
+int vs_effect_sanctusFlare_2(func_800D4910_t* arg0, u_int arg1, int arg2)
 {
     vs_gte_view view;
     vs_gte_result projected;
@@ -45,7 +46,7 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
     u_char u[5];
     u_char v[3];
     MATRIX unusedTransform;
-    func_800FB4C0_t child = { 0 }; /* (unk60_8, the draw order the children take: 0, their own) */
+    func_800FB4C0_t child = { 0 }; /* (variant, the draw order the children take: 0, their own) */
     vs_closedRingState* state;
     vs_effects_ParticleEmitterScratch* scratch = &pc_effect_scratch;
     vs_effects_ParticleDefinition* effect;
@@ -69,12 +70,12 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
     pc_item* prim;
     pFileBlock1Data* texture;
     alive = 1;
-    state = arg0->unk8;
+    state = arg0->state;
     battle = vs_effects_currentInstance;
     switch (arg1) {
     case 1:
         state = vs_main_allocHeapR(sizeof(*state));
-        arg0->unk8 = state;
+        arg0->state = state;
         state->lifetime = arg2;
         state->effect = arg2 >> 8;
         state->radiusSpeed = 0;
@@ -85,73 +86,73 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
         state->age = 0;
         effect = &vs_effects_package->block5Data->definitions[state->effect];
         vs_effects_clearTextureAnimation((int*)(&state->texture));
-        vs_effects_restartTextureAnimation(&state->texture, effect->unkCA, effect->unkCB);
+        vs_effects_restartTextureAnimation(&state->texture, effect->ringSegments, effect->ringPositions);
         break;
 
     case 2: {
         effect = &vs_effects_package->block5Data->definitions[state->effect];
         scratch->flags = effect->flags;
-        actorMatrix = &battle->unk1C[effect->unkC8].unk38;
+        actorMatrix = &battle->transforms[effect->transformIndex].world;
         effect = &vs_effects_package->block5Data->definitions[state->effect];
-        column = vs_battle_sampleCurve(effect->unk17, state->age);
-        fraction = func_800CFE1C(effect->unk30, column);
+        column = vs_battle_sampleCurve(effect->innerExtentCurve, state->age);
+        fraction = vs_core_mathInterpolateShortPairQ7(effect->innerExtentRange, column);
         column = ((u_char*)effect)[7];
         factorBytes = ((u_char*)vs_effects_plg166ClosedRingColorFactors) + (column & 0x1C);
         factors[0] = factorBytes[0];
         factors[1] = factorBytes[1];
         factors[2] = factorBytes[2];
-        vs_battle_lerpVector(effect->unk18,
-            vs_battle_sampleCurve(effect->unk8, state->age), &scratch->unk98);
+        vs_battle_lerpVector(effect->positionRange,
+            vs_battle_sampleCurve(effect->positionCurve, state->age), &scratch->position);
         switch (scratch->flags & 7) {
         case 0:
             break;
 
         case 1:
-            vs_battle_addVecToSvec(&scratch->unk98, vs_effects_effectOrigin, &scratch->unk98);
+            vs_battle_addVecToSvec(&scratch->position, vs_effects_effectOrigin, &scratch->position);
             break;
 
         case 2:
-            scratch->unk98.vx += actorMatrix->t[0];
-            scratch->unk98.vy += actorMatrix->t[1];
-            scratch->unk98.vz += actorMatrix->t[2];
+            scratch->position.vx += actorMatrix->t[0];
+            scratch->position.vy += actorMatrix->t[1];
+            scratch->position.vz += actorMatrix->t[2];
             break;
         }
 
-        vs_battle_lerpVector(effect->unk24,
-            vs_battle_sampleCurve(effect->unk9, state->age), &scratch->unkA8);
-        column = vs_battle_sampleCurve(effect->unkD, state->age);
-        vs_battle_lerpSvector(effect->unk34[2], column, &scratch->forceMin);
-        vs_battle_lerpSvector(effect->unk34[3], column, &scratch->unk100);
-        column = vs_battle_sampleCurve(effect->unkE, state->age);
-        vs_battle_lerpSvector(effect->unk34[4], column, &scratch->accelerationMin);
-        vs_battle_lerpSvector(effect->unk34[5], column, &scratch->accelerationMax);
-        vs_battle_lerpVector(effect->unk34[0],
-            vs_battle_sampleCurve(effect->unkA, state->age), &scratch->unkE8);
+        vs_battle_lerpVector(effect->extentRange,
+            vs_battle_sampleCurve(effect->extentCurve, state->age), &scratch->extent);
+        column = vs_battle_sampleCurve(effect->forceCurve, state->age);
+        vs_battle_lerpSvector(effect->vectorRanges[2], column, &scratch->forceMin);
+        vs_battle_lerpSvector(effect->vectorRanges[3], column, &scratch->forceMax);
+        column = vs_battle_sampleCurve(effect->accelerationCurve, state->age);
+        vs_battle_lerpSvector(effect->vectorRanges[4], column, &scratch->accelerationMin);
+        vs_battle_lerpSvector(effect->vectorRanges[5], column, &scratch->accelerationMax);
+        vs_battle_lerpVector(effect->vectorRanges[0],
+            vs_battle_sampleCurve(effect->directionCurve, state->age), &scratch->baseDirection);
         vs_battle_lerp2DVector(effect->pairRanges[2],
-            vs_battle_sampleCurve(effect->unkC, state->age), scratch->speedRange);
+            vs_battle_sampleCurve(effect->speedCurve, state->age), scratch->speedRange);
         state->radiusSpeed += scratch->accelerationMin.vx;
 
         radiusValue = (state->radius += scratch->forceMin.vx + state->radiusSpeed);
         height[0] = 0;
-        radius[0] = radiusValue + scratch->unkA8.vx;
+        radius[0] = radiusValue + scratch->extent.vx;
         state->heightSpeed += scratch->accelerationMin.vy;
         state->height += scratch->forceMin.vy + state->heightSpeed;
-        radius[2] = state->height + scratch->unkA8.vy;
+        radius[2] = state->height + scratch->extent.vy;
 
-        column = rsin(scratch->unkE8.vx);
+        column = vs_core_mathSineQ12(scratch->baseDirection.vx);
         height[2] = (radius[2] * column) >> 12;
         radius[1] = (radius[2] * fraction) >> 12;
         height[1] = (radius[1] * column) >> 12;
-        row = rcos(scratch->unkE8.vx);
+        row = vs_core_mathCosineQ12(scratch->baseDirection.vx);
         radius[1] = ((radius[1] * row) >> 12) + radius[0];
         radius[2] = ((radius[2] * row) >> 12) + radius[0];
         oldAngle = state->angle;
         if (scratch->speedRange[0] != scratch->speedRange[1]) {
             if (scratch->speedRange[1] < scratch->speedRange[0]) {
-                speed = (rand() % ((scratch->speedRange[0] - scratch->speedRange[1]) + 1))
+                speed = (vs_main_nextRandom15() % ((scratch->speedRange[0] - scratch->speedRange[1]) + 1))
                       + scratch->speedRange[1];
             } else {
-                speed = (rand() % ((scratch->speedRange[1] - scratch->speedRange[0]) + 1))
+                speed = (vs_main_nextRandom15() % ((scratch->speedRange[1] - scratch->speedRange[0]) + 1))
                       + scratch->speedRange[0];
             }
         } else {
@@ -161,10 +162,10 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
         baseAngle = (state->angle = maxSpeed);
         for (column = 0; column < 4; ++column) {
             for (row = 0; row < 3; ++row) {
-                cosAngle = (radius[row] * rcos(baseAngle + (column * 256))) >> 12;
+                cosAngle = (radius[row] * vs_core_mathCosineQ12(baseAngle + (column * 256))) >> 12;
                 vertices[row][column + 12].vz = vertices[row][column + 8].vx =
                     -(vertices[row][column + 4].vz = vertices[row][column].vx = cosAngle);
-                sinAngle = (radius[row] * rsin(baseAngle + (column * 256))) >> 12;
+                sinAngle = (radius[row] * vs_core_mathSineQ12(baseAngle + (column * 256))) >> 12;
                 vertices[row][column].vz = sinAngle;
                 vertices[row][column + 12].vx = sinAngle;
                 vertices[row][column + 8].vz = -sinAngle;
@@ -178,9 +179,9 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
 
         for (drawRow = 0; drawRow < 3; ++drawRow) {
             for (drawColumn = 0; drawColumn < 16; ++drawColumn) {
-                vertices[drawRow][drawColumn].vx += scratch->unk98.vx;
-                vertices[drawRow][drawColumn].vy += scratch->unk98.vy;
-                vertices[drawRow][drawColumn].vz += scratch->unk98.vz;
+                vertices[drawRow][drawColumn].vx += scratch->position.vx;
+                vertices[drawRow][drawColumn].vy += scratch->position.vy;
+                vertices[drawRow][drawColumn].vz += scratch->position.vz;
             }
 
             if (effect->rCurve) {
@@ -207,7 +208,7 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
         }
 
         if (scratch->flags & 0x20000) {
-            view = vs_gte_view_of(&battle->unk1C[effect->unkC8].unk58, vs_gte_screen_current());
+            view = vs_gte_view_of(&battle->transforms[effect->transformIndex].view, vs_gte_screen_current());
         } else {
             view = vs_gte_view_of(&vs_view.viewMatrix, vs_gte_screen_current());
         }
@@ -221,78 +222,45 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
 
         vs_effects_advanceTextureAnimation(&state->texture);
         texture =
-            &vs_effects_package->block1Data[state->texture.unk1C->dataIndex];
+            &vs_effects_package->block1Data[state->texture.textureInfo->dataIndex];
         for (column = 0; column < 5; ++column)
             u[column] = texture->u0 + ((texture->u1 * column) / 4);
 
         v[0] = texture->v0;
         v[2] = v[0] + texture->v1;
         v[1] = texture->v0 + ((texture->v1 * fraction) >> 12);
-        for (drawRow = 0; drawRow < 2; ++drawRow) {
-            for (drawColumn = 0; drawColumn < 15; ++drawColumn) {
-                depth = (((depths[drawRow][drawColumn] + depths[drawRow][drawColumn + 1])
-                             + depths[drawRow + 1][drawColumn])
-                            + depths[drawRow + 1][drawColumn + 1])
-                      / 4;
-                if ((depth < 0x800) && (vs_main_nearClip < depth)) {
-                    prim = vs_effect_item(PC_ITEM_POLY, 4, VS_EFFECT_GT4, depth);
-                    vs_effect_xy(prim, 0, screen[drawRow][drawColumn]);
-                    vs_effect_xy(prim, 1, screen[drawRow][drawColumn + 1]);
-                    vs_effect_xy(prim, 2, screen[drawRow + 1][drawColumn]);
-                    vs_effect_xy(prim, 3, screen[drawRow + 1][drawColumn + 1]);
-                    vs_effect_rgb(prim, 0, *(int*)&colors[drawRow]);
-                    vs_effect_rgb(prim, 1, *(int*)&colors[drawRow]);
-                    vs_effect_rgb(prim, 2, *(int*)&colors[drawRow + 1]);
-                    vs_effect_rgb(prim, 3, *(int*)&colors[drawRow + 1]);
-                    prim->u[0] = prim->u[2] = u[drawColumn & 3];
-                    prim->u[1] = prim->u[3] = u[(drawColumn & 3) + 1];
-                    prim->v[0] = prim->v[1] = v[drawRow];
-                    prim->v[2] = prim->v[3] = v[drawRow + 1];
-                    prim->mode = texture->tpage;
-                    prim->clut = texture->clut;
-                }
-            }
-
-            depth =
-                (((depths[drawRow][15] + depths[drawRow][0]) + depths[drawRow + 1][15])
-                    + depths[drawRow + 1][0])
-                / 4;
-            if ((depth < 0x800) && (vs_main_nearClip < depth)) {
-                prim = vs_effect_item(PC_ITEM_POLY, 4, VS_EFFECT_GT4, depth);
-                vs_effect_xy(prim, 0, screen[drawRow][15]);
-                vs_effect_xy(prim, 1, screen[drawRow][0]);
-                vs_effect_xy(prim, 2, screen[drawRow + 1][15]);
-                vs_effect_xy(prim, 3, screen[drawRow + 1][0]);
-                vs_effect_rgb(prim, 0, *(int*)&colors[drawRow]);
-                vs_effect_rgb(prim, 1, *(int*)&colors[drawRow]);
-                vs_effect_rgb(prim, 2, *(int*)&colors[drawRow + 1]);
-                vs_effect_rgb(prim, 3, *(int*)&colors[drawRow + 1]);
-                prim->u[0] = prim->u[2] = u[drawColumn & 3];
-                prim->u[1] = prim->u[3] = u[(drawColumn & 3) + 1];
-                prim->v[0] = prim->v[1] = v[drawRow];
-                prim->v[2] = prim->v[3] = v[drawRow + 1];
-                prim->mode = texture->tpage;
-                prim->clut = texture->clut;
-            }
+        {
+            unsigned char ua[16], ub[16], va[2], vb[2];
+            int rowRgb[3];
+            pc_patch patch;
+            for (drawColumn = 0; drawColumn < 16; ++drawColumn)
+                ua[drawColumn] = u[drawColumn & 3], ub[drawColumn] = u[(drawColumn & 3) + 1];
+            for (drawRow = 0; drawRow < 2; ++drawRow)
+                va[drawRow] = v[drawRow], vb[drawRow] = v[drawRow + 1];
+            for (drawRow = 0; drawRow < 3; ++drawRow)
+                rowRgb[drawRow] = *(int*)&colors[drawRow];
+            patch = (pc_patch) { 3, 16, 16, &screen[0][0], &depths[0][0], 1, 0, 0, rowRgb, ua, ub, va, vb,
+                texture->tpage, texture->clut, 0, 0, vs_main_nearClip };
+            vs_effect_patch_tiled(&patch, &vertices[0][0], &view, state, &scratch->position, radius, height, baseAngle);
         }
 
-        if (effect->unk3) {
-            child.unk60 = 0;
+        if (effect->tickEvent) {
+            child.transparency = 0;
             if (effect->flags & 0x20000) {
                 view = vs_gte_view_of(actorMatrix, VS_GTE_NO_SCREEN);
-                (&scratch->unk2C)->vx = scratch->unk98.vx,
-                (&scratch->unk2C)->vy = scratch->unk98.vy,
-                (&scratch->unk2C)->vz = scratch->unk98.vz;
-                vs_gte_transform_to(&scratch->unk34, &view, &scratch->unk2C);
-                (&child.unkC)->vx = scratch->unk34.vx * 4096,
-                (&child.unkC)->vy = scratch->unk34.vy * 4096,
-                (&child.unkC)->vz = scratch->unk34.vz * 4096;
+                (&scratch->vector)->vx = scratch->position.vx,
+                (&scratch->vector)->vy = scratch->position.vy,
+                (&scratch->vector)->vz = scratch->position.vz;
+                vs_gte_transform_to(&scratch->aimPoint, &view, &scratch->vector);
+                (&child.position)->vx = scratch->aimPoint.vx * 4096,
+                (&child.position)->vy = scratch->aimPoint.vy * 4096,
+                (&child.position)->vz = scratch->aimPoint.vz * 4096;
             } else {
-                (&child.unkC)->vx = scratch->unk98.vx * 4096,
-                (&child.unkC)->vy = scratch->unk98.vy * 4096,
-                (&child.unkC)->vz = scratch->unk98.vz * 4096;
+                (&child.position)->vx = scratch->position.vx * 4096,
+                (&child.position)->vy = scratch->position.vy * 4096,
+                (&child.position)->vz = scratch->position.vz * 4096;
             }
-            func_800D2ADC(battle, effect->unk3 - 1, 0, 0, &child);
+            vs_effects_emitParticleEvent(battle, effect->tickEvent - 1, 0, 0, &child);
         }
         ++state->age;
         if (state->lifetime) {
@@ -316,7 +284,7 @@ int func_800FB32C(func_800D4910_t* arg0, u_int arg1, int arg2)
     return alive;
 }
 
-#define VS_RING_FUNCTION func_800FC29C
+#define VS_RING_FUNCTION vs_effect_sanctusFlare_3
 #define VS_RING_COLORS vs_effects_plg166RingColorFactors
 #define VS_RING_TRANSPOSED
 #include "pc/src/game/EFFECT/rings.h"

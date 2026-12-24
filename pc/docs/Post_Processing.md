@@ -1,13 +1,12 @@
 # Post-processing
 
-The post stack (`pc/src/post.h`, `pc/src/post_profile.cpp`, the presenters'
-`pc/src/post_gl.inc` and `pc/src/post_vk.inc`, shaders
+The post stack (`pc/src/post.h`, `pc/src/post_profile.cpp`, the presenter's
+`pc/src/post_vk.inc`, shaders
 `pc/shaders/vulkan/post_grade.glsl`, `post_bloom.glsl`, `dof.glsl`, `bloom_fft*.comp`)
 works on the game's 3D picture after lighting, before the 2D/UI is
 composited for the player. **Everything is off or neutral by default**: with
-no profile set, no extra pass runs and the picture is the original one, bit
-for bit (golden frames and the before/after comparison of default frames
-check it). Nothing ships turned on: not in code, not in the presets, not in
+no profile set, no extra pass runs and the picture is the lit one (golden
+frames check it). Nothing ships turned on: not in code, not in the presets, not in
 generated lighting packs.
 
 ## What it does, in order
@@ -74,7 +73,7 @@ present shader's post bit 8 skips its shoulder and clamp) for the tone curve.
 
 ### Bloom
 
-- **Gaussian** (both renderers; OpenGL always): the bright part (exposed
+- **Gaussian**: the bright part (exposed
   linear light above `bloom_threshold` with a soft knee; Karis-weighted so
   one bright texel cannot flicker) filtered down a mip chain with 13 taps,
   then back up adding a 3 x 3 tent of each smaller level; `bloom_size` sets
@@ -101,9 +100,9 @@ picture as 2D/UI, so lighting, haze and post effects would drop out from
 its first frame (the unlit PS1 picture, even a little brighter) and pop back
 after the fade-in. `gpu_hw.c` recognises it (a flat, untextured,
 subtractive 2D triangle covering the whole drawing area: `BLEND_FADE`) and
-subtracts it only from the 2D under it (depth 0; on OpenGL `GL_EQUAL`, on
-Vulkan `VK_COMPARE_OP_EQUAL`); the 3D keeps its depth and surface, and the
-frame's fade amount (interpolated with the frame on interpolated presents,
+subtracts it only from the 2D under it (depth 0; `VK_COMPARE_OP_EQUAL`); the 3D keeps its depth and surface, and the
+frame's published fade level (the game's record, `PC_UI_SCREEN_FADE`: not read
+from the quad; interpolated with the frame on interpolated presents,
 `pc_hw_present_fade`) is subtracted from the finished 3D picture as the last
 step of the grade pass, which runs for it whatever the profile, over the part
 of the view the quad covers (all of it; in widescreen without the cover fix,
@@ -112,11 +111,10 @@ after the fade (in front of it) stays unfaded, as on the PS1. What fills and
 uploads left (far depth: a backdrop the game uploaded, such as the title's)
 is no 3D either: the quad is drawn a second time at far depth, so it fades
 there too (the title's 64 subtractions after Continue, over a picture the
-game no longer redraws, darken its uploaded backdrop as on the PS1; the grade
-pass also subtracts the frame's amount there, a few levels per frame, not
-accumulated). `pc/tests/transition_fade_smoke.py` follows a door and a cross-zone
-transition frame by frame; `pc/tests/title_fade_smoke.py` the title's fade
-against the software rasteriser.
+game no longer redraws, darken its uploaded backdrop as on the PS1; the
+present pass adds the fraction of a step an image has passed since the game
+frame, from the step the title publishes). `pc/tests/transition_fade_smoke.py` follows a door and a cross-zone
+transition frame by frame; `pc/tests/title_fade_smoke.py` the title's fade.
 
 ### Film grain
 
@@ -141,12 +139,34 @@ turn them on (the hook for authored cutscene depth of field, below).
 
 When on: the default focus, "Camera subject", follows whom the game's
 camera frames (below): Ashley in the field, where it is exactly "On Ashley"
-(her tracked position, her chest's view depth). Neither uses the depth under
+(his head by default: "Focus on", below). Neither uses the depth under
 a screen point, so a wall in front does not steal the focus; the focus eases
-over `dof_focus_speed` seconds of game time, holds while she is briefly
+over `dof_focus_speed` seconds of game time, holds while he is briefly
 missing, and snaps on a camera cut or a room change. In front of the focus the blur is `dof_near_blur` of the maximum
 (0.5): walls and props between the camera and Ashley become a soft veil
 rather than a smear (0: no foreground layer at all).
+
+**Focus on** (`dof_focus_on`): where on a character (On Ashley, and the
+camera subject when it is an actor) the focus sits: `head` (the default),
+`chest` or `centre`. The head is the middle of the character's skeleton's head
+bones as last drawn (actor_native.c, `pc_dev_actor_body`: the bones whose
+vertices' middles stand within 30 units of the highest, chosen when the
+skeleton first shows, as the eye view does); `centre` is the tracked position
+96 units up from the feet (the focus before, about the middle of Ashley's
+180); `chest` is halfway between the two. A character whose skeleton has not
+been drawn lately falls back to its centre. With the focus at his centre a
+close, high camera (his head much nearer than his middle) left his face soft;
+on his head it is sharp.
+
+**Body in focus** (`dof_focus_body`, 1): how much of the character's own depth
+the in-focus zone holds around the focus point: 1 spans every bone's depth
+(his head to his feet, as drawn), so the zone is a range (`focus_sz` its
+near edge, `focus_far` its far edge, as "actor and target" below) and he is
+never sharp at the head and soft at the waist; 0 is the single plane at the
+point. In the game's usual long view his body spans a few percent of his
+depth, so this moves the background's blur back by that much and changes
+little else. The RPC `post` reply's `ashley` gives his head, chest and centre
+depths, his zone (`near`, `far`) and whether his skeleton is known.
 
 ## The physical camera
 
@@ -171,17 +191,16 @@ sensor or a smaller scene scale (the miniature look) give more.
 `dof_model artistic` (the default, so existing DoF settings keep their look) keeps the earlier control: blur grows with
 `dof_aperture` from the focal plane, whatever the lens. Both share the
 present shader's formula (radius = `dof_radius` x clamp(`aperture` x
-(1 - focus / z), -1, 1)): the CPU folds the lens into those two numbers.
+(1 - focus / z), -1, 1); the camera subject "actor and target" widens the focus to a range, below)): the CPU folds the lens into those two numbers.
 
 Focus (`dof_focus`): **Camera subject** (`subject`, the default; next
-section), **On Ashley** (her tracked position), **Screen
+section), **On Ashley** (him: where on him is Focus on), **Screen
 centre** and **Cursor** (the mouse over the picture; RPC `post`
 `focus_point` [u, v] sets a point instead), **Manual** (`dof_focus_depth`,
 GTE SZ). Centre and cursor read the depth there on the GPU: the focus probe
 (dof.glsl pass 6) averages the log depth of 25 texels of the depth target
 within `dof_focus_area` of the point into a 1 x 1 image read back a few
-frames later (Vulkan: when the frame is done; OpenGL: a ring of three pixel
-buffers), so the focus takes walls, props and enemies alike. Every mode
+frames later (when the frame is done), so the focus takes walls, props and enemies alike. Every mode
 eases over `dof_focus_speed` seconds of game time; a camera cut, a room
 change or a mode change snaps to the probe's first fresh result.
 
@@ -192,7 +211,7 @@ game's state every present and never written (`scene_submit.inc`
 `pc_battle_action`, `pc_battle_camera_focus`; `dev_state.c`;
 `post_profile.cpp` `subject_depth`):
 
-- **Battle actions.** BATTLE's action state (`D_800F196C` 2) runs one action
+- **Battle actions.** BATTLE's action state (`vs_battle_execMode` 2) runs one action
   at a time, any actor's. From the wind-up on (`_cameraMode` 4:
   `_handleCombatCameraZoom`) the camera steps toward `vs_battle_actionCameraMidpoint`'s
   point, halfway between the performer (the action record's
@@ -200,9 +219,11 @@ game's state every present and never written (`scene_submit.inc`
   point), and holds through the cast (5, 6), the release and hits (7), chain
   steps (8) and the end (9, 10); mode 11 is the camera's return to Ashley.
   That look-at is between two actors, nobody's: the subject is the performer
-  (the caster; Ashley for her own attacks, chains and spells), at its chest
-  (its feet 96 units up, as Ashley's). An enemy's plain attack goes through
-  mode 4 too, so the attacker is the subject from its wind-up.
+  (the caster; Ashley for his own attacks, chains and spells), at the point
+  Focus on picks (its head by default) with its body's zone, or both: the default rule is
+  `actor_target`, "the actor and its targets" (below). An enemy's plain
+  attack goes through mode 4 too, so the attacker is the subject from its
+  wind-up.
 - **Targeting.** In modes 1 and 3 with a target candidate chosen (the
   targeting sphere; `vs_field_trackActionCameraTarget` steps the camera toward it) the subject
   is the targeted actor, at the body part (or the point) the camera turns to;
@@ -216,29 +237,47 @@ The rules are post fields (any layer sets them: presets, rooms, the user's
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| `dof_subject_others` | `actor` | an enemy's (any other actor's) action: `actor` (the caster), `target` (its target), `look_at` (the game camera's look-at point), `ashley` |
-| `dof_subject_ashley` | `actor` | Ashley's action: the same choices (`actor` is Ashley) |
-| `dof_subject_keep_ashley` | 0 | an enemy's action aimed at Ashley keeps the focus on her |
+| `dof_subject_others` | `actor_target` | an enemy's (any other actor's) action: `actor` (the caster), `target` (its target), `look_at` (the game camera's look-at point), `ashley`, `actor_target` (the caster and its targets together) |
+| `dof_subject_ashley` | `actor_target` | Ashley's action: the same choices (`actor` is Ashley) |
+| `dof_subject_range_margin` | 0.08 | `actor_target`: the zone reaches this share of the nearest depth in front and of the farthest behind |
+| `dof_subject_range_max` | 0 | `actor_target`: the deepest the zone may get (view depth units; 0 no cap); past it the zone keeps the actor and reaches toward the targets only that far |
+| `dof_subject_keep_ashley` | 0 | an enemy's action aimed at Ashley keeps the focus on him |
 | `dof_subject_targeting` | `target` | while targeting: `target`, `ashley` |
+| `dof_subject_hold_ashley` | on | while the focus moves to a new subject whose zone holds Ashley (an action's end and the camera's return, the start of his own action), the zone stretches to keep him inside it on every image, so he is never blurred on the way (off: the focus simply eases) |
 | `dof_subject_speed` | 0.4 | seconds the focus takes to move to a new subject (the ordinary pull time again once there; a camera cut snaps) |
+
+**Actor and target.** `actor_target` (the default for both rules, so an
+attack keeps the attacker and everyone it hits sharp, not only the attacker)
+makes the in-focus zone a range, not a plane: from the nearest to the
+farthest of the performer's zone (its focus point and its body, Focus on) and its targets' (every actor the
+action targets, `pc_battle_action_targets`; an area or point target has no
+actor and is left out; none left: the performer alone), widened by the
+margin and held to the cap. The present shaders take the range as `focus_sz`
+(the near edge) and `focus_far` (post.h; `pc_post_frame`): no blur between
+them, blur growing outside as it does from a plane, from the nearer or the
+farther edge (`focus_far` 0, or at most `focus_sz`, is the single plane,
+exactly the picture without a range). Both edges ease as the focus does
+(`dof_subject_speed` for a new subject, `dof_focus_speed` for the range
+following moving actors) and snap on cuts; the physical lens focuses at the
+middle of the range. `dof_subject_*` set to `actor` is the old behaviour.
 
 The choice is one pure function of the situation (action, performer, target,
 targeting) and the rules (`pick_subject`), separate from measuring depth, so
 a Lua plugin can later replace or extend the rules (e.g. per enemy or per
 action) without touching the focus code; no Lua API exposes it yet. RPC
 `post` reports the subject: `subject` {`kind` (`ashley`, `actor`, `target`,
-`look_at`, `point`; "" when another focus mode is on), `why` (`field`,
+`look_at`, `point`, `actor_target`; "" when another focus mode is on), `why` (`field`,
 `action`, `ashley_action`, `targets_ashley`, `targeting`, `fallback`),
-`actor` (its slot, -1 a point), `depth` (its view depth, GTE SZ),
-`fallback`, `pulling` (easing to a new subject), `state` / `mode` (the
-game's `D_800F196C` / `_cameraMode`), `performer`, `action_target`}; `focus`
-is the focal depth used. Details > Post-processing shows it under the lens
-readout. Test: `dof_subject_smoke`.
+`actor` (its slot, -1 a point; the performer for `actor_target`), `depth`
+(its view depth, GTE SZ), `near` / `far` (the in-focus range's edges, equal
+for a single plane), `targets` (the slots in the range), `fallback`, `pulling` (easing to a new subject), `state` / `mode` (the
+game's `vs_battle_execMode` / `_cameraMode`), `performer`, `action_target`}; `focus` and `focus_far`
+are the focal range used (equal for a single plane). Details > Post-processing shows it under the lens
+readout. Tests: `dof_subject_smoke`, `dof_range_smoke`.
 
 ### Bokeh
 
-The blur runs at half size in five passes (`pc/shaders/vulkan/dof.glsl`,
-shared by `dof.frag` and OpenGL):
+The blur runs at half size in five passes (`pc/shaders/vulkan/dof.glsl`, `dof.frag`):
 
 1. **prefilter**: the lit image (alpha the signed radius from the present
    shader) to half size; a 2 x 2 block keeps the colour of its nearest blur
@@ -250,7 +289,7 @@ shared by `dof.frag` and OpenGL):
 4. **background layer**: each texel gathers over its own radius the texels
    whose own blur reaches it (scatter as gather), skipping the foreground
    and anything sharper: an in-focus Ashley neither spreads into the
-   blurred room behind her nor is covered by it;
+   blurred room behind him nor is covered by it;
 5. **foreground layer**: blurred foreground over whatever is behind, out
    to the tile's radius, premultiplied with its coverage (each foreground
    texel spreads over its disc's area);
@@ -298,13 +337,14 @@ above, these turn depth of field on: they are the player's pick.
 
 ### First-person view
 
-The first-person view (Start; BATTLE's `_firstPersonViewEnabled`) has its
-own depth of field: `dof_fp` and its `dof_fp_fstop`, `dof_fp_max_blur`,
+The first-person views (Start's look, BATTLE's `_firstPersonViewEnabled`;
+and the First-person camera plugin's view from Ashley's eyes while it is
+drawn, `pc_camera_eye_drawn`) have their own depth of field: `dof_fp` and its `dof_fp_fstop`, `dof_fp_max_blur`,
 `dof_fp_near_blur`, `dof_fp_focus_speed` (the refocus time) and
 `dof_fp_focus_area`; the lens (focal length, sensor, scale) and the bokeh
 are shared. It always focuses on the centre of the view through the probe,
 easing as the player looks around. The third-person depth of field never
-applies in that view. Like the other, it is off by default, and off on the
+applies in those views (its subject, Ashley, is at the eye). Like the other, it is off by default, and off on the
 title, in attract demos, menus and cutscenes.
 
 ## Contexts: gameplay and cutscenes
@@ -371,27 +411,12 @@ convolution glare, vignette, slight fringes, fine grain), **film** (AgX,
 warm white balance, lifted blacks, visible grain), **clean modern** (Khronos
 neutral, a subtle bloom, a little sharpening).
 
-### Per-cutscene profiles later (design)
+### Per-cutscene profiles: not built yet
 
-The pieces are in place for authored cutscene looks without new formats:
-
-- **Keyed by scene/event**: `post event.<id>` items in the room's lighting
-  file (source-controlled, layered generated / authored / user, reviewed in
-  pull requests like lights). The id is the event runner's own, stable
-  across runs.
-- **Scriptable over time** (to do): an item may gain keyframes, e.g.
-  `key.<n>=<frame>:<field>=<value>,...` or a separate
-  `pc/assets/post/cutscenes/<zone>_<event>.json` with a track per field,
-  sampled by the event's own frame counter so it is deterministic and
-  stays in sync with interpolation; the blend machinery already
-  interpolates fields between resolved profiles.
-- **Focus targets**: `dof_focus` gains `actor` (an actor slot or name the
-  script uses) and `point` (a world position), so a cutscene can rack focus
-  between speakers (the camera subject's depth and easing, above, are the
-  pieces to reuse).
-- **Extensible by others**: a new effect is one row in the field table (plus
-  its shader code); every layer, file format, the RPC and the editor pick
-  it up.
+Keyed looks exist (`post event.<id>` items in the room's lighting file, layered generated / authored / user; the
+id is the event runner's own, stable across runs). Not built: keyframes over an event's own frame counter, and
+`dof_focus` targets `actor` and `point` for racking focus between speakers. A new effect is one row in the field
+table (plus its shader code); every layer, file format, the RPC and the editor pick it up.
 
 ## Settings, RPC, editor
 
@@ -426,20 +451,10 @@ preview and the live state (the lens in use, the bokeh test card).
 
 ## Cost
 
-Vulkan, RTX-class GPU, ray-traced GI on, save room, GPU sections from RPC
-`perf` (ROOD_PERF=1), ms per frame:
-
-| Profile | 1440 x 1080 view | 2880 x 2160 view |
-| --- | --- | --- |
-| everything off | 0 | 0 |
-| grade only (a tonemapper) | 0.01 | 0.03 |
-| Gaussian bloom | 0.05 + grade 0.01 | 0.09 + 0.04 |
-| convolution bloom (512) | 0.02 + FFT 0.03 + grade 0.01 | 0.04 + 0.03 + 0.02 |
-| cinematic | 0.08 | ~0.5 |
-| film | 0.08 | ~0.45 |
-| clean modern | 0.07 | ~0.5 |
-| depth of field (bokeh layers and foreground, 64 samples) | 0.12 | 0.32 |
-| depth of field, 128 samples | 0.20 | 0.56 |
+Each effect is a pass or two of a fraction of a millisecond at 1440 x 1080 (GPU sections in RPC `perf` with
+`ROOD_PERF=1`): the grade pass alone about 0.01 ms, Gaussian bloom about 0.05 ms, convolution bloom about 0.05 ms
+with its FFT, depth of field (64 samples) about 0.1 ms; the shipped presets about 0.08 ms. Everything off costs
+nothing.
 
 Tests: `pc/tests/post_smoke.py` (each effect, the 2D/UI untouched, defaults
 neutral, contexts, profiles, presets, blending, auto exposure);
@@ -447,7 +462,10 @@ neutral, contexts, profiles, presets, blending, auto exposure);
 default; blur growing with lower f-stops and away from the focus; the
 blade count, squeeze and cat's eye measured on the test card's bokeh; the
 title, attract demo, cutscenes and menus unblurred; the first-person focus
-following the centre of the view; Vulkan's GPU time);
+following the centre of the view);
 `pc/tests/dof_subject_smoke.py` (the camera subject: the default, Ashley in
 the field, an enemy's caster from its wind-up and Ashley again after, eased,
-a rule, the targeted actor).
+a rule, the targeted actor);
+`pc/tests/dof_range_smoke.py` (actor and target: both actors and a range
+holding both depths in the readout, both sharp in the picture, the single
+plane unchanged, margin and cap).

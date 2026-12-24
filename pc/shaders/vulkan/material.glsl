@@ -2,7 +2,7 @@
 #define ROOD_MATERIAL_GLSL
 // Material response (pc/src/materials.cpp, emissive.cpp write_materials;
 // pc/docs/Materials.md): six planes of 512 rows in the emissive slot map
-// image from row 1028 (emissive.h PC_MATERIAL_ROW), cell for cell like the
+// image from row 2564 (emissive.h PC_MATERIAL_ROW), cell for cell like the
 // slots: roughness, specular, metal (x 255), the relief's slopes along u and
 // v (0: no relief, else 128 + slope x 63.5: slope in height units per texel,
 // 1 height unit = bump_strength texels of depth) and its cavity (how far the
@@ -11,7 +11,7 @@
 // texel the colour came from (nearest, texture window applied), written to
 // the G-buffer's material target (material_pack.glsl).
 #include "material_pack.glsl"
-const int MATERIAL_ROW = 1028;
+const int MATERIAL_ROW = 2564;
 ivec2 material_cell(uint u, uint v, uint tpage, uint win)
 {
     uint mx = (win & 31u) * 8u, my = ((win >> 5) & 31u) * 8u;
@@ -86,5 +86,28 @@ float relief_keep(vec2 duv1, vec2 duv2, vec2 fade)
     if (fade.y > 0.0)
         keep *= 1.0 - smoothstep(fade.y, 2.0 * fade.y, longest);
     return keep;
+}
+// The relief's gradient (relief_normal's frame without the final normal): the bump of a height whose slope along u and v is `slope`
+// (dimensionless: height per distance, both in the units of the surface), subtracted from the normal gives the bent one. Material
+// detail composes it with the relief's by adding the gradients (the gradient of a sum of heights), not by mixing normals.
+vec3 relief_gradient(vec3 n, vec2 slope, vec3 dp1, vec3 dp2, vec2 duv1, vec2 duv2)
+{
+    vec3 c2 = cross(dp2, n), c1 = cross(n, dp1);
+    float det = dot(n, cross(dp1, dp2));
+    if (abs(det) < 1e-12)
+        return vec3(0.0);
+    vec3 gu = (c2 * duv1.x + c1 * duv2.x) / det, gv = (c2 * duv1.y + c1 * duv2.y) / det;
+    float area = length(cross(gu, gv));
+    if (area < 1e-12)
+        return vec3(0.0);
+    return (slope.x * gu + slope.y * gv) * inversesqrt(area);
+}
+// The long and the short side of the footprint (the singular values of the derivatives of a texture coordinate), as relief_keep reads them.
+vec2 footprint_sides(vec2 duv1, vec2 duv2)
+{
+    float e = 0.5 * (duv1.x + duv2.y), f = 0.5 * (duv1.x - duv2.y);
+    float g = 0.5 * (duv2.x + duv1.y), h = 0.5 * (duv2.x - duv1.y);
+    float q = sqrt(e * e + h * h), r = sqrt(f * f + g * g);
+    return vec2(q + r, abs(q - r));
 }
 #endif

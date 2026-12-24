@@ -1,3 +1,9 @@
+#include "pc/src/material_catalog.h"
+#include "pc/src/snapshot.h"
+#include "pc/src/workshop_catalog.h"
+#include "pc/src/item_catalog.h"
+#include "pc/src/fixed_angle.h"
+#include "pc/src/widescreen.h"
 #include "168.h"
 #include "9258.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/146C.h"
@@ -8,12 +14,16 @@
 #include "pc/src/game/MENU/MAINMENU.PRG/58EC.h"
 #include "build/assets/MENU/MENU12.BIN.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
 #include "vs_string.h"
 #include "gpu.h"
 #include <libetc.h>
 #include <memory.h>
 #ifdef ROOD_PC
 #include "pc/src/classic/classic_hook.h"
+#include "pc/src/ui/workshop_screen.h"
+#define PC_CRAFT_SORT_PENDING (-2) /* items1.h */
+int pc_ui_equip_busy(void); /* ui/equip_bridge.c: the worn weapon's or shield's models reload */
 #endif
 
 /**
@@ -23,12 +33,13 @@ static void _drawOk(int row, int brightness)
 {
 #ifdef ROOD_PC
     /* PC_CLASSIC (classic_hook.h): the OK mark, from its place and level. */
-    pc_classic_ok_mark pcOk = { 175, row * 16 + 32, (rsin(brightness * 8) >> 5) + 64 };
+    pc_classic_ok_mark pcOk = { 175, row * 16 + 32, (vs_core_mathSineQ12(brightness * 8) >> 5) + 64 };
     PC_CLASSIC(PC_CLASSIC_SITE_OK_MARK, &pcOk, 0, 0, {
 #endif
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, /* (beside the rows of the right-hand column: it holds their edge) */
     vs_battle_renderTextRawColor("OK", vs_getXY(175, row * 16 + 32),
-        ((rsin(brightness * 8) >> 5) + 64) * vs_getRGB888(1, 1, 1),
-        vs_scratch.unk4 - 0xC);
+        ((vs_core_mathSineQ12(brightness * 8) >> 5) + 64) * vs_getRGB888(1, 1, 1),
+        vs_scratch_menu()->orderingTable - 0xC));
 #ifdef ROOD_PC
     });
 #endif
@@ -396,6 +407,7 @@ static int _leaveItemSlotSelection(int arg0)
 }
 
 static u_short* _itemsList;
+PC_SNAPSHOT_POINTERS(_itemsList, 1);
 static int _itemsListSelection;
 static char _itemsListState;
 static char _itemCount;
@@ -460,6 +472,42 @@ static void _populateItemsList(int count, char** text, int* rowTypes)
 }
 
 static int _getSelectedRow(void) { return _itemsList == NULL ? _itemsListSelection : -1; }
+
+/* The items list's cursor a row up (Up; it stops at the first row). */
+static void _itemsListRowUp(void)
+{
+    if (_itemCount < 7 || _itemsListWindow == 0) {
+        if (_itemsListSelection != 0) {
+            --_itemsListSelection;
+        }
+    } else {
+        if (_itemsListSelection == 2) {
+            --_itemsListWindow;
+        } else {
+            --_itemsListSelection;
+        }
+    }
+}
+
+/* The items list's cursor a row down (Down; it stops at the last row). */
+static void _itemsListRowDown(void)
+{
+    if (_itemCount < 7) {
+        if (_itemsListSelection < (_itemCount - 1)) {
+            ++_itemsListSelection;
+        }
+    } else {
+        if (_itemsListWindow == (_itemCount - 6)) {
+            if (_itemsListSelection < 5) {
+                ++_itemsListSelection;
+            }
+        } else if (_itemsListSelection == 4) {
+            ++_itemsListWindow;
+        } else {
+            ++_itemsListSelection;
+        }
+    }
+}
 
 static void _navigateItemsList(int arg0)
 {
@@ -560,36 +608,24 @@ static void _navigateItemsList(int arg0)
             }
 
             if (vs_main_buttonRepeat & PADLup) {
-                if (_itemCount < 7 || _itemsListWindow == 0) {
-                    if (_itemsListSelection != 0) {
-                        --_itemsListSelection;
-                    }
-                } else {
-                    if (_itemsListSelection == 2) {
-                        --_itemsListWindow;
-                    } else {
-                        --_itemsListSelection;
-                    }
-                }
+                _itemsListRowUp();
             }
 
             if (vs_main_buttonRepeat & PADLdown) {
-                if (_itemCount < 7) {
-                    if (_itemsListSelection < (_itemCount - 1)) {
-                        ++_itemsListSelection;
-                    }
-                } else {
-                    if (_itemsListWindow == (_itemCount - 6)) {
-                        if (_itemsListSelection < 5) {
-                            ++_itemsListSelection;
-                        }
-                    } else if (_itemsListSelection == 4) {
-                        ++_itemsListWindow;
-                    } else {
-                        ++_itemsListSelection;
-                    }
+                _itemsListRowDown();
+            }
+#ifdef ROOD_PC
+            {
+                int to = pc_mainMenu_pageTarget(_itemsListSelection + _itemsListWindow, _itemCount);
+
+                while ((_itemsListSelection + _itemsListWindow) < to) {
+                    _itemsListRowDown();
+                }
+                while ((_itemsListSelection + _itemsListWindow) > to) {
+                    _itemsListRowUp();
                 }
             }
+#endif
 
             if (previousSelection != (_itemsListSelection + _itemsListWindow)) {
 
@@ -842,7 +878,7 @@ static int _assembleBladeMenu(int params)
 
 static int _assembleGripMenu(int params)
 {
-    static int D_8010BC04;
+    static int vs_menu_setupAssemblyGripSelectedRow;
     static char state;
     static char bladeToAssemble;
     static char gripToAssemble;
@@ -933,22 +969,22 @@ static int _assembleGripMenu(int params)
             _itemsListSelection + _itemsListWindow, _itemsListState);
         _navigateItemsList(2);
 
-        D_8010BC04 = _getSelectedRow() + 1;
+        vs_menu_setupAssemblyGripSelectedRow = _getSelectedRow() + 1;
 
-        if (D_8010BC04 != 0) {
+        if (vs_menu_setupAssemblyGripSelectedRow != 0) {
             vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
-            if (D_8010BC04 == -2) {
+            if (vs_menu_setupAssemblyGripSelectedRow == -2) {
                 return -2;
             }
-            if (D_8010BC04 > 0) {
-                D_8010BC04 = _availableItems[D_8010BC04 - 1];
+            if (vs_menu_setupAssemblyGripSelectedRow > 0) {
+                vs_menu_setupAssemblyGripSelectedRow = _availableItems[vs_menu_setupAssemblyGripSelectedRow - 1];
             }
             state = 2;
         }
         break;
     case 2:
         if (vs_mainmenu_ready() != 0) {
-            return D_8010BC04;
+            return vs_menu_setupAssemblyGripSelectedRow;
         }
         break;
     }
@@ -957,7 +993,7 @@ static int _assembleGripMenu(int params)
 
 static int _attachGem(int params)
 {
-    static int D_8010BC0C;
+    static int vs_menu_setupGemSelectedRow;
     static char state;
     static char gemToAttach;
 
@@ -1035,22 +1071,22 @@ static int _attachGem(int params)
             _itemsListSelection + _itemsListWindow, _itemsListState);
         _navigateItemsList(2);
 
-        D_8010BC0C = _getSelectedRow() + 1;
+        vs_menu_setupGemSelectedRow = _getSelectedRow() + 1;
 
-        if (D_8010BC0C != 0) {
+        if (vs_menu_setupGemSelectedRow != 0) {
             vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
-            if (D_8010BC0C == -2) {
+            if (vs_menu_setupGemSelectedRow == -2) {
                 return -2;
             }
-            if (D_8010BC0C > 0) {
-                D_8010BC0C = _availableItems[D_8010BC0C - 1];
+            if (vs_menu_setupGemSelectedRow > 0) {
+                vs_menu_setupGemSelectedRow = _availableItems[vs_menu_setupGemSelectedRow - 1];
             }
             state = 2;
         }
         break;
     case 2:
         if (vs_mainmenu_ready() != 0) {
-            return D_8010BC0C;
+            return vs_menu_setupGemSelectedRow;
         }
         break;
     }
@@ -1063,15 +1099,14 @@ static int _leaveAssembleMenu(void)
     return _leaveItemSlotSelection(1);
 }
 
-static char _workshopMaterials[] = { 0, 0xE, 0x18, 0x38, 0xC0, 0x3E, 0xFE };
 
 static int _assembleMenu(int arg0)
 {
-    static int D_8010BB38[] = { 0x000A008D, 0x001A0094, 0x002A0094, 0x003A009B,
+    static int vs_menu_setupAssemblyCursorPositions[] = { 0x000A008D, 0x001A0094, 0x002A0094, 0x003A009B,
         0x004A009B, 0x005A009B, 0x006A009B };
 
-    static char D_8010BB54 = 0;
-    static char D_8010BB55 = 0;
+    static char vs_menu_setupAssemblyCursorAnimation = 0;
+    static char vs_menu_setupAssemblyOkBlinkPhase = 0;
 
     static char state;
     static char selectedOption;
@@ -1124,10 +1159,10 @@ static int _assembleMenu(int arg0)
         gemSlots = grip->gemSlots;
     }
 
-    D_8010BB55 += 16;
+    vs_menu_setupAssemblyOkBlinkPhase += 16;
 
     if (state != 2) {
-        D_8010BB55 = 0;
+        vs_menu_setupAssemblyOkBlinkPhase = 0;
     }
 
     switch (state) {
@@ -1147,7 +1182,7 @@ static int _assembleMenu(int arg0)
         menuItem = vs_battle_setMenuItem(11, 327, 34, 158, 0,
             bladeToAssemble == 0
                 ? (char*)&vs_mainMenu_menu12Text[VS_MENU12_BIN_OFFSET_blades]
-                : vs_mainMenu_itemNames[blade->id]);
+                : pc_item_name_text(blade->id));
         menuItem->state = 2;
         menuItem->targetPosition0 = 162;
         if (bladeToAssemble != 0) {
@@ -1159,7 +1194,7 @@ static int _assembleMenu(int arg0)
         menuItem = vs_battle_setMenuItem(0xC, 0x147, 0x32, 0x9E, 0,
             gripToAssemble == 0
                 ? (char*)&vs_mainMenu_menu12Text[VS_MENU12_BIN_OFFSET_grips]
-                : vs_mainMenu_itemNames[vs_main_inventory.grips[gripToAssemble - 1].id]);
+                : pc_item_name_text(vs_main_inventory.grips[gripToAssemble - 1].id));
         menuItem->state = 2;
         menuItem->fontColor = gripToAssemble == 0;
         menuItem->targetPosition0 = 0xA2;
@@ -1173,7 +1208,7 @@ static int _assembleMenu(int arg0)
             int v = gemInfo[i];
             menuItem = vs_battle_setMenuItem(i + 0xD, 0x14E, 0x42 + i * 0x10, 0x97, 0,
                 v == 0 ? (char*)(vs_mainMenu_menu12Text + 0x421)
-                       : vs_mainMenu_itemNames[vs_main_inventory.gems[v - 1].id]);
+                       : pc_item_name_text(vs_main_inventory.gems[v - 1].id));
             menuItem->state = 2;
             menuItem->targetPosition0 = 0xA9;
             if (v != 0) {
@@ -1191,7 +1226,7 @@ static int _assembleMenu(int arg0)
                 if (itemInfo != 0) {
                     _assembleWeapon(
                         bladeToAssemble - 1, gripToAssemble - 1, *(int*)gemInfo);
-                    _drawOk(gemSlots + 2, D_8010BB55);
+                    _drawOk(gemSlots + 2, vs_menu_setupAssemblyOkBlinkPhase);
                 }
 
                 if (vs_main_buttonsPressed.all & PADRdown) {
@@ -1352,19 +1387,19 @@ static int _assembleMenu(int arg0)
 
                 vs_mainmenu_setInformationMessage(menuText[1]);
 
-                i = D_8010BB38[selectedOption + 1];
+                i = vs_menu_setupAssemblyCursorPositions[selectedOption + 1];
 
                 if (selectedOption == (gemSlots + 2)) {
                     i += 0xFFFC0000;
                 }
 
-                D_8010BB54 = vs_mainMenu_renderCursor(D_8010BB54, i);
+                vs_menu_setupAssemblyCursorAnimation = vs_mainMenu_renderCursor(vs_menu_setupAssemblyCursorAnimation, i);
 
             } else {
                 return _leaveAssembleMenu();
             }
         } else {
-            D_8010BB55 = 0;
+            vs_menu_setupAssemblyOkBlinkPhase = 0;
         }
         break;
     case 3:
@@ -1551,17 +1586,17 @@ static int _attachGems(char* gems, int isShield)
 
 static int _attachGemsMenu(int arg0)
 {
-    static char D_8010BB56 = 0;
-    static char D_8010BB57 = 0;
+    static char vs_menu_setupGemAttachmentCursorAnimation = 0;
+    static char vs_menu_setupGemAttachmentOkBlinkPhase = 0;
 
     static int selectedRow;
     static char state;
-    static char D_8010BC21;
+    static char vs_menu_setupGemAttachmentAppearStep;
     static u_char vs_menu_setupSelectedGemSlot;
     static char gemSlots;
     static char isShield;
     static char _0[3] __attribute__((unused));
-    static char D_8010BC28[4];
+    static char vs_menu_setupStagedGems[4];
     static char targetGems[4];
     static u_char* attachedGems;
 
@@ -1686,29 +1721,29 @@ static int _attachGemsMenu(int arg0)
             vs_mainMenu_renderDpPpBars(3);
             vs_mainMenu_renderEquipStats(1);
 
-            *(int*)D_8010BC28 = 0;
+            *(int*)vs_menu_setupStagedGems = 0;
             for (itemInfo = 0; itemInfo < gemSlots; ++itemInfo) {
-                D_8010BC28[itemInfo] = attachedGems[itemInfo];
+                vs_menu_setupStagedGems[itemInfo] = attachedGems[itemInfo];
             }
-            D_8010BC21 = 0;
+            vs_menu_setupGemAttachmentAppearStep = 0;
             vs_menu_setupSelectedGemSlot = 0;
             state = 4;
-            *(int*)targetGems = *(int*)D_8010BC28;
+            *(int*)targetGems = *(int*)vs_menu_setupStagedGems;
         }
         break;
     case 4:
-        if (D_8010BC21 < 5) {
-            ++D_8010BC21;
+        if (vs_menu_setupGemAttachmentAppearStep < 5) {
+            ++vs_menu_setupGemAttachmentAppearStep;
             if (isShield != 0) {
                 menuItem =
-                    vs_mainMenu_initShieldDetailsRow(D_8010BC21, _combiningItem + 1, 1);
+                    vs_mainMenu_initShieldDetailsRow(vs_menu_setupGemAttachmentAppearStep, _combiningItem + 1, 1);
             } else {
                 menuItem =
-                    vs_mainMenu_initWeaponDetailsRow(D_8010BC21, _combiningItem + 1, 1);
+                    vs_mainMenu_initWeaponDetailsRow(vs_menu_setupGemAttachmentAppearStep, _combiningItem + 1, 1);
             }
             if (menuItem != NULL) {
                 if (menuItem->unselectable != 0) {
-                    _addGemSelector(D_8010BC21 - ((1 - isShield) * 2), D_8010BC21);
+                    _addGemSelector(vs_menu_setupGemAttachmentAppearStep - ((1 - isShield) * 2), vs_menu_setupGemAttachmentAppearStep);
                     break;
                 }
             }
@@ -1719,8 +1754,8 @@ static int _attachGemsMenu(int arg0)
     case 5:
         if (vs_mainmenu_ready() != 0) {
             if (!(vs_main_buttonsPressed.all & PADRup)) {
-                D_8010BB57 += 16;
-                _drawOk(gemSlots + ((1 - isShield) * 2), D_8010BB57);
+                vs_menu_setupGemAttachmentOkBlinkPhase += 16;
+                _drawOk(gemSlots + ((1 - isShield) * 2), vs_menu_setupGemAttachmentOkBlinkPhase);
                 if (vs_main_buttonsPressed.all & PADRdown) {
                     _attachGems(targetGems, isShield);
                     state = 0;
@@ -1742,7 +1777,7 @@ static int _attachGemsMenu(int arg0)
                             vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
                             new_var3 = ((1 - isShield) * 2) + 1;
                             _attachGem((itemInfo + new_var3) | ((itemInfo + 1) * 8)
-                                       | (*(int*)D_8010BC28 << 8));
+                                       | (*(int*)vs_menu_setupStagedGems << 8));
                             state = 6;
                         }
                     } else {
@@ -1768,7 +1803,7 @@ static int _attachGemsMenu(int arg0)
                         for (i = 0; i < gemSlots; ++i) {
                             vs_battle_getMenuItem(11 + ((1 - isShield) * 2) + i)
                                 ->selected = i == vs_menu_setupSelectedGemSlot;
-                            vs_battle_rowTypeBuf[i] = D_8010BC28[i] == 0;
+                            vs_battle_rowTypeBuf[i] = vs_menu_setupStagedGems[i] == 0;
                         }
 
                         vs_battle_rowTypeBuf[i] = 1;
@@ -1779,7 +1814,7 @@ static int _attachGemsMenu(int arg0)
                             menuText[1] = (char*)&vs_mainMenu_menu12Text
                                 [VS_MENU12_BIN_OFFSET_pressOk];
                         } else {
-                            i = *(itemInfo + D_8010BC28);
+                            i = *(itemInfo + vs_menu_setupStagedGems);
                             if (i != 0) {
                                 vs_mainMenu_setGemRow(&vs_main_inventory.gems[i - 1],
                                     menuText, rowTypes, &textBuf);
@@ -1792,14 +1827,14 @@ static int _attachGemsMenu(int arg0)
                         if (itemInfo == gemSlots) {
                             i += 0xFFFC0000;
                         }
-                        D_8010BB56 = vs_mainMenu_renderCursor(D_8010BB56, i);
+                        vs_menu_setupGemAttachmentCursorAnimation = vs_mainMenu_renderCursor(vs_menu_setupGemAttachmentCursorAnimation, i);
                     }
                 }
             } else {
                 return _attachGems(targetGems, isShield);
             }
         } else {
-            D_8010BB57 = 0;
+            vs_menu_setupGemAttachmentOkBlinkPhase = 0;
         }
         break;
     case 6:
@@ -1811,11 +1846,11 @@ static int _attachGemsMenu(int arg0)
                 shield = &vs_main_inventory.shields[var_s2 - 1];
                 attachedGems = isShield != 0 ? shield->gems : weapon->gems;
                 if (itemInfo > 0) {
-                    i = D_8010BC28[vs_menu_setupSelectedGemSlot];
+                    i = vs_menu_setupStagedGems[vs_menu_setupSelectedGemSlot];
                     if (itemInfo == i) {
                         vs_main_inventory.gems[itemInfo - 1].setItemIndex = 0;
                         attachedGems[vs_menu_setupSelectedGemSlot] = 0;
-                        D_8010BC28[vs_menu_setupSelectedGemSlot] = 0;
+                        vs_menu_setupStagedGems[vs_menu_setupSelectedGemSlot] = 0;
                     } else {
                         if (i != 0) {
                             vs_main_inventory.gems[i - 1].setItemIndex = 0;
@@ -1823,7 +1858,7 @@ static int _attachGemsMenu(int arg0)
                         vs_main_inventory.gems[itemInfo - 1].setItemIndex =
                             var_s2 + (isShield << 7);
                         attachedGems[vs_menu_setupSelectedGemSlot] = itemInfo;
-                        D_8010BC28[vs_menu_setupSelectedGemSlot] = itemInfo;
+                        vs_menu_setupStagedGems[vs_menu_setupSelectedGemSlot] = itemInfo;
                         ++vs_menu_setupSelectedGemSlot;
                     }
                     if (isShield != 0) {
@@ -1852,7 +1887,7 @@ static int _attachGemsMenu(int arg0)
                 i = rowTypes[0];
                 menuItem->rowIcon = i >> 0x1A;
                 menuItem->material = (i >> 0x10) & 7;
-                D_8010BC21 = 0;
+                vs_menu_setupGemAttachmentAppearStep = 0;
                 state = 4;
             } else {
                 return _attachGems(targetGems, isShield);
@@ -1975,7 +2010,7 @@ static int _disassembleMenu(int arg0)
 {
     static int selectedRow;
     static char state;
-    static char D_8010BC3D;
+    static char vs_menu_setupDisassemblyAppearStep;
     static char isShield;
 
     char* menuText[16];
@@ -2081,16 +2116,16 @@ static int _disassembleMenu(int arg0)
         }
         vs_mainMenu_drawClassAffinityType(7);
         vs_mainMenu_renderDpPpBars(3);
-        D_8010BC3D = 0;
+        vs_menu_setupDisassemblyAppearStep = 0;
         state = 4;
         break;
     case 4:
-        if (D_8010BC3D < 5) {
-            ++D_8010BC3D;
+        if (vs_menu_setupDisassemblyAppearStep < 5) {
+            ++vs_menu_setupDisassemblyAppearStep;
             if (isShield != 0) {
-                vs_mainMenu_initShieldDetailsRow(D_8010BC3D, _combiningItem + 1, 1);
+                vs_mainMenu_initShieldDetailsRow(vs_menu_setupDisassemblyAppearStep, _combiningItem + 1, 1);
             } else {
-                vs_mainMenu_initWeaponDetailsRow(D_8010BC3D, _combiningItem + 1, 1);
+                vs_mainMenu_initWeaponDetailsRow(vs_menu_setupDisassemblyAppearStep, _combiningItem + 1, 1);
             }
             break;
         }
@@ -2238,7 +2273,7 @@ static int _renameWeaponMenu(int arg0)
 {
     static int selectedRow;
     static char state;
-    static char D_8010BC49;
+    static char vs_menu_setupWeaponRenameAppearStep;
     static char _[2] __attribute__((unused));
 
     char* menuText[16];
@@ -2313,14 +2348,14 @@ static int _renameWeaponMenu(int arg0)
             vs_mainMenu_setStatsFromWeapon(itemId);
             vs_mainMenu_drawClassAffinityType(7);
             vs_mainMenu_renderDpPpBars(3);
-            D_8010BC49 = 0;
+            vs_menu_setupWeaponRenameAppearStep = 0;
             state = 4;
         }
         break;
     case 4:
-        if (D_8010BC49 < 5) {
-            ++D_8010BC49;
-            vs_mainMenu_initWeaponDetailsRow(D_8010BC49, _combiningItem + 1, 1);
+        if (vs_menu_setupWeaponRenameAppearStep < 5) {
+            ++vs_menu_setupWeaponRenameAppearStep;
+            vs_mainMenu_initWeaponDetailsRow(vs_menu_setupWeaponRenameAppearStep, _combiningItem + 1, 1);
             return 0;
         }
         _confirmationPrompt(1);
@@ -2504,48 +2539,13 @@ static int _repairMenu(int arg0)
     return 0;
 }
 
-static void* _sydData = NULL;
-
-static int _loadSyd(int id)
-{
-    static int _sydLbas[] = { VS_BLADE_SYD_LBA, VS_SHIELD_SYD_LBA, VS_ARMOR_SYD_LBA };
-    static int _sydSizes[] = { VS_BLADE_SYD_SIZE, VS_SHIELD_SYD_SIZE, VS_ARMOR_SYD_SIZE };
-
-    static vs_main_CdQueueSlot* _sydCdQueueSlot;
-    static char _sydFileLoading;
-    static char _[3] __attribute__((unused));
-
-    vs_main_CdFile cdFile;
-
-    if (id != 0) {
-        --id;
-        _sydData = vs_main_allocHeapR(_sydSizes[id]);
-        cdFile.lba = _sydLbas[id];
-        cdFile.size = _sydSizes[id];
-        _sydCdQueueSlot = vs_main_allocateCdQueueSlot(&cdFile);
-        vs_main_cdEnqueue(_sydCdQueueSlot, _sydData);
-        _sydFileLoading = 1;
-        return 0;
-    }
-    if (_sydFileLoading == 0) {
-        return 1;
-    }
-
-    if (_sydCdQueueSlot->state == 4) {
-        vs_main_freeCdQueueSlot(_sydCdQueueSlot);
-        _sydFileLoading = 0;
-        return 1;
-    }
-    return 0;
-}
-
 static vs_battle_menuItem_t* _setItemRow(int itemType, int index)
 {
     vs_battle_menuItem_t* menuItem = vs_battle_setMenuItem(0, 155, 18, 165, 0,
         (index == 0
                 ? (char*)&vs_mainMenu_menu12Text
                       [vs_mainMenu_menu12Text[itemType + VS_MENU12_BIN_INDEX_newBlade]]
-                : vs_mainMenu_itemNames[index]));
+                : pc_item_name_text(index)));
     menuItem->selected = 1;
     return menuItem;
 }
@@ -2562,8 +2562,8 @@ static vs_battle_menuItem_t* _initItemRow(int itemType, int index)
     return menuItem;
 }
 
-static vs_main_inventoryBlade* _combineBlades(
-    vs_main_inventoryBlade*, vs_main_inventoryBlade*, vs_main_inventoryBlade*, void*);
+static int _combineBlades(
+    vs_main_inventoryBlade*, vs_main_inventoryBlade*, vs_main_inventoryBlade*);
 
 static vs_main_inventoryBlade _bladeBuf;
 static char _combiningBladeIds[2];
@@ -2599,7 +2599,7 @@ static void _setCombineBladeUi(int arg0)
     case 3:
         vs_battle_rMemzero(&_bladeBuf, sizeof _bladeBuf);
         _combineBlades(&vs_main_inventory.blades[i - 1],
-            &vs_main_inventory.blades[temp_s2 - 1], &_bladeBuf, _sydData);
+            &vs_main_inventory.blades[temp_s2 - 1], &_bladeBuf);
         break;
     }
 
@@ -2689,7 +2689,7 @@ static int _selectBlade(int arg0)
                 vs_mainMenu_setBladeRow(blade, menuText + count * 2,
                     &vs_battle_rowTypeBuf[count], textBuf + count * 96);
 
-                if (!((_workshopMaterials[_currentWorkshop] >> blade->material) & 1)) {
+                if (!((pc_workshop_material_mask(_currentWorkshop) >> blade->material) & 1)) {
                     menuText[count * 2 + 1] = (char*)&vs_mainMenu_menu12Text
                         [VS_MENU12_BIN_OFFSET_invalidBladeMaterial];
                     vs_battle_rowTypeBuf[count] |= 1;
@@ -2760,11 +2760,11 @@ static void _setBladeMenuItem(
 
 static int _combineBladeMenu(int arg0)
 {
-    static char D_8010BB74 = 0;
+    static char vs_menu_setupBladeCombinationCursorAnimation = 0;
 
     static char state;
-    static char D_8010BC63;
-    static char D_8010BC64;
+    static char vs_menu_setupBladeCombinationRow;
+    static char vs_menu_setupBladeCombinationOkBlinkPhase;
     static char _[3] __attribute__((unused));
 
     char* menuText[2];
@@ -2785,7 +2785,7 @@ static int _combineBladeMenu(int arg0)
 
         _setCombineBladeUi(0);
 
-        D_8010BC63 = 1;
+        vs_menu_setupBladeCombinationRow = 1;
         state = 0;
         return 0;
     }
@@ -2796,10 +2796,10 @@ static int _combineBladeMenu(int arg0)
         var_s1 = _combiningBladeIds[1] > 0;
     }
 
-    D_8010BC64 += 16;
+    vs_menu_setupBladeCombinationOkBlinkPhase += 16;
 
     if (state != 2) {
-        D_8010BC64 = 0;
+        vs_menu_setupBladeCombinationOkBlinkPhase = 0;
     }
 
     switch (state) {
@@ -2829,7 +2829,7 @@ static int _combineBladeMenu(int arg0)
 
             menuItem = vs_battle_setMenuItem(i + 11, 334, 34 + i * 16, 151, 0,
                 var_s1 == 0 ? (char*)&vs_mainMenu_menu12Text[VS_MENU12_BIN_OFFSET_blade]
-                            : vs_mainMenu_itemNames[blade->id]);
+                            : pc_item_name_text(blade->id));
             menuItem->state = 2;
             menuItem->targetPosition0 = 169;
 
@@ -2851,7 +2851,7 @@ static int _combineBladeMenu(int arg0)
             }
 
             if (var_s1 != 0) {
-                _drawOk(2, D_8010BC64);
+                _drawOk(2, vs_menu_setupBladeCombinationOkBlinkPhase);
             }
 
             if (vs_main_buttonsPressed.all & PADRdown) {
@@ -2862,7 +2862,7 @@ static int _combineBladeMenu(int arg0)
 
                     vs_battle_playMenuLeaveSfx();
 
-                    D_8010BC63 = temp_v0_2;
+                    vs_menu_setupBladeCombinationRow = temp_v0_2;
                     _combiningBladeIds[temp_v0_2 - 1] = 0;
 
                     _setCombineBladeUi(temp_v0_2);
@@ -2890,16 +2890,16 @@ static int _combineBladeMenu(int arg0)
             if ((vs_main_buttonsPressed.all & PADstart) && (var_s1 != 0)) {
 
                 vs_battle_playMenuSelectSfx();
-                vs_battle_getMenuItem(D_8010BC63 + 10)->selected = 0;
+                vs_battle_getMenuItem(vs_menu_setupBladeCombinationRow + 10)->selected = 0;
 
-                D_8010BC63 = 3;
+                vs_menu_setupBladeCombinationRow = 3;
                 state = 4;
 
                 _setCombineBladeUi(3);
                 return 0;
             }
 
-            i_2 = D_8010BC63;
+            i_2 = vs_menu_setupBladeCombinationRow;
 
             if (vs_main_buttonsPressed.all & PADRright) {
                 if (i_2 == 0) {
@@ -2936,20 +2936,20 @@ static int _combineBladeMenu(int arg0)
                 }
             }
 
-            if (i_2 != D_8010BC63) {
+            if (i_2 != vs_menu_setupBladeCombinationRow) {
 
                 vs_battle_playMenuChangeSfx();
 
-                D_8010BC63 = i_2;
+                vs_menu_setupBladeCombinationRow = i_2;
 
-                _setCombineBladeUi(D_8010BC63);
+                _setCombineBladeUi(vs_menu_setupBladeCombinationRow);
             }
 
             vs_battle_rowTypeBuf[0] = _bladeBuf.id < 1;
 
             for (var_s1 = 1; var_s1 < 3; ++var_s1) {
 
-                vs_battle_getMenuItem(var_s1 + 10)->selected = var_s1 == D_8010BC63;
+                vs_battle_getMenuItem(var_s1 + 10)->selected = var_s1 == vs_menu_setupBladeCombinationRow;
 
                 vs_battle_rowTypeBuf[var_s1] = _combiningBladeIds[var_s1 - 1] == 0;
             }
@@ -2996,10 +2996,10 @@ static int _combineBladeMenu(int arg0)
                 var_s1 += 0xFFFC0000;
             }
 
-            D_8010BB74 = vs_mainMenu_renderCursor(D_8010BB74, var_s1);
+            vs_menu_setupBladeCombinationCursorAnimation = vs_mainMenu_renderCursor(vs_menu_setupBladeCombinationCursorAnimation, var_s1);
             break;
         }
-        D_8010BC64 = 0;
+        vs_menu_setupBladeCombinationOkBlinkPhase = 0;
         break;
 
     case 3:
@@ -3015,30 +3015,30 @@ static int _combineBladeMenu(int arg0)
 
         if (itemId > 0) {
 
-            var_s1 = D_8010BC63 - 1;
+            var_s1 = vs_menu_setupBladeCombinationRow - 1;
 
-            if (itemId == _combiningBladeIds[D_8010BC63 - 1]) {
+            if (itemId == _combiningBladeIds[vs_menu_setupBladeCombinationRow - 1]) {
 
-                _combiningBladeIds[D_8010BC63 - 1] = 0;
+                _combiningBladeIds[vs_menu_setupBladeCombinationRow - 1] = 0;
 
                 _popSelectionHistory(var_s1);
 
             } else {
 
-                _combiningBladeIds[D_8010BC63 - 1] = itemId;
+                _combiningBladeIds[vs_menu_setupBladeCombinationRow - 1] = itemId;
 
                 _pushSelectionHistory(var_s1);
 
-                D_8010BC63 = (D_8010BC63 + 1);
+                vs_menu_setupBladeCombinationRow = (vs_menu_setupBladeCombinationRow + 1);
 
                 if (var_s1 == 1) {
                     if (_combiningBladeIds[0] == 0) {
-                        D_8010BC63 = var_s1;
+                        vs_menu_setupBladeCombinationRow = var_s1;
                     }
                 }
             }
 
-            _setCombineBladeUi(D_8010BC63);
+            _setCombineBladeUi(vs_menu_setupBladeCombinationRow);
         }
 
         state = 1;
@@ -3157,8 +3157,8 @@ static void _setShieldUi(vs_main_inventoryShield* shield)
     vs_mainMenu_equipmentSubtype = 8;
 }
 
-static vs_main_inventoryArmor* _combineShields(
-    vs_main_inventoryArmor*, vs_main_inventoryArmor*, vs_main_inventoryArmor*, void*);
+static int _combineShields(
+    vs_main_inventoryArmor*, vs_main_inventoryArmor*, vs_main_inventoryArmor*);
 
 static vs_main_inventoryShield _shieldBuf;
 static u_char _itemsToCombine[16];
@@ -3191,7 +3191,7 @@ static void _initCombineShields(int arg0)
     case 3:
         vs_battle_rMemzero(&_shieldBuf, sizeof _shieldBuf);
         _combineShields(&vs_main_inventory.shields[first - 1].base,
-            &vs_main_inventory.shields[second - 1].base, &_shieldBuf.base, _sydData);
+            &vs_main_inventory.shields[second - 1].base, &_shieldBuf.base);
         break;
     }
 
@@ -3224,7 +3224,7 @@ static void _initUiShield(
 
 static int _selectShields(int arg0)
 {
-    static int D_8010BC68;
+    static int vs_menu_setupCombinationShieldSelectedRow;
     static char state;
     static char vs_menu_setupCombinationShieldSlot;
 
@@ -3284,7 +3284,7 @@ static int _selectShields(int arg0)
                     _initUiShield(shield, menuText + rowType * 2,
                         &vs_battle_rowTypeBuf[rowType], stringBuf + rowType * 0x60);
 
-                    if (!((_workshopMaterials[_currentWorkshop] >> shield->base.material)
+                    if (!((pc_workshop_material_mask(_currentWorkshop) >> shield->base.material)
                             & 1)) {
                         menuText[rowType * 2 + 1] = (char*)&vs_mainMenu_menu12Text
                             [VS_MENU12_BIN_OFFSET_invalidShieldMaterial];
@@ -3320,17 +3320,17 @@ static int _selectShields(int arg0)
             _itemsListSelection + _itemsListWindow, _itemsListState);
         _navigateItemsList(2);
 
-        D_8010BC68 = _getSelectedRow() + 1;
+        vs_menu_setupCombinationShieldSelectedRow = _getSelectedRow() + 1;
 
-        if (D_8010BC68 != 0) {
+        if (vs_menu_setupCombinationShieldSelectedRow != 0) {
 
             vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
 
-            if (D_8010BC68 == -2) {
+            if (vs_menu_setupCombinationShieldSelectedRow == -2) {
                 return -2;
             }
-            if (D_8010BC68 > 0) {
-                D_8010BC68 = _availableItems[D_8010BC68 - 1];
+            if (vs_menu_setupCombinationShieldSelectedRow > 0) {
+                vs_menu_setupCombinationShieldSelectedRow = _availableItems[vs_menu_setupCombinationShieldSelectedRow - 1];
             }
             state = 2;
         }
@@ -3338,7 +3338,7 @@ static int _selectShields(int arg0)
 
     case 2:
         if (vs_mainmenu_ready() != 0) {
-            return D_8010BC68;
+            return vs_menu_setupCombinationShieldSelectedRow;
         }
         break;
     }
@@ -3356,11 +3356,11 @@ static void _setShieldMenuItem(
 
 static int _combineShieldMenu(int arg0)
 {
-    static char D_8010BB75 = 0;
+    static char vs_menu_setupShieldCombinationCursorAnimation = 0;
 
     static char state;
-    static char D_8010BC6F;
-    static char D_8010BC70;
+    static char vs_menu_setupShieldCombinationRow;
+    static char vs_menu_setupShieldCombinationOkBlinkPhase;
     static char _[3] __attribute__((unused));
 
     char* menuText[2];
@@ -3385,7 +3385,7 @@ static int _combineShieldMenu(int arg0)
 
         _initCombineShields(0);
 
-        D_8010BC6F = 1;
+        vs_menu_setupShieldCombinationRow = 1;
         state = 0;
         return 0;
     }
@@ -3396,10 +3396,10 @@ static int _combineShieldMenu(int arg0)
         var_s1 = _itemsToCombine[1] > 0;
     }
 
-    D_8010BC70 += 0x10;
+    vs_menu_setupShieldCombinationOkBlinkPhase += 0x10;
 
     if (state != 2) {
-        D_8010BC70 = 0;
+        vs_menu_setupShieldCombinationOkBlinkPhase = 0;
     }
 
     switch (state) {
@@ -3429,7 +3429,7 @@ static int _combineShieldMenu(int arg0)
             temp_v0 = vs_battle_setMenuItem(i + 0xB, 0x14E, 0x22 + i * 0x10, 0x97, 0,
                 (temp_s1 == 0
                         ? (char*)&vs_mainMenu_menu12Text[VS_MENU12_BIN_OFFSET_shield]
-                        : vs_mainMenu_itemNames[shield0->base.id]));
+                        : pc_item_name_text(shield0->base.id)));
             temp_v0->state = 2;
             temp_v0->targetPosition0 = 0xA9;
 
@@ -3448,7 +3448,7 @@ static int _combineShieldMenu(int arg0)
             if (!(vs_main_buttonsPressed.all & PADRup)) {
 
                 if (var_s1 != 0) {
-                    _drawOk(2, D_8010BC70);
+                    _drawOk(2, vs_menu_setupShieldCombinationOkBlinkPhase);
                 }
 
                 if (vs_main_buttonsPressed.all & PADRdown) {
@@ -3459,7 +3459,7 @@ static int _combineShieldMenu(int arg0)
 
                         vs_battle_playMenuLeaveSfx();
 
-                        D_8010BC6F = temp_s2;
+                        vs_menu_setupShieldCombinationRow = temp_s2;
                         _itemsToCombine[temp_s2 - 1] = 0;
 
                         _initCombineShields(temp_s2);
@@ -3485,16 +3485,16 @@ static int _combineShieldMenu(int arg0)
 
                 if ((vs_main_buttonsPressed.all & PADstart) && (var_s1 != 0)) {
                     vs_battle_playMenuSelectSfx();
-                    vs_battle_getMenuItem(D_8010BC6F + 0xA)->selected = 0;
+                    vs_battle_getMenuItem(vs_menu_setupShieldCombinationRow + 0xA)->selected = 0;
 
-                    D_8010BC6F = 3;
+                    vs_menu_setupShieldCombinationRow = 3;
                     state = 4;
 
                     _initCombineShields(3);
                     return 0;
                 }
 
-                temp_s2 = D_8010BC6F;
+                temp_s2 = vs_menu_setupShieldCombinationRow;
 
                 if (vs_main_buttonsPressed.all & PADRright) {
 
@@ -3532,18 +3532,18 @@ static int _combineShieldMenu(int arg0)
                     }
                 }
 
-                if (temp_s2 != D_8010BC6F) {
+                if (temp_s2 != vs_menu_setupShieldCombinationRow) {
                     vs_battle_playMenuChangeSfx();
 
-                    D_8010BC6F = temp_s2;
+                    vs_menu_setupShieldCombinationRow = temp_s2;
 
-                    _initCombineShields(D_8010BC6F);
+                    _initCombineShields(vs_menu_setupShieldCombinationRow);
                 }
 
                 vs_battle_rowTypeBuf[0] = _shieldBuf.base.id < 1;
 
                 for (var_s1 = 1; var_s1 < 3; ++var_s1) {
-                    vs_battle_getMenuItem(var_s1 + 0xA)->selected = var_s1 == D_8010BC6F;
+                    vs_battle_getMenuItem(var_s1 + 0xA)->selected = var_s1 == vs_menu_setupShieldCombinationRow;
                     vs_battle_rowTypeBuf[var_s1] = _itemsToCombine[var_s1 - 1] == 0;
                 }
 
@@ -3595,14 +3595,14 @@ static int _combineShieldMenu(int arg0)
                     var_s1 += 0xFFFC0000;
                 }
 
-                D_8010BB75 = vs_mainMenu_renderCursor(D_8010BB75, var_s1);
+                vs_menu_setupShieldCombinationCursorAnimation = vs_mainMenu_renderCursor(vs_menu_setupShieldCombinationCursorAnimation, var_s1);
                 break;
             }
 
             return _leaveItemSlotSelection(1);
         }
 
-        D_8010BC70 = 0;
+        vs_menu_setupShieldCombinationOkBlinkPhase = 0;
         break;
 
     case 3:
@@ -3614,21 +3614,21 @@ static int _combineShieldMenu(int arg0)
 
         if (temp_s2 != -2) {
             if (temp_s2 > 0) {
-                var_s1 = D_8010BC6F - 1;
-                if (temp_s2 == _itemsToCombine[D_8010BC6F - 1]) {
-                    _itemsToCombine[D_8010BC6F - 1] = 0;
+                var_s1 = vs_menu_setupShieldCombinationRow - 1;
+                if (temp_s2 == _itemsToCombine[vs_menu_setupShieldCombinationRow - 1]) {
+                    _itemsToCombine[vs_menu_setupShieldCombinationRow - 1] = 0;
                     _popSelectionHistory(var_s1);
                 } else {
-                    _itemsToCombine[D_8010BC6F - 1] = temp_s2;
+                    _itemsToCombine[vs_menu_setupShieldCombinationRow - 1] = temp_s2;
                     _pushSelectionHistory(var_s1);
-                    D_8010BC6F = (D_8010BC6F + 1);
+                    vs_menu_setupShieldCombinationRow = (vs_menu_setupShieldCombinationRow + 1);
                     if (var_s1 == 1) {
                         if (_itemsToCombine[0] == 0) {
-                            D_8010BC6F = var_s1;
+                            vs_menu_setupShieldCombinationRow = var_s1;
                         }
                     }
                 }
-                _initCombineShields(D_8010BC6F);
+                _initCombineShields(vs_menu_setupShieldCombinationRow);
             }
             state = 1;
             break;
@@ -3726,8 +3726,8 @@ static int _combineShieldMenu(int arg0)
     return 0;
 }
 
-static vs_main_inventoryArmor* _combineArmor(
-    vs_main_inventoryArmor*, vs_main_inventoryArmor*, vs_main_inventoryArmor*, void*);
+static int _combineArmor(
+    vs_main_inventoryArmor*, vs_main_inventoryArmor*, vs_main_inventoryArmor*);
 
 static vs_main_inventoryArmor _armorBuf;
 static char _combiningArmorIds[2];
@@ -3761,7 +3761,7 @@ static void _initCombineArmor(int arg0)
     case 3:
         vs_battle_rMemzero(&_armorBuf, sizeof _armorBuf);
         _combineArmor(&vs_main_inventory.armor[i - 1],
-            &vs_main_inventory.armor[temp_s3 - 1], &_armorBuf, _sydData);
+            &vs_main_inventory.armor[temp_s3 - 1], &_armorBuf);
         break;
     }
 
@@ -3801,8 +3801,8 @@ static void _initCombineArmor(int arg0)
 
 static int _initUiArmor(int arg0)
 {
-    static int D_8010BC74;
-    static char D_8010BC78;
+    static int vs_menu_setupCombinationArmorSelectedRow;
+    static char vs_menu_setupCombinationArmorStep;
     static char vs_menu_setupCombinationArmorSlot;
 
     char** sp10;
@@ -3817,7 +3817,7 @@ static int _initUiArmor(int arg0)
     if (arg0 != 0) {
         vs_menu_setupCombinationArmorSlot = arg0;
         _initMenuHeader(arg0 + 0xA);
-        D_8010BC78 = 0;
+        vs_menu_setupCombinationArmorStep = 0;
         return 0;
     }
 
@@ -3826,7 +3826,7 @@ static int _initUiArmor(int arg0)
         var_s2 = &vs_main_inventory.armor[itemId - 1];
     }
 
-    switch (D_8010BC78) {
+    switch (vs_menu_setupCombinationArmorStep) {
     case 0:
         if (vs_mainmenu_ready() != 0) {
             s0_2 = itemId;
@@ -3853,7 +3853,7 @@ static int _initUiArmor(int arg0)
                     if (var_s2->category != 7) {
                         vs_mainMenu_setArmorRowFromInventory(var_s2, sp10 + var_s4 * 2,
                             &vs_battle_rowTypeBuf[var_s4], temp_v0 + var_s4 * 0x60);
-                        if (!((_workshopMaterials[_currentWorkshop] >> var_s2->material)
+                        if (!((pc_workshop_material_mask(_currentWorkshop) >> var_s2->material)
                                 & 1)) {
                             sp10[var_s4 * 2 + 1] = (char*)&vs_mainMenu_menu12Text
                                 [VS_MENU12_BIN_OFFSET_invalidArmorMaterial];
@@ -3869,7 +3869,7 @@ static int _initUiArmor(int arg0)
             }
             _populateItemsList(var_s4, sp10, vs_battle_rowTypeBuf);
             vs_main_freeHeapR(temp_v0);
-            D_8010BC78 = 1;
+            vs_menu_setupCombinationArmorStep = 1;
         }
         break;
     case 1:
@@ -3882,21 +3882,21 @@ static int _initUiArmor(int arg0)
         vs_mainMenu_printInformation(
             _itemsListSelection + _itemsListWindow, _itemsListState);
         _navigateItemsList(2);
-        D_8010BC74 = _getSelectedRow() + 1;
-        if (D_8010BC74 != 0) {
+        vs_menu_setupCombinationArmorSelectedRow = _getSelectedRow() + 1;
+        if (vs_menu_setupCombinationArmorSelectedRow != 0) {
             vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
-            if (D_8010BC74 == -2) {
+            if (vs_menu_setupCombinationArmorSelectedRow == -2) {
                 return -2;
             }
-            if (D_8010BC74 > 0) {
-                D_8010BC74 = _availableItems[D_8010BC74 - 1];
+            if (vs_menu_setupCombinationArmorSelectedRow > 0) {
+                vs_menu_setupCombinationArmorSelectedRow = _availableItems[vs_menu_setupCombinationArmorSelectedRow - 1];
             }
-            D_8010BC78 = 2;
+            vs_menu_setupCombinationArmorStep = 2;
         }
         break;
     case 2:
         if (vs_mainmenu_ready() != 0) {
-            return D_8010BC74;
+            return vs_menu_setupCombinationArmorSelectedRow;
         }
         break;
     }
@@ -3913,11 +3913,11 @@ static void _setArmorMenuItem(
 
 static int _combineArmorMenu(int arg0)
 {
-    static char D_8010BB76 = 0;
+    static char vs_menu_setupArmorCombinationCursorAnimation = 0;
 
     static char state;
-    static char D_8010BC7B;
-    static char D_8010BC7C;
+    static char vs_menu_setupArmorCombinationRow;
+    static char vs_menu_setupArmorCombinationOkBlinkPhase;
 
     char* menuText[2];
     int rowType;
@@ -3935,7 +3935,7 @@ static int _combineArmorMenu(int arg0)
         _pushSelectionHistory(5);
         *(u_short*)_combiningArmorIds = 0;
         _initCombineArmor(0);
-        D_8010BC7B = 1;
+        vs_menu_setupArmorCombinationRow = 1;
         state = 0;
         return 0;
     }
@@ -3945,10 +3945,10 @@ static int _combineArmorMenu(int arg0)
         var_s1 = _combiningArmorIds[1] > 0;
     }
 
-    D_8010BC7C += 16;
+    vs_menu_setupArmorCombinationOkBlinkPhase += 16;
 
     if (state != 2) {
-        D_8010BC7C = 0;
+        vs_menu_setupArmorCombinationOkBlinkPhase = 0;
     }
 
     switch (state) {
@@ -3972,7 +3972,7 @@ static int _combineArmorMenu(int arg0)
             }
             temp_v0 = vs_battle_setMenuItem(i + 11, 334, 34 + i * 16, 151, 0,
                 var_s1 == 0 ? (char*)&vs_mainMenu_menu12Text[VS_MENU12_BIN_OFFSET_armor]
-                            : vs_mainMenu_itemNames[armor->id]);
+                            : pc_item_name_text(armor->id));
             temp_v0->state = 2;
             temp_v0->targetPosition0 = 169;
 
@@ -3989,13 +3989,13 @@ static int _combineArmorMenu(int arg0)
         if (vs_mainmenu_ready() != 0) {
             if (!(vs_main_buttonsPressed.all & PADRup)) {
                 if (var_s1 != 0) {
-                    _drawOk(2, D_8010BC7C);
+                    _drawOk(2, vs_menu_setupArmorCombinationOkBlinkPhase);
                 }
                 if (vs_main_buttonsPressed.all & PADRdown) {
                     int temp_v0_2 = _popSelectionHistory(5);
                     if (temp_v0_2 != 0) {
                         vs_battle_playMenuLeaveSfx();
-                        D_8010BC7B = temp_v0_2;
+                        vs_menu_setupArmorCombinationRow = temp_v0_2;
                         _combiningArmorIds[temp_v0_2 - 1] = 0;
                         _initCombineArmor(temp_v0_2);
                         temp_v0 = vs_battle_setMenuItem(temp_v0_2 + 10, 169,
@@ -4015,14 +4015,14 @@ static int _combineArmorMenu(int arg0)
                 if (vs_main_buttonsPressed.all & PADstart) {
                     if (var_s1 != 0) {
                         vs_battle_playMenuSelectSfx();
-                        vs_battle_getMenuItem(D_8010BC7B + 10)->selected = 0;
-                        D_8010BC7B = 3;
+                        vs_battle_getMenuItem(vs_menu_setupArmorCombinationRow + 10)->selected = 0;
+                        vs_menu_setupArmorCombinationRow = 3;
                         state = 4;
                         _initCombineArmor(3);
                         return 0;
                     }
                 }
-                i_2 = D_8010BC7B;
+                i_2 = vs_menu_setupArmorCombinationRow;
                 if (vs_main_buttonsPressed.all & PADRright) {
                     if (i_2 == 0) {
                         vs_battle_playInvalidSfx();
@@ -4053,15 +4053,15 @@ static int _combineArmorMenu(int arg0)
                     }
                 }
 
-                if (i_2 != D_8010BC7B) {
+                if (i_2 != vs_menu_setupArmorCombinationRow) {
                     vs_battle_playMenuChangeSfx();
-                    D_8010BC7B = i_2;
-                    _initCombineArmor(D_8010BC7B);
+                    vs_menu_setupArmorCombinationRow = i_2;
+                    _initCombineArmor(vs_menu_setupArmorCombinationRow);
                 }
                 vs_battle_rowTypeBuf[0] = _armorBuf.id < 1;
 
                 for (var_s1 = 1; var_s1 < 3; ++var_s1) {
-                    vs_battle_getMenuItem(var_s1 + 10)->selected = var_s1 == D_8010BC7B;
+                    vs_battle_getMenuItem(var_s1 + 10)->selected = var_s1 == vs_menu_setupArmorCombinationRow;
                     vs_battle_rowTypeBuf[var_s1] = _combiningArmorIds[var_s1 - 1] == 0;
                 }
 
@@ -4098,12 +4098,12 @@ static int _combineArmorMenu(int arg0)
                 if (i_2 == 3) {
                     var_s1 += 0xFFFC0000;
                 }
-                D_8010BB76 = vs_mainMenu_renderCursor(D_8010BB76, var_s1);
+                vs_menu_setupArmorCombinationCursorAnimation = vs_mainMenu_renderCursor(vs_menu_setupArmorCombinationCursorAnimation, var_s1);
                 break;
             }
             return _leaveItemSlotSelection(1);
         }
-        D_8010BC7C = 0;
+        vs_menu_setupArmorCombinationOkBlinkPhase = 0;
         break;
     case 3:
         itemId = _initUiArmor(0);
@@ -4114,21 +4114,21 @@ static int _combineArmorMenu(int arg0)
             return _leaveItemSlotSelection(1);
         }
         if (itemId > 0) {
-            var_s1 = D_8010BC7B - 1;
-            if (itemId == _combiningArmorIds[D_8010BC7B - 1]) {
-                _combiningArmorIds[D_8010BC7B - 1] = 0;
+            var_s1 = vs_menu_setupArmorCombinationRow - 1;
+            if (itemId == _combiningArmorIds[vs_menu_setupArmorCombinationRow - 1]) {
+                _combiningArmorIds[vs_menu_setupArmorCombinationRow - 1] = 0;
                 _popSelectionHistory(var_s1);
             } else {
-                _combiningArmorIds[D_8010BC7B - 1] = itemId;
+                _combiningArmorIds[vs_menu_setupArmorCombinationRow - 1] = itemId;
                 _pushSelectionHistory(var_s1);
-                D_8010BC7B = (D_8010BC7B + 1);
+                vs_menu_setupArmorCombinationRow = (vs_menu_setupArmorCombinationRow + 1);
                 if (var_s1 == 1) {
                     if (_combiningArmorIds[0] == 0) {
-                        D_8010BC7B = var_s1;
+                        vs_menu_setupArmorCombinationRow = var_s1;
                     }
                 }
             }
-            _initCombineArmor(D_8010BC7B);
+            _initCombineArmor(vs_menu_setupArmorCombinationRow);
         }
         state = 1;
         break;
@@ -4273,24 +4273,17 @@ static int _combineTopMenu(int arg0)
             }
             vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
             combineMenus[selectedRow](1);
-            _loadSyd(i);
             state = selectedRow + 2;
         }
         break;
     case 2:
     case 3:
     case 4:
-        if (_loadSyd(0) != 0) {
-            i = combineMenus[state - 2](0);
-            if (i != 0) {
-                vs_main_freeHeapR(_sydData);
-                _sydData = NULL;
-                if (i == -1) {
-                    state = 5;
-                    break;
-                }
-                return i;
-            }
+        i = combineMenus[state - 2](0);
+        if (i == -1) {
+            state = 5;
+        } else if (i != 0) {
+            return i;
         }
         break;
     case 5:
@@ -4304,6 +4297,89 @@ static int _combineTopMenu(int arg0)
     }
     return 0;
 }
+
+#ifdef ROOD_PC
+static char _screenExit; /* state 12: how the plugin's screen is to end once no model reload runs: 1 Triangle, 2 back, 3 classic */
+static int _screenCategory; /* state 12: the item category icon lit in the strip (itemCategory + 1; 0: no strip) */
+static int _screenSorting; /* state 12: the game's sort list is open for the screen */
+static int _screenPanels; /* state 12: the stat panels (gauges, class / affinity / type page, ORG / EQP) are in */
+static int _screenSortResult = PC_CRAFT_SORT_PENDING; /* the criterion it ended with, until the plugin asks */
+
+extern int pc_craft_sort_open(int kind, const char* ownLabel, const char* ownHelp); /* MENU3, items1.h */
+extern int pc_craft_sort_frame(void);
+extern int pc_craft_sort_value(int kind, int stat, const void* record, unsigned size);
+extern int pc_craft_sort_criteria(int kind, int* stats, int cap);
+extern void pc_craft_category_frame(int category);
+extern void pc_craft_category_reset(void);
+extern void pc_craft_sort_cancel(void);
+
+/* What rood.game.workshop_screen sets (lua_api_menu_ext.cpp): the stat panels' record (kind < 0: none), the lit category icon, the
+ * game's sort list and its answer. */
+void pc_menuc_screen_stats(int kind, const void* record, unsigned size)
+{
+    if (kind < 0 || !pc_mainMenu_setStatsFromRecord(kind, record, size)) {
+        vs_mainMenu_resetStats();
+        vs_mainMenu_setRangeRisk(0, 0, 0, 1);
+    }
+}
+
+void pc_menuc_screen_category(int category) { _screenCategory = category; }
+
+/* The stat panels in (the Combine title's own: _initMenuItem) or slid out (as the Equip screen leaves). */
+void pc_menuc_screen_panels(int on)
+{
+    if (on == _screenPanels)
+        return;
+    _screenPanels = on;
+    if (on) {
+        vs_mainMenu_drawClassAffinityType(3);
+        vs_mainMenu_renderDpPpBars(3);
+        vs_mainMenu_renderEquipStats(1);
+    } else {
+        vs_mainMenu_drawClassAffinityType(-1);
+        vs_mainMenu_renderEquipStats(2);
+        vs_mainMenu_renderDpPpBars(4);
+    }
+}
+
+int pc_menuc_screen_sort_open(int kind, const char* label, const char* help)
+{
+    if (_screenSorting || !pc_craft_sort_open(kind, label, help))
+        return 0;
+    _screenSorting = 1;
+    _screenSortResult = PC_CRAFT_SORT_PENDING;
+    pc_ws_buttons(0);
+    return 1;
+}
+
+/* PC_CRAFT_SORT_PENDING while the list is open (or none was), -1 when it was left, else the criterion; asked once. */
+int pc_menuc_screen_sort_poll(void)
+{
+    int r = _screenSortResult;
+    if (r != PC_CRAFT_SORT_PENDING)
+        _screenSortResult = PC_CRAFT_SORT_PENDING;
+    return r;
+}
+
+int pc_menuc_screen_sorting(void) { return _screenSorting; }
+
+int pc_menuc_screen_sort_value(int kind, int stat, const void* record, unsigned size)
+{
+    return pc_craft_sort_value(kind, stat, record, size);
+}
+
+int pc_menuc_screen_sort_criteria(int kind, int* stats, int cap) { return pc_craft_sort_criteria(kind, stats, cap); }
+
+/* 1 while the models of a step the plugin's screen ran reload: _loadObject runs until it ends (also past the frame the load
+ * queue drained, which its state 1 notices: the original's states 6 / 7 loop on it) */
+static int _screenLoading(void)
+{
+    if (pc_ui_equip_busy() == 0 && vs_battle_loadObjectDataState == 0) {
+        return 0;
+    }
+    return _loadObject(0) != 0 || pc_ui_equip_busy() != 0;
+}
+#endif
 
 int vs_menuC_exec(u_char* state)
 {
@@ -4413,6 +4489,25 @@ int vs_menuC_exec(u_char* state)
                     *state = 8;
                     break;
                 case 5:
+#ifdef ROOD_PC
+                    if (pc_ws_screen_held()) { /* a plugin's workshop screen (ui/workshop_screen.h): state 12 */
+                        pc_ws_screen_close(); /* (one left open by a path that never closed it ends first: open() runs anew) */
+                        _screenExit = 0;
+                        vs_mainMenu_flyoutMenuRightAndHoistSelection(5, 1); /* the rows go, COMBINE stays a title */
+                        vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none); /* as a sub screen's list: the titles go too (the plugin draws its own) */
+                        /* the stat panels as the Combine title sets them (_initMenuItem, the combine's icon): the plugin sets what they show */
+                        _screenCategory = 0;
+                        _screenSorting = 0;
+                        pc_craft_sort_cancel(); /* (a list left open by the last screen is dropped: its rows went with the titles) */
+                        pc_craft_category_reset();
+                        vs_mainMenu_resetStats();
+                        vs_mainMenu_setRangeRisk(0, 0, 0, 1);
+                        _screenPanels = 0;
+                        pc_menuc_screen_panels(1);
+                        *state = 12;
+                        break;
+                    }
+#endif
                     _combineTopMenu(1);
                     *state = 9;
                     break;
@@ -4489,6 +4584,78 @@ int vs_menuC_exec(u_char* state)
             }
         }
         break;
+#ifdef ROOD_PC
+    case 12: /* a plugin's workshop screen; the plugin's effects may reload Ashley's models (as state 6 of the combines) */
+        if (_screenLoading()) {
+            /* a reload under way is finished first, as the original's states 6 / 7 do: an exit asked meanwhile waits for it */
+            if (vs_main_buttonsPressed.all & PADRup) {
+                _screenExit = 1;
+            }
+            break;
+        }
+        {
+            int sortedNow = 0; /* the frame the sort list ended: the press that ended it is its own, not the screen's */
+            if (_screenSorting) { /* the game's sort list, as the bag's: it has the pad until it ends */
+                int row = pc_craft_sort_frame();
+                if (row != PC_CRAFT_SORT_PENDING) {
+                    _screenSorting = 0;
+                    sortedNow = 1;
+                    _screenSortResult = row;
+                    vs_mainMenu_flyoutLeftExcept(40); /* its rows go, as after the bag's sort (items2.h) */
+                    vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
+                }
+            }
+            pc_craft_category_frame(_screenCategory);
+            if (_screenExit == 0) {
+                if (!_screenSorting && !sortedNow && (vs_main_buttonsPressed.all & PADRup)) { /* Triangle: the menu closes, as from the Combine top menu */
+                    _screenExit = 1;
+                } else {
+                    switch (pc_ws_screen_tick(PC_WS_LOOK_CLASSIC)) {
+                    case PC_WS_BACK:
+                        _screenExit = 2;
+                        break;
+                    case PC_WS_CLASSIC:
+                        _screenExit = 3;
+                        break;
+                    }
+                }
+            }
+            if (!_screenSorting) {
+                pc_ws_buttons(1);
+            }
+            if (_screenExit != 0 && _screenLoading() == 0) { /* (a step of that tick may have started a reload: wait) */
+                pc_ws_screen_close();
+                if (_screenSorting) {
+                    _screenSorting = 0;
+                    pc_craft_sort_cancel();
+                    vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
+                }
+                _screenCategory = 0;
+                pc_craft_category_reset(); /* (it leaves with the screen: the Items screens' own strip starts from nothing) */
+                pc_menuc_screen_panels(0);
+                switch (_screenExit) {
+                case 1:
+                    vs_battle_playMenuLeaveSfx();
+                    vs_mainMenu_clearMenuExcept(0);
+                    *state = 0xB;
+                    break;
+                case 2: /* the Combine top menu's own Cross: back to the Setup list on Combine */
+                    vs_battle_playMenuLeaveSfx();
+                    vs_mainMenu_clearMenuExcept(0);
+                    *state = 0xA;
+                    break;
+                case 3: /* Start: the original Combine, from the Setup list as the game reaches it (SETUP and COMBINE titles up) */
+                    _setMenuTitle(0, VS_MENU12_BIN_OFFSET_setup);
+                    _setMenuTitle(15, VS_MENU12_BIN_OFFSET_combine);
+                    _combineTopMenu(1);
+                    *state = 9;
+                    break;
+                }
+                _screenExit = 0;
+            }
+        }
+        break;
+#endif
     case 10:
         vs_mainMenu_initInformationBox();
         if (vs_mainmenu_ready() != 0) {
@@ -4496,6 +4663,9 @@ int vs_menuC_exec(u_char* state)
         }
         break;
     case 11:
+#ifdef ROOD_PC
+        pc_ws_screen_close(); /* the Setup screen is left: a plugin's workshop screen is closed whatever way it was left */
+#endif
         vs_battle_menuState.currentMenu = vs_battle_menuState.returnState;
         vs_battle_menuState.returnState = 1;
         vs_menu_frameworkActionRestrictions &= ~0x200;
@@ -4654,58 +4824,35 @@ static void _setTypeValues(
     }
 }
 
-typedef struct {
-    u_long combinationsOffset;
-    u_long materialsOffset;
-    u_long initDataOffset;
-    char data[0];
-} _syd;
-
-static char* _combinationResults;
-static char* _materialResults;
-static void* _bladeCombinationInitData;
-
-static vs_main_inventoryBlade* _combineBlades(vs_main_inventoryBlade* first,
-    vs_main_inventoryBlade* second, vs_main_inventoryBlade* result, void* sydData)
+static int _combineBlades(vs_main_inventoryBlade* first,
+    vs_main_inventoryBlade* second, vs_main_inventoryBlade* result)
 {
-    struct {
-        char subId;
-        char wepId;
-        char category;
-        char damageType;
-        char costType;
-        char cost;
-        char unk6;
-        char unk7;
-        char strength;
-        char intelligence;
-        char agility;
-        char _;
-        vs_battle_range_t range;
-    }* info;
-
-    _combinationResults = sydData + ((_syd*)sydData)->combinationsOffset;
-    _materialResults = sydData + ((_syd*)sydData)->materialsOffset;
-    _bladeCombinationInitData = sydData + ((_syd*)sydData)->initDataOffset;
-
+    const pc_workshop_result* info;
+    int material, id;
+    int pair = first->id * 96 + second->id;
+    int materials = (first->material - 3) * 500 + first->category * 50
+        + (second->material - 3) * 10 + second->category;
+    if (!pc_workshop_recipe(PC_WORKSHOP_BLADE, pair, materials, &id, &material, &info))
+        return 0;
     vs_main_memcpy(result, first, sizeof *result);
-
-    result->material = _materialResults[(first->material - 3) * 500 + first->category * 50
-                                        + (second->material - 3) * 10 + second->category];
-    result->subId = _combinationResults[(first->id * 96) + second->id];
-    result->id = result->subId;
-    info = _bladeCombinationInitData + (result->id * 16);
-    result->wepId = info->wepId;
+    result->material = material;
+    result->subId = id;
+    result->id = id;
     result->category = info->category;
+    result->wepId = info->model;
     result->cost = info->cost;
-    result->damageType = info->damageType & 3;
-    result->costType = info->costType & 7;
-    result->unk12 = info->unk6;
-    result->range = info->range;
-    result->strength = info->strength + vs_main_materialModifiers[result->material][24];
-    result->intelligence =
-        info->intelligence + vs_main_materialModifiers[result->material][26];
-    result->agility = info->agility + vs_main_materialModifiers[result->material][28];
+    result->damageType = info->damage_type;
+    result->costType = info->cost_type;
+    result->recoveryDelay = 0;
+    result->range.range = info->range;
+    result->range.rangeY = info->range_near;
+    result->range.rangeZ = info->range_far;
+    result->range.attackShape = info->attack_shape & 7;
+    result->range.attackShapeAngle = info->attack_shape >> 3;
+    const pc_material_modifiers modifiers = pc_material_stats(result->material);
+    result->strength = (signed char)info->strength + modifiers.strength;
+    result->intelligence = (signed char)info->intelligence + modifiers.intelligence;
+    result->agility = (signed char)info->agility + modifiers.agility;
     result->maxDp = result->currentDp = (first->maxDp + second->maxDp) >> 1;
     result->maxPp = (first->maxPp + second->maxPp) >> 1;
     result->currentPp = (first->currentPp + second->currentPp) >> 1;
@@ -4719,44 +4866,29 @@ static vs_main_inventoryBlade* _combineBlades(vs_main_inventoryBlade* first,
         _setClassAffinities(
             first->affinities, second->affinities, result->affinities, 1, 1);
     }
-    return result;
+    return 1;
 }
 
-typedef struct {
-    char subId;
-    char wepId;
-    char category;
-    char gemSlots;
-    char strength;
-    char intelligence;
-    char agility;
-    char _;
-} _armorInfo;
-
-static _armorInfo* _shieldCombinationInitData;
-
-static vs_main_inventoryArmor* _combineShields(vs_main_inventoryArmor* first,
-    vs_main_inventoryArmor* second, vs_main_inventoryArmor* result, void* sydData)
+static int _combineShields(vs_main_inventoryArmor* first,
+    vs_main_inventoryArmor* second, vs_main_inventoryArmor* result)
 {
-    _armorInfo* info;
-
-    _combinationResults = sydData + ((_syd*)sydData)->combinationsOffset;
-    _materialResults = sydData + ((_syd*)sydData)->materialsOffset;
-    _shieldCombinationInitData = sydData + ((_syd*)sydData)->initDataOffset;
-
+    const pc_workshop_result* info;
+    int material, id;
+    int pair = first->subId * 17 + second->subId;
+    int materials = first->material * 8 + second->material;
+    if (!pc_workshop_recipe(PC_WORKSHOP_SHIELD, pair, materials, &id, &material, &info))
+        return 0;
     vs_main_memcpy(result, first, sizeof *result);
-
-    result->material = _materialResults[(first->material * 8) + second->material];
-    result->subId = _combinationResults[(first->subId * 17) + second->subId];
-    result->id = result->subId + 126;
-    info = &_shieldCombinationInitData[result->subId];
-    result->wepId = info->wepId;
+    result->material = material;
+    result->subId = id;
+    result->id = id + 126;
     result->category = info->category;
-    result->gemSlots = info->gemSlots;
-    result->strength = info->strength + vs_main_materialModifiers[result->material][24];
-    result->intelligence =
-        info->intelligence + vs_main_materialModifiers[result->material][26];
-    result->agility = info->agility + vs_main_materialModifiers[result->material][28];
+    result->wepId = info->model;
+    result->gemSlots = info->gem_slots;
+    const pc_material_modifiers modifiers = pc_material_stats(result->material);
+    result->strength = (signed char)info->strength + modifiers.strength;
+    result->intelligence = (signed char)info->intelligence + modifiers.intelligence;
+    result->agility = (signed char)info->agility + modifiers.agility;
     result->maxDp = result->currentDp = (first->maxDp + second->maxDp) / 2;
     result->maxPp = ((first->maxPp + second->maxPp) >> 1);
     result->currentPp = ((first->currentPp + second->currentPp) >> 1);
@@ -4771,32 +4903,28 @@ static vs_main_inventoryArmor* _combineShields(vs_main_inventoryArmor* first,
             first->affinities, second->affinities, result->affinities, 1, 1);
         _setTypeValues(first->types, second->types, result->types, 1);
     }
-    return result;
+    return 1;
 }
 
-static _armorInfo* _combinationInitData;
-
-static vs_main_inventoryArmor* _combineArmor(vs_main_inventoryArmor* first,
-    vs_main_inventoryArmor* second, vs_main_inventoryArmor* result, void* sydData)
+static int _combineArmor(vs_main_inventoryArmor* first,
+    vs_main_inventoryArmor* second, vs_main_inventoryArmor* result)
 {
-    _armorInfo* info;
-
-    _combinationResults = sydData + ((_syd*)sydData)->combinationsOffset;
-    _materialResults = sydData + ((_syd*)sydData)->materialsOffset;
-    _combinationInitData = sydData + ((_syd*)sydData)->initDataOffset;
-
+    const pc_workshop_result* info;
+    int material, id;
+    int pair = (first->subId - 16) * 65 + second->subId - 16;
+    int materials = first->material * 128 + (first->category - 2) * 32
+        + second->material * 4 + second->category - 2;
+    if (!pc_workshop_recipe(PC_WORKSHOP_ARMOR, pair, materials, &id, &material, &info))
+        return 0;
     vs_main_memcpy(result, first, sizeof *result);
-
-    result->material = _materialResults[first->material * 128 + (first->category - 2) * 32
-                                        + second->material * 4 + (second->category - 2)];
-    result->subId = _combinationResults[(first->subId - 16) * 65 + (second->subId - 16)];
-    result->id = result->subId + 126;
-    info = &_combinationInitData[result->subId];
+    result->material = material;
+    result->subId = id;
+    result->id = id + 126;
     result->category = info->category;
-    result->strength = info->strength + vs_main_materialModifiers[result->material][24];
-    result->intelligence =
-        info->intelligence + vs_main_materialModifiers[result->material][26];
-    result->agility = info->agility + vs_main_materialModifiers[result->material][28];
+    const pc_material_modifiers modifiers = pc_material_stats(result->material);
+    result->strength = (signed char)info->strength + modifiers.strength;
+    result->intelligence = (signed char)info->intelligence + modifiers.intelligence;
+    result->agility = (signed char)info->agility + modifiers.agility;
     result->maxDp = result->currentDp = (first->maxDp + second->maxDp) / 2;
     if (first->material == second->material) {
         _setClassAffinities(first->classes, second->classes, result->classes, 0, 0);
@@ -4809,48 +4937,15 @@ static vs_main_inventoryArmor* _combineArmor(vs_main_inventoryArmor* first,
             first->affinities, second->affinities, result->affinities, 1, 1);
         _setTypeValues(first->types, second->types, result->types, 1);
     }
-    return result;
+    return 1;
 }
 
-#ifdef ROOD_PC
-/* rood-boi host (pc/src/hud/player_bridge.c, the combine preview): the
- * combine itself on records the caller owns. kind 0 _combineBlades, 1
- * _combineShields, 2 _combineArmor, on first and second into result, with
- * the SYD file's contents; the table pointers the combine sets are put back,
- * so nothing of this screen's state changes. */
-void* pc_menuC_combine(int kind, void* first, void* second, void* result, void* sydData)
+int pc_workshop_combine(pc_workshop_kind kind, void* first, void* second, void* result)
 {
-    char* combinationResults = _combinationResults;
-    char* materialResults = _materialResults;
-    void* bladeCombinationInitData = _bladeCombinationInitData;
-    _armorInfo* shieldCombinationInitData = _shieldCombinationInitData;
-    _armorInfo* combinationInitData = _combinationInitData;
-    void* out;
-
     switch (kind) {
-    case 0:
-        out = _combineBlades(first, second, result, sydData);
-        break;
-    case 1:
-        out = _combineShields(first, second, result, sydData);
-        break;
-    default:
-        out = _combineArmor(first, second, result, sydData);
-        break;
+    case PC_WORKSHOP_BLADE: return _combineBlades(first, second, result);
+    case PC_WORKSHOP_SHIELD: return _combineShields(first, second, result);
+    case PC_WORKSHOP_ARMOR: return _combineArmor(first, second, result);
+    default: return 0;
     }
-    _combinationResults = combinationResults;
-    _materialResults = materialResults;
-    _bladeCombinationInitData = bladeCombinationInitData;
-    _shieldCombinationInitData = shieldCombinationInitData;
-    _combinationInitData = combinationInitData;
-    return out;
 }
-
-/* The materials workshop w works (_workshopMaterials: bit = material), 0
- * for an id past the table. */
-int pc_menuC_workshop_materials(int w)
-{
-    return w >= 0 && w < (int)sizeof _workshopMaterials ? (u_char)_workshopMaterials[w]
-                                                        : 0;
-}
-#endif

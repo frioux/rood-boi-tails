@@ -452,8 +452,58 @@ hashes, canary, pacing, ui smokes):
 - **7 snapshot, rewind, photo, engine reload:** photo prepare, mark, restore and drop and the timeline forget are requests (each applies
   the caller's records first, so the queue is drained in order); the resync after a restore goes through `pc_renderer_rq`. The photo
   hooks' stale set comes back in the reply. Proven in render_thread 0, 1 and 2 by `photo_mode_smoke`, `photo_foundation_smoke`,
-  `photo_pace_smoke` and `photo_full_room_smoke` (the photo smokes pass in render_thread 2 with no direct hook). Snapshot, rewind and engine reload were not re-run in mode 2 here.
+  `photo_pace_smoke` and `photo_full_room_smoke` (the photo smokes pass in render_thread 2 with no direct hook). Snapshot, rewind and engine reload were not re-run in mode 2 there; they have been since (2026-11-29, main 01cba769d, ROOD_RENDER_THREAD=2, Vulkan, no direct hook):
+  `snapshot_equivalence` (all four checkpoints, validated again: boot equals resume), `snapshot_resume_smoke`, `engine_rewind_smoke`, `engine_reload_smoke`,
+  `engine_reload_render_smoke`, `photo_engine_reload_smoke`, `capture_pure_smoke` and `plugin_images_smoke` pass. The four checkpoints' save states made in
+  mode 2 and in mode 0 are equal (`snapshot_diff.py`: memory, native statics, SPU; and the texture memory, the target picture and the other chunks byte for byte,
+  the log chunk aside). No gap found: every snapshot, rewind mark and photo mark goes through `pc_hwc_drain` or a request, which applies the caller's records first.
 
 Async (the game thread posting without waiting) needs: the header copied into a slot of the request, `PC_HWC_SYNC` a no-op on the
 renderer thread, the pacing inputs (`fast`, `charge_hidden`, `fast_forward_held`, `sim_hz`) in the request, the record buffer posted by
 copy, and the direct-hook list at zero.
+
+### What is left before `render_thread` defaults to 2 (2026-11-29, t1-reprove; the default is still off)
+
+Proven in mode 2 on Vulkan with no direct hook: snapshot, rewind, reload and photo suites (above); `render_jitter_smoke` (3 routes x 3 seeds, noise at the
+present service and the mailbox, reference played with the thread off: frame hashes, full state hash and stream digest equal); `render_thread_tsan` (the mailbox
+and the noise module only; the noise module's first-call setup raced between the threads: published under its lock now); about 100 other suites. Fixed on the way: exit with a frame in flight (quit, rood-studio, exit handler: `pc_rt_finish`), the
+present canary's in-place poison (a race under async; its smoke plays lockstep).
+Left:
+1. ~~`photo_pace_smoke` fails in mode 2~~ (done, 2026-11-29): not the two-core limit (the same numbers on four cores: render 16.0 ms in mode 2, 13.9 in mode 0)
+   and not the pacing. Per picture, timed in `photo.cpp` and the mailbox: a mark and the render's setup 7 ms, the render 14 (mode 0) or 16 (mode 2), the rewind 4,
+   the gap 1: about 26 or 29 ms, 38 or 35 pictures a second in either mode, with the game thread blocked 11 of the render's 16 ms in mode 2 (the renderer's own work
+   is the render's time; the walk gives it 208 waits a render, 139 of them one drain per draw item packet: `pc_draw_item_packet` ends in `PC_HWC_SYNC`, which in
+   mode 2 is a flush and a drain). Making that a post only (69 waits a render) did not change the render's time (the renderer is the slower side) and
+   `render_jitter_smoke` in mode 2 then failed: 1 to 15 frame hashes differ from the thread-off run per route, state and stream equal. So the drain is carrying something
+   the records do not carry (the draw item's scratch words, or a game-side variable the renderer reads at apply time): not found, reverted, and a lead for the
+   async walk: the per-packet drain is the next thing to remove and find the reader of.
+   The test's bound (the bug's rate for the measured render time, times 1.15) assumed a
+   render and nothing around it; with 12 ms around it (in mode 0 as well) it holds only for renders under 15.6 ms, so mode 0 passed by 1 to 3 percent and mode 2
+   failed by 1. The bound is now on the surround: the picture's period less its render stays under a field and a quarter (11 to 13 ms fixed, 28 to 30 with the bug).
+   Both modes pass, `photo_mode_smoke`, `photo_foundation_smoke`, `photo_full_room_smoke` pass in mode 2. A render in mode 2 is 1 to 2 ms longer than inline (the cause of the rest was not isolated; the thread's hand-offs are the likely one;
+   the game thread waits 11 of the 16 ms), which is what moved the old bound.
+2. ~~`ui_map_smoke` and `options_classic_smoke`~~ (done, 2026-12-01, main 7874b0049): both pass on today's main in render_thread 0 and in 2 (Vulkan, EGL headless;
+   they were fixed by other work, nothing to do here).
+3. No whole-engine ThreadSanitizer run (not feasible as a recipe, 2026-12-01): the game thread runs on a stack of its own switched by `swapcontext` (boot_runtime.c),
+   which ThreadSanitizer does not follow without its fiber annotations, the guest's memory sits in fixed arenas, and the battle code (Zig) and the
+   generated units would be uninstrumented or ~10x slower on four cores: a TSan engine would first need `__tsan_*_fiber` calls around the context switch and a
+   suppression list, a task of its own. What stands in its place: `render_thread_tsan` (the mailbox and the noise module under TSan, lockstep and async), and
+   every suite in mode 2 fails if the game thread calls a renderer hook directly (`Game.close` reads RPC `render_thread`'s direct list), which is the race the
+   mailbox does not cover. A run on a real window (swapchain, resize, real vblank pacing: `window_mode_smoke`) needs the desktop: the user's check (and Windows
+   at run time: it builds, it has not been played).
+4. ~~The light proof for the flip~~ (done, 2026-12-01, binary of main 7874b0049; NEW = the same binary with `--new-env ROOD_RENDER_THREAD=2`, OLD a copy with the thread off; the lane prints each
+   build's thread `[mode, active]`: old `[0, False]`, new `[2, True]`): fight lane (`build_compare.py OLD --new-env ROOD_RENDER_THREAD=2 --control`, 30 s, room 48,10): 0 of 120 frames differ
+   (control 0), casts 3 = 3, drops equal, every actor field equal at 120 steps, the recorded sound byte for byte (11748216 bytes); the same with `--present` (the presented
+   picture): 0 of 120. Menus lane at 4:3 (`--menus` mainmenu, items, magic, arts, abilities, status, score, map, data, setup, loot, storage, ending, menuf, dialogue, title,
+   gameover, buff, emote_arrow, `--control`): 6617 frames hashed every 10 vsyncs, 0 differ old against new and 0 differ in the control, in every route. (`--new-env` now applies to the fight lane too.)
+5. ~~Exit paths~~ (done, 2026-12-01): `render_exit_smoke` (mode 2) ends a running game each way: RPC quit (exit 0, "renderer thread stopped"); `exit()` on the game's thread
+   with no `quit_exit` (the `--title-checkpoint` exit: the exit handler `exit_stop`, registered when the thread starts, runs `pc_rt_finish` first; "stopped" in the log);
+   SIGTERM, SIGINT, SIGHUP (the note, then the default action: the kernel ends every thread together, nothing is torn down under a frame, killed by the signal at once); a fatal
+   signal (SIGSEGV sent from outside: the `[crash]` line, dies by it). By reading: the window's close button and SDL_EVENT_QUIT (boot_window.c), the options menu's and a
+   plugin's quit (`pc_quit_now`) and the snapshot-then-exit all call `pc_quit` -> `quit_exit` -> `pc_rt_finish` before the device goes (Lua has no exit of its own: `quit` is refused
+   to the dev tools' Lua); aborts (vk_core, tex_provider) are SIGABRT -> the crash handler. Engine reload: a refused reload returns before `pc_rt_stop`; a successful one, and one
+   whose new library does not load (the previous one runs again, `engine_reload_smoke`'s broken library), stop the thread first and the next library starts its own; the old
+   library's `atexit` entry runs at its `dlclose`. `engine_reload_smoke`, `photo_engine_reload_smoke` pass in mode 2.
+Not removed: atexit handlers registered after the thread starts (`present_header` report, `tex_report`, `shader_reload`) run before `exit_stop`; they read diagnostics or wait for their own
+threads and touch nothing the renderer thread owns.
+**To flip:** a four-line patch (the default 2 in render_thread.c, its comments, PS1_Ties.md), held uncommitted. Left for the user: a played session on a real window (and Windows).

@@ -1,3 +1,4 @@
+#include "pc/src/status_catalog.h"
 #include "30.h"
 #include "pc/src/game/MENU/MAINMENU.PRG/C48.h"
 #include "pc/src/game/MENU/MAINMENU.PRG/2D10.h"
@@ -6,6 +7,8 @@
 #include "pc/src/game/BATTLE/BATTLE.PRG/5BF94.h"
 #include "build/assets/MENU/MENU1.PRG/strings.h"
 #include "build/assets/BATTLE/BATTLE.PRG/menuStrings.h"
+#include "pc/src/widescreen.h"
+#include "pc/src/disc_text.h"
 
 /**
  * Prints the HP cost of a Break Art using action data.
@@ -60,7 +63,7 @@ static void _setNextArtUnlockPointsRemaining(int xOffset, int weaponCategory, in
     }
 
     points = vs_main_artsStatus.kills.weaponCategories[category];
-    points = vs_main_artsPointsRequirements[category][i] - points;
+    points = pc_break_art_threshold(category, i) - points;
 
     if (points < 0) {
         points = 0;
@@ -83,13 +86,16 @@ static void _setNextArtUnlockPointsRemaining(int xOffset, int weaponCategory, in
     pointsStr = pointsBuf + i;
     pointsStr[0] = '#';
 
-    vs_battle_renderTextRaw("NEXT", pos, NULL);
-    vs_battle_renderTextRaw(pointsStr, pos + 96, NULL);
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, { /* (the points line belongs to the rows at the right edge) */
+        vs_battle_renderTextRaw("NEXT", pos, NULL);
+        vs_battle_renderTextRaw(pointsStr, pos + 96, NULL);
+    });
 }
 
 static u_short _strings[] = {
 #include "build/assets/MENU/MENU1.PRG/strings.vsString"
 };
+PC_DISC_TEXT(_strings, "MENU/MENU1.PRG/strings");
 
 enum drawArtsListOpt { opt_forceCursorMemory = 0x10 };
 
@@ -460,7 +466,7 @@ int vs_menu1_exec(u_char* state)
 
     case executeArt:
         if (vs_mainmenu_ready() != 0) {
-            vs_menu_frameworkActionSelection.unk2 = 6;
+            vs_menu_frameworkActionSelection.selectionKind = 6;
             vs_battle_menuState.returnState = vs_battle_menuState.currentMenu;
             vs_battle_menuState.currentMenu = 2;
             *state = none;

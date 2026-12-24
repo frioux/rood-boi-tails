@@ -5,7 +5,7 @@ README "2D / UI").
     python3 pc/tests/damage_numbers_smoke.py [--card pc/build/test-card1.mcd] [--shots DIR]
 
 The numbers that pop up over Ashley and enemies (BATTLE.PRG
-func_80094B0C) draw the HUD's large digits as 8 x 12 quads, one per digit.
+vs_battle_drawActorValueLabel) draw the HUD's large digits as 8 x 12 quads, one per digit.
 From the card's save room (a copy), the game's own status ticks
 (vs_battle_updateActorStatusTimers) make them: poison takes HP (a white damage number, then the
 poison is cleared), regen gives it back (a green heal number). Each is held
@@ -51,7 +51,7 @@ ACTOR2 = "vs_battle_characterState->stats"  # the character's vs_battle_actor2 (
 POOL = "vs_battle_floatingLabels[0]"  # the label pool: D_800F1BAC_t each, behind a pointer
 POISON, REGEN = 0x4000, 0x20000  # statuses ticking with statusTimers[5]
 LABEL = 24                    # D_800F1BAC_t
-COLOURS = ((128, 128, 128), (0, 128, 0), (128, 0, 128), (0, 128, 128))  # func_80094B0C
+COLOURS = ((128, 128, 128), (0, 128, 0), (128, 0, 128), (0, 128, 128))  # vs_battle_drawActorValueLabel
 DIGIT_PAGE, DIGIT_CLUT = 12, 223 << 6 | 832 >> 4
 
 failures = []
@@ -270,7 +270,7 @@ def stat_sign(s, work, lab):
     g = s.g
     raw = bytearray(lab["raw"])
     raw[11] = 0              # frame
-    raw[14] = 3              # kind 3: the first stat word (D_800E861C)
+    raw[14] = 3              # kind 3: the first stat word (vs_battle_valueCaptionRectIndices)
     raw[12:14] = struct.pack("<H", 12 | 0x8000)
     raw[15], raw[20:24] = 2, b"12\0\0"
     g.call("graphics", ui_text="font")
@@ -311,7 +311,6 @@ def main():
         if (state["zone"], state["room"]) != (9, 17):
             print(f"FAIL: not in the save room after Continue: {state}")
             return 1
-        check(g.call("ui_text")["ui_text"] == "original", "default: ui_text original")
         lab = s.status_tick(POISON, "damage")
         if lab:
             check(lab["amount"] & 0x8000 and (lab["style"] & 1) == 0, f"damage: a white damage number ({lab})")

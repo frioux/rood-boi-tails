@@ -1,6 +1,7 @@
 //! Loads a weapon model file, or reuses one already loaded
 //! (pc/src/game/BATTLE/BATTLE.PRG/30DB0.c).
 const psx = @import("common").psx;
+const assets = @import("assets");
 const v = @import("views_30DB0");
 const c = @import("c_30DB0");
 
@@ -51,17 +52,17 @@ pub fn loadWep(arg0: ?*v.vs_battle_objectData) callconv(.c) c_int {
             }
 
             v.g._loadShpState().* = 1;
-            v.g._wepFile().lba = @as(c_int, psx.at(v.g.vs_content_legacyWepDiscOffsets(), obj.modelId).*) +% 104024;
+            v.g._wepFile().asset = c.vs_main_assetAfter(assets.VS_01_WEP_ASSET, @as(c_int, psx.at(v.g.vs_content_legacyWepDiscOffsets(), obj.modelId).*));
             v.g._wepFile().size = wepFileSize;
-            v.g._wepCdSlot().* = @ptrCast(c.vs_main_allocateCdQueueSlot(psx.cptr(c.vs_main_CdFile, v.g._wepFile())));
-            c.vs_main_cdEnqueue(@ptrCast(v.g._wepCdSlot().*), @as(?*anyopaque, @ptrFromInt(@as(usize, obj.dataAddr))));
+            v.g._wepCdSlot().* = @ptrCast(c.vs_main_allocateAssetFileSlot(psx.cptr(c.vs_main_AssetFile, v.g._wepFile())));
+            c.vs_main_cdEnqueue(@ptrCast(v.g._wepCdSlot().*), v.g._wepFileData().*);
         }
     }
 
     if (!skipToParse) {
         // case 1: wait for the read; once it is done, release its slot and move on.
         const slot = v.g._wepCdSlot().*.?;
-        if (@as(c_int, slot.state) != 4) {
+        if (c.vs_main_cdSlotLoaded(@ptrCast(slot)) == 0) {
             return -1;
         }
         c.vs_main_freeCdQueueSlot(@ptrCast(v.g._wepCdSlot().*));

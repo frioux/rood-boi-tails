@@ -2,6 +2,7 @@
  * executed by the battle-side bridges; no game headers here). */
 #ifndef PC_UI_MODEL_H
 #define PC_UI_MODEL_H
+#include "menu_ext.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -42,9 +43,10 @@ typedef struct {
 enum { PC_UI_REQ_NONE, PC_UI_REQ_EQUIP, PC_UI_REQ_QUICK_SET, PC_UI_REQ_QUICK_CLEAR, PC_UI_REQ_CANDIDATES,
        PC_UI_REQ_ABIL_MAP, PC_UI_REQ_ART_CAST, PC_UI_REQ_SPELL_CAST, PC_UI_REQ_TELEPORT,
        PC_UI_REQ_ITEM_USE, PC_UI_REQ_ITEM_DISCARD, PC_UI_REQ_ITEM_DISCARD_ALL, PC_UI_REQ_ITEM_SORT,
-       PC_UI_REQ_ITEM_MOVE, PC_UI_REQ_ITEM_CANCEL,
+       PC_UI_REQ_ITEM_MOVE, PC_UI_REQ_ITEM_EXT, PC_UI_REQ_ITEM_CANCEL,
        /* the Loot screen (ui_shell.h): item = the loot row, shield = its record as seen (-1 not checked) */
        PC_UI_REQ_LOOT_TAKE, PC_UI_REQ_LOOT_TAKE_ALL, PC_UI_REQ_LOOT_DISASSEMBLE, PC_UI_REQ_LOOT_CONSOLIDATE,
+       PC_UI_REQ_LOOT_EXT,    /* a plugin's Organize row (menu_ext.h): slot = category, item = the loot row, shield = its record */
        PC_UI_REQ_LOOT_LEAVE,  /* count: 1 the Yes / No answered Yes (0: Leave pressed) */
        PC_UI_REQ_LOOT_BAG,    /* slot: 1 the Organize panel opens (category item), 0 it closes */
        PC_UI_REQ_LOOT_SOUND,  /* slot: 0 the leave sound (a menu backed out), 1 the select sound */
@@ -82,7 +84,7 @@ typedef struct {
                     * row's inventory index as the screen saw it (as shield above); ITEM_CANCEL: what
                     * was left: 0 the quantity picker with none, 1 Discard's Yes / No on No, 2 Discard
                     * all's on No (the leave sound and the cursor memories the original leaves) */
-    int flags;     /* WS_GEMS: PC_UI_WS_EDITED */
+    int flags;     /* WS_GEMS: PC_UI_WS_EDITED; ITEM_EXT: the plugin's row (the model's ext[flags]) */
     unsigned char name[20]; /* WS_ASSEMBLE / WS_RENAME: the name field (PC_UI_WS_NAME_LEN game codes) */
 } pc_ui_request;
 
@@ -196,8 +198,8 @@ typedef struct {
  * action menu show (MENU3 items2.h _populateItemRows / _itemNavigation
  * populateActions). One flat rows array: category c's rows are
  * rows[first[c] .. first[c] + count[c] - 1]. */
-enum { PC_UI_ITEM_CATEGORIES = 7, PC_UI_ITEM_ROWS = 8 + 16 + 16 + 8 + 16 + 48 + 64, PC_UI_SORT_STATS = 24,
-       PC_UI_STAT_NAMES = 57 };
+enum { PC_UI_ITEM_CATEGORIES = 7, PC_UI_ITEM_ROWS = 8 + 16 + 16 + 8 + 16 + 48 + 64, PC_UI_SORT_STATS = 32,
+       PC_UI_STAT_NAMES = 58 };
 enum { PC_UI_IC_WEAPON, PC_UI_IC_BLADE, PC_UI_IC_GRIP, PC_UI_IC_SHIELD, PC_UI_IC_ARMOR, PC_UI_IC_GEM, PC_UI_IC_MISC };
 enum { PC_UI_MARK_NONE, PC_UI_MARK_EQUIPPED, PC_UI_MARK_SET }; /* the original row's icon (0xCA00 / 0xCC00) */
 typedef struct {
@@ -221,6 +223,9 @@ typedef struct {
                              * levelled grimoire's highest learned level); else 0 */
     int usable;             /* misc: Use is selectable */
     char use_reason[96];    /* misc, not usable: why (the original's line) */
+    unsigned ext_listed;    /* bit k: the plugin's row ext[k] is in this item's action list (menu_ext.h) */
+    unsigned ext_enabled;   /* bit k: and selectable */
+    char ext_reason[PC_EXT_MAX][96]; /* not: why (the plugin's query; the lock's reason while locked) */
 } pc_ui_item_row;
 typedef struct {
     int valid;              /* filled for the focused row (the shell's pc_ui_shell_items_focus) */
@@ -248,6 +253,8 @@ typedef struct {
     int capacity[PC_UI_ITEM_CATEGORIES];
     int first[PC_UI_ITEM_CATEGORIES];
     pc_ui_item_row rows[PC_UI_ITEM_ROWS];
+    int ext_count;          /* the plugins' item actions (menu.item_action) in order: id, label, help, the core row they follow */
+    pc_ext_def ext[PC_EXT_MAX];
     /* Sort: per category the original's stat list (MENU3 items1.h _sortItems sortStats[category], in its
      * menu order), and every stat's name and description (ITEMHELP sortRange + (stat - 2) * 2) */
     int sort_count[PC_UI_ITEM_CATEGORIES];
@@ -267,7 +274,7 @@ typedef struct {
  * (MENUB's lootState: a vs_mainMenu_copyItem probe, _updateLootList) and
  * what the original's Organize menu offers for it when not. */
 enum { PC_UI_LOOT_ROWS = 160 }; /* MENUB's _lootList entries: every row shows */
-enum { PC_UI_LOOT_ORG_NONE, PC_UI_LOOT_ORG_DISASSEMBLE, PC_UI_LOOT_ORG_CONSOLIDATE };
+enum { PC_UI_LOOT_ORG_NONE, PC_UI_LOOT_ORG_DISASSEMBLE, PC_UI_LOOT_ORG_CONSOLIDATE, PC_UI_LOOT_ORG_EXT };
 typedef struct {
     int category;           /* PC_UI_IC_* */
     int record;             /* the record in the loot's own inventory (0-based; the request checks it) */
@@ -280,6 +287,7 @@ typedef struct {
     int fits;               /* the bag takes it now (Take); else Take opens the Organize menu */
     int key;                /* a key or sigil (misc id above 457): taking it sets its flag; never left behind */
     int organize;           /* PC_UI_LOOT_ORG_*: the Organize menu's first row (_organizeInventory) */
+    int ext;                /* a plugin's Organize row is on offer for it (menu_ext.h menu.loot_organize: listed and enabled) */
     int needs[PC_UI_ITEM_CATEGORIES]; /* bag records it takes per category (_itemIncludesItemsInCategory) */
 } pc_ui_loot_row;
 typedef struct {
@@ -288,6 +296,7 @@ typedef struct {
     int count;              /* rows (MENUB's list holds at most PC_UI_LOOT_ROWS) */
     int claimed;            /* items taken so far (_lootClaimed) */
     int keys;               /* a key or sigil is in the list: Leave is refused (_discardItems' invalidDiscard) */
+    int overflow;           /* a plugin's Take all hook (menu_ext.h) wants to ask: rows would stay behind (it asks first) */
     pc_ui_loot_row rows[PC_UI_LOOT_ROWS];
     int bag_count[PC_UI_ITEM_CATEGORIES], bag_capacity[PC_UI_ITEM_CATEGORIES];
     pc_ui_item_details details;   /* the focused row (as the Items screen describes a bag record) */
@@ -301,8 +310,9 @@ typedef struct {
     char keys_text[160];          /* invalidDiscard, the first key's name */
     char disassemble_ask[160];    /* disassembleConfirm, the focused row's name */
     char consolidate_ask[160];    /* organizeConfirm, the focused row's name */
-    char org_label[3][40];        /* the Organize menu's rows: [PC_UI_LOOT_ORG_*] (NONE: Organize inventory) */
-    char org_info[3][160];        /* and their information lines */
+    char org_label[4][40];        /* the Organize menu's rows: [PC_UI_LOOT_ORG_*] (NONE: Organize inventory) */
+    char org_info[4][160];        /* and their information lines */
+    char overflow_ask[160];       /* the hook's question (one line) */
 } pc_ui_loot;
 
 /* The Workshop (workshop_bridge.c fills it every tick while the Items tab's
@@ -401,7 +411,8 @@ typedef struct {
     int heap_free, heap_need;           /* bytes: the game heap's largest free block, what the clone needs (0 unknown) */
     unsigned tick;                      /* pc_vsync_count at the fill (the drawing trusts `model` only while fresh) */
 } pc_ui_ashley;
-enum { PC_UI_MODEL_OK, PC_UI_MODEL_NO_HEAP, PC_UI_MODEL_FREE_CAMERA };
+enum { PC_UI_MODEL_OK, PC_UI_MODEL_NO_HEAP, PC_UI_MODEL_FREE_CAMERA,
+       PC_UI_MODEL_SLOT_BUSY }; /* (the Bestiary: a two-part foe's second actor slot is a world actor's) */
 
 #ifdef __cplusplus
 }

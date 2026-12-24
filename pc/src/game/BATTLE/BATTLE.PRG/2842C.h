@@ -16,11 +16,25 @@ typedef struct {
     vs_battle_backgroundTile tiles[0];
 } vs_battle_backgroundLayout;
 
-typedef struct {
-    u_int unk0_0 : 8;
-    u_int unk0_8 : 8;
-    u_int unk0_16 : 8;
-    u_int unk0_24 : 8;
+typedef union {
+    struct {
+        u_int tileX : 8;
+        u_int surface : 8;
+        u_int tileZ : 8;
+        u_int facing : 8;
+    } position;
+    struct {
+        u_int tileX : 8;
+        u_int direction : 8;
+        u_int tileZ : 8;
+        u_int height : 8;
+    } enemySpawn;
+    struct {
+        u_int tileX : 8;
+        u_int surfaceAndVariant : 8;
+        u_int tileZ : 8;
+        u_int facing : 8;
+    } auxiliary;
 } vs_battle_objectData_flags;
 
 typedef struct {
@@ -31,7 +45,12 @@ typedef struct {
     __UINTPTR_TYPE__ dataAddr; /* the file's data (an address in the heap), or the slot of another loaded object that has it (below 20) */
     vs_battle_objectData_flags placement;
     u_char actorId;
-    char unk11;
+    union {
+        char textureSlot;
+        char attachmentSlot;
+        char clutSlotOffset;
+        char gimmickSubtype;
+    } asset;
     char material;
     char variant;
 } vs_battle_objectData;
@@ -42,7 +61,6 @@ void vs_field_setWeatherIntensity(int);
 void vs_field_setWeatherWindAngles(int, int);
 int vs_field_setWeatherAmbientSound(int);
 void vs_field_setRoomBackgroundOffset(int, int);
-void vs_field_drawRoomBackgroundTiles(vs_battle_backgroundLayout*, int, int, int);
 void vs_field_duckWeatherAmbientSound(int);
 int vs_field_showRoomGeometryGroup(int);
 int vs_field_hideRoomGeometryGroup(int);
@@ -70,12 +88,12 @@ int vs_actors_sharedSequenceBankId(void);
 int vs_content_releaseActorModel(int);
 // Unprototyped: _parseShp calls it with only the actor index (the original passes one
 // argument).
-void vs_actors_resetActorMotionState();
-void func_8009D854(int);
-void func_8009E5C4(int);
+void vs_actors_resetActorMotionState(int arg0, int arg1);
+void vs_actors_requestActorAnimationAdvance(int);
+void vs_actors_restoreActorIdlePose(int);
 void vs_actors_beginActorDeath(int, void*, int);
 int vs_actors_enableModelPalettePulse(int, int, int);
 void vs_field_setActorCollisionBypass(int, int);
-void func_800941FC(void);
+void vs_battle_updateAndDrawFloatingLabels(void);
 
 extern vs_battle_objectData vs_battle_objectDataSlots[16];

@@ -11,7 +11,7 @@ vertices all came from the GTE this frame is taken for projected
 The projection log matches any pixel the GTE projected to, so:
 
 - menus (classic look, ui_menus off): with the menu's Ashley on screen, a
-  menu's lines and bars landed on her vertices often enough that pieces of
+  menu's lines and bars landed on his vertices often enough that pieces of
   them were drawn uncompressed: the stat bars' rows came apart (stair-stepped
   ends, stray blocks: a zero-length fill line of a -1 affinity drawn 14
   pixels left of the bar's marker), and slivers of the header bands showed
@@ -32,7 +32,7 @@ The projection log matches any pixel the GTE projected to, so:
       line layout: RPC ui_text lines): the ink gaps between neighbouring
       letters are even (the largest at most GAP_SPREAD PS1 pixels over the
       median; the glyph layout's I sat in a 6-pixel slot: "EQU IP").
-- battle number popups (BATTLE func_80094B0C: 8 x 12 digit quads bouncing
+- battle number popups (BATTLE vs_battle_drawActorValueLabel: 8 x 12 digit quads bouncing
   as they land, linked in front of the scene): over an enemy, a digit whose
   four corners landed on the model's projected vertices was drawn
   uncompressed for that frame, about 180 pixels to the side at 1080p (the
@@ -377,6 +377,7 @@ def fill(card, out):
             if g.call("room_goto", action="status")["phase"] in (0, 4):
                 break
         g.run(60)
+        g.call("settings", apply=["range_disk classic"])  # (the game's own fill: the decal has no rows to be narrowed; range_disk_smoke.py)
         g.call("ui_menu", modern=True)  # (cast through the shell; the targeting is the game's)
         b.shell_open("warlock")
         b.shell_row(ui_magick_smoke.explosion_row(b))

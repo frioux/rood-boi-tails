@@ -4,17 +4,19 @@ give the same game.
 
     python3 pc/tests/snapshot_equivalence.py [--card pc/save/card1.mcd] [checkpoint...]
 
-For each test checkpoint (pc/tests/checkpoints.py: title, opening, save_room
-with a card), with the fixed scanline step and frame
-interpolation off in both processes: boot and play the checkpoint's input,
-save a snapshot WARMUP vsyncs before the checkpoint, play on WARMUP + FRAMES
-vsyncs recording each vsync's guest RAM, scratchpad, I/O page, VRAM and
-overlay statics hashes and presented frame; then resume the snapshot in a
-new process and record the same. Passes when every recorded hash is equal,
-the presented frames are identical from within the warm-up on, and the two
-end states (snapshots) are byte-identical in guest memory, native game
-statics and SPU (pc/tests/snapshot_diff.py; only the wall-clock time of the
-last vsync and the host frames on the game stack may differ).
+For each test checkpoint (pc/tests/checkpoints.py), with frame interpolation off
+in both processes: boot and play the checkpoint's input, save a snapshot
+WARMUP vsyncs before the checkpoint, play on WARMUP + FRAMES vsyncs
+recording each vsync's hashes (RPC snapshot hash: the heap, the native game
+statics' regions, the overlay statics and VRAM) and presented frame; then
+resume the snapshot in a new process and record the same. Passes when every
+recorded hash is equal, the presented frames are identical from within the
+warm-up on, and the two end states (snapshots) are byte-identical in every
+named region pc/src/snapshot.c saves (statics, heap, overlay statics, texture
+memory, SPU and the game's stack; pc/tests/snapshot_diff.py; only the
+wall-clock time of the last vsync and the host frames on the game stack may
+differ). The intro movie checkpoint also rewinds and compares each recorded
+frame and state hash.
 
 Under run.py this is the first job: it (re)makes the cache's snapshots
 ($ROOD_TEST_SNAPSHOT_DIR); the tests resume only the ones that pass here.
@@ -23,6 +25,13 @@ wait for it), and each suite waits only for its own checkpoint. A
 checkpoint already validated for this build (the cache directory is keyed
 by the game binary and the disc data) by the same harness
 (checkpoints.harness_key) is not validated again; --again does.
+
+The last line counts the checkpoints by how their states resume (the file
+header's kind): "field" and "effects" states resume at the phase loop with
+the heap, port arena and stack where the system places them; "stack" states
+on their saved game stack, at its recorded addresses, and fail: a checkpoint
+must resume elsewhere (none resumes on its stack since C6). The end states'
+differences name the raw pointers into a moved arena (snapshot_diff.py).
 """
 import argparse
 import fcntl
@@ -35,6 +44,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pc/tests"))
 import checkpoints  # noqa: E402
+import snapshot_diff  # noqa: E402
 from editor_cutaway_smoke import default_card  # noqa: E402
 from rood_rpc import OUT  # noqa: E402
 
@@ -50,7 +60,7 @@ def main():
     card = args.card if pathlib.Path(args.card).exists() else None
     # save_room first: most suites start from it
     names = sorted(args.names or list(checkpoints.CHECKPOINTS), key=lambda name: name != "save_room")
-    failures, skipped = [], []
+    failures, skipped, kinds = [], [], {}
 
     def check(name):
         needs_card = checkpoints.CHECKPOINTS[name][0]
@@ -59,12 +69,14 @@ def main():
         with open(directory / f"{snap.stem}.lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             known = checkpoints.verdict(name, card if needs_card else None)
+            if snap.exists():
+                kinds[name] = snapshot_diff.resume_kind(snap)
             if known and not args.again:
                 print(f"{'ok:  ' if known == 'ok' else 'FAIL:'} {name}: validated for this build already "
                       f"({(ok if known == 'ok' else bad).name}; --again validates it again)")
                 return name, known == "ok"
             try:
-                made, report = checkpoints.validate(name, card if needs_card else None)
+                made, report = checkpoints.validate(name, card if needs_card else None, kinds=kinds)
             except Exception as e:
                 bad.write_text(f"harness {checkpoints.harness_key()}\n{name}: {e}\n")
                 made, report = None, [f"{name}: {e}"]
@@ -83,6 +95,9 @@ def main():
         for name, made in pool.map(check, todo):
             if not made:
                 failures.append(name)
+    counted = {kind: sorted(n for n, k in kinds.items() if k == kind) for kind in sorted(set(kinds.values()))}
+    print("resume kinds: " + (", ".join(f"{kind} {len(n)}" + (f" ({', '.join(n)})" if kind == "stack" else "")
+                                       for kind, n in counted.items()) or "none recorded"))
     print("FAIL" if failures else "PASS", f"({', '.join(failures)} not exact)" if failures else
           f"({len(names) - len(skipped)} checkpoints exact)")
     return 1 if failures else 0

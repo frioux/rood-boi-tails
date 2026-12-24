@@ -19,8 +19,8 @@
  *   buttons             vs_main_settings.mappedChainAbilities /
  *                       mappedDefenseAbilities [0..2] (Circle, Triangle,
  *                       Square; the action id, 0 none)
- *   next ability        vs_main_battleAbilitiesPointsRequirements
- *                       [kills.battleAbilitiesUnlocked] - kills.total, none
+ *   next ability        pc_battle_ability_threshold(kills.battleAbilitiesUnlocked)
+ *                       - kills.total, none
  *                       once 22 are unlocked (MENU2
  *                       _setNextAbilityUnlockPointsRemaining)
  *   break arts          category cat 1..10 (10 bare hands), art i: action
@@ -30,7 +30,7 @@
  *                       description and "no arts" line (cat - 1) * 3 + 0/1/2;
  *                       learned / kills by c = cat % 10 (artsLearned[c],
  *                       kills.weaponCategories[c]); a locked art needs
- *                       vs_main_artsPointsRequirements[c][i] kills (MENU1
+ *                       pc_break_art_threshold(c, i) kills (MENU1
  *                       _setNextArtUnlockPointsRemaining: the next one is
  *                       [c][artsLearned[c]]); HP cost = the action's
  *   usable              MENU1's row checks: the category is the equipped
@@ -49,7 +49,7 @@
  *              Accepted, pc_ui_abilities_cast(1) (the shell returned no
  *              result on that tick) writes MENU1's hand-off (vs_menu1_exec
  *              artsMenu + executeArt): vs_menu_frameworkActionSelection.executeAbility.s32 = id,
- *              executeAbilityType 5, vs_menu_frameworkActionSelection.unk2 = 6, returnState = the
+ *              executeAbilityType 5, vs_menu_frameworkActionSelection.selectionKind = 6, returnState = the
  *              top level as MENU1's own currentMenu (2 | 0x40, command 1
  *              opened from the menu), the list's cursor memory on the art's
  *              row and the top level's cursor on Break Arts.
@@ -65,6 +65,7 @@
  * loaded yet). The description tables are static copies of MENU1's and
  * MENU2's generated string assets (the overlays' own copies are their data,
  * restarted on each load). */
+#include "pc/src/status_catalog.h"
 #include "common.h"
 #include "../../../pc/src/game/BATTLE/BATTLE.PRG/146C.h"
 #include "../../../pc/src/game/BATTLE/BATTLE.PRG/573B8.h"
@@ -74,6 +75,7 @@
 #include "build/assets/MENU/MENU1.PRG/strings.h"
 #include "build/assets/MENU/MENU2.PRG/battleAbilities.h"
 #include "ui_shell.h"
+#include "pc/src/disc_text.h"
 
 /* ui_text.h (stdio in a game-header unit is avoided) */
 int pc_ui_text_decode(const unsigned char* text, int max_bytes, char* out, int out_size);
@@ -91,9 +93,11 @@ int pc_ui_items_cast_taken(void);  /* items_bridge.c */
 static u_short ability_text[] = {
 #include "build/assets/MENU/MENU2.PRG/battleAbilities.vsString"
 };
+PC_DISC_TEXT(ability_text, "MENU/MENU2.PRG/battleAbilities");
 static u_short arts_text[] = {
 #include "build/assets/MENU/MENU1.PRG/strings.vsString"
 };
+PC_DISC_TEXT(arts_text, "MENU/MENU1.PRG/strings");
 
 #define ABILITY_TYPES 2
 #define FIRST_ART vs_main_actions_daggerArt1 /* 184 */
@@ -103,7 +107,7 @@ static u_short arts_text[] = {
 #define TOP_LEVEL_BREAK_ARTS (2 | 0x40) /* currentMenu while MENU1 runs from the top level */
 #define BREAK_ARTS_COMMAND 1           /* the top level's row (vs_battle_submenuStates[0]) */
 
-static pc_ui_abilities snap;
+static pc_ui_abilities snap __attribute__((section(".data.rood_host"))); /* (a host copy of what the game holds, made each frame: not the game's memory) */
 static int cast_id;  /* the art accepted on this tick (pc_ui_abilities_cast hands it over), 0 none */
 static int resident; /* MAINMENU.PRG drives the top level (menu_bridge.c mainmenu_resident) */
 static int filled;   /* the snapshot was filled on this tick */
@@ -155,7 +159,7 @@ static void copy_text(char* out, int size, const char* text)
 
 static vs_battle_actor2* ashley(void)
 {
-    return vs_battle_characterState ? vs_battle_characterState->unk3C : NULL;
+    return vs_battle_characterState ? vs_battle_characterState->stats : NULL;
 }
 
 static void action_name(int id, char* out, int size)
@@ -287,7 +291,7 @@ static void fill_arts(void)
         k->kills = kills;
         k->next_kills = -1;
         if (learned < PC_UI_ARTS) {
-            k->next_kills = vs_main_artsPointsRequirements[c][learned] - kills;
+            k->next_kills = pc_break_art_threshold(c, learned) - kills;
             if (k->next_kills < 0)
                 k->next_kills = 0;
         }
@@ -306,7 +310,7 @@ static void fill_arts(void)
                     copy_text(a->reason, sizeof a->reason, "Loading\xE2\x80\xA6");
                 a->usable = a->reason[0] == 0;
             } else {
-                a->kills_to_go = vs_main_artsPointsRequirements[c][i] - kills;
+                a->kills_to_go = pc_break_art_threshold(c, i) - kills;
                 if (a->kills_to_go < 0)
                     a->kills_to_go = 0;
                 a->state = a->kills_to_go ? PC_UI_ART_LOCKED : PC_UI_ART_PENDING;
@@ -335,7 +339,7 @@ static void fill(void)
         fill_list(PC_UI_ABIL_DEFENSE);
         unlocked = vs_main_artsStatus.kills.battleAbilitiesUnlocked;
         if (unlocked < ALL_ABILITIES) {
-            snap.next_ability_kills = vs_main_battleAbilitiesPointsRequirements[unlocked] - vs_main_artsStatus.kills.total;
+            snap.next_ability_kills = pc_battle_ability_threshold(unlocked) - vs_main_artsStatus.kills.total;
             if (snap.next_ability_kills < 0)
                 snap.next_ability_kills = 0;
         }
@@ -458,7 +462,7 @@ void pc_ui_abilities_cast(int go)
     category = (id - FIRST_ART) / PC_UI_ARTS + 1;
     vs_menu_frameworkActionSelection.executeAbility.s32 = id;
     vs_battle_menuState.executeAbilityType = 5;
-    vs_menu_frameworkActionSelection.unk2 = 6;
+    vs_menu_frameworkActionSelection.selectionKind = 6;
     vs_battle_menuState.returnState = TOP_LEVEL_BREAK_ARTS;
     vs_menu_frameworkMenuMemory.cursorMemories[(category + 11) * 2] = art_row(id);
     vs_menu_frameworkMenuMemory.cursorMemories[(category + 11) * 2 + 1] = 0;

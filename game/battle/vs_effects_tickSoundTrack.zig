@@ -12,22 +12,22 @@ pub fn vs_effects_tickSoundTrack(script_arg: ?*v.vs_effects_EffectInstance, cmd_
     var position: v.SVECTOR = undefined;
     const commands: [*]u32 = @ptrCast(psx.get(cmd.keys).?);
     const command: c_uint = psx.at(commands, cmd.keyIndex).*;
-    if ((command & 0x1FF) == psx.conv(c_uint, @as(c_int, psx.get(script.context.unk30).?.frame))) {
+    if ((command & 0x1FF) == psx.conv(c_uint, @as(c_int, psx.get(script.context.timeline).?.frame))) {
         const kind: c_int = @intCast((command >> 18) & 3);
         if (kind == 2) {
             const pfile = v.g.vs_effects_package().*.?;
-            if (pfile.unkCC != 0) {
-                c.vs_audio_playCutsceneStreamSlotCentered(pfile.unkCC);
+            if (pfile.auxiliarySoundHandle != 0) {
+                c.vs_audio_playCutsceneStreamSlotCentered(pfile.auxiliarySoundHandle);
             }
         } else {
             const bank: c_int = if (kind == 0) 0x7E else 0xF00000;
             if (((command >> 20) & 3) == 0) {
                 c.vs_main_playSfxDefault(bank, @intCast((command >> 9) & 0x1FF));
             } else {
-                const entry = psx.at(&script.unk1C, (psx.at(commands, cmd.keyIndex).* >> 22) & 63); // unk1C[16]: up to 63, unchecked
-                position.vx = psx.conv(i16, entry.unk38.t[0]);
-                position.vy = psx.conv(i16, entry.unk38.t[1]);
-                position.vz = psx.conv(i16, entry.unk38.t[2]);
+                const entry = psx.at(&script.transforms, (psx.at(commands, cmd.keyIndex).* >> 22) & 63); // transforms[16]: up to 63, unchecked
+                position.vx = psx.conv(i16, entry.world.t[0]);
+                position.vy = psx.conv(i16, entry.world.t[1]);
+                position.vz = psx.conv(i16, entry.world.t[2]);
                 c.vs_main_panSfx(bank, @intCast((psx.at(commands, cmd.keyIndex).* >> 9) & 0x1FF), @ptrCast(&position));
             }
         }

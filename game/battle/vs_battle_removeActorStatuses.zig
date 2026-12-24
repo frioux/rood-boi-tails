@@ -69,16 +69,16 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
 
     if ((mask & 0x8010) != 0) {
         if ((mask & 0x10) != 0) {
-            // unk34 and unk35 index the six limbs unchecked, as the C does.
-            if (psx.getBits(actor, "unk34") != 0) {
-                const limb = psx.at(&actor.limbs, psx.getBits(actor, "unk34"));
+            // mobilityLimb0 and mobilityLimb1 index the six limbs unchecked, as the C does.
+            if (psx.getBits(actor, "mobilityLimb0") != 0) {
+                const limb = psx.at(&actor.limbs, psx.getBits(actor, "mobilityLimb0"));
                 if (limb.maxHp != 0 and limb.hp < 2) {
                     limb.hp = 2;
                 }
             }
 
-            if (psx.getBits(actor, "unk35") != 0) {
-                const limb = psx.at(&actor.limbs, psx.getBits(actor, "unk35"));
+            if (psx.getBits(actor, "mobilityLimb1") != 0) {
+                const limb = psx.at(&actor.limbs, psx.getBits(actor, "mobilityLimb1"));
                 if (limb.maxHp != 0 and limb.hp < 2) {
                     limb.hp = 2;
                 }
@@ -86,18 +86,18 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
         }
 
         if ((actor.statuses & 0x10) == 0) {
-            actor.unk31 = actor.unk2E;
-            actor.unk33 = actor.unk2F;
+            actor.walkSpeed = actor.baseWalkSpeed;
+            actor.runSpeed = actor.baseRunSpeed;
         }
 
-        c.vs_battle_aiSetActorVerticalMovementSteps(@as(c_int, actor.actorId), @as(c_int, actor.unk31), @as(c_int, actor.unk33));
+        c.vs_battle_aiSetActorVerticalMovementSteps(@as(c_int, actor.actorId), @as(c_int, actor.walkSpeed), @as(c_int, actor.runSpeed));
     }
 
     if ((mask & 0x800) != 0 and (actor.statuses & 0x8010) == 0) {
-        actor.unk31 = actor.unk2E;
-        actor.unk33 = actor.unk2F;
+        actor.walkSpeed = actor.baseWalkSpeed;
+        actor.runSpeed = actor.baseRunSpeed;
 
-        c.vs_battle_aiSetActorVerticalMovementSteps(@as(c_int, actor.actorId), @as(c_int, actor.unk31), @as(c_int, actor.unk33));
+        c.vs_battle_aiSetActorVerticalMovementSteps(@as(c_int, actor.actorId), @as(c_int, actor.walkSpeed), @as(c_int, actor.runSpeed));
     }
 
     if ((mask & 0x180000) != 0) {
@@ -158,7 +158,7 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
                     actor.weapon.blade.affinities[inc] +%= 1;
 
                     if (actor.actorId == 0) {
-                        c.func_80096768(240, statIncrease +% 6, 1);
+                        c.vs_battle_queueEquipmentStatChangeLabel(240, statIncrease +% 6, 1);
                     }
                 }
 
@@ -166,13 +166,13 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
                     actor.weapon.blade.affinities[dec] -%= 1;
 
                     if (actor.actorId == 0) {
-                        c.func_80096768(240, statDecrease +% 6, (std.math.minInt(c_int) | 1));
+                        c.vs_battle_queueEquipmentStatChangeLabel(240, statDecrease +% 6, (std.math.minInt(c_int) | 1));
                     }
                 }
             }
 
-            actor.weapon.unk168[inc] = 0;
-            actor.weapon.unk168[dec] = 0;
+            actor.weapon.affinityModifiers[inc] = 0;
+            actor.weapon.affinityModifiers[dec] = 0;
 
             c._calculateWeaponClassAffinity(@ptrCast(actor));
         }
@@ -216,7 +216,7 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
                     actor.shield.base.affinities[inc] +%= 1;
 
                     if (actor.actorId == 0) {
-                        c.func_80096768(241, statIncrease +% 6, 1);
+                        c.vs_battle_queueEquipmentStatChangeLabel(241, statIncrease +% 6, 1);
                     }
                 }
 
@@ -224,13 +224,13 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
                     actor.shield.base.affinities[dec] -%= 1;
 
                     if (actor.actorId == 0) {
-                        c.func_80096768(241, statDecrease +% 6, (std.math.minInt(c_int) | 1));
+                        c.vs_battle_queueEquipmentStatChangeLabel(241, statDecrease +% 6, (std.math.minInt(c_int) | 1));
                     }
                 }
             }
 
-            actor.shield.unk134[inc] = 0;
-            actor.shield.unk134[dec] = 0;
+            actor.shield.affinityModifiers[inc] = 0;
+            actor.shield.affinityModifiers[dec] = 0;
 
             c._calculateShieldClassAffinity(@ptrCast(actor));
 
@@ -241,7 +241,7 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
                         limb.armor.armor.affinities[inc] +%= 1;
 
                         if (actor.actorId == 0) {
-                            c.func_80096768(@as(c_int, limb.nameIndex), statIncrease +% 6, 1);
+                            c.vs_battle_queueEquipmentStatChangeLabel(@as(c_int, limb.nameIndex), statIncrease +% 6, 1);
                         }
                     }
 
@@ -249,18 +249,18 @@ pub fn vs_battle_removeActorStatuses(mask: c_int, actor_ptr: ?*v.vs_battle_actor
                         limb.armor.armor.affinities[dec] -%= 1;
 
                         if (actor.actorId == 0) {
-                            c.func_80096768(@as(c_int, limb.nameIndex), statDecrease +% 6, (std.math.minInt(c_int) | 1));
+                            c.vs_battle_queueEquipmentStatChangeLabel(@as(c_int, limb.nameIndex), statDecrease +% 6, (std.math.minInt(c_int) | 1));
                         }
                     }
                 }
 
-                limb.armor.unk88[inc] = 0;
-                limb.armor.unk88[dec] = 0;
+                limb.armor.affinityModifiers[inc] = 0;
+                limb.armor.affinityModifiers[dec] = 0;
 
                 c._calculateArmorClassAffinity(@ptrCast(actor), @as(c_int, @intCast(i)));
             }
         }
 
-        c.func_800971D4();
+        c.vs_battle_activateQueuedEquipmentStatLabels();
     }
 }

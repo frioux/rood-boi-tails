@@ -4,6 +4,15 @@ const psx = common.psx;
 const v = @import("views_5BF94");
 const c = @import("c_5BF94");
 
+const DialogueArrow = *const fn (c_int) callconv(.c) void;
+const LineAlign = *const fn (c_int) callconv(.c) void;
+
+/// Says to ui_text (ui_text.h pc_text_line_align) how the line being printed is set: PC_TEXT_ALIGN_CENTRE (2) where the text's
+/// justify code is on, PC_TEXT_ALIGN_LEFT (1) where not; 0 when this printer is done.
+fn lineAlign(how: c_int) void {
+    if (psx.weak(LineAlign, "pc_text_line_align")) |set| set(how);
+}
+
 /// orig: _printVariableWidthFont (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c)
 /// Draws up to `speed` characters of the box's text (the typewriter), handling page breaks, the continue arrow,
 /// the end, newlines, speed, sound, moves, font switches, the shake, and inline numbers and strings; then advances
@@ -11,7 +20,7 @@ const c = @import("c_5BF94");
 pub fn printVariableWidthFont(box_arg: ?*v.vs_battle_textBox) callconv(.c) void {
     const box = box_arg.?;
     var int_buf: [16]u8 = undefined;
-    const ot: [*c]c_uint = @ptrCast(psx.at(v.g.vs_menu_activeTextBoxOrderingTable().*.?, @as(c_int, v.g.D_800F4E80().*) * 4));
+    const ot: [*c]c_uint = @ptrCast(psx.at(v.g.vs_menu_activeTextBoxOrderingTable().*.?, @as(c_int, v.g.vs_render_activeTextBoxIndex().*) * 4));
     var done: c_int = 0;
     var sfx: c_int = 0;
     var chunks_printed: c_int = 0;
@@ -23,18 +32,20 @@ pub fn printVariableWidthFont(box_arg: ?*v.vs_battle_textBox) callconv(.c) void 
     var chars_remaining: c_int = box.speed;
     if (chars_remaining == 0) return;
 
-    v.g.vs_battle_fontBank().* = @intFromBool(psx.getBits(&box.flags, "unk0_0") != 4);
+    v.g.vs_battle_fontBank().* = @intFromBool(psx.getBits(&box.flags.frame, "kind") != 4);
     v.g._fontBrightness().* = box.brightness;
-    v.g.D_800F4CB8().* = psx.conv(u8, (1 - (@as(c_int, @as(*const u8, @ptrCast(box)).*) & 1)) * 4);
-    if (psx.getBits(&box.flags, "unk0_0") == 2) {
+    v.g.vs_render_fontPaletteStyle().* = psx.conv(u8, (1 - (@as(c_int, @as(*const u8, @ptrCast(box)).*) & 1)) * 4);
+    if (psx.getBits(&box.flags.frame, "kind") == 2) {
         v.g.vs_battle_fontBank().* = 0;
-        v.g.D_800F4CB8().* = 0;
+        v.g.vs_render_fontPaletteStyle().* = 0;
     }
     var current_string: [*c]u8 = @ptrCast(psx.get(box.string));
     var print_x: c_int = box.xIndent;
     var print_y: c_int = box.yIndent;
-    psx.setBits(&box.flags, "done", 0);
+    psx.setBits(&box.flags.frame, "done", 0);
+    defer lineAlign(0);
     while (chars_remaining > 0) {
+        lineAlign(if (justify != 0) 2 else 1); // ui_text.h PC_TEXT_ALIGN_CENTRE, PC_TEXT_ALIGN_LEFT
         if (post_continuation != 0) {
             post_continuation -= 1;
         }
@@ -59,9 +70,10 @@ pub fn printVariableWidthFont(box_arg: ?*v.vs_battle_textBox) callconv(.c) void 
                         if (v.g.vs_main_buttonsPressed().pad[0].low != 0) {
                             chars_remaining = 0;
                         } else {
-                            done = @rem(@as(c_int, psx.getBits(&box.flags, "arrowAnimFrame")) +% v.g.vs_gametime_tickspeed().*, 24);
+                            done = @rem(@as(c_int, psx.getBits(&box.flags.frame, "arrowAnimFrame")) +% v.g.vs_gametime_tickspeed().*, 24);
+                            if (psx.weak(DialogueArrow, "pc_dialogue_arrow")) |arrow| arrow(done >> 3);
                             print_x = c.vs_battle_printVariableWidthFontChar(@bitCast(0xBC - (done >> 3)), print_x, print_y, ot);
-                            psx.setBits(&box.flags, "arrowAnimFrame", psx.conv(u8, done));
+                            psx.setBits(&box.flags.frame, "arrowAnimFrame", psx.conv(u8, done));
                         }
                         done = 1;
                     } else {
@@ -74,12 +86,12 @@ pub fn printVariableWidthFont(box_arg: ?*v.vs_battle_textBox) callconv(.c) void 
                         current_string = saved_string;
                         in_inline_string = 0;
                     } else {
-                        const shake: u16 = @bitCast(box.unk2C);
+                        const shake: u16 = @bitCast(box.speakerPause);
                         const shifted: c_int = @as(c_int, shake) << 0x10;
                         if (shifted > 0) {
-                            box.unk2C = psx.conv(i16, (shifted >> 0x12) - @as(c_int, shake));
+                            box.speakerPause = psx.conv(i16, (shifted >> 0x12) - @as(c_int, shake));
                         }
-                        psx.setBits(&box.flags, "done", 1);
+                        psx.setBits(&box.flags.frame, "done", 1);
                         if (v.g.vs_main_buttonsPressed().pad[0].low != 0 or post_continuation != 0) {
                             box.speed = 0xFFFF;
                         }
@@ -125,12 +137,12 @@ pub fn printVariableWidthFont(box_arg: ?*v.vs_battle_textBox) callconv(.c) void 
                             print_x = ((@as(c_int, box.charsPerLine) * 2 -% c.vs_battle_getTextLineLength(current_string)) *% 3) +% box.xIndent;
                         }
                     } else {
-                        v.g.D_800F4CB8().* = (v.g.D_800F4CB8().* & 4) | psx.conv(u8, param);
+                        v.g.vs_render_fontPaletteStyle().* = (v.g.vs_render_fontPaletteStyle().* & 4) | psx.conv(u8, param);
                     }
                 },
                 0xFC => {
-                    if (box.unk2C > 0) {
-                        box.unk2C = psx.conv(i16, -%param);
+                    if (box.speakerPause > 0) {
+                        box.speakerPause = psx.conv(i16, -%param);
                     }
                 },
                 0xFD => { // a hex number from the string context
@@ -226,11 +238,11 @@ pub fn printVariableWidthFont(box_arg: ?*v.vs_battle_textBox) callconv(.c) void 
     if (box.prevChunksPrinted != chunks_printed and sfx != 0) {
         c.vs_main_playSfxDefault(0x7E, sfx);
     }
-    if ((psx.getBits(&box.flags, "unk0_24") & 0x20) == 0) {
-        if (box.unk2C != 0) {
-            box.unk2C +%= 1;
+    if ((psx.getBits(&box.flags.frame, "speakerTexture") & 0x20) == 0) {
+        if (box.speakerPause != 0) {
+            box.speakerPause +%= 1;
         } else {
-            _ = c.vs_actors_setTextureAnimation(psx.getBits(&box.flags, "unk0_24"), 0, 0, 0);
+            _ = c.vs_actors_setTextureAnimation(psx.getBits(&box.flags.frame, "speakerTexture"), 0, 0, 0);
         }
     }
     box.prevChunksPrinted = psx.conv(u16, chunks_printed);

@@ -5,20 +5,35 @@
  * stays there). */
 #ifndef ROOD_GPU_ATTR_H
 #define ROOD_GPU_ATTR_H
+#include "view.h"
+#define PC_DIALOGUE_BOXES 8
+/* A segment of the battle targeting sphere (draw_items.h), as the game frame that drew it had its shape: what the renderer draws it from in an image
+ * between two game frames (gpu_hw.c sphere_wire). pts[0] is the point the segment ends at, pts[1] the one before it. */
+typedef struct {
+    unsigned short tag; /* shape * 512 + the point it ends at */
+    unsigned char type, intensity; /* the shape's kind; the game's brightness (0..63) of this line */
+    unsigned short count; /* the shape's points */
+    unsigned colour; /* 0xBBGGRR, scaled by the intensity */
+    int divisor, bias; /* the intensity's depth rule: 32 - ((sz0 + sz1) / 4 - bias) / divisor */
+    float m[9], origin[3]; /* the matrix that turns the model points (row-major) and where it puts them */
+    short pts[2][3];
+} pc_hw_sphere_seg;
 typedef struct {
     short effect;  /* the drop shadow or effect range holding it (gpu_hw.c active_effects), -1 none */
     short span;    /* its scanline fill shape (pc_hw_span_shape), -1 none */
     short opacity; /* 0..256 */
-    short bubble;  /* the vector talk bubble whose packets hold it (ui_bubbles.c), -1 none */
+    unsigned char screen;   /* a draw item that is a screen quad (draw_items.h PC_ITEM_SCREEN): a tint, fade or flash over the whole view */
     unsigned char has_fade; /* a draw item's edge fade (draw_items.h pc_frame_fade) */
     unsigned char fade_a[2];
-    short fade_y[2];
+    float fade_y[2];
     short precise; /* the recorded sub-pixel corners of its first command (ui_upscale.c), -1 none */
-    int anchor;    /* PC_ANCHOR_*: the innermost anchored range */
-    unsigned char exact;
+    pc_view_placement placement;
     unsigned char has_span; /* a draw item's scanline fill shape (draw_items.h pc_frame_span): span_shape = length, top left and right, bottom left and right */
     float span_shape[5];
     unsigned char has_wire; /* a draw item's line ends, unrounded (draw_items.h PC_ITEM_WIRE): wire = x0, y0, x1, y1 before the drawing offset */
     float wire[4];
+    int sphere; /* a draw item that is a segment of the targeting sphere (draw_items.h pc_frame_drawing_sphere): 1 + (shape * 512 + point) | intensity << 16, 0 none */
+    unsigned char has_sub; /* a draw item placed finer than whole pixels (draw_items.h pc_item sub): the offsets */
+    float sub[3];
 } pc_hw_attr;
 #endif

@@ -37,8 +37,8 @@ input path):
     cool-down brings it back by itself;
   - settings.cfg unchanged; no plugin errors in the log (before the faults);
   - (a game of its own, run_hide_more; PHOTO_SMOKE_ONLY=hide runs only it) the
-    HUD hidden takes the words over the actors and the timer with it, Ashley
-    hidden the weapon in her hands (RPC photo actors_held: kept when 0).
+    HUD hidden takes the words over the actors, the timer and the figure (the model too) with it, Ashley
+    hidden the weapon in his hands (RPC photo actors_held: kept when 0).
 Deterministic: every wait is on a condition (the paused loop redraws in real
 time); nothing depends on how long a wait took."""
 import argparse
@@ -89,6 +89,20 @@ def main():
     return status if only_hide else (run_bubbles(out) or status)
 
 
+def figure_pixels(picture, box):
+    """The HUD figure's pixels (saturated and lit: the save room's dark corner has none) in box (x0, y0, x1, y1 in 0..1)."""
+    w, h, data = picture
+    x0, y0, x1, y1 = box
+    count = 0
+    for y in range(int(y0 * h), int(y1 * h)):
+        row = y * w * 3
+        for x in range(int(x0 * w), int(x1 * w)):
+            r, g, b = data[row + x * 3:row + x * 3 + 3]
+            hi, lo = max(r, g, b), min(r, g, b)
+            count += hi > 56 and (hi - lo) > 0.45 * hi
+    return count
+
+
 def run_hide_more(out, card):
     """rood.ui.hide{hud} takes the words over the actors and the time attack's timer with it, rood.ui.hide{actors
     = "ashley"} the weapon (and shield) in Ashley's hands: the save room, Circle (the weapon drawn), a combat label
@@ -104,7 +118,8 @@ def run_hide_more(out, card):
         return ok
 
     settings = out / "settings-hide.cfg"
-    settings.write_text("aspect 4:3\nui_menus 0\n")
+    # (hud_figure model: the figure drawn as Ashley's model on Vulkan, a record of the presenter's; the sprites elsewhere)
+    settings.write_text("aspect 4:3\nui_menus 0\nhud_figure model\n")
     env = {"ROOD_WINDOW": "960x720", "ROOD_SETTINGS": str(settings), "ROOD_PLUGINS": str(out / "plugins"),
            "ROOD_PLUGIN_DATA": str(out / "plugin_data"), "ROOD_PHOTOS": str(out / "photos"), "ROOD_GI": "0",
            "ROOD_PAUSED_REDRAW_HZ": "60",}
@@ -160,6 +175,11 @@ def run_hide_more(out, card):
         d_panel, d_only_scene = difference(shown, hud_only, panel_box), difference(shown, hud_only, scene_box)
         check(d_panel > 4 and d_panel > 4 * d_only_scene, f"HUD alone hidden: the status panel gone ({d_panel:.2f}, "
                                                           f"the scene {d_only_scene:.2f})")
+        # the figure in the lower left (the model on Vulkan: drawn by the presenter, not the game's packets) goes too
+        figure_box = (0.0, 0.74, 0.2, 1.0)
+        f_shown, f_gone = figure_pixels(shown, figure_box), figure_pixels(hud_only, figure_box)
+        check(f_shown > 400 and f_gone * 10 < f_shown, f"HUD alone hidden: the figure gone ({f_shown} figure pixels "
+                                                       f"shown, {f_gone} hidden)")
         d_only_word = difference(shown, hud_only, word_box)
         check(d_only_word > 4 and d_only_word > 4 * d_only_scene,
               f"HUD alone hidden: the word over Ashley gone ({d_only_word:.2f})")
@@ -173,15 +193,15 @@ def run_hide_more(out, card):
         again = shot("hud-gone-again")
         check(difference(again, gone) < 0.05, "the same hidden picture again")
 
-        # ---- Ashley hidden: the weapon in her hands with her ----
+        # ---- Ashley hidden: the weapon in his hands with his ----
         value("return rood.ui.hide { hud = true, game2d = true, actors = 'ashley' }")
         held = shot("ashley-weapon-kept", actors_held=0)
         hidden = shot("ashley-weapon-gone", actors_held=1)
         d_weapon = difference(held, hidden)
-        check(d_weapon > 0.05, f"Ashley hidden: her weapon gone with her ({d_weapon:.3f} against it kept)")
+        check(d_weapon > 0.05, f"Ashley hidden: his weapon gone with his ({d_weapon:.3f} against it kept)")
         value("return rood.ui.hide { hud = true, game2d = true }")
         her = shot("ashley-shown")
-        check(difference(her, hidden) > d_weapon, "(Ashley shown again: more than her weapon back)")
+        check(difference(her, hidden) > d_weapon, "(Ashley shown again: more than his weapon back)")
         value("rood.ui.show() rood.game.resume() return true")
     finally:
         g.close()
@@ -203,7 +223,8 @@ def run_bubbles(out):
             failures.append(message)
 
     settings = out / "settings-bubbles.cfg"
-    settings.write_text("aspect 4:3\nui_menus 0\n")
+    # (hud_figure model: the figure drawn as Ashley's model on Vulkan, a record of the presenter's; the sprites elsewhere)
+    settings.write_text("aspect 4:3\nui_menus 0\nhud_figure model\n")
     env = {"ROOD_SETTINGS": str(settings), "ROOD_PLUGINS": str(out / "plugins"),
            "ROOD_PLUGIN_DATA": str(out / "plugin_data"), "ROOD_GI": "0"}
     g = launch_at("first_bubble", fast=True, log=out / "game-bubbles.log", extra_env=env)
@@ -211,7 +232,7 @@ def run_bubbles(out):
         g.call("graphics", interpolate=False, ui_text="font", ui_bubbles="vector")
         g.run(200)
         g.store_data("vs_battle_actorMarkersHidden", bytes(2))  # (the scene keeps them off)
-        g.store_data("D_800F2260", bytes([0] + [1] * 15))  # a balloon with dots over each actor
+        g.store_data("vs_battle_actorMarkers", bytes([0] + [1] * 15))  # a balloon with dots over each actor
 
         def emotes():
             e = g.call("ui_bubbles")["emotes"]
@@ -234,7 +255,7 @@ def run_bubbles(out):
         def every_kind():
             total = 0
             for kind in range(2, 8):
-                g.store_data("D_800F2260", bytes([0] + [kind] * 15))
+                g.store_data("vs_battle_actorMarkers", bytes([0] + [kind] * 15))
                 total += drawn()
             return total
 
@@ -245,7 +266,7 @@ def run_bubbles(out):
         g.run(2)
         again = every_kind()
         check(again > 0, f"shown again: drawn ({again})")
-        g.store_data("D_800F2260", bytes(16))
+        g.store_data("vs_battle_actorMarkers", bytes(16))
     finally:
         g.close()
     log = (out / "game-bubbles.log").read_text(errors="replace")
@@ -265,7 +286,10 @@ def run(out, card):
 
     photos = out / "photos"
     settings = out / "settings.cfg"
-    settings.write_text("aspect 4:3\nui_menus 0\n")
+    # Classic blending: the hide checks measure Ashley's pixels, and he stands in the save point's light, which
+    # modern blending brightens over his (the measure is about hiding, not blending, as with GI off).
+    # (gameplay_walls circle: occlusion's fade, which the photo camera suspends, checked below)
+    settings.write_text("aspect 4:3\nui_menus 0\nblend_style classic\ngameplay_walls circle\n")
     settings_before = settings.read_text()
     env = {"ROOD_WINDOW": "960x720", "ROOD_SETTINGS": str(settings), "ROOD_PLUGINS": str(out / "plugins"),
            "ROOD_PLUGIN_DATA": str(out / "plugin_data"), "ROOD_PHOTOS": str(photos), "ROOD_GI": "0",
@@ -377,19 +401,24 @@ def run(out, card):
         value("rood.settings.set('plugin:rood.photo/music', 'stop')")
 
         # ---- the reference: the same vsyncs without the session ----
-        before_session = digest()
+        # Draw a field scene after rewinding in both arms. The RPC mark
+        # keeps game state and pixels, and invalidates retained scene records.
         g.mark()
+        g.rewind()
+        g.run(4)
+        before_session = digest()
         g.run(6)
         image_without = shot("without-session")
         g.rewind()
-        check(digest() == before_session, "(rewound for the session)")
+        g.run(4)
+        check(digest() == before_session, "both runs begin with the same field state")
         v0 = g.status()["vsync"]
 
         check(g.call("occlusion")["subjects"] != [], "occlusion has subjects in play (Ashley)")
         # ---- F12 enters ----
         press("f12")
         until("F12: the photo mode open (held, the camera, hidden layers, the input)",
-              lambda: (lambda p: p["phase"] in ("held", "rendering") and p["owners"] == [PLUGIN]
+              lambda: (lambda p: p["phase"] == "held" and p["owners"] == [PLUGIN]
                        and p["camera"] and p["camera"]["owner"] == PLUGIN and p["hidden"] == 7
                        and p["input"] == PLUGIN)(photo()))
         held = digest()
@@ -428,12 +457,12 @@ def run(out, card):
             g.wait_presents(3)
             check(value("rood.post.get('dof_focus_depth')") == depth0 and value("M.dimmed(M.find('focus_distance'))"),
                   "Lens > Focus distance: dimmed unless the focus is manual (left / right do nothing)")
-        goto_row(4)
+        goto_row(6)  # (past Focus on and Body in focus)
         if value("rood.post.get('dof_model')") != "physical":
             press("right")
             until("Lens > Model: physical", lambda: value("rood.post.get('dof_model')") == "physical")
         check(value("M.dimmed(M.find('aperture'))") is True, "Blur amount (the artistic model's) dimmed")
-        goto_row(5)
+        goto_row(7)
         stop0 = value("rood.post.get('dof_fstop')")
         press("right")
         until("Lens > Aperture: the next f-stop",
@@ -561,25 +590,37 @@ def run(out, card):
 
         # ---- occlusion (see-through walls) never applies to the frozen moment's renders ----
         occ = g.call("occlusion")
-        check(occ["occlusion"] == "fade" and occ["subjects"] == [],
-              f"occlusion suspended while the photo camera flies (the setting kept: {occ['occlusion']}, "
+        check(occ["occlusion_fades"] == 1 and occ["subjects"] == [],
+              f"occlusion suspended while the photo camera flies (the setting kept: fades {occ['occlusion_fades']}, "
               f"subjects {len(occ['subjects'])})")
 
         # ---- Show Ashley / Show others (rood.ui.hide{actors}): the characters left out of the renders ----
         goto_row(6)
         g.wait_presents(4)
+        press("s")
+        until("inspection card hidden before measuring Ashley", lambda: value("M.state.card") is False)
         with_her = shot("with-ashley")
+        press("s")
+        until("inspection card shown", lambda: value("M.state.card") is True)
         press("right")
         until("Camera > Show Ashley: off (rood.ui.hidden().actors ashley)",
               lambda: value("rood.ui.hidden().actors") == "ashley" and photo()["hidden"] == 7 | 8)
         g.wait_presents(4)
+        press("s")
+        until("inspection card hidden before measuring the room", lambda: value("M.state.card") is False)
         d_hidden = difference(with_her, shot("without-ashley"))
-        check(d_hidden > 0.3, f"the picture without her ({d_hidden:.2f})")
+        press("s")
+        until("inspection card shown", lambda: value("M.state.card") is True)
+        check(d_hidden > 0.3, f"the picture without his ({d_hidden:.2f})")
         press("right")
         until("on again: nothing left out", lambda: value("rood.ui.hidden().actors") is None)
         g.wait_presents(12)  # (Vulkan: the lighting's history settles)
+        press("s")
+        until("inspection card hidden before measuring the restored actor", lambda: value("M.state.card") is False)
         d_back = difference(with_her, shot("with-ashley-again"))
-        check(d_back < d_hidden / 2, f"and the picture with her again ({d_back:.2f} against {d_hidden:.2f})")
+        press("s")
+        until("inspection card shown", lambda: value("M.state.card") is True)
+        check(d_back < d_hidden / 2, f"and the picture with him again ({d_back:.2f} against {d_hidden:.2f})")
         press("down"), press("right")
         until("Camera > Show others: off (actors others)", lambda: value("rood.ui.hidden().actors") == "others")
         press("a")  # Square: the row back to its default (shown)
@@ -606,7 +647,7 @@ def run(out, card):
               lambda: value("M.state.notice == nil") is True)
         g.run(6)
         occ = g.call("occlusion")
-        check(occ["occlusion"] == "fade" and occ["subjects"] != [], "occlusion back after leaving (its subjects)")
+        check(occ["occlusion_fades"] == 1 and occ["subjects"] != [], "occlusion back after leaving (its subjects)")
         d_after = difference(image_without, shot("after-session"))
         check(d_after < 1.0, f"6 vsyncs on: the picture the game draws without the session (the camera back: {d_after:.2f})")
 

@@ -13,7 +13,7 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
     res.actionIndex = psx.conv(u16, action);
     c.vs_battle_initializeActionHit(@ptrCast(&res.primaryTarget));
     const src = source.?;
-    res.primaryTarget.unk40 = src.primaryTarget.unk40;
+    res.primaryTarget.kind = src.primaryTarget.kind;
 
     // origin is read in the original even when unk40 != 0 (uninitialised there): zeroed here.
     var origin: v.SVECTOR = .{ .vx = 0, .vy = 0, .vz = 0, .pad = 0 };
@@ -24,11 +24,11 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
     var limb: c_int = 0;
     var i: c_int = 0;
 
-    if (res.primaryTarget.unk40 == 0) {
+    if (res.primaryTarget.kind == 0) {
         res.primaryTarget.target.targetActor = src.primaryTarget.target.targetActor;
         res.primaryTarget.target.targetLimb = src.primaryTarget.target.targetLimb;
         attacker = psx.get(v.g.vs_battle_actors()[res.primaryTarget.target.targetActor].?.stats);
-        c.func_800A1AF8(@as(c_int, res.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &origin), 0);
+        c.vs_actors_getBoneEndpointByIndex(@as(c_int, res.primaryTarget.target.targetActor), 0, psx.cptr(c.SVECTOR, &origin), 0);
     } else {
         attacker = null;
     }
@@ -38,16 +38,16 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
         const dst = psx.at(&res.targets, i);
         const from = psx.at(&src.targets, i);
         c.vs_battle_initializeActionHit(@ptrCast(dst));
-        dst.unk40 = from.unk40;
-        if (dst.unk40 == 0) {
+        dst.kind = from.kind;
+        if (dst.kind == 0) {
             dst.target.targetActor = from.target.targetActor;
             dst.target.targetLimb = from.target.targetLimb;
-        } else if (psx.conv(c_uint, dst.unk40) < 6) {
+        } else if (psx.conv(c_uint, dst.kind) < 6) {
             const dstVec: *v.SVECTOR = @ptrCast(&dst.target);
             dstVec.* = @as(*v.SVECTOR, @ptrCast(&from.target)).*;
         }
     }
-    res.unk844 = src.unk844;
+    res.focusPosition = src.focusPosition;
 
     var best: c_int = 0;
     var max: i16 = 0;
@@ -68,7 +68,7 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
     } else {
         best = 0;
     }
-    res.unk2 = psx.conv(u8, best);
+    res.affinity = psx.conv(u8, best);
 
     var params = spec.hitParams[0];
     const calc = psx.getBits(&params, "statCalculator");
@@ -76,38 +76,38 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
     if (calc == 2 or calc == 25) {
         if (ty == 0) {
             if (attacker.?.weapon.blade.id != 0) {
-                res.unk3 = attacker.?.weapon.damageType;
+                res.damageType = attacker.?.weapon.damageType;
             } else {
-                res.unk3 = 1;
+                res.damageType = 1;
             }
         } else {
-            res.unk3 = psx.conv(u8, ty);
+            res.damageType = psx.conv(u8, ty);
         }
     } else {
-        res.unk3 = psx.conv(u8, ty);
+        res.damageType = psx.conv(u8, ty);
     }
 
     var hit: c_int = 0;
     const user: *v._hitEntity_t = &res.primaryTarget;
     v.g._lastValue().* = 0;
-    v.g.D_800F1A04().* = 0;
-    v.g.D_800F1A00().* = 0;
+    v.g.vs_battle_actionTargetHitResult().* = 0;
+    v.g.vs_battle_hitPrerequisiteResult().* = 0;
     while (hit < 2) : (hit += 1) {
         sw: switch (psx.getBits(&spec.hitParams[@intCast(hit)], "prerequisiteFunction")) {
             6, 7, 8 => {
                 c.vs_battle_applyActionHitEffect(@ptrCast(spec), @ptrCast(&res.primaryTarget), @ptrCast(&res.targets[0]), arg3, hit);
             },
             3 => {
-                if (res.primaryTarget.unk40 != 0) break :sw;
+                if (res.primaryTarget.kind != 0) break :sw;
                 const entry: *v._hitEntity_t = &res.primaryTarget;
                 const stats = psx.get(v.g.vs_battle_actors()[res.primaryTarget.target.targetActor].?.stats);
-                v.g.D_800F1A00().* = 1;
-                v.g.D_800F1A04().* = psx.conv(u32, c._doesAttackHit(@ptrCast(spec), @ptrCast(entry), @ptrCast(entry), hit, arg3));
-                if (v.g.D_800F1A04().* != 0 or arg3 == 0) {
+                v.g.vs_battle_hitPrerequisiteResult().* = 1;
+                v.g.vs_battle_actionTargetHitResult().* = psx.conv(u32, c._doesAttackHit(@ptrCast(spec), @ptrCast(entry), @ptrCast(entry), hit, arg3));
+                if (v.g.vs_battle_actionTargetHitResult().* != 0 or arg3 == 0) {
                     c.vs_battle_applyActionHitEffect(@ptrCast(spec), @ptrCast(entry), @ptrCast(entry), arg3, hit);
-                    if (arg3 != 0 and psx.getBits(stats.?, "unk956_0") != 0) {
+                    if (arg3 != 0 and psx.getBits(stats.?, "cancelsHitResults") != 0) {
                         c.vs_battle_initializeActionHit(@ptrCast(entry));
-                        entry.target.unk3 = 4;
+                        entry.target.impactKind = 4;
                     }
                     c.vs_battle_deriveLimbInjuryStatuses(@ptrCast(entry));
                 }
@@ -119,7 +119,7 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
                     const entry = psx.at(&res.targets, i);
                     var redirected: c_int = 0;
                     if (arg3 != 0 and psx.getBits(spec, "flagsD_6") != 0) {
-                        if (entry.unk40 == 0) {
+                        if (entry.kind == 0) {
                             c.vs_battle_actionTargetLimbPosition(entry.target.targetActor, entry.target.targetLimb, psx.cptr(c.SVECTOR, &position));
                         } else {
                             position = @as(*v.SVECTOR, @ptrCast(&entry.target)).*;
@@ -132,17 +132,17 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
                         );
                         if (redirected != 0) {
                             if (impact.pad == 0) {
-                                entry.unk40 = 1;
+                                entry.kind = 1;
                                 @as(*v.SVECTOR, @ptrCast(&entry.target)).* = impact;
                                 entry.target.mp = 0x80;
-                                res.unk48 = 1;
+                                res.targetRedirected = 1;
                             } else {
                                 if (psx.conv(u16, impact.pad) < 17) {
                                     target = impact.pad;
                                     if (target -% 1 != @as(c_int, entry.target.targetActor)) {
                                         entry.target.targetActor = psx.conv(u8, target -% 1);
-                                        entry.target.targetLimb = psx.conv(i8, psx.getBits(psx.get(v.g.vs_battle_actors()[entry.target.targetActor].?.stats).?, "unk36"));
-                                        res.unk48 = 1;
+                                        entry.target.targetLimb = psx.conv(i8, psx.getBits(psx.get(v.g.vs_battle_actors()[entry.target.targetActor].?.stats).?, "defaultTargetLimb"));
+                                        res.targetRedirected = 1;
                                     }
                                 }
                                 redirected = 0;
@@ -150,26 +150,26 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
                         }
                     }
                     if (redirected != 0) continue;
-                    if (entry.unk40 != 0) continue;
+                    if (entry.kind != 0) continue;
                     const stats = psx.get(v.g.vs_battle_actors()[entry.target.targetActor].?.stats);
-                    v.g.D_800F1A00().* = psx.conv(u32, c._canPerformAttack(@ptrCast(spec), @ptrCast(entry), hit));
-                    if (v.g.D_800F1A00().* != 0) {
-                        v.g.D_800F1A04().* = psx.conv(u32, c._doesAttackHit(@ptrCast(spec), @ptrCast(user), @ptrCast(entry), hit, arg3));
-                        if (v.g.D_800F1A04().* != 0 or arg3 == 0) {
+                    v.g.vs_battle_hitPrerequisiteResult().* = psx.conv(u32, c._canPerformAttack(@ptrCast(spec), @ptrCast(entry), hit));
+                    if (v.g.vs_battle_hitPrerequisiteResult().* != 0) {
+                        v.g.vs_battle_actionTargetHitResult().* = psx.conv(u32, c._doesAttackHit(@ptrCast(spec), @ptrCast(user), @ptrCast(entry), hit, arg3));
+                        if (v.g.vs_battle_actionTargetHitResult().* != 0 or arg3 == 0) {
                             c.vs_battle_applyActionHitEffect(@ptrCast(spec), @ptrCast(user), @ptrCast(entry), arg3, hit);
                             target = entry.target.targetActor;
-                            if (v.g.vs_battle_actors()[@intCast(target)].?.unk27 == 0x80 and target != 0 and psx.getBits(stats.?, "unk956_0") != 0) {
+                            if (v.g.vs_battle_actors()[@intCast(target)].?.roomSpawnIndex == 0x80 and target != 0 and psx.getBits(stats.?, "cancelsHitResults") != 0) {
                                 limb = psx.conv(u8, entry.target.targetLimb);
                                 c.vs_battle_initializeActionHit(@ptrCast(entry));
                                 entry.target.targetActor = psx.conv(u8, target);
-                                entry.target.unk3 = 4;
+                                entry.target.impactKind = 4;
                                 entry.target.targetLimb = psx.conv(i8, limb);
                             }
-                            if (arg3 != 0 and psx.getBits(stats.?, "unk956_0") != 0) {
+                            if (arg3 != 0 and psx.getBits(stats.?, "cancelsHitResults") != 0) {
                                 limb = psx.conv(u8, entry.target.targetLimb);
                                 target = entry.target.targetActor;
                                 c.vs_battle_initializeActionHit(@ptrCast(entry));
-                                entry.target.unk3 = 4;
+                                entry.target.impactKind = 4;
                                 entry.target.targetActor = psx.conv(u8, target);
                                 entry.target.targetLimb = psx.conv(i8, limb);
                             }
@@ -188,7 +188,7 @@ pub fn vs_battle_resolveActionTargets(action: c_int, result: ?*v.vs_battle_Actio
     while (i < res.targetCount) : (i +%= 1) {
         c.vs_battle_finalizeActionHit(@ptrCast(psx.at(&res.targets, i)));
     }
-    if (v.g.vs_battle_actionState().*.?.unk0 == 0 and arg3 != 0) {
+    if (v.g.vs_battle_actionState().*.?.queueIndex == 0 and arg3 != 0) {
         src.* = res.*;
     }
     if (arg3 != 0 and attacker != null) {

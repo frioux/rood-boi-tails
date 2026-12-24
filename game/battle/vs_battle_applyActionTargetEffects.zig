@@ -14,13 +14,13 @@ pub fn vs_battle_applyActionTargetEffects(arg0: c_int, arg1: ?*v.func_8006CE70_t
         var applied = false;
         var effect: c_int = 6;
         const base = v.g.vs_battle_actionState().*.?;
-        const temp_s0: *v.vs_battle_ActionRequest = &base.queue[base.unk0 & 3];
+        const temp_s0: *v.vs_battle_ActionRequest = &base.queue[base.queueIndex & 3];
 
         var i: c_int = 0;
         while (i < @as(c_int, temp_s0.targetCount)) : (i +%= 1) {
             const entry = psx.at(&temp_s0.targets, i);
-            if (@as(c_int, entry.target.targetActor) == arg0 and entry.unk40 == 0) {
-                switch (@as(c_int, entry.target.unk3)) {
+            if (@as(c_int, entry.target.targetActor) == arg0 and entry.kind == 0) {
+                switch (@as(c_int, entry.target.impactKind)) {
                     0, 1 => {
                         effect = 0;
                     },
@@ -29,7 +29,7 @@ pub fn vs_battle_applyActionTargetEffects(arg0: c_int, arg1: ?*v.func_8006CE70_t
                     },
                     3, 4 => {
                         const word = @as(*align(1) u32, @ptrCast(psx.at(v.g.actions(), temp_s0.actionIndex))).*;
-                        const flag = v.g.D_800E8194()[(word >> 20) & 15];
+                        const flag = v.g.vs_battle_actionCategoryUsesAreaTargeting()[(word >> 20) & 15];
                         if (flag == 0 and effect == 6) {
                             effect = 4;
                         }
@@ -44,15 +44,15 @@ pub fn vs_battle_applyActionTargetEffects(arg0: c_int, arg1: ?*v.func_8006CE70_t
 
         switch (effect) {
             0 => {
-                c.func_8009EA14(arg0, psx.cptr(c.SVECTOR, &base.rangeOrigin));
+                c.vs_battle_playActorDamageReaction(arg0, psx.cptr(c.SVECTOR, &base.rangeOrigin));
             },
             5 => {
                 if (arg0 == 0) {
-                    c.func_8009E070(0, null, 6);
+                    c.vs_actors_playActorActionPose(0, null, 6);
                 }
             },
             4 => {
-                c.func_8009DDF4(arg0, psx.cptr(c.SVECTOR, &base.rangeOrigin));
+                c.vs_battle_playWeaponDrawnAttack(arg0, psx.cptr(c.SVECTOR, &base.rangeOrigin));
             },
             else => {},
         }

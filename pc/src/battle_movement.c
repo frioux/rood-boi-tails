@@ -1,3 +1,4 @@
+#include "pc/src/fixed_angle.h"
 /* Native equivalents of the hand-written actor movement-state assembly in
  * BATTLE.PRG 72B70.s and its 7BDD4.s/7C7E0.s helpers. Guest structure offsets
  * keep the original ABI; return values reproduce the original $v0 where C
@@ -5,7 +6,7 @@
 #include "psx_types.h"
 #include "game/BATTLE/BATTLE.PRG/ai_state.h"
 extern unsigned char* vs_battle_aiActorAiStates[];
-extern unsigned short (*D_800F58D8)[8];
+extern unsigned short (*vs_battle_roomNavigationPatrolRoutes)[8];
 extern void pc_unimplemented(const char*);
 extern void pc_require_native_callback(unsigned, const char*, unsigned);
 extern int vs_battle_aiTryExecutePlannedActions(void*);
@@ -13,17 +14,17 @@ extern int vs_battle_aiTryRecoverBlockedMovement(void*);
 extern void vs_battle_aiUpdateWanderMovement(void*, unsigned, int);
 extern void vs_battle_aiSetActorAwarenessIndicator(int, int);
 extern void vs_battle_aiInitializeActorAiRelations(void*);
-int func_800E4180(void* state, int chance, int kind, int slot);
+int vs_battle_aiRequestActorCry(void* state, int chance, int kind, int slot);
 
 /* 7BDD4.s: rebuild the movement flags at 0x190: keep bits outside 0xFE1
  * (mask 0xFFFFF01E) and set 0x3C0 when the signed byte at 0x23 is nonzero. */
-void func_800E4BB8(void* state);
+void vs_battle_aiRebuildMovementFlags(void* state);
 
 
 /* 72B70.s: enter movement mode `mode` (byte 0x89 always records the request).
  * Re-entering the current mode (0x8A) does nothing. Modes reset their own
  * fields; mode 5 picks the nearest flagged waypoint of the actor's set
- * (D_800F58D8, 8 halfwords; bit 15 marks an entry, bits 0-4/5-9 its tile)
+ * (vs_battle_roomNavigationPatrolRoutes, 8 halfwords; bit 15 marks an entry, bits 0-4/5-9 its tile)
  * by Manhattan distance to the actor tile at 0x34. Returns the original $v0,
  * which is always nonzero. */
 int vs_battle_aiSetMovementBehavior(void* state, int mode);
@@ -63,7 +64,7 @@ void vs_battle_aiDispatchMovementBehavior(void* state);
 
 /* The words at 0x800F58xx are the navigation pointers (vs_nav). */
 extern D_800F58BC_t* vs_battle_aiRoomAiState;
-extern unsigned short (*D_800F58B8)[32];
+extern unsigned short (*vs_battle_aiTileFlagMap)[32];
 extern int vs_core_mathSquaredVectorLength(int, int, int);
 extern int vs_gte_rsqrt(int);
 
@@ -105,28 +106,45 @@ extern unsigned* vs_field_movingPlatformTargetWaypoint(int);
 extern void vs_battle_aiFindNearestRouteGateEntry(int, unsigned, unsigned, void*);
 extern int vs_battle_aiUpdateTargetApproachMovement(void*, int);
 extern int vs_battle_aiUpdateTargetFacing(void*, int);
-extern int ratan2(int, int);
 extern void vs_battle_aiRecoverMovement(void*, int);
 extern void vs_battle_aiUpdateNavigationAreaMovement(void*, int);
 extern void vs_battle_aiMoveWithHeightFilteredDirections(void*, int);
 extern void vs_battle_aiResolveDirectionalMovement(void*, int, int);
-extern void func_800E0A68(void*, int);
-extern void func_800E1238(void*, int);
-extern void func_800E153C(void*, int);
+extern void vs_battle_aiUpdateFlightMovement(void*, int);
+extern void vs_battle_aiUpdateFlightDirectionalMovement(void*, int);
+extern void vs_battle_aiMoveToRadialDestination(void*, int);
 extern void vs_battle_aiMoveAwayFromReference(void*, int);
 
 extern void vs_battle_aiClearAiContactOccupancy(int);
 extern int vs_battle_aiFindRouteGateAtTile(int, unsigned, int);
 extern int vs_battle_aiDestinationOccupancy(void*, unsigned);
 extern void vs_battle_aiIssueActorCommand(void*, int);
-extern unsigned short* D_800F5910; /* the room's u16 link pairs */
+typedef struct {
+    unsigned short tileX : 5;
+    unsigned short tileZ : 5;
+    unsigned short reservedBits10 : 6;
+} vs_battle_RouteGateEnd;
+_Static_assert(sizeof(vs_battle_RouteGateEnd) == sizeof(D_800F5910_t), "route gate end stride");
+
+/* The shared Zig table still links under the existing symbol. */
+extern const vs_battle_RouteGateEnd* vs_battle_routeGates __asm__("vs_battle_roomNavigationRouteGates");
+
+typedef struct __attribute__((may_alias)) {
+    unsigned packedTile;
+} vs_battle_RouteGateExit;
+_Static_assert(__builtin_offsetof(vs_battle_aiState, exit) % _Alignof(vs_battle_RouteGateExit) == 0,
+    "route exit word alignment");
+_Static_assert(__builtin_offsetof(vs_battle_aiState, unk19F) ==
+    __builtin_offsetof(vs_battle_aiState, exit) + sizeof(vs_battle_RouteGateExit) - 1,
+    "route exit word includes the last byte");
+
 /* 766FC.s L800DF8A4: continue a route through a room link (gate). Byte 0x19B
  * is the gate bit the actor holds in the room flags (vs_battle_aiSetAiContactOccupancy by
  * vs_battle_aiResolveNavigationAreaRoute), word 0x19C the far end it is heading to. Off a link tile
  * (tile byte 1 < 2) the gate is released (vs_battle_aiClearAiContactOccupancy), the far end reset
  * to -1 and 0x19B cleared. On a link tile, vs_battle_aiFindRouteGateAtTile finds the link whose
- * far end is 0x19C; when its near end (even halfword `index` * 2 of
- * D_800F5910: x bits 0-4, z bits 5-9) can be entered (vs_battle_aiDestinationOccupancy > 0), the
+ * far end is 0x19C; when its near end (even entry `index` * 2 of
+ * vs_battle_routeGates) can be entered (vs_battle_aiDestinationOccupancy > 0), the
  * gate of pair index / 2 is released, the step is stored at 0x170 and command
  * 14 issued; otherwise vs_battle_aiRecoverMovement recovers.
  * The original builds the step tile in the caller's $s2 (it saves $s2 but
@@ -138,22 +156,25 @@ unsigned pc_route_continuations; /* times run (tests read it by symbol) */
 void pc_route_continuation(void* state, unsigned caller_s2)
 {
     vs_battle_aiState* base = state;
+    vs_battle_RouteGateExit* exit = (void*)&base->exit;
     ++pc_route_continuations;
-    if (base->tile.b[1] < 2) {
-        *(int*)&base->exit = -1;
+    if (base->tile.position.p.y < 2) {
+        exit->packedTile = ~0u;
         vs_battle_aiClearAiContactOccupancy(base->gate);
         base->gate = 0;
         return;
     }
-    int index = vs_battle_aiFindRouteGateAtTile((int)(__UINTPTR_TYPE__)base, *(unsigned*)&base->exit, 0);
+    int index = vs_battle_aiFindRouteGateAtTile(0, exit->packedTile, 0);
     if (index >= 0) {
-        unsigned link = D_800F5910[index * 2];
-        unsigned tile = (caller_s2 & 0xff000000u) | (link & 0x1f) | (((link >> 5) & 0x1f) << 16);
-        if (vs_battle_aiDestinationOccupancy(state, tile) > 0) {
-            *(int*)&base->exit = -1;
+        const vs_battle_RouteGateEnd* entry = &vs_battle_routeGates[index * 2];
+        vs_battle_movementPosition tile = { .p = {
+            .x = entry->tileX, .z = entry->tileZ, .status = caller_s2 >> 24
+        } };
+        if (vs_battle_aiDestinationOccupancy(state, tile.raw) > 0) {
+            exit->packedTile = ~0u;
             vs_battle_aiClearAiContactOccupancy((index >> 1) + 2);
             base->gate = 0;
-            base->next.movementPosition.raw = tile;
+            base->next.movementPosition = tile;
             vs_battle_aiIssueActorCommand(state, 14);
             return;
         }
@@ -170,7 +191,7 @@ void vs_battle_aiMoveActorTowardDestinationTile(void* state, int angle);
 /* 7BDD4.s: free movement (vs_battle_aiResolveDirectionalMovement mode 1, angle & 0xFFF) unless the
  * actor is held (0x1A); with a gate held (0x19B) continue the route through
  * it (L800DF8A4, returning through 0x800E4BAC). */
-void func_800E4B70(void* state, int angle);
+void vs_battle_aiBeginAiGroundMovement(void* state, int angle);
 
 /* 7C7E0.s: dispatch through jtbl_800F1740 by priority state (0x125) and
  * `kind`, passing `angle`. The original table holds these six functions. */
@@ -178,7 +199,7 @@ void vs_battle_aiDispatchAiLocomotionMode(void* state, int kind, int angle);
 
 /* 7C7E0.s: aim at the point (0x17C, 0x180), record it packed at 0x158, mark
  * movement (bytes 1 = kind, 9 = 1) and dispatch with the heading. */
-void func_800E4FE0(void* state, int kind);
+void vs_battle_aiBeginAiMovementTowardPoint(void* state, int kind);
 
 
 /* 72B70.s: approach actor `id`. Uses the model's waypoint group when allowed,
@@ -200,11 +221,11 @@ int vs_battle_aiFindActorByRelationship(void* state, unsigned* tile, int relatio
 
 
 extern int vs_battle_aiUpdateCombatPursuit(void*);
-extern int func_800DA5CC(void*);
-extern int func_800DA6A4(void*);
-extern int func_800DA738(void*);
+extern int vs_battle_aiUpdateCloseFollowBehavior(void*);
+extern int vs_battle_aiUpdateEnemyPursuitBehavior(void*);
+extern int vs_battle_aiUpdateGuardMovementBehavior(void*);
 extern int vs_battle_aiUpdatePatrolCombatBehavior(void*);
-extern int func_800DAAD8(void*);
+extern int vs_battle_aiUpdateEscortCombatBehavior(void*);
 extern int vs_battle_aiIsEngagementReady(void*);
 extern void vs_battle_aiMoveToTile(void*, unsigned, int);
 
@@ -275,7 +296,7 @@ int behaviour_800DBC0C(void* state)
 /* Native vs_battle_aiDecisionCallbacks (actor behaviour table indexed by actor flags bits 4-8);
  * build_boot.py verifies the original words before linking. */
 int (*vs_battle_aiDecisionCallbacks[])(void*) = { behaviour_800DBA4C, behaviour_800DBA88, behaviour_800DBB98,
-    func_800DA5CC, func_800DA6A4, func_800DA738, vs_battle_aiUpdatePatrolCombatBehavior, func_800DAAD8,
+    vs_battle_aiUpdateCloseFollowBehavior, vs_battle_aiUpdateEnemyPursuitBehavior, vs_battle_aiUpdateGuardMovementBehavior, vs_battle_aiUpdatePatrolCombatBehavior, vs_battle_aiUpdateEscortCombatBehavior,
     behaviour_800DBC0C, 0 };
 
 /* 72B70.s: whether a candidate's target counts as engaged in the room's
@@ -285,11 +306,11 @@ int (*vs_battle_aiDecisionCallbacks[])(void*) = { behaviour_800DBA4C, behaviour_
 int vs_battle_aiCanApproachEngagedTarget(void* state, void* candidate);
 
 
-extern unsigned D_800F58E0;
+extern unsigned vs_battle_aiCandidateEngagedThisUpdate;
 extern void vs_battle_aiUnlinkEngagedActor(void*);
 /* 6FA6C.s: join the room's encounter. Already engaged (0x8E) succeeds;
  * a full encounter (count 0x0D below members 0x12) or a block (0x98 or
- * D_800F58E0) fails. Otherwise set the engagement timer (1, or 0x20 after a
+ * vs_battle_aiCandidateEngagedThisUpdate) fails. Otherwise set the engagement timer (1, or 0x20 after a
  * recent leave at 0x9A), add the actor's bit to mask 0x10, bump members and
  * push the actor on the room's engaged list (head 0x1C, tail 0x20, link 0x1A0). */
 int vs_battle_aiTryEngageActor(void* state);
@@ -305,7 +326,7 @@ void vs_battle_aiDisengageActorById(int id);
 /* 7C7B0.s: whether actor `id` is farther than the reach threshold. The
  * original adds 0x80 to `range` for model class 10 but then squares its
  * constant 10 instead, so the test is always 100 < distance (unsigned). */
-int func_800E4FB0(void* state, int id, int range);
+int vs_battle_aiIsAiTargetBeyondNearRadius(void* state, int id, int range);
 
 
 /* 7B5DC.s floor-height helpers over the grid cached at scratchpad 0x3BC
@@ -356,7 +377,7 @@ int vs_battle_aiCanWalkInDirection(void* state, int dir)
         return (vs_move.flyPassable >> dir) & 1;
     int blocked = vs_battle_aiDirectionalBlockingActor(state, dir);
     if (!blocked) {
-        unsigned tile = base->tile.raw, fine = base->unk120;
+        unsigned tile = base->tile.raw, fine = base->finePositionXZ;
         int packed = vs_move.directions[dir], probe = dir;
         int tile_x = tile & 0xff, tile_z = (tile >> 16) & 0xff;
         int next_x = ((int)(fine & 0xff) + direction_dx(packed)) >> 1;
@@ -430,10 +451,8 @@ int vs_battle_aiCanTraverseTileEdge(void* state, unsigned from, unsigned to, int
 
 
 typedef int (*direction_test)(void*, int);
-extern int rcos(int);
-extern int rsin(int);
 extern void vs_battle_aiIssueActorCommand(void*, int);
-extern unsigned char D_800F1758[];
+extern unsigned char vs_battle_aiCryDurationByKind[];
 
 /* 7B55C.s: passability bits of the four axis directions (0, 2, 4, 6) as
  * bits 3..0. The original stashes its state in GTE registers (IR0-IR3,
@@ -456,7 +475,7 @@ unsigned vs_battle_aiRefreshDetourProgress(void* state, unsigned flags);
 
 /* 7B5DC.s: start a step plan. When the plan was empty, forced (bit 16) or the
  * actor is fleeing (byte 4), pick a random turn side (bit 4) and maybe shout
- * (func_800E4180 kind 1); clear bit 17 when no steps remain; store the
+ * (vs_battle_aiRequestActorCry kind 1); clear bit 17 when no steps remain; store the
  * passability of the four axis directions in bits 18-21. */
 unsigned vs_battle_aiInitializeObstacleDetour(void* state, unsigned flags, direction_test test);
 
@@ -484,7 +503,7 @@ static int finish_step(vs_battle_aiState* base, unsigned flags, int dir, int axi
     return 1;
 }
 /* 7B5DC.s: step around an obstacle between headings `from` and `to`. */
-int func_800E3EAC(void* state, int from, int to, direction_test test)
+int vs_battle_aiStepAroundObstacle(void* state, int from, int to, direction_test test)
 {
     vs_battle_aiState* base = state;
     unsigned flags = vs_battle_aiInitializeObstacleDetour(state, base->movementFlags.raw, test);
@@ -510,7 +529,7 @@ static int final_step(vs_battle_aiState* base, unsigned flags, int dir, directio
 }
 /* 7B5DC.s: keep following a wall: `side` is +-1; turning the planned way
  * succeeds at once, otherwise try the reverse heading, then reverse - turn. */
-int func_800E3FF4(void* state, int heading, int side, direction_test test)
+int vs_battle_aiStepAlongObstacle(void* state, int heading, int side, direction_test test)
 {
     vs_battle_aiState* base = state;
     unsigned flags = vs_battle_aiInitializeObstacleDetour(state, base->movementFlags.raw, test);
@@ -524,7 +543,7 @@ int func_800E3FF4(void* state, int heading, int side, direction_test test)
 }
 /* 7B5DC.s (0x800E40F0): step toward heading `dir`, trying dir - turn, its
  * reverse, then dir reversed. */
-int func_800E40F0(void* state, int dir, direction_test test)
+int vs_battle_aiStepTowardObstacleHeading(void* state, int dir, direction_test test)
 {
     vs_battle_aiState* base = state;
     unsigned flags = vs_battle_aiInitializeObstacleDetour(state, base->movementFlags.raw, test);
@@ -549,52 +568,52 @@ static int near_target(vs_battle_aiState* base)
     int dz = (int)(((target << 8) >> 17)) - (int)(((tile << 8) >> 17));
     return ((dx * dx + dz * dz) < 0x31000) & (int)base->flags4.word;
 }
-int func_800E3C30(void* state, int a, int b, direction_test test)
+int vs_battle_aiStepAroundObstacleNearTarget(void* state, int a, int b, direction_test test)
 {
     if (!near_target(state))
         return 0;
-    int result = func_800E3EAC(state, a, b, test);
+    int result = vs_battle_aiStepAroundObstacle(state, a, b, test);
     vs_battle_aiSetDetourBoundary(state);
     return result;
 }
-int func_800E3C3C(void* state, int a, int b, direction_test test)
+int vs_battle_aiStepAlongObstacleNearTarget(void* state, int a, int b, direction_test test)
 {
     if (!near_target(state))
         return 0;
-    int result = func_800E3FF4(state, a, b, test);
+    int result = vs_battle_aiStepAlongObstacle(state, a, b, test);
     vs_battle_aiSetDetourBoundary(state);
     return result;
 }
-int func_800E3C48(void* state, int a, direction_test test)
+int vs_battle_aiStepTowardObstacleHeadingNearTarget(void* state, int a, direction_test test)
 {
     if (!near_target(state))
         return 0;
-    int result = func_800E40F0(state, a, test);
+    int result = vs_battle_aiStepTowardObstacleHeading(state, a, test);
     vs_battle_aiSetDetourBoundary(state);
     return result;
 }
-/* Native D_800F1760 (rows: around, follow, toward; columns: approach mode).
+/* Native vs_battle_aiDetourStepHandlers (rows: around, follow, toward; columns: approach mode).
  * build_boot.py verifies the original words. */
-int (*D_800F1760[3][4])() = {
-    { (int (*)())func_800E3EAC, (int (*)())func_800E3C30, (int (*)())func_800E3EAC,
-        (int (*)())func_800E3C30 },
-    { (int (*)())func_800E3FF4, (int (*)())func_800E3C3C, (int (*)())func_800E3FF4,
-        (int (*)())func_800E3C3C },
-    { (int (*)())func_800E40F0, (int (*)())func_800E3C48, (int (*)())func_800E40F0,
-        (int (*)())func_800E3C48 },
+int (*vs_battle_aiDetourStepHandlers[3][4])() = {
+    { (int (*)())vs_battle_aiStepAroundObstacle, (int (*)())vs_battle_aiStepAroundObstacleNearTarget, (int (*)())vs_battle_aiStepAroundObstacle,
+        (int (*)())vs_battle_aiStepAroundObstacleNearTarget },
+    { (int (*)())vs_battle_aiStepAlongObstacle, (int (*)())vs_battle_aiStepAlongObstacleNearTarget, (int (*)())vs_battle_aiStepAlongObstacle,
+        (int (*)())vs_battle_aiStepAlongObstacleNearTarget },
+    { (int (*)())vs_battle_aiStepTowardObstacleHeading, (int (*)())vs_battle_aiStepTowardObstacleHeadingNearTarget, (int (*)())vs_battle_aiStepTowardObstacleHeading,
+        (int (*)())vs_battle_aiStepTowardObstacleHeadingNearTarget },
 };
 
 /* 7B5DC.s: per-slot cry/animation request (0x474 + slot * 2: count << 8 |
  * kind). A new request (kind != 3) fires with chance/128 and loads its length
- * from D_800F1758; each call counts down, sets 0x13A = 0x40 and, for kinds 1
+ * from vs_battle_aiCryDurationByKind; each call counts down, sets 0x13A = 0x40 and, for kinds 1
  * and 2, a pitch at 0x188 by remaining length before vs_battle_aiIssueActorCommand(16).
  * Returns 1 while at least 2 frames remained. */
-int func_800E4180(void* state, int chance, int kind, int slot);
+int vs_battle_aiRequestActorCry(void* state, int chance, int kind, int slot);
 
 
 /* 7BDD4.s: whether `tile` lies behind the actor relative to its facing
  * target (actor 0x15C, or its own model heading when that is >= 16). */
-int func_800E47E4(void* state, unsigned tile);
+int vs_battle_aiIsTileBehindActorTarget(void* state, unsigned tile);
 
 
 /* 7BDD4.s: try climbing toward a higher tile: from `tile` walk up to
@@ -602,7 +621,7 @@ int func_800E47E4(void* state, unsigned tile);
  * first lower tile return it if vs_battle_aiCanTraverseTileEdge and vs_battle_aiDestinationOccupancy accept the
  * step, else 0. Only with the occupancy bitmap active (0x3F4). The original
  * intended min(steps - 1, 2) but tests its constant, so the bound is steps - 1. */
-unsigned func_800E49D8(void* state, unsigned tile, int dir, int steps);
+unsigned vs_battle_aiFindClimbTarget(void* state, unsigned tile, int dir, int steps);
 
 void vs_battle_aiReserveAiDestinationTile(int x, int z);
 
@@ -625,21 +644,21 @@ void vs_battle_aiIssueActorCommand(void* state, int action);
  * plain models, tile byte 1 of 0x60 for flagged ones), else its position. */
 void vs_battle_aiRefreshAiTargetTile(void* state);
 
-void func_800E48F8(void* state);
+void vs_battle_aiRefreshAiTargetTileWhenTracking(void* state);
 
 
 extern void vs_battle_aiReleaseActorAiReservations(void*);
 /* 72B70.s: finish a pending stop request (0x12D): request 1 with a basic
  * command (< 9) idles (command 1); otherwise release the tile reservation
  * (vs_battle_aiReleaseActorAiReservations), clear the request and switch to command 2. */
-void func_800DB7B4(void* state);
+void vs_battle_aiUpdateActorLocomotionMode(void* state);
 
 
 /* 7BDD4.s: with no route (0x18C) and no cooldown (0x155), and a random draw
  * below `range` (always true for powers of two), set command byte 0xB to
  * `value` and start a 30-frame cooldown. The original computes a masked byte
  * but stores the raw value. */
-void func_800E48A8(void* state, int value, int range);
+void vs_battle_aiRequestCommandWithCooldown(void* state, int value, int range);
 
 
 extern int vs_field_collectMovingPlatformPositions(void*);
@@ -653,7 +672,7 @@ extern short vs_field_floorHeightAt(int, int);
  * start, at an obstacle, or below the floor: store the point (pad = actor id
  * + 1, or 0) in `out` and return it. Returns 0 when nothing was hit. The start
  * X/Z are compared as GTE IR0/IR2 (16-bit), and the routine ends by falling
- * through into func_800E6EAC's return. The address comes back as a 32-bit
+ * through into vs_battle_aiInitializeActorAiExtensionHook's return. The address comes back as a 32-bit
  * word: 146C.c declares the function int (an 8-byte pointer would be read
  * through a 4-byte return there). */
 int vs_field_traceActorAndTerrainCollision(unsigned* from, unsigned* to, unsigned* out, int self);
@@ -662,12 +681,12 @@ int vs_field_traceActorAndTerrainCollision(unsigned* from, unsigned* to, unsigne
 /* 7DE94.s: release actor `id`'s tile reservation (vs_battle_aiReleaseActorAiReservations body) and
  * mark it held (0x1A = 1). The original enters vs_battle_aiReleaseActorAiReservations's body with the
  * flag value; setting it afterwards is equivalent (nothing reads it there). */
-void func_800E6764(int id);
+void vs_battle_aiHoldActor(int id);
 
 /* 7DE94.s: release the reservation of actor `id` when its command (byte 9)
  * is one of the set 0xA41800 and its model has no motion flags (0xA & 0x1F,
  * 0xB & 0xB). */
-void func_800E6700(int id);
+void vs_battle_aiReleaseIdleActorReservation(int id);
 
 
 /* 72B70.s: resolve a step onto a cell flagged 0x20 (e.g. a ledge or gap):
@@ -686,22 +705,22 @@ void vs_battle_aiRememberAiActionTarget(void* state);
 
 
 /* Room-entry and actor bookkeeping helpers from 7BDD4.s and 7E05C.s. */
-extern unsigned short (*D_800F58D0)[32];
-extern void* D_800F5920;
+extern unsigned short (*vs_battle_roomNavigationFloorHeights)[32];
+extern void* vs_battle_aiArenaOrbit;
 extern void* vs_main_allocHeap(unsigned);
 extern void vs_core_memoryClearAlignedWords(void*, unsigned);
 
 /* 7BDD4.s: pick the first armed reaction from the packed bytes at 0x224:
  * flag 0x20 (code 10) then 0x10 (code 9) when byte 1 is set, the reverse
  * otherwise. Low byte flags select byte 2, byte 1 flags select byte 3. */
-int func_800E4764(void* state, int* value, int* code);
+int vs_battle_aiPickArmedReaction(void* state, int* value, int* code);
 
 
 /* 7BDD4.s: clear the reaction word, copy 0x34 to 0x170 and issue actor
- * command 11 (func_800E4B10) or 12 (func_800E4B18). */
-void func_800E4B10(void* state);
+ * command 11 (vs_battle_aiBeginTerrainMovement) or 12 (vs_battle_aiBeginAlternateTerrainMovement). */
+void vs_battle_aiBeginTerrainMovement(void* state);
 
-void func_800E4B18(void* state);
+void vs_battle_aiBeginAlternateTerrainMovement(void* state);
 
 
 /* 7BDD4.s: clear (vs_battle_aiClearAiContactOccupancy) or set (vs_battle_aiSetAiContactOccupancy) bit `bit` of the
@@ -723,20 +742,9 @@ void vs_battle_aiSetAiContactOccupancy(int bit);
 
 /* 7BDD4.s: set actor `id`'s 0x13F countdown to 30 and fall through into
  * vs_battle_aiRememberAiActionTarget with that actor. */
-void func_800E4C64(int id);
+void vs_battle_aiAlertActor(int id);
 
 
-/* 7E05C.s: adjust the occupancy count of the tile under an actor's placement
- * word (0x5C) by +1 (vs_battle_aiAddAiTileOccupant) or -1 (vs_battle_aiRemoveAiTileOccupant), in steps of 0x400. */
-static void tile_occupancy(unsigned char* actor, int delta)
-{
-    unsigned placement = *(unsigned*)(actor + 0x5c);
-    if (!D_800F58B8)
-        return;
-    unsigned short* cell =
-        (unsigned short*)((unsigned char*)D_800F58D0 + (placement & 0xff) * 2 + ((placement << 8) >> 18));
-    *cell += delta << 10;
-}
 void vs_battle_aiAddAiTileOccupant(void* actor);
 
 void vs_battle_aiRemoveAiTileOccupant(void* actor);
@@ -765,7 +773,6 @@ void vs_battle_aiAllocateOrbitingBossState(void* state);
 
 
 /* Engagement state helpers from 7399C.s and 73B0C.s. */
-extern int rand(void);
 extern void vs_battle_aiSetTemporaryAwarenessIndicator(void*, int, int);
 
 /* 7399C.s: leave the engaged state (0x13): restore the saved movement

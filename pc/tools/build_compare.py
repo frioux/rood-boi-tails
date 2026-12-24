@@ -2,7 +2,8 @@
 """Does a change alter the game? The same fight on two builds, frame by frame.
 
     python3 pc/tools/build_compare.py OLD_BINARY [NEW_BINARY] [--card CARD] [--seconds 30]
-    (the fight's extra settings.cfg lines: BUILD_COMPARE_SETTINGS=$'render_thread 2\n')
+    (the fight's extra settings.cfg lines, for both builds: BUILD_COMPARE_SETTINGS=$'render_thread 2\n'; for NEW only: --new-env ROOD_RENDER_THREAD=2,
+     which also prints each build's renderer thread [mode, active] so a lane that never started the thread says so)
 
 Every step the named fields of every actor (RPC battle_state: its record, stats, object and AI state) are
 compared too, which shows what an off-screen actor does. Afterwards every enemy is defeated (its HP written to 0) and the loot the game builds
@@ -12,7 +13,8 @@ Runs are deterministic (no wall clock in game logic, no input), so two builds of
 the same behaviour draw the same frames. A room with enemies is entered from the
 save room checkpoint and left to play: the enemies walk, attack and cast. Every
 quarter second the frame's hash is taken and, at the end, what was cast. NEW_BINARY
-defaults to this tree's build. Lean by default: OLD and NEW run once each. --control adds OLD against OLD
+defaults to this tree's build. OLD's shipped plugins are discovered beside the probe or in its checkout.
+Use --old-plugins DIR when keeping OLD outside that tree. Lean by default: OLD and NEW run once each. --control adds OLD against OLD
 again as the control (for when a lane differs and flakiness is suspected): if that differs, the comparison
 proves nothing and the tool says so. Every lane renders at 1x internal resolution (--scale N; ROOD_SCALE in the
 environment wins; a lane with the path tracer on, BUILD_COMPARE_GI other than 0, keeps the game's own default).
@@ -36,7 +38,8 @@ The state lane (the routine gate; no picture, no GPU, a few minutes): the fight 
 --menus (default: the whole list in STATE_ROUTES) played with the null renderer, and compared as the game's own state: the fight's
 actors, objects, AI and effects field by field at each sample (RPC battle_state), the game's memory hashes (RPC snapshot hash: state,
 heap, overlays) at each sample of every route, and the drawing stream's chain (the items the game made). Nothing the renderer does
-can change them, so a difference is a logic or draw-data bug.
+can change them, so a difference is a logic or draw-data bug. The statics are compared with every word that points into the engine's own image read as zero
+(a build that moves its code or rodata shifts those pointers: 9 words of state_data point at the engine's strings), so a rodata shift reads "equal" and a changed value still shows.
 
     python3 pc/tools/build_compare.py OLD_BINARY --menus [ending,menuf] [--vram-stream] [--menu-sample N] [--claims off] [--aspect 16:9] [--new-env K=V]
 
@@ -54,6 +57,7 @@ import atexit
 import contextlib
 import hashlib
 import json
+import numpy
 import os
 import pathlib
 import shutil
@@ -117,11 +121,66 @@ def frozen_plugins(out):
     (a checkout, a merge, a rebuild) would draw with the files of the moment they changed: a run of the GI platforms lane differed from its
     own control for its whole length that way (shaders hot reloaded at boot, 'rood.options files changed: reloading'). The lane
     tests the build and its files as they were when it started."""
-    import shutil
     dst = pathlib.Path(out) / "shipped-plugins"
     if not dst.exists():
-        shutil.copytree(ROOT / "pc/plugins", dst)
+        plugins = pathlib.Path(os.environ.get("BUILD_COMPARE_PLUGINS", ROOT / "pc/plugins"))
+        shutil.copytree(plugins, dst)
     return str(dst)
+
+
+def old_plugins(binary, override):
+    """Find the shipped plugins beside the probe or in its source tree."""
+    if override is not None:
+        plugins = pathlib.Path(override).resolve()
+        if not plugins.is_dir():
+            sys.exit(f"build_compare: --old-plugins is not a directory: {plugins}")
+        return plugins
+    binary = pathlib.Path(binary)
+    for path in (binary.absolute(), binary.resolve()):
+        for parent in path.parents:
+            for plugins in (parent / "plugins", parent / "pc/plugins"):
+                if plugins.is_dir():
+                    return plugins
+    sys.exit(f"build_compare: cannot find shipped plugins for {binary}; pass --old-plugins DIR")
+
+
+def old_layout(binary, out):
+    """Expose today's names through the old image's own types and addresses."""
+    from layout_table import Table
+
+    table = Table.for_binary(binary, cache=False)
+    names = Table()
+    names.load_names()
+    for name in table.syms:
+        prefix, sep, symbol = name.rpartition(":")
+        if symbol in names.aliases:
+            alias = prefix + sep + names.aliases[symbol]
+            if table.symbol(alias) is None:
+                table.aliases[alias] = name
+    members = {}
+    for t in table.types.values():
+        if t["name"] in names.faliases:
+            members.setdefault(t["name"], set()).update(f[0] for f in t["fields"])
+    for scope, present in members.items():
+        aliases = table.faliases.setdefault(scope, {})
+        for name, previous in names.faliases[scope].items():
+            if name not in present and previous in present:
+                aliases[name] = previous
+    path = pathlib.Path(out).resolve() / "compare.layout"
+    table.write(path)
+    return str(path)
+
+
+def lane_env(lane, args, out, env=None):
+    env = dict(os.environ if env is None else env)
+    env.setdefault("ROOD_PLUGINS", str(pathlib.Path(out).resolve() / "plugins"))
+    env.setdefault("ROOD_PLUGIN_DATA", str(pathlib.Path(out).resolve() / "plugin_data"))
+    if lane == "old":
+        env["BUILD_COMPARE_PLUGINS"] = str(old_plugins(args.old, args.old_plugins))
+        env["ROOD_LAYOUT"] = old_layout(args.old, out)
+    else:
+        env["BUILD_COMPARE_PLUGINS"] = str(ROOT / "pc/plugins")
+    return env
 
 
 def start(card, out, name):
@@ -288,6 +347,10 @@ def play(binary, seconds, card, out):
         census_write(g, "fight")
         ended = g.call("skip_charging").get("ended", "")
         try:
+            thread = g.call("render_thread")
+        except Exception:
+            thread = None
+        try:
             sites = g.call("effect_sites")["sites"]
         except Exception:
             pass
@@ -306,28 +369,95 @@ def play(binary, seconds, card, out):
         pathlib.Path(keep_logs).mkdir(parents=True, exist_ok=True)
         for log in out.glob("*.log"):
             (pathlib.Path(keep_logs) / f"{os.getpid()}-{log.name}").write_bytes(log.read_bytes())
-    print("RESULT" + json.dumps({"frames": frames, "casts": casts, "drops": drops, "states": states, "sites": sites, "stream": taken[1]}))
+    print("RESULT" + json.dumps({"frames": frames, "casts": casts, "drops": drops, "states": states, "sites": sites, "stream": taken[1], "render_thread": thread and [thread.get("mode"), thread.get("active")]}))
 
 
-def state_hash(g):
-    """The game's memory as RPC snapshot hash has it (not the VRAM array, the layout or the code key, which a build changes without the game's state changing)."""
+def engine_image(pid):
+    """The running game's engine image as (start, end) addresses: the executable's PT_LOAD segments (from its ELF headers, at the base it is mapped at) below the guest's, which sit from 0x18000000: its code, read-only data, relocated data and bss."""
+    exe = os.readlink(f"/proc/{pid}/exe")
+    with open(exe, "rb") as f:
+        head = f.read(64)
+        (phoff,) = struct.unpack_from("<Q", head, 32)
+        phentsize, phnum = struct.unpack_from("<HH", head, 54)
+        f.seek(phoff)
+        table = f.read(phentsize * phnum)
+    loads = []
+    for i in range(phnum):
+        kind, flags, _, vaddr, _, _, memsz, _ = struct.unpack_from("<IIQQQQQQ", table, i * phentsize)
+        if kind == 1 and vaddr < 0x10000000:
+            loads.append((vaddr, memsz))
+    low = min(v for v, _ in loads) & ~0xFFF
+    base = None
+    for line in pathlib.Path(f"/proc/{pid}/maps").read_text().splitlines():
+        if line.endswith(exe):
+            base = int(line.split("-")[0], 16) - low
+            break
+    return [(base + v, base + v + m) for v, m in loads] if base is not None else []
+
+
+def masked_statics(g, spans, out):
+    """The game's statics (state_data, state_bss) hashed with every word that points into the engine's image (its code, read-only data,
+    data and bss: engine_image) read as zero: a build that moves any of it (a page more or less of code or strings moves everything
+    after) moves those pointers and changes nothing in the game. The bytes are read from the game's memory (/proc/PID/mem; where that is
+    not allowed, RPC snapshot ranges' dump); a number that happens to fall inside the image's addresses reads as zero too."""
+    pid = g.processes[0].pid
+    if pid not in ranges_of:
+        ranges_of[pid] = [(r["name"], r["start"], r["size"]) for r in g.call("snapshot", action="ranges")["ranges"] if r["name"] in ("state_data", "state_bss")]
+    starts, ends = numpy.array([lo for lo, _ in spans], dtype="<u8"), numpy.array([hi for _, hi in spans], dtype="<u8")
+    order = numpy.argsort(starts)
+    starts, ends = starts[order], ends[order]
+    digest = hashlib.blake2b(digest_size=8)
+    for name, start, size in ranges_of[pid]:
+        try:
+            with open(f"/proc/{pid}/mem", "rb", buffering=0) as mem:
+                mem.seek(start)
+                data = mem.read(size)
+        except OSError:
+            index = next(i for i, r in enumerate(g.call("snapshot", action="ranges")["ranges"]) if r["name"] == name)
+            path = pathlib.Path(out) / f"statics-{name}.bin"
+            g.call("snapshot", action="ranges", dump=index, path=str(path))
+            data = path.read_bytes()
+        words = numpy.frombuffer(data, dtype="<u8")[: size // 8].copy()
+        at = numpy.searchsorted(starts, words, side="right") - 1
+        words[(at >= 0) & (words < ends[numpy.maximum(at, 0)])] = 0
+        digest.update(words.tobytes())
+    return digest.hexdigest()[:8]
+
+
+ranges_of = {}  # (game pid -> its statics ranges: name, address, size)
+masked_cache = {}  # ((the engine's statics hash, the executable) -> masked_statics' hash)
+
+
+def state_hash(g, out=None):
+    """The game's memory as RPC snapshot hash has it (not the VRAM array, the layout or the code key, which a build changes without the game's state changing);
+    with `out` (a scratch directory) the statics' part is masked_statics (pointers into the engine's image read as zero), so two builds compare equal across a shift of the engine's image."""
     h = g.call("snapshot", action="hash")
-    return ":".join(h[k][:8] for k in ("state", "heap", "overlays")) + (":g" if h.get("guard_free") else "")  # (g: heap and overlays hashed without the stack guard, which a run draws at random: a build without it compares the game's statics only)
+    key = (h["state"], os.readlink(f"/proc/{g.processes[0].pid}/exe")) if out else None
+    if out and key not in masked_cache:  # (statics the engine hashed alike read alike masked: a still screen costs one dump)
+        spans = engine_image(g.processes[0].pid)
+        masked_cache[key] = masked_statics(g, spans, out) if spans else h["state"][:8]
+    statics = masked_cache[key] if out else h["state"][:8]
+    return ":".join([statics, h["heap"][:8], h["overlays"][:8]]) + (":g" if h.get("guard_free") else "")  # (g: heap and overlays hashed without the stack guard, which a run draws at random: a build without it compares the game's statics only)
 
 
 def play_states(binary, seconds, card, out):
     """The fight with the null renderer: at each sample the battle state and the game's memory hashes, as JSON on stdout."""
     os.environ.update(ROOD_BINARY=binary, ROOD_SYMBOLS=binary, ROOD_ARCH="64", ROOD_TEST_SNAPSHOTS="0")
+    own_shaders()  # (the null renderer draws nothing, but every lane that launches a game says so: build_compare_shaders_test)
     sys.path[:0] = [str(ROOT / "pc/tools"), str(ROOT / "pc/tests")]
     cover(binary)
     from checkpoints import launch_at
     out = pathlib.Path(out)
-    (out / "settings.cfg").write_text("qol_skip_charging 0\nui_menus 0\nshader_reload 0\n")
+    (out / "settings.cfg").write_text("qol_skip_charging 0\nui_menus 0\nshader_reload 0\n" + os.environ.get("BUILD_COMPARE_SETTINGS", ""))
     g = launch_at("save_room", card=card, fast=True, headless="null", log=out / "states.log", extra_env={
         "ROOD_SETTINGS": str(out / "settings.cfg"), "ROOD_AUDIO": "none", "ROOD_PLUGINS_SHIPPED": frozen_plugins(out), "ROOD_OUT": str(out)})
-    states, hashes, layout = [], [], None
+    states, hashes, layout, images = [], [], None, {}
     try:
         layout = g.call("snapshot", action="hash").get("layout_key")
+        try:
+            g.call("images", on=True, reset=True)
+        except Exception:
+            images = None
         g.call("room_goto", hold=True, zone=ROOM[0], room=ROOM[1], enemies=True, scripts=False)
         for _ in range(80):
             g.run(20)
@@ -336,10 +466,12 @@ def play_states(binary, seconds, card, out):
         for _ in range(seconds * 4):
             g.run(15)
             states.append(g.call("battle_state"))
-            hashes.append(state_hash(g))
+            hashes.append(state_hash(g, out))
+        if images is not None:
+            images = {k: v for k, v in g.call("images").items() if k != "entries"}
     finally:
         g.close()
-    print("RESULT" + json.dumps({"states": states, "hashes": hashes, "layout_key": layout}))
+    print("RESULT" + json.dumps({"states": states, "hashes": hashes, "layout_key": layout, "images": images}))
 
 
 DRIVE_CRASHES = {}  # action id -> why the driver skips it (none: a valid id does not crash)
@@ -347,10 +479,11 @@ DRIVE_CRASHES = {}  # action id -> why the driver skips it (none: a valid id doe
 # rooms, greedily): the lane `--casts enemies` drives each ability once.
 ENEMY_ROOMS = ("56,22;24,1;48,25;48,18;52,5;29,0;40,24;50,14;55,1;22,0;24,0;24,4;24,15;49,1;51,16;56,6;13,9;25,1;40,11;48,20;50,6;51,1;51,9;"
                "51,21;55,21;56,10;12,1;13,2;16,0;24,11;40,22;48,26;49,0;50,0;51,6;51,12;52,6;53,23;53,29;54,4;55,14;56,1;56,5")
-ENEMY_SKIPS = {147: "an enemy of zone 13 room 9 casting it reads a sector far past the disc's end (the effect's file is named by data that room lacks): the disc read fails"}  # action id -> why the enemies lane leaves it out
 SCHOOLS = (("warlock", 18), ("shaman", 6), ("sorcerer", 18), ("enchanter", 8))
 SAMPLE = int(os.environ.get("ROOD_CAST_SAMPLE", 6))  # vsyncs between display hashes in an action (to narrow a difference: 1)
-CAST_ONLY = [int(i) for i in os.environ.get("ROOD_CAST_ONLY", "").split(",") if i]  # --casts: only these spell ids
+CAST_EXTRA = [int(i) for i in os.environ.get("ROOD_CAST_EXTRA", "").split(",") if i]  # --casts enemies: action ids the first enemy of each room is also made to start (abilities no enemy has: the effects the game plays from scripts, or never)
+DRIVE_ONLY = [int(i) for i in os.environ.get("ROOD_DRIVE_ONLY", "").split(",") if i]  # --casts drive: only these action ids driven (the menus' casts that capture the states are all made)
+CAST_ONLY = [int(i) for i in os.environ.get("ROOD_CAST_ONLY", "").split(",") if i]  # --casts: only these spell ids (the enemies lane: these action ids)
 
 
 def play_casts(binary, card, out, kinds, limit):
@@ -371,8 +504,10 @@ def play_casts(binary, card, out, kinds, limit):
     env |= {"ROOD_WINDOW": "960x720", "ROOD_LIGHTS": str(out / "lights"), "ROOD_PREFABS": str(out / "prefabs"),
            "ROOD_LIGHTING": str(out / "lighting"), "ROOD_GI": os.environ.get("BUILD_COMPARE_GI", "0"), "ROOD_INTERPOLATE": "0", "ROOD_AUDIO": "none", "ROOD_OUT": str(out),
            "ROOD_PLUGINS_SHIPPED": frozen_plugins(out)}
+    if os.environ.get("BUILD_COMPARE_ASPECT") == "16:9":  # (the casts in the widescreen picture: a wide window and the setting on)
+        env |= {"ROOD_WINDOW": "1280x720", "ROOD_WIDESCREEN": "1"}
     os.environ.pop("ROOD_SETTINGS", None)
-    (out / "settings.cfg").write_text("shader_reload 0\n")  # (the shaders as built: no reload from the worktree)
+    (out / "settings.cfg").write_text("shader_reload 0\n" + os.environ.get("BUILD_COMPARE_SETTINGS", ""))  # (the shaders as built: no reload from the worktree)
     env["ROOD_SETTINGS"] = str(out / "settings.cfg")
     card_copy = out / "card1.mcd"
     card_copy.write_bytes(pathlib.Path(card).read_bytes())
@@ -457,15 +592,18 @@ def play_casts(binary, card, out, kinds, limit):
         reply = g.call("action", id=action_id) if actor is None else g.call("action", id=action_id, actor=actor)
         if not reply["accepted"]:
             print(f"build_compare: action {action_id} not started: no captured state", file=sys.stderr)
+            self.why[what] = "no captured state"
             return None
-        for _ in range(60):
+        for _ in range(300):  # (the request waits for the battle to be free: an action of the enemies' own may be running, and takes its time)
             g.run(2)
             if g.call("action")["started"] > before:
                 return self.watch(what)
         print(f"build_compare: action {action_id} not started: the game was not free to act", file=sys.stderr)
+        self.why[what] = "the game was not free to act"
         return None
 
     Cast.drive = drive
+    Cast.why = {}  # (an action's name: why it was not started, for the result)
     r = Cast("casts", snap, card_copy, env, out, socket, fast=True)
     g = r.g
     actions, sites, peak, states = {}, [], 0, {}
@@ -491,15 +629,18 @@ def play_casts(binary, card, out, kinds, limit):
         def drive_actors(tag, attack):
             """The game's own entry for an actor's action (vs_battle_beginActorActionSelection: the base attack's, and what the actor commands run for the
             enemies, which choose from their own list of abilities, stats + 0x8C0: armor[6][4] of 4 bytes, the id first): Ashley's
-            attack with her weapon drawn, then each ability of each enemy of the room (its effect data is the room's)."""
+            attack with his weapon drawn, then each ability of each enemy of the room (its effect data is the room's)."""
             nonlocal count
             todo = [(0, 1)] if attack else []
             for slot in ROOM_ENEMIES:
                 stats = f"vs_battle_actors[{slot}]->stats"
                 if g.value(f"vs_battle_actors[{slot}]") and g.value(stats):
                     todo += [(slot, i) for i in sorted({g.value(f"{stats}.armor[{k // 4}][{k % 4}].id") for k in range(24)}) if 0 < i < 256]
+            first_enemy = next((slot for slot, _ in todo if slot), None)
+            if first_enemy:
+                todo += [(first_enemy, i) for i in CAST_EXTRA]
             for slot, action_id in todo:
-                if name0(action_id) in (0xE7, 0) or action_id in by_actor or action_id in ENEMY_SKIPS or (limit and count >= limit):
+                if (name0(action_id) in (0xE7, 0) and action_id not in CAST_EXTRA) or action_id in by_actor or (CAST_ONLY and action_id not in CAST_ONLY) or (limit and count >= limit):
                     continue
                 by_actor.add(action_id)  # (one actor's run of an action: the effect is the same for any other)
                 g.rewind()
@@ -626,6 +767,8 @@ def play_casts(binary, card, out, kinds, limit):
             for action_id in range(int(os.environ.get("BUILD_COMPARE_FROM", "0")), 256):
                 if limit and count >= limit:
                     break
+                if DRIVE_ONLY and action_id not in DRIVE_ONLY:
+                    continue
                 if action_id in crashers:
                     skipped[action_id] = crashers[action_id]
                     continue
@@ -671,9 +814,14 @@ def play_casts(binary, card, out, kinds, limit):
                 g.call("room_goto", hold=True, zone=zone, room=room, enemies=True, scripts=False)
                 for _ in range(80):
                     g.run(20)
+                    r.refill()
                     if g.call("room_goto", action="status")["phase"] in (0, 4):
                         break
-                g.run(smoke.APPROACH)
+                # (the room's enemies get the approach's time to reach and attack Ashley: he is kept alive, or the frame phase the
+                # room is reached at decides whether he dies to them first and the battle ends in the game over screen)
+                for _ in range(smoke.APPROACH // 20):
+                    g.run(20)
+                    r.refill()
                 g.pause()
                 g.mark()
                 print(f"build_compare: enemies of zone {zone} room {room}", file=sys.stderr, flush=True)
@@ -693,7 +841,7 @@ def play_casts(binary, card, out, kinds, limit):
         for log in out.glob("*.log"):
             (pathlib.Path(keep) / f"{os.getpid()}-{log.name}").write_bytes(log.read_bytes())
     tripwire(out)
-    print("RESULT" + json.dumps({"actions": actions, "states": states, "sites": sites, "peak": peak}))
+    print("RESULT" + json.dumps({"actions": actions, "states": states, "sites": sites, "peak": peak, "why": Cast.why}))
 
 
 MENU_SAMPLE = 10  # vsyncs between display hashes in a menu route
@@ -715,7 +863,7 @@ def hashed(g, out, sample, hashes, taken=None, first=None):
                 stream_take(g, taken)
             if state["t"] % sample == 0:
                 if os.environ.get("BUILD_COMPARE_ITEMS"):  # (the null renderer draws no pixels: the sample is the drawing stream's chain, RPC stream)
-                    hashes.append(g.call("stream", count=0)["chain"][:12] + (":" + state_hash(g) if os.environ.get("BUILD_COMPARE_STATES") else ""))
+                    hashes.append(g.call("stream", count=0)["chain"][:12] + (":" + state_hash(g, out) if os.environ.get("BUILD_COMPARE_STATES") else ""))
                 elif PRESENT:  # (the presented picture alone: see the fight lane)
                     hashes.append("-~" + present_hash(g, out))
                 else:
@@ -838,11 +986,11 @@ def hud_tour(name):
 
 
 def scene_emote_arrow(g, cp):
-    """The off-screen emote arrow (func_80095C18's kind 4, whose edge arrow is func_8009651C's shadow quad): at the opening
+    """The off-screen emote arrow (vs_battle_drawActorMarker's kind 4, whose edge arrow is vs_battle_drawDirectionalGroundMarker's shadow quad): at the opening
     (first_bubble) an actor shows the arrow emote and is moved through a grid of places around and beyond the view
     (classic_parity.py's OFFSETS), its position written each vsync; also every balloon emote once (the text-box icons)."""
     import struct
-    kinds_at, sides_at = "D_800F2260", "D_800F2274"
+    kinds_at, sides_at = "vs_battle_actorMarkers", "vs_battle_actorMarkerSides"
     g.store_data("vs_battle_actorMarkersHidden", bytes(2))
     g.run(200)  # (the bubble's zoom)
     actors = cp.emote_actors(g)
@@ -952,8 +1100,8 @@ def platforms(rooms=((9, 5), (15, 7), (24, 2), (25, 2), (32, 0))):
 
 
 def weather(zone, room):
-    """A room with weather, left to run: zone 40 (Snowfly Forest) has the motes (146C.c func_80090434), zone 48 the rain
-    (func_8008F440); no room has the snow or the falling particles (a scan of all 419 rooms), whose code is gone."""
+    """A room with weather, left to run: zone 40 (Snowfly Forest) has the motes (146C.c vs_effects_drawScreenWeatherParticles), zone 48 the rain
+    (vs_effects_drawRainParticles); no room has the snow or the falling particles (a scan of all 419 rooms), whose code is gone."""
     def scene(g, cp):
         g.call("room_goto", hold=True, zone=zone, room=room, enemies=False, scripts=False)
         for _ in range(80):
@@ -1099,7 +1247,7 @@ def story_scene(scene_id, warp=False, scaled=0):
                     break
             return
         if warp:
-            state = "D_800F4ED8"  # (the screen effect's state: words 4 and 5 the border's, 2 and 3 the warp's base scale and growth)
+            state = "vs_effects_screenOverlayState"  # (the screen effect's state: words 4 and 5 the border's, 2 and 3 the warp's base scale and growth)
             for _ in range(frames // 10 + 12):
                 g.run(10)
                 if g.value(state + "[4]") or g.value(state + "[5]"):
@@ -1154,7 +1302,7 @@ def scene_gameover(g, cp):
     def press(button, settle=8):
         g.press(button, vsyncs=3, settle=settle)
 
-    def ashley():  # (her stats record's path, once the room has her)
+    def ashley():  # (his stats record's path, once the room has him)
         try:
             return cp.ASHLEY if g.value("vs_battle_actors[0]") and g.value(cp.ASHLEY) else 0
         except Exception:
@@ -1239,6 +1387,12 @@ def play_menus(binary, card, out, names, sample, claims, aspect="4:3", extra_env
         if renderer == "null":  # (no pixels: the drawing stream's chain from here is the picture)
             os.environ["BUILD_COMPARE_ITEMS"] = "1"
             g.call("stream", on=True, reset=True)
+        image_log = None
+        if os.environ.get("BUILD_COMPARE_STATES"):  # (the state lane: what the route writes into VRAM, by content id: RPC images; a build without it has none)
+            try:
+                g.call("images", on=True, reset=True)
+            except Exception:
+                image_log = False
         hashes = []
         taken = stream_start(g)
         census_start(g)
@@ -1268,8 +1422,8 @@ def play_menus(binary, card, out, names, sample, claims, aspect="4:3", extra_env
                 if os.environ.get("BUILD_COMPARE_SNAPSHOT"):  # (a directory: the end state saved, for snapshot_diff.py)
                     pathlib.Path(os.environ["BUILD_COMPARE_SNAPSHOT"]).mkdir(parents=True, exist_ok=True)
                     g.call("snapshot", action="save", path=str(pathlib.Path(os.environ["BUILD_COMPARE_SNAPSHOT"]) / f"{name}-{os.getpid()}.snap"))
-                final = {"snapshot": g.call("snapshot", action="hash"), "stream": stream_info["total"]["hash"],
-                         "jitter": stream_info.get("jitter")}  # (the end state: the game's, the VRAM stream's; the harness's counters)
+                final = {"snapshot": g.call("snapshot", action="hash"), "statics": state_hash(g, out).split(":")[0] if os.environ.get("BUILD_COMPARE_STATES") else None, "stream": stream_info["total"]["hash"],
+                         "jitter": stream_info.get("jitter"), "images": None if image_log is False else {k: v for k, v in g.call("images").items() if k != "entries"}}  # (the end state: the game's, the VRAM stream's; the harness's counters)
             except Exception:
                 stats, final = None, None
         finally:
@@ -1311,9 +1465,9 @@ def log_tails(out, lines=40):
     return "\n".join(text)
 
 
-def env_of(binary, args):
+def env_of(lane, args):
     """--new-env's settings, for NEW's runs only."""
-    return args.new_env if binary == args.new else []
+    return args.new_env if lane == "new" else []
 
 
 @contextlib.contextmanager
@@ -1329,12 +1483,13 @@ def workdir():
             yield out
 
 
-def run_menus(binary, args, names):
+def run_menus(lane, args, names):
+    binary = getattr(args, lane)
     with workdir() as out:
         done = subprocess.run([sys.executable, __file__, "--play-menus", binary, "--menus", ",".join(names), "--menu-sample",
                                str(args.menu_sample), "--claims", args.claims, "--aspect", args.aspect, "--renderer", args.renderer] + [a for kv in args.setting for a in ("--setting", kv)] + [ "--card", args.card, "--out", out]
-                              + [a for kv in env_of(binary, args) for a in ("--env", kv)],
-                              capture_output=True, text=True)
+                              + [a for kv in env_of(lane, args) for a in ("--env", kv)],
+                              capture_output=True, text=True, env=lane_env(lane, args, out))
         tails = log_tails(out) if not any(line.startswith("RESULT") for line in done.stdout.splitlines()) else ""
     note_tripwire(done.stdout)
     lines = [line for line in done.stdout.splitlines() if line.startswith("RESULT")]
@@ -1380,8 +1535,8 @@ def compare_menus(args):
     unknown = [n for n in names if n not in SCENES]
     if unknown:
         sys.exit(f"build_compare: no route {unknown} (have {', '.join(SCENES)})")
-    first = run_menus(args.old, args, names)
-    control, new = control_run(args, first, lambda: run_menus(args.old, args, names)), run_menus(args.new, args, names)
+    first = run_menus("old", args, names)
+    control, new = control_run(args, first, lambda: run_menus("old", args, names)), run_menus("new", args, names)
     code = 0
     for name in names:
         a, b, c = first[name]["hashes"], control[name]["hashes"], new[name]["hashes"]
@@ -1423,24 +1578,29 @@ def coverage(binary, sites):
         import bisect
         return symbols[bisect.bisect_right(starts, address) - 1][1]
 
-    calls = []
+    calls, staged = [], set()
     for line in subprocess.run(["objdump", "-d", "--no-show-raw-insn", binary], capture_output=True, text=True).stdout.splitlines():
-        if "call" in line and "pc_frame_poly_at" in line:
+        if "call" in line and ("pc_frame_poly_at" in line or "pc_prim_stage" in line or "pc_prim_patch" in line):
             calls.append(int(line.split(":")[0], 16))
+            if "pc_prim_stage" in line:
+                staged.add(int(line.split(":")[0], 16))
     ran = {function(a) for a in sites}
     every = {function(a) for a in calls}
+    if os.environ.get("BUILD_COMPARE_SITES"):  # (the functions the effect calls ran in, and those that did not: pc/docs/plans/2026-12-05-t24-effects.md)
+        pathlib.Path(os.environ["BUILD_COMPARE_SITES"]).write_text(json.dumps({"ran": sorted(ran), "all": sorted(every), "stage": sorted({function(a) for a in staged})}))
     plugins = lambda names: {n.split("_")[0] for n in names if n.startswith("plg")}
     return len(set(sites)), len(calls), len(ran & every), len(every), len(plugins(ran)), len(plugins(every))
 
 
-def run_casts(binary, args):
+def run_casts(lane, args):
+    binary = getattr(args, lane)
     keep = os.environ.get("ROOD_CAST_OUT")  # keep the game's logs here (a debug print in the game), one run per call
     with (contextlib.nullcontext(keep) if keep else tempfile.TemporaryDirectory(prefix="build-compare-", dir=ROOT / "pc/build")) as out:
         if keep:
             shutil.rmtree(keep, ignore_errors=True)
             os.makedirs(keep)
         done = subprocess.run([sys.executable, __file__, "--play-casts", binary, "--casts", args.casts, "--cast-limit",
-                               str(args.cast_limit), "--card", args.card, "--out", out], capture_output=True, text=True)
+                               str(args.cast_limit), "--card", args.card, "--out", out], stdout=subprocess.PIPE, stderr=None if os.environ.get("BUILD_COMPARE_STDERR") else subprocess.PIPE, text=True, env=lane_env(lane, args, out))  # (BUILD_COMPARE_STDERR: the driver's own messages, what it drives and what it refuses, as they come)
         tails = log_tails(out) if not any(line.startswith("RESULT") for line in done.stdout.splitlines()) else ""
     note_tripwire(done.stdout)
     lines = [line for line in done.stdout.splitlines() if line.startswith("RESULT")]
@@ -1450,14 +1610,16 @@ def run_casts(binary, args):
 
 
 def compare_casts(args):
-    first = run_casts(args.old, args)
-    control, new = control_run(args, first, lambda: run_casts(args.old, args)), run_casts(args.new, args)
+    first = run_casts("old", args)
+    control, new = control_run(args, first, lambda: run_casts("old", args)), run_casts("new", args)
 
     def differ(a, b):
         return [k for k in a["actions"] if a["actions"][k] != b["actions"].get(k)]
     noise, changed = differ(first, control), differ(first, new)
     done = [k for k, v in first["actions"].items() if v]
     print(f"{len(done)} actions cast ({len(first['actions']) - len(done)} refused here)")
+    for name, why in sorted(first.get("why", {}).items()):
+        print(f"  {name} refused: {why}")
     print(f"control (old against old): {len(noise)} actions differ" if args.control else "control (old against old): skipped (--control)")
     print(f"old against new: {len(changed)} actions differ{(': ' + ', '.join(changed[:8])) if changed else ''}")
     for name in changed[:3]:  # what differs first, by name (the samples' battle_state: the actors' and the effects' fields)
@@ -1495,8 +1657,8 @@ def compare_rooms(args):
     sites, code = set(), 0
     for room in args.rooms.split(";"):
         env = dict(os.environ, BUILD_COMPARE_ROOM=room)
-        first = run(args.old, args, env)
-        control, new = control_run(args, first, lambda: run(args.old, args, env)), run(args.new, args, env)
+        first = run("old", args, env)
+        control, new = control_run(args, first, lambda: run("old", args, env)), run("new", args, env)
         noise, changed = differing(first, control), differing(first, new)
         sites |= set(new.get("sites") or [])
         frames_n = len(first["frames"])
@@ -1519,10 +1681,11 @@ def compare_rooms(args):
 STATE_ROUTES = "title,map,storage,manual,setup,score,items,status,data,loot,mainmenu,magic,arts,abilities,levelled"  # the menu routes of the state lane (the routes' list in the menus lane)
 
 
-def run_states(binary, args, env=None):
+def run_states(lane, args, env=None):
+    binary = getattr(args, lane)
     with workdir() as out:
         done = subprocess.run([sys.executable, __file__, "--play-states", binary, "--seconds", str(args.seconds), "--card", args.card,
-                               "--out", out], capture_output=True, text=True, env=env)
+                               "--out", out], capture_output=True, text=True, env=lane_env(lane, args, out, env))
         tails = log_tails(out) if not any(line.startswith("RESULT") for line in done.stdout.splitlines()) else ""
     lines = [line for line in done.stdout.splitlines() if line.startswith("RESULT")]
     if not lines:
@@ -1542,14 +1705,18 @@ def compare_state_lane(args):
     rooms = [None] + ([r for r in args.rooms.split(";") if r] if args.rooms else [])
     for room in rooms:
         env = dict(os.environ, **({"BUILD_COMPARE_ROOM": room} if room else {}))
-        first = run_states(args.old, args, env)
-        new = run_states(args.new, args, env)
+        first = run_states("old", args, env)
+        new = run_states("new", args, env)
         step = compare_states(first, new)
-        statics = lambda r: [x.split(":")[1] for x in r["hashes"]]
+        statics = lambda r: [x.split(":")[0] for x in r["hashes"]]  # (state:heap:overlays)
         comparable = first["layout_key"] == new["layout_key"]  # (a build that changed the state sections' symbols or sizes hashes them differently)
         bad = next((i for i, (a, b) in enumerate(zip(statics(first), statics(new))) if a != b), None) if comparable else None
-        rest = len([1 for a, b in zip(first["hashes"], new["hashes"]) if a.split(":")[2:4] != b.split(":")[2:4]])
-        print(f"fight {room or ','.join(map(str, ROOM))}: {len(first['hashes'])} samples; statics {'not comparable (the layout differs)' if not comparable else 'equal' if bad is None else f'differ from sample {bad}'}; heap and overlays differ at {rest} samples (not gated)", flush=True)
+        rest = len([1 for a, b in zip(first["hashes"], new["hashes"]) if a.split(":")[1:3] != b.split(":")[1:3]])
+        im = lambda r: (r.get("images") or None) and (r["images"]["events"], r["images"]["uploads"], r["images"]["bytes"], r["images"]["digest"])
+        images_note = "images not compared (a build without RPC images)" if not (im(first) and im(new)) else (f"images equal ({im(first)[1]} uploads, {im(first)[2] // 1024} KB)" if im(first) == im(new) else "images DIFFER")
+        if im(first) and im(new) and im(first) != im(new):
+            code = 1
+        print(f"fight {room or ','.join(map(str, ROOM))}: {len(first['hashes'])} samples; {images_note}; statics {'not comparable (the layout differs)' if not comparable else 'equal' if bad is None else f'differ from sample {bad}'}; heap and overlays differ at {rest} samples (not gated)", flush=True)
         if step is not None or bad is not None:
             code = 1
     names = [n for n in (args.menus or STATE_ROUTES).split(",") if n]
@@ -1557,7 +1724,7 @@ def compare_state_lane(args):
     if unknown:
         sys.exit(f"build_compare: no route {unknown} (have {', '.join(SCENES)})")
     args.renderer = "null"
-    first, new = run_menus(args.old, args, names), run_menus(args.new, args, names)
+    first, new = run_menus("old", args, names), run_menus("new", args, names)
     for name in names:
         a, b = first[name], new[name]
         part = lambda r, i: [h.split(":")[i] for h in r["hashes"]]  # (the drawing stream's chain, the statics, the heap, the overlays' statics)
@@ -1566,8 +1733,12 @@ def compare_state_lane(args):
         statics = differing({"frames": part(a, 1)}, {"frames": part(b, 1)}) if comparable else []
         rest = len(differing({"frames": [":".join(h.split(":")[2:4]) for h in a["hashes"]]}, {"frames": [":".join(h.split(":")[2:4]) for h in b["hashes"]]}))
         end, end_new = ((r["final"] or {}).get("snapshot") for r in (a, b))
-        end_same = end is not None and end_new is not None and (not comparable or end.get("state") == end_new.get("state"))
-        print(f"{name}: {len(a['hashes'])} samples; drawing stream {'equal' if not chain else f'differs from sample {chain[0]}'}, statics {'not comparable (the layout differs)' if not comparable else 'equal' if not statics else f'differ from sample {statics[0]}'}; "
+        end_same = end is not None and end_new is not None and (not comparable or (a["final"].get("statics") or end.get("state")) == (b["final"].get("statics") or end_new.get("state")))
+        im = lambda r: ((r["final"] or {}).get("images") or None) and (lambda i: (i["events"], i["uploads"], i["bytes"], i["digest"]))(r["final"]["images"])
+        images_note = "images not compared" if not (im(a) and im(b)) else (f"images equal ({im(a)[1]} uploads, {im(a)[2] // 1024} KB)" if im(a) == im(b) else "images DIFFER")
+        if im(a) and im(b) and im(a) != im(b):
+            code = 1
+        print(f"{name}: {len(a['hashes'])} samples; {images_note}; drawing stream {'equal' if not chain else f'differs from sample {chain[0]}'}, statics {'not comparable (the layout differs)' if not comparable else 'equal' if not statics else f'differ from sample {statics[0]}'}; "
               f"end statics {'equal' if end_same else 'DIFFERENT'}; heap and overlays differ at {rest} samples (not gated)", flush=True)
         if chain or statics or not end_same:
             code = 1
@@ -1575,16 +1746,24 @@ def compare_state_lane(args):
     return code
 
 
-def run(binary, args, env=None):
+def run(lane, args, env=None):
+    binary = getattr(args, lane)
     with tempfile.TemporaryDirectory(prefix="build-compare-", dir=ROOT / "pc/build") as out:
         done = subprocess.run([sys.executable, __file__, "--play", binary, "--seconds", str(args.seconds), "--card", args.card,
-                               "--out", out], capture_output=True, text=True, env=env)
+                               "--out", out], capture_output=True, text=True, env=lane_env(lane, args, out, env))
         tails = log_tails(out) if not any(line.startswith("RESULT") for line in done.stdout.splitlines()) else ""
     note_tripwire(done.stdout)
     lines = [line for line in done.stdout.splitlines() if line.startswith("RESULT")]
     if not lines:
         sys.exit(f"build_compare: {binary} did not finish (exit {done.returncode}):\n{done.stderr[-1500:]}\n{tails}")
     return json.loads(lines[-1][6:])
+
+
+def new_env(args):
+    """The process environment of NEW's fight (--new-env's KEY=VALUEs added), or None for as it is."""
+    if not args.new_env:
+        return None
+    return {**os.environ, **dict(kv.split("=", 1) for kv in args.new_env)}
 
 
 def differing(a, b, view=view):
@@ -1644,7 +1823,8 @@ def play_audio(binary, card, out):
     from checkpoints import launch_at
     out = pathlib.Path(out)
     g = launch_at("save_room", card=card, fast=True, log=out / "audio.log", audio=f"wav:{out / 'audio.wav'}", extra_env={
-        "ROOD_GI": os.environ.get("BUILD_COMPARE_GI", "0"), "ROOD_INTERPOLATE": "0", "ROOD_WINDOW": "960x720", "ROOD_LIGHTS": str(out / "lights"), "ROOD_PREFABS": str(out / "prefabs")})
+        "ROOD_GI": os.environ.get("BUILD_COMPARE_GI", "0"), "ROOD_INTERPOLATE": "0", "ROOD_WINDOW": "960x720", "ROOD_LIGHTS": str(out / "lights"), "ROOD_PREFABS": str(out / "prefabs"),
+        "ROOD_PLUGINS_SHIPPED": frozen_plugins(out)})
     try:
         g.call("room_goto", hold=True, zone=ROOM[0], room=ROOM[1], enemies=True, scripts=False)
         for _ in range(80):
@@ -1659,10 +1839,11 @@ def play_audio(binary, card, out):
     print("RESULT")
 
 
-def run_audio(binary, args):
+def run_audio(lane, args):
     """The recording's samples (the 44-byte header's length is only updated once a second: it is skipped)."""
+    binary = getattr(args, lane)
     with tempfile.TemporaryDirectory(prefix="build-compare-", dir=ROOT / "pc/build") as out:
-        done = subprocess.run([sys.executable, __file__, "--play-audio", binary, "--card", args.card, "--out", out], capture_output=True, text=True)
+        done = subprocess.run([sys.executable, __file__, "--play-audio", binary, "--card", args.card, "--out", out], capture_output=True, text=True, env=lane_env(lane, args, out))
         wav = pathlib.Path(out) / "audio.wav"
         if "RESULT" not in done.stdout or not wav.exists():
             sys.exit(f"build_compare: {binary} did not finish the sound run:\n{done.stderr[-1500:]}")
@@ -1692,7 +1873,8 @@ def play_audio_rooms(binary, card, out, rooms, settings, vsyncs):
     out = pathlib.Path(out)
     for n, (zone, room, music) in enumerate(rooms):
         g = launch_at("save_room", card=card, fast=True, log=out / f"audio-{n}.log", audio=f"wav:{out / f'audio-{n}.wav'}", extra_env={
-            "ROOD_GI": os.environ.get("BUILD_COMPARE_GI", "0"), "ROOD_INTERPOLATE": "0", "ROOD_WINDOW": "960x720", "ROOD_LIGHTS": str(out / "lights"), "ROOD_PREFABS": str(out / "prefabs")})
+            "ROOD_GI": os.environ.get("BUILD_COMPARE_GI", "0"), "ROOD_INTERPOLATE": "0", "ROOD_WINDOW": "960x720", "ROOD_LIGHTS": str(out / "lights"), "ROOD_PREFABS": str(out / "prefabs"),
+            "ROOD_PLUGINS_SHIPPED": frozen_plugins(out)})
         try:
             if settings:
                 g.call("settings", apply=list(settings))
@@ -1708,7 +1890,13 @@ def play_audio_rooms(binary, card, out, rooms, settings, vsyncs):
                 # visit to a room of another track (an id already playing is not loaded again).
                 track = int(g.value(f"vs_field_zoneMusicIds[{zone}]"))
                 visit(*((15, 0) if zone != 15 else (48, 3)), 60)
-                for table in ("_musicLBAs", "_musicFileSizes"):
+                from rood_rpc import RpcError
+                files = "_musicAssets"  # (a build before the asset ids names its table _musicLBAs)
+                try:
+                    g.value(f"{files}[0]")
+                except RpcError:
+                    files = "_musicLBAs"
+                for table in (files, "_musicFileSizes"):
                     g.store(f"{table}[{track}]", int(g.value(f"{table}[{music}]")))
             visit(zone, room, vsyncs)
         finally:
@@ -1716,12 +1904,13 @@ def play_audio_rooms(binary, card, out, rooms, settings, vsyncs):
     print("RESULT")
 
 
-def run_audio_rooms(binary, args, settings=()):
+def run_audio_rooms(lane, args, settings=()):
+    binary = getattr(args, lane)
     with tempfile.TemporaryDirectory(prefix="build-compare-", dir=ROOT / "pc/build") as out:
         command = [sys.executable, __file__, "--play-audio-rooms", args.audio_rooms, binary, "--card", args.card, "--out", out, "--audio-vsyncs", str(args.audio_vsyncs)]
         for line in settings:
             command += ["--audio-setting", line]
-        done = subprocess.run(command, capture_output=True, text=True)
+        done = subprocess.run(command, capture_output=True, text=True, env=lane_env(lane, args, out))
         wavs = [pathlib.Path(out) / f"audio-{n}.wav" for n in range(len(parse_audio_rooms(args.audio_rooms)))]
         if "RESULT" not in done.stdout or not all(w.exists() for w in wavs):
             sys.exit(f"build_compare: {binary} did not finish the sound run:\n{done.stderr[-1500:]}")
@@ -1736,8 +1925,8 @@ def run_audio_rooms(binary, args, settings=()):
 def compare_audio_rooms(args):
     """The audio lane over rooms: OLD, OLD again (the control, with --control) and NEW (with the --audio-setting lines applied),
     each room's recorded mix byte for byte. 0 when NEW's recording is OLD's."""
-    first = run_audio_rooms(args.old, args)
-    control, new = control_run(args, first, lambda: run_audio_rooms(args.old, args)), run_audio_rooms(args.new, args, args.audio_setting)
+    first = run_audio_rooms("old", args)
+    control, new = control_run(args, first, lambda: run_audio_rooms("old", args)), run_audio_rooms("new", args, args.audio_setting)
     noise, changed = first_difference(first, control), first_difference(first, new)
     seconds = lambda i: i // 4 / 44100
     print(f"audio rooms {args.audio_rooms}: control {('identical' if noise is None else f'differs from {seconds(noise):.2f} s') if args.control else 'skipped'}; "
@@ -1760,8 +1949,8 @@ def first_difference(a, b):
 
 def compare_audio(args):
     """Old, old again (the control) and new: 0 when the new recording is the old one, byte for byte."""
-    first = run_audio(args.old, args)
-    control, new = control_run(args, first, lambda: run_audio(args.old, args)), run_audio(args.new, args)
+    first = run_audio("old", args)
+    control, new = control_run(args, first, lambda: run_audio("old", args)), run_audio("new", args)
     noise, changed = first_difference(first, control), first_difference(first, new)
     seconds = lambda i: i // 4 / 44100
     print(f"audio: control {('identical' if noise is None else f'differs from {seconds(noise):.2f} s') if args.control else 'skipped'}; "
@@ -1776,6 +1965,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("old")
     parser.add_argument("new", nargs="?", default=str(ROOT / "pc/build/boot64/rood_battle_probe"))
+    parser.add_argument("--old-plugins", metavar="DIR", help="OLD's shipped plugins (default: discover beside OLD or in its checkout)")
     parser.add_argument("--card", default=str(ROOT / "pc/build/test-card1.mcd"))
     parser.add_argument("--seconds", type=int, default=30)
     parser.add_argument("--present", action="store_true", help="the comparison is of the presented picture (RPC present_dump: what the player sees) and no RPC screenshot is taken (a screenshot reads the display back and bakes the text overlay where a stale area is read, which changes what is shown). Fight, rooms, --menus")
@@ -1796,7 +1986,7 @@ def main():
     parser.add_argument("--menus", nargs="?", const="ending,menuf", help="the menus' lane: the routes to play (see the top of this file)")
     parser.add_argument("--menu-sample", type=int, default=MENU_SAMPLE, help="--menus: vsyncs between display hashes")
     parser.add_argument("--claims", choices=["on", "off"], default="on", help="--menus: rood.classic's claims on or off")
-    parser.add_argument("--new-env", action="append", default=[], metavar="KEY=VALUE", help="--menus: set in NEW's game (a dev flag such as ROOD_CLASSIC_ITEMS=1)")
+    parser.add_argument("--new-env", action="append", default=[], metavar="KEY=VALUE", help="the fight and --menus: set in NEW's game (a dev flag such as ROOD_CLASSIC_ITEMS=1)")
     parser.add_argument("--env", action="append", default=[], help=argparse.SUPPRESS)
     parser.add_argument("--renderer", choices=["vulkan", "null"], default="vulkan", help="--menus: null draws no pixels (no GPU, no CPU rasterizer): the sample is the drawing stream's chain, the items the game made; no ui_text")
     parser.add_argument("--setting", action="append", default=[], metavar="'KEY VALUE'", help="--menus: a settings.cfg line (ui_text original)")
@@ -1848,13 +2038,14 @@ def main():
         return compare_menus(args)
     if args.casts:
         return compare_casts(args)
-    first = run(args.old, args)
-    control, new = control_run(args, first, lambda: run(args.old, args)), run(args.new, args)
+    first = run("old", args)
+    control, new = control_run(args, first, lambda: run("old", args)), run("new", args, new_env(args))
     noise, changed = differing(first, control), differing(first, new)
     stream = stream_verdict("fight", first.get("stream"), control.get("stream"), new.get("stream")) if STREAM else 0
     if stream == 2:
         return 2
     print(f"control (old against old): {len(noise)} of {len(first['frames'])} frames differ" if args.control else "control (old against old): skipped (--control)")
+    print(f"render thread [mode, active] (old, new): {first.get('render_thread')}, {new.get('render_thread')}")
     print(f"old against new: {len(changed)} of {len(first['frames'])} frames differ{f' (first at {changed[0] / 4:.2f} s)' if changed else ''}")
     print(f"casts: old {len(first['casts'])}, new {len(new['casts'])}; the same: {first['casts'] == new['casts']}")
     print(f"drops: old {len(first['drops'])}, new {len(new['drops'])}; the same: {first['drops'] == new['drops']}; control the same: {first['drops'] == control['drops']}")

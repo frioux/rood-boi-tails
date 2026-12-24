@@ -1,5 +1,7 @@
 //! The battle charging skip, game side: the host code of pc/src/charge_skip.inc compiled into
 //! pc/src/game/BATTLE/BATTLE.PRG/146C.c. Its state stays in the unit's file statics (globalised, PORTING.md §6.5).
+const nextRandom15 = @import("common").nextRandom15;
+const seedRandom = @import("common").seedRandom;
 const psx = @import("common").psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
@@ -33,11 +35,11 @@ pub fn kind(index: c_int) callconv(.c) c_int {
 /// orig: pc_charge_skip_state (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Whether this vsync is in an action's wind-up (camera mode 4..6) and whether Skip takes it out.
 pub fn state(phase: *c_int, skipping: *c_int, actor: *c_int, action: *c_int) callconv(.c) c_int {
-    if (v.g.D_800F196C().* != 2 or v.g.vs_battle_actionState().* == null or v.g._cameraMode().* < 4 or v.g._cameraMode().* > 6) {
+    if (v.g.vs_battle_execMode().* != 2 or v.g.vs_battle_actionState().* == null or v.g._cameraMode().* < 4 or v.g._cameraMode().* > 6) {
         v.g.charge_skip_from_set().* = 0;
         return 0;
     }
-    const a = &block().queue[block().unk0 & 3];
+    const a = &block().queue[block().queueIndex & 3];
     // the actions table has 256 entries: the index is checked first
     if (a.actionIndex >= 256 or psx.getBits(&v.g.actions()[a.actionIndex], "unk2_0") == 0) {
         v.g.charge_skip_from_set().* = 0;
@@ -72,7 +74,7 @@ pub fn now() callconv(.c) c_int {
 }
 
 /// orig: charge_skip_load (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
-/// The effect's files loaded back to back: the loader's steps run, each file read when asked for, until it is ready.
+/// The effect's files loaded back to back: the loader's steps run until it is ready (each file is read when asked for).
 pub fn load() callconv(.c) void {
     const context = v.g.vs_effects_package().*;
     var i: c_int = 0;
@@ -81,7 +83,6 @@ pub fn load() callconv(.c) void {
         if (loader != 6 and loader != 2 and loader != 8 and loader != 3) break;
         c.vs_effects_selectEffectResourceContext(1);
         _ = c.vs_effects_updatePrimaryEffects();
-        _ = c.pc_cd_queue_load(@ptrCast(v.g.vs_effects_resourceReadSlot().*));
     }
     v.g.vs_effects_package().* = context;
     v.g.pc_charge_skip_pumped().* = i;
@@ -95,9 +96,9 @@ pub fn skip(phase: c_int) callconv(.c) c_int {
     c.vs_audio_stopSfx(0x7E, 0x35);
     c.vs_audio_stopSfx(0x7E, 0x36);
     // the index is a u8, the table has 17 entries: the C does not check
-    const actor = psx.at(v.g.vs_actors_actorRecords(), block().queue[block().unk0 & 3].primaryTarget.target.targetActor).*;
-    if (actor != null and actor.?.unk0.turnFrames != 0) {
-        const unk0 = &actor.?.unk0;
+    const actor = psx.at(v.g.vs_actors_actorRecords(), block().queue[block().queueIndex & 3].primaryTarget.target.targetActor).*;
+    if (actor != null and actor.?.instance.turnFrames != 0) {
+        const unk0 = &actor.?.instance;
         unk0.pitch = psx.conv(i16, (@as(c_int, unk0.pitch) +% unk0.rotationStepX) & 0xFFF);
         unk0.facing = psx.conv(i16, (@as(c_int, unk0.facing) +% unk0.facingDelta) & 0xFFF);
         unk0.roll = psx.conv(i16, (@as(c_int, unk0.roll) +% unk0.rotationStepZ) & 0xFFF);
@@ -106,9 +107,9 @@ pub fn skip(phase: c_int) callconv(.c) c_int {
         unk0.rotationStepZ = 0;
         unk0.turnFrames = 0;
     }
-    c.func_800CF920();
+    c.vs_effects_clearActionEffectMode();
     if (v.g.pc_charge_skip_pump().* != 0) c.charge_skip_load();
-    if (c.vs_battle_getEmptyObjectDataSlot() == 0 and c.func_800CEEBC() != 0) c.func_800704B0();
+    if (c.vs_battle_getEmptyObjectDataSlot() == 0 and c.vs_effects_canStartTrack() != 0) c.vs_battle_advanceActionEffectPhase();
     return 1;
 }
 
@@ -118,7 +119,7 @@ pub fn hold() callconv(.c) c_int {
     v.g.charge_skip_held().* = 0;
     if (v.g.nameWindowText().* == null or c.charge_skip_now() == 0) return 0;
     var vsyncs: c_int = floatToInt(v.g.pc_qol_skip_charging_name().* * 60.0 + 0.5);
-    vsyncs -%= c.charge_skip_hold_vsyncs(block().queue[block().unk0 & 3].primaryTarget.target.targetActor);
+    vsyncs -%= c.charge_skip_hold_vsyncs(block().queue[block().queueIndex & 3].primaryTarget.target.targetActor);
     if (vsyncs > @as(c_int, v.g.nameWindowTimer().*)) vsyncs = v.g.nameWindowTimer().*;
     if (vsyncs <= 0) return 0;
     v.g.charge_skip_held().* = 1;
@@ -135,14 +136,14 @@ pub fn keepName(now_: c_int) callconv(.c) void {
         v.g.charge_skip_held().* = 0;
         return;
     }
-    if (now_ == 0 and v.g.D_800F196C().* == 2 and v.g.vs_battle_actionState().* != null and
+    if (now_ == 0 and v.g.vs_battle_execMode().* == 2 and v.g.vs_battle_actionState().* != null and
         (c.pc_vsync_count() -% v.g.charge_skip_held_at().* < psx.conv(c_uint, v.g.charge_skip_held_vsyncs().*) or
-            psx.getBits(&v.g.textBoxes()[7].flags, "done") == 0))
+            psx.getBits(&v.g.textBoxes()[7].flags.frame, "done") == 0))
     {
         return;
     }
     v.g.charge_skip_held().* = 0;
-    c.func_800CB50C();
+    c.vs_menu_closeSceneMessage();
 }
 
 /// orig: pc_charge_skip_name_window (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
@@ -171,7 +172,7 @@ pub fn view(out: *[9]c_int, actor_: c_int) callconv(.c) void {
     out[5] = camera.position.vz;
     out[6] = v.g.vs_battle_cameraCurrentSpherical().values.distance;
     out[7] = v.g.vs_battle_cameraCurrentSpherical().values.yaw;
-    out[8] = if (a != null) @as(c_int, a.?.unk0.facing) & 0xFFF else -1;
+    out[8] = if (a != null) @as(c_int, a.?.instance.facing) & 0xFFF else -1;
 }
 
 /// orig: pc_charge_skip_battle_state (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
@@ -181,21 +182,21 @@ pub fn battleState(camera: *c_int, actor: *c_int, action: *c_int) callconv(.c) c
     actor.* = -1;
     action.* = -1;
     if (v.g.vs_battle_actionState().* == null) return -1;
-    if (v.g.D_800F196C().* == 2) {
-        const a = &block().queue[block().unk0 & 3];
+    if (v.g.vs_battle_execMode().* == 2) {
+        const a = &block().queue[block().queueIndex & 3];
         actor.* = a.primaryTarget.target.targetActor;
         action.* = a.actionIndex;
     }
-    return psx.conv(c_int, v.g.D_800F196C().*);
+    return psx.conv(c_int, v.g.vs_battle_execMode().*);
 }
 
 /// orig: pc_charge_skip_reseed (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// The random numbers from `seed`, as _initRand seeds them at boot.
 pub fn reseed(seed: c_uint) callconv(.c) void {
-    c.srand(seed);
+    seedRandom(seed);
     var i: usize = 0;
     while (i < 97) : (i += 1) {
-        v.g.randArr().*[i] = c.rand();
+        v.g.randArr().*[i] = nextRandom15();
     }
     v.g.randIndex().* = 96;
 }
@@ -203,10 +204,10 @@ pub fn reseed(seed: c_uint) callconv(.c) void {
 /// orig: pc_charge_skip_trace (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Diagnostics: this vsync's camera mode, the effect loader's state, object slot 0 in use, the cast flash flags and the background effects' ids and kinds.
 pub fn trace(out: [*]u8, size: c_int) callconv(.c) c_int {
-    var n: c_int = c.snprintf(out, psx.conv(c_ulong, size), "%d:%u:%d:%d", psx.conv(c_int, v.g._cameraMode().*), v.g.vs_effects_primaryPhase().*, @as(c_int, @intFromBool(v.g.vs_battle_objectDataSlots()[0].dataType != 0)), v.g.D_800F1868().*);
+    var n: c_int = c.snprintf(out, psx.conv(c_ulong, size), "%d:%u:%d:%d", psx.conv(c_int, v.g._cameraMode().*), v.g.vs_effects_primaryPhase().*, @as(c_int, @intFromBool(v.g.vs_battle_objectDataSlots()[0].dataType != 0)), v.g.vs_effects_effectBusyFlags().*);
     var e = v.g.vs_effects_secondaryInstances().*;
     while (e != null and n < size -% 16) : (e = psx.get(e.?.next)) {
-        n +%= c.snprintf(psx.at(out, n), psx.conv(c_ulong, size -% n), ",%d/%d", @as(c_int, e.?.context.effectId), @as(c_int, psx.getBits(e.?, "unk14_8")));
+        n +%= c.snprintf(psx.at(out, n), psx.conv(c_ulong, size -% n), ",%d/%d", @as(c_int, e.?.context.effectId), @as(c_int, psx.getBits(e.?, "busyBits")));
     }
     return if (n < size) n else size -% 1;
 }
@@ -214,13 +215,13 @@ pub fn trace(out: [*]u8, size: c_int) callconv(.c) c_int {
 /// orig: pc_charge_skip_window (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// The chain / defence ability window of the action under way (0: none open), for the tests.
 pub fn window() callconv(.c) c_int {
-    return if (v.g.vs_battle_actionState().* != null and v.g.D_800F196C().* == 2) @as(c_int, block().battleAbilityTargetWindow) else 0;
+    return if (v.g.vs_battle_actionState().* != null and v.g.vs_battle_execMode().* == 2) @as(c_int, block().battleAbilityTargetWindow) else 0;
 }
 
 /// orig: pc_charge_skip_ability (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// The chain / defence input of the action under way for the tests: timer, window, attempt spent, success; 0 with no action.
 pub fn ability(out: *[4]c_int) callconv(.c) c_int {
-    if (v.g.vs_battle_actionState().* == null or v.g.D_800F196C().* != 2) return 0;
+    if (v.g.vs_battle_actionState().* == null or v.g.vs_battle_execMode().* != 2) return 0;
     out[0] = block().battleAbilityTimer;
     out[1] = block().battleAbilityTargetWindow;
     out[2] = block().battleAbilityInputAttempted;

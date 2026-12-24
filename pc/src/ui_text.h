@@ -16,13 +16,14 @@
 #include <stdint.h>
 #include <stdio.h>
 #include "classic/typeset.h"
+#include "tex_provider.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 enum { PC_UI_TEXT_ORIGINAL = 0, PC_UI_TEXT_FONT = 1 };
-extern int pc_ui_text; /* PC_UI_TEXT_*; original keeps the PS1 glyphs */
+extern int pc_ui_text; /* PC_UI_TEXT_*; font (default) sets real typography; original keeps the PS1 glyphs */
 extern const char* const pc_ui_text_names[2];
 
 /* Text styles and their font settings: settings ui_text_<style>_<field>
@@ -57,17 +58,21 @@ typedef struct {
     float tracking;    /* status, labels: added letter spacing in em */
 } pc_ui_text_style;
 extern pc_ui_text_style pc_ui_text_styles[PC_UI_TEXT_STYLES];
+/* A style's original cap height in PS1 pixels (the ink of its reference capital in VRAM) as ui_text last measured
+ * it setting that style's glyphs; 0 before the first (ui_text original never measures). Port-added text drawn in a
+ * style (the Option preview's readout, hud_draw.cpp) is sized by it. */
+float pc_ui_text_original_cap(int style);
 /* Bumped when a style changes (the atlas keeps glyphs per generation). */
 extern unsigned pc_ui_text_generation;
 
 /* Whether the 2D region [u0, u1] x [v0, v1] of page `tpage` / CLUT `clut`
  * is (part of) one glyph the font draws; then *key identifies the glyph
  * for the cache. */
-int pc_ui_text_classify(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+int pc_ui_text_classify(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     uint64_t* key);
 /* The region's texels at `factor` per texel, PS1 colours (0 transparent),
  * row by row ((u1 - u0 + 1) * factor wide); 0 when it cannot be drawn. */
-int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+int pc_ui_text_render(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     int factor, uint32_t* out);
 
 /* String-level layout (ui_text_layout; README "2D / UI"). line: the glyphs
@@ -75,7 +80,7 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
  * box, the memory card screens) are set with the font's own advances and
  * kerning from where the game starts it, never past the game's own glyph
  * positions by more than a pixel (tightened, never overlapping, when the
- * font is wider). glyph (default for now): each glyph in its original cell
+ * font is wider). glyph: each glyph in its original cell
  * at the game's advance; also any glyph no printer reported in line layout.
  * Either way each glyph is drawn whole: descenders below the 12-pixel cell. */
 enum { PC_UI_TEXT_LAYOUT_GLYPH = 0, PC_UI_TEXT_LAYOUT_LINE = 1 };
@@ -117,7 +122,7 @@ int pc_ui_text_layout_on(int scale);
  * scaled (a talk bubble's text while it zooms), while it is on, buffered
  * until something else is drawn: a run of pieces drawn one after another,
  * laid out together. */
-int pc_ui_text_piece(const uint16_t* vram, unsigned tpage, unsigned clut, int u, int v, int w, int h);
+int pc_ui_text_piece(pc_tex_view view, unsigned tpage, unsigned clut, int u, int v, int w, int h);
 typedef struct {
     float x, y;        /* the piece's top-left on screen (drawing offset applied) */
     float k;           /* screen pixels per texel (1 for sprites) */
@@ -126,6 +131,7 @@ typedef struct {
     int clip[4];       /* its drawing area */
     unsigned string;   /* the printer's string it belongs to (pc_text_glyph; 0: unknown, drawn glyph by glyph) */
     float advance;     /* the printer's advance after it (texels) */
+    int align;         /* what the printer said of its string's alignment (pc_text_align_hint; PC_TEXT_ALIGN_*, 0: nothing) */
 } pc_ui_text_piece_info;
 
 /* The game's text printers (src/, ROOD_PC: vs_battle_printVariableWidthFontChar,
@@ -137,9 +143,18 @@ typedef struct {
  * previous one left the pen (or a few spaces on), are one string: line layout
  * sets a string's glyphs together and only glyphs a printer reported. */
 void pc_text_glyph(void* const* commands, int count, int glyph, int x, int y, int next_x, int advance);
+/* A printer that knows how its string is aligned says so just before reporting the string's glyphs (each one: the hint is for the next
+ * glyph only): PC_TEXT_ALIGN_LEFT, _CENTRE or _RIGHT, as the game set it (_printVariableWidthFont: the justify code is centre, any other
+ * line left). Without one, line layout reads the alignment off the string's place in its box. */
+enum { PC_TEXT_ALIGN_NONE = 0, PC_TEXT_ALIGN_LEFT = 1, PC_TEXT_ALIGN_CENTRE = 2, PC_TEXT_ALIGN_RIGHT = 3 };
+void pc_text_align_hint(int hint);
+/* The same for every glyph reported until it is called again with 0: a printer that sets a whole line (_printVariableWidthFont, by its
+ * justify code) says so once; pc_text_line_align_now is what it said (0: nothing). */
+void pc_text_line_align(int align);
+int pc_text_line_align_now(void);
 /* The string of the sprite whose command word is at `command` (gpu_hw.c, as
- * a piece is buffered): info->string and info->advance; 0 when no printer
- * reported it. */
+ * a piece is buffered; found by what it draws: its place and its texels):
+ * info->string and info->advance; 0 when no printer reported it. */
 int pc_ui_text_piece_call(const void* command, pc_ui_text_piece_info* info);
 typedef struct {
     int image;      /* the glyph's image (pc_ui_text_image_*), -1: draw the original piece */
@@ -147,12 +162,17 @@ typedef struct {
     float k;        /* screen pixels per image texel */
     int w, h;       /* its image's width and height in texels */
     int row0, row1; /* the image rows it draws: [row0, row1), screen y = y + (row - row0) * k */
+    unsigned run;   /* the string it is set in (a segment of glyphs set together, line layout; 0: none, a glyph in its own cell): gpu_hw.c places the glyphs of a
+                     * run on the target's pixels as one string, so the gaps inside it do not change as it moves */
 } pc_ui_text_quad;
 /* Lay out `count` pieces (in drawing order) as `mode` (PC_UI_TEXT_LAYOUT_*:
  * both are drawn, the option picks one when the frame is drawn); out[i] is
  * piece i's quad (unrounded: drawn anti-aliased). `scale`: internal resolution. */
-void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pieces, int count, int scale, int mode,
+void pc_ui_text_layout_run(pc_tex_view view, const pc_ui_text_piece_info* pieces, int count, int scale, int mode,
     pc_ui_text_quad* out);
+extern float pc_ui_text_report_shift; /* (its places in the report: where the recorded frame's text is) */
+extern int pc_ui_text_composed_run; /* set while a presented frame's own text is laid out (not a recorded frame's) */
+void pc_ui_text_recording(void);    /* a recorded frame closed */
 /* A laid-out glyph's image (valid until the next pc_ui_text_layout_run):
  * its content key and size in texels, and its texels at `factor` (PS1
  * colours, 0 transparent). */
@@ -176,7 +196,7 @@ void pc_text_status_items(int first, int count, const pc_text_typeset* typeset);
  * v, w x h of page tpage, CLUT clut) is a status word's glyph; then its
  * image's quad, x and y from the sprite's own top-left (a whole image: row0
  * 0, row1 h). 0: draw it as any glyph. */
-int pc_ui_text_status_quad(const uint16_t* vram, const void* command, int u, int v, int w, int h, unsigned tpage,
+int pc_ui_text_status_quad(pc_tex_view view, const void* command, int u, int v, int w, int h, unsigned tpage,
     unsigned clut, pc_ui_text_quad* quad);
 /* The same for a small-capital word's glyph (BATTLE vs_battle_renderTextRawColor's
  * strings in menus: WEAPON, HEAD, UNDEAD, ATTACK/STR, ...): with ui_text font and
@@ -184,8 +204,31 @@ int pc_ui_text_status_quad(const uint16_t* vram, const void* command, int u, int
  * the font's own advances and kerning, within the game's width (condensed beyond
  * ui_text_info_slack, opened by up to ui_text_info_tracking a gap, centred), in
  * either ui_text_layout. Found from the sprite's packet in guest RAM (no hook). */
-int pc_ui_text_word_quad(const uint16_t* vram, const void* command, int u, int v, int w, int h, unsigned tpage,
+int pc_ui_text_word_quad(pc_tex_view view, const void* command, int u, int v, int w, int h, unsigned tpage,
     unsigned clut, pc_ui_text_quad* quad);
+/* The same for a small-capital word the present pass draws from its published sprites (gpu_hw.c draw_screen_art: the OKs of the Workshop and Storage), not from
+ * the game's packets: its glyphs in the order the string sets them (draw pixels, texels of page tpage), each one's quad set as the game's own
+ * word is (image -1: a blank). 0 when the word is not set (ui_text font or info_words off, not the info style's capitals): draw the sprites. */
+typedef struct {
+    int x, y, u, v, w;
+    unsigned clut;
+} pc_ui_text_word_glyph;
+int pc_ui_text_word_cells(pc_tex_view view, const pc_ui_text_word_glyph* glyphs, int count, unsigned tpage, pc_ui_text_quad* quads);
+/* The same set in `style` (PC_UI_TEXT_INFO, or PC_UI_TEXT_STATUS: the battle's status words drawn from their record, gpu_hw.c
+ * draw_hud_cells) with a classic draw's typography (NULL: the defaults). */
+int pc_ui_text_word_cells_style(pc_tex_view view, int style, const pc_text_typeset* typeset, const pc_ui_text_word_glyph* glyphs,
+    int count, unsigned tpage, pc_ui_text_quad* quads);
+/* Pictures of words as one line of text in the labels style (gpu_hw.c draws their records so with ui_text font): a combat label over an
+ * actor (BATTLE.PRG vs_battle_drawActorStatusLabel: one or two pieces of a 4-bit page side by side), the equipment stat-change label
+ * (vs_battle_drawEquipmentStatChange: its slot and stat words measured, its sign and digits set with them) and the battle-mode word
+ * (vs_battle_drawBattleHud). `text` its words, `piece` each measured piece's place from the line's left (game pixels) and its texels
+ * (x, u, v, w), `h` their rows, `tpage` and `clut` as the game draws them (the outline's and the lettering's colours are its CLUT's),
+ * `span` (NULL, or x0 < x1 from the line's left: the width to centre on, else the pieces' lettering). Its glyphs' quads (x from the
+ * line's left, y from the pieces' top, game pixels) into `quads`; returns their count (0: not set: the pieces are drawn) and the line's
+ * slot in *line, for pc_ui_text_label_line_placed (where the present pass put it: RPC ui_text label_lines). */
+int pc_ui_text_label_line(pc_tex_view view, const char* text, unsigned tpage, unsigned clut, int count, const int (*piece)[4], int h,
+    const float span[2], pc_ui_text_quad* quads, int max, int* line);
+void pc_ui_text_label_line_placed(int line, float x0, float y0, float x1, float y1);
 /* JSON (RPC ui_text {lines: true}): the lines laid out in the newest frame
  * that drew text: per glyph its character, the original glyph's position,
  * advance and ink, the laid-out pen and ink (screen PS1 pixels; ink per
@@ -201,6 +244,7 @@ void pc_ui_text_warm(double budget_ms);
 
 /* A new presented frame (ui_upscale.c): the next layout starts the lines report afresh. */
 void pc_ui_text_frame(void);
+extern int pc_ui_text_between; /* gpu_hw.c: the image presented now is not its game frame's first (mark_columns reads its memory, does not teach it) */
 
 /* Settings lines (project_settings.cpp, re-read when the file changes; RPC
  * ui_text; the panel): 1 when `key` was one of ours: ui_text, ui_text_layout,
@@ -221,6 +265,8 @@ const char* pc_ui_text_label_at(int page_x, int page_y, int u0, int v0, int u1, 
 /* The game glyph a sprite of the page `tpage` (GP0 E1 bits) and CLUT word shows over the texels
  * u0..u1, v0..v1: its code point, 0 for none (the parity gate's dumps, pc/src/classic). */
 unsigned pc_ui_text_glyph_at(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1);
+/* The same, with the style the glyph is drawn in (PC_UI_TEXT_*: the text census, draw_items.c). */
+unsigned pc_ui_text_glyph_style_at(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1, int* style);
 int pc_ui_text_override(int style, const char* field, const char* value);
 void pc_ui_text_override_clear(int style);
 unsigned pc_ui_text_overridden(int style);
@@ -230,6 +276,30 @@ unsigned pc_ui_text_overridden(int style);
  * the room the HUD digits' descenders lack they take by rising into the room
  * above them before being squeezed (ui_text_descender_lift, 0..1, 1). */
 extern float pc_ui_text_word_space, pc_ui_text_edge_margin, pc_ui_text_descender_lift;
+/* Stem darkening (the shaders' text_darken, pc/shaders/vulkan/text_dist.glsl): small lettering's strokes grow by
+ * ui_text_stem_darkening output pixels (half on each side; 0: off) at ui_text_darken_full pixels per em and below, by none
+ * from ui_text_darken_none up, linearly between: thin strokes on few pixels read as ink, large text is unchanged. The
+ * edge moves where it is drawn (the glyph fields and the atlas do not change). */
+extern float pc_ui_text_stem_darkening, pc_ui_text_darken_full, pc_ui_text_darken_none;
+/* The three as drawn now (the published copy on the render thread and in the presenter): amount, full, none. */
+void pc_ui_text_darkening(float out[3]);
+/* The PS1 pixels distance texel `t` (bits 18-14 its em) gains drawn with edges `width` PS1 pixels wide (as text_darken). */
+float pc_ui_text_darken_shift(uint32_t t, float width, const float darkening[3]);
+/* The PS1 pixels of blank ink a space the game left keeps at least in line layout, whatever the words before it did (ui_text_word_gap, 3). */
+extern float pc_ui_text_word_gap;
+/* Line layout's limits (ui_text_line_slack ... ui_text_align_edge; PS1 pixels):
+ *  line_slack      -1: a string may end anywhere inside its own box (window, bar, drawing area: noted from the primitives
+ *                  drawn under it, pc_ui_text_box_note) and is condensed only where it would leave it; 0 and up: the old
+ *                  bound, a letter's ink ends at most this far after the game's;
+ *  min_gap         blank ink always kept between neighbouring letters (on every row they share);
+ *  box_margin      room kept between a string's ink and its box's edge;
+ *  unboxed_room    how far past the game's ink (each side) a string with no box found may reach;
+ *  align_tolerance how far apart the gaps either side of a string in its box may be for it to be centred;
+ *  align_edge      a string this near the box's right edge (and at least as much further from its left) is right-aligned. */
+extern float pc_ui_text_line_slack, pc_ui_text_min_gap, pc_ui_text_box_margin, pc_ui_text_unboxed_room, pc_ui_text_align_tolerance,
+    pc_ui_text_align_edge;
+/* gpu_hw.c: a 2D primitive's bounds (PS1 pixels, exclusive ends) in its drawing area `clip`: the boxes strings are set inside. */
+void pc_ui_text_box_note(const int* clip, int x0, int y0, int x1, int y1);
 /* Small-capital words (pc_ui_text_word_quad): on (ui_text_info_words 1), the
  * PS1 pixels a word may run past the game's (ui_text_info_slack 0.5), the
  * most tracking opened a gap towards the game's width (ui_text_info_tracking
@@ -241,11 +311,17 @@ int pc_ui_text_json(char* out, int size);
 /* The json's signs_drawn, popups_drawn and popup_glyphs start again (RPC
  * ui_text forget_signs: tests). */
 void pc_ui_text_forget_signs(void);
+/* The printers' characters (pc_text_glyph) as a rewind mark or a state file keeps them: its size, written, put back (0: it does not fit). */
+int pc_ui_text_calls_size(void);
+void pc_ui_text_calls_save(void* out);
+int pc_ui_text_calls_load(const void* in, int size);
 
 /* The UI text scale: 1 draws text at the original's size (ui_text_popup_scale:
  * a setting; RPC ui_text {scale}; 0.25-4). Applied to the battle
  * number popups (damage, heal, MP) with ui_text font. */
 float pc_ui_text_scale(void);
+/* The stored UI text scale alone (ui_text_popup_scale), without the Interface size: what a panel shows and sets. */
+float pc_ui_text_scale_stored(void);
 void pc_ui_text_set_scale(float scale);
 /* boot_polygons.inc: a 2D quad's corners (xy: 0 1 / 2 3, the packet's pixels)
  * moved to the UI text scale when its packet (`tag`: the ordering table's
@@ -321,7 +397,8 @@ int pc_ui_text_picture_quad(const void* command, int u, int v, int w, int h, uns
  *   bit 30     direct colour: bits 28-14 a 5:5:5 colour, bit 29 its STP bit
  *   else       bits 29-28 PC_UI_DIST_*, bit 27 a label's outline, bits 26-23
  *              the CLUT index at full coverage (hi), bits 22-19 at the edge
- *              (lo; a label's outline index)
+ *              (lo; a label's outline index), bits 18-14 lettering's em in
+ *              PS1 pixels (0: not lettering; stem darkening)
  * RAMP: coverage 0..1 picks CLUT index lo..hi (the original glyph's ramp),
  * the coverage its alpha. OUTLINED: that ramp inside a one-pixel outline of
  * CLUT index 1 (the outline's outer edge the alpha). LABEL: outline colour
@@ -331,6 +408,9 @@ int pc_ui_text_picture_quad(const void* command, int u, int v, int w, int h, uns
 enum { PC_UI_DIST_RAMP = 0, PC_UI_DIST_OUTLINED = 1, PC_UI_DIST_LABEL = 2, PC_UI_DIST_SOFT = 3 };
 #define PC_UI_DIST_FAR (-32.0f) /* PS1 pixels: the farthest distance kept */
 uint32_t pc_ui_dist_texel(float d, int mode, int lo, int hi, int outlined);
+/* A lettering texel: as pc_ui_dist_texel with the glyph's em (PS1 pixels, rounded, 1..31) in bits 18-14, which sizes its stem
+ * darkening (the other texels, icons and emotes, carry 0: none). */
+uint32_t pc_ui_dist_text(float d, int mode, int lo, int hi, int outlined, float em);
 uint32_t pc_ui_dist_direct(float d, uint16_t colour);
 /* A soft texel (mode 3: a glow's halo): a colour (5:5:4 bits) and its own alpha 0..1, not an edge; the shaders and pc_ui_dist_colour read the alpha from
  * the distance bits as 0.5 + d / 64. */
@@ -347,7 +427,7 @@ uint16_t pc_ui_dist_colour(uint32_t t, float d, const uint16_t* lut, float width
  * button_prompts masks): as drawn at `factor` texels a PS1 pixel, those
  * covered more than `least` (< 0: as the glyphs were before they were drawn
  * anti-aliased, a fiftieth, a quarter for icons). */
-void pc_ui_text_resolve(const uint16_t* vram, unsigned clut, uint32_t* texels, int count, int factor, float least);
+void pc_ui_text_resolve(pc_tex_view view, unsigned clut, uint32_t* texels, int count, int factor, float least);
 
 /* Icons from any TrueType file (button_prompts.c): the glyph's signed
  * distance field, made at first use and kept (NULL when the font or the

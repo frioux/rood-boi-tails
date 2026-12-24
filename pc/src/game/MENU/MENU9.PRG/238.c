@@ -1,6 +1,9 @@
+#include "pc/src/fixed_angle.h"
+#include "pc/src/snapshot.h"
 #include "common.h"
 #include "pc/src/game/spriteItem.h"
 #include "pc/src/draw_items.h"
+#include "pc/src/widescreen.h"
 #include "238.h"
 #include "pc/src/gte_value.h"
 #include "57BC.h"
@@ -28,6 +31,7 @@
 #include "build/assets/MENU/MENU9.PRG/timeAttackDescriptions.h"
 #include "build/assets/MENU/MENU9.PRG/miscInfo.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
 #include "vs_string.h"
 #include "gpu.h"
 #include "pc/src/game/menuItem.h"
@@ -35,8 +39,12 @@
 #include <libetc.h>
 #include <stdio.h>
 #include <strings.h>
+#ifdef ROOD_PC
+void pc_menu_row_band(int key, const void* item, int first, int end); /* hud_bridge.c */
+#endif
 #include <libgpu.h>
 #include <abs.h>
+#include "pc/src/disc_text.h"
 
 /**
  * Hides or shows the menu action at the very top of the menu.
@@ -52,6 +60,20 @@ void _toggleMenuAction(int enable)
     }
 }
 
+#ifdef ROOD_PC
+/* A list's row, drawn as vs_battle_renderMenuItem draws it, its band published for the display's rate (hud_bridge.c pc_menu_row_band: `key`
+ * the row's place in the list, 40..). */
+static void _renderListRow(vs_battle_menuItem_t* menuItem, int key)
+{
+    const vs_battle_menuItem_t before = *menuItem;
+    const int first = pc_frame_count();
+    vs_battle_renderMenuItem(menuItem);
+    pc_menu_row_band(key, &before, first, pc_frame_count());
+}
+#else
+#define _renderListRow(menuItem, key) vs_battle_renderMenuItem(menuItem)
+#endif
+
 /**
  * Feathers the top or bottom of the item and adds the scroll arrows.
  */
@@ -61,7 +83,7 @@ void _renderScrollableMenuItem(vs_battle_menuItem_t* menuItem)
     static char _navigationAnimState = 0;
 
     int w;
-    int frameBuf;
+    int frame;
     int animState;
     int bgWidth;
     int isScrollable;
@@ -78,14 +100,10 @@ void _renderScrollableMenuItem(vs_battle_menuItem_t* menuItem)
     int s5;
 
     menuText = menuItem->text;
-    frameBuf = 0;
-
-    if (vs_main_frameBuf == 0) {
-        frameBuf = 320;
-    }
+    frame = vs_main_frameBuf == 0 ? PC_FRAME_1 : PC_FRAME_0; /* the other buffer: the frame shown */
 
     xy = *(int*)&menuItem->x;
-    before = vs_scratch.unk8 + 8;
+    before = vs_scratch_menu()->overlayOrderingTable + 8;
     w = menuItem->w;
     animState = menuItem->gradientState;
     isScrollable = menuItem->isScrollable - 1;
@@ -132,7 +150,7 @@ void _renderScrollableMenuItem(vs_battle_menuItem_t* menuItem)
         return;
     }
 
-    prim = vs_scratch.unk0;
+    prim = vs_scratch_menu()->primitiveCursor;
 
     for (i = 0, s5 = 0; i < 12; s5 += 8, ++i) {
         if (isScrollable == 0) {
@@ -162,7 +180,7 @@ void _renderScrollableMenuItem(vs_battle_menuItem_t* menuItem)
         xy += vs_getXY(0, 1);
     }
 
-    vs_scratch.unk0 = prim;
+    vs_scratch_menu()->primitiveCursor = prim;
 
     if (isScrollable == 0) {
         vs_battle_tileFlatItem(before, 0, 0, ((xy + 2) & 0xFFFF) | ((xy >> 0x10) << 0x10), w | vs_getWH(0, 2));
@@ -188,8 +206,7 @@ void _renderScrollableMenuItem(vs_battle_menuItem_t* menuItem)
         temp_a0 = xy >> 0x10;
 
         vs_battle_spriteItem(before, brightness, xy, w,
-            ((u_int)(frameBuf + var_s0) >> 6)
-                | vs_getTpage(0, 0, semiTransparencySubtract, semiTransparencyFull, ditheringOff),
+            VS_MODE_E1 | pc_frames_page(frame, var_s0 & ~63, 0, semiTransparencyFull),
             temp_v1_2 | (temp_a0 << 8));
         xy += 1 << 16;
     }
@@ -359,7 +376,7 @@ int vs_menu9_exec(u_char* state)
 
 typedef struct {
     char selected;
-    char unk1;
+    char unlocked;
     char animationState;
     char disabled;
     short x;
@@ -413,7 +430,9 @@ static u_short _openedChestCount;
 static u_short _mapCompletion;
 static vs_main_CdQueueSlot* _monBinCdQueueSlot;
 static _monBinData_t* _monBinData;
-static u_short* _enemyDescriptions;
+PC_SNAPSHOT_POINTERS(_monBinData, 1);
+static u_short* _enemyDescriptions; /* (in _monBinData) */
+PC_SNAPSHOT_POINTERS(_enemyDescriptions, 1);
 static int _1[2] __attribute__((unused));
 static VECTOR _cameraPositionBackup;
 static VECTOR _cameraAnglesBackup;
@@ -479,7 +498,7 @@ int _calculateProgress(void)
     return 1;
 }
 
-static const vs_main_CdFile _monBinFile = { VS_MON_BIN_LBA, VS_MON_BIN_SIZE };
+static const vs_main_AssetFile _monBinFile = { VS_MON_BIN_ASSET, VS_MON_BIN_SIZE };
 
 /**
  * Stops used for the green and purple UI backgrounds
@@ -493,30 +512,39 @@ static const P_CODE _bgColorStops1[] = { { 0, 5, 51 }, { 1, 40, 38 }, { 8, 8, 32
 static u_short _menuText[] = {
 #include "build/assets/MENU/MENU9.PRG/menuText.vsString"
 };
+PC_DISC_TEXT(_menuText, "MENU/MENU9.PRG/menuText");
 static u_short _rankText[] = {
 #include "build/assets/MENU/MENU9.PRG/rankText.vsString"
 };
+PC_DISC_TEXT(_rankText, "MENU/MENU9.PRG/rankText");
 static u_short _titleText[] = {
 #include "build/assets/MENU/MENU9.PRG/titleText.vsString"
 };
+PC_DISC_TEXT(_titleText, "MENU/MENU9.PRG/titleText");
 static u_short _titleDescriptions[] = {
 #include "build/assets/MENU/MENU9.PRG/titleDescriptions.vsString"
 };
+PC_DISC_TEXT(_titleDescriptions, "MENU/MENU9.PRG/titleDescriptions");
 static u_short _statHeaders[] = {
 #include "build/assets/MENU/MENU9.PRG/statHeaders.vsString"
 };
+PC_DISC_TEXT(_statHeaders, "MENU/MENU9.PRG/statHeaders");
 static u_short _statDescriptions[] = {
 #include "build/assets/MENU/MENU9.PRG/statDescriptions.vsString"
 };
+PC_DISC_TEXT(_statDescriptions, "MENU/MENU9.PRG/statDescriptions");
 static u_short _timeAttacks[] = {
 #include "build/assets/MENU/MENU9.PRG/timeAttacks.vsString"
 };
+PC_DISC_TEXT(_timeAttacks, "MENU/MENU9.PRG/timeAttacks");
 static u_short _timeAttackDescriptions[] = {
 #include "build/assets/MENU/MENU9.PRG/timeAttackDescriptions.vsString"
 };
+PC_DISC_TEXT(_timeAttackDescriptions, "MENU/MENU9.PRG/timeAttackDescriptions");
 static u_short _miscInfo[] = {
 #include "build/assets/MENU/MENU9.PRG/miscInfo.vsString"
 };
+PC_DISC_TEXT(_miscInfo, "MENU/MENU9.PRG/miscInfo");
 
 // Probably imported accidentally
 #pragma vsstring(start)
@@ -587,7 +615,7 @@ int _menuInput(void)
 
     case initData:
         vs_menu_frameworkLoadActorPreview(0);
-        func_801080C8();
+        vs_menu_scoreInitializeAshleyPreviewPose();
 
         _cameraDistance = 0x150;
         _cameraHeightOffset = 0x6B;
@@ -626,7 +654,7 @@ int _menuInput(void)
             _nextState = 1;
         } else if (selectedRow == 3) {
             _monBinData = vs_main_allocHeapR(_monBinFile.size);
-            _monBinCdQueueSlot = vs_main_allocateCdQueueSlot(&_monBinFile);
+            _monBinCdQueueSlot = vs_main_allocateAssetFileSlot(&_monBinFile);
 
             vs_main_cdEnqueue(_monBinCdQueueSlot, _monBinData);
 
@@ -955,7 +983,7 @@ int _menuInput(void)
         return 2;
 
     case 13:
-        if (_monBinCdQueueSlot->state == vs_main_CdQueueStateLoaded) {
+        if (vs_main_cdSlotLoaded(_monBinCdQueueSlot)) {
 
             vs_main_freeCdQueueSlot(_monBinCdQueueSlot);
 
@@ -1071,11 +1099,15 @@ int _menuInput(void)
 
             if (_nextState != 1) {
                 vs_main_freeHeapR(_monBinData);
+                _monBinData = NULL;
+                _enemyDescriptions = NULL;
                 _menuState = 1;
                 break;
             }
 
             vs_main_freeHeapR(_monBinData);
+            _monBinData = NULL;
+            _enemyDescriptions = NULL;
             _restoreCamera();
             return 2;
         }
@@ -1341,6 +1373,8 @@ int _menuInput(void)
 
         if (_nextState != 0) {
             vs_main_freeHeapR(_monBinData);
+            _monBinData = NULL;
+            _enemyDescriptions = NULL;
             _restoreCamera();
             return 2;
         }
@@ -1498,15 +1532,15 @@ void _buildCameraMatrix(MATRIX* cameraMatrix)
     int angle2;
     vs_view_t* scratch;
 
-    angle0 = (angle1 = rsin(_cameraAngles.vy));
-    angle1 = rcos(_cameraAngles.vx);
+    angle0 = (angle1 = vs_core_mathSineQ12(_cameraAngles.vy));
+    angle1 = vs_core_mathCosineQ12(_cameraAngles.vx);
     position.vx = (((angle0 * _cameraDistance) / ONE) * angle1) / ONE;
 
-    angle0 = rcos(_cameraAngles.vy);
-    angle1 = rcos(_cameraAngles.vx);
+    angle0 = vs_core_mathCosineQ12(_cameraAngles.vy);
+    angle1 = vs_core_mathCosineQ12(_cameraAngles.vx);
     position.vz = (((angle0 * -_cameraDistance) / ONE) * angle1) / ONE;
 
-    angle2 = rsin(_cameraAngles.vx) * -_cameraDistance;
+    angle2 = vs_core_mathSineQ12(_cameraAngles.vx) * -_cameraDistance;
     position.vy = (angle2 / ONE) - (_cameraHeightOffset / 2);
 
     scratch = &vs_view;
@@ -1531,8 +1565,8 @@ void _buildCameraMatrix(MATRIX* cameraMatrix)
  */
 void _buildYawMatrix(MATRIX* cameraMatrix, short angle)
 {
-    int sine = rsin(-angle);
-    int cosine = rcos(-angle);
+    int sine = vs_core_mathSineQ12(-angle);
+    int cosine = vs_core_mathCosineQ12(-angle);
 
     cameraMatrix->m[0][0] = cosine;
     cameraMatrix->m[0][1] = 0;
@@ -1550,8 +1584,8 @@ void _buildYawMatrix(MATRIX* cameraMatrix, short angle)
  */
 void _buildPitchMatrix(MATRIX* pitchMatrix, short angle)
 {
-    int sine = rsin(angle);
-    int cosine = rcos(angle);
+    int sine = vs_core_mathSineQ12(angle);
+    int cosine = vs_core_mathCosineQ12(angle);
 
     pitchMatrix->m[0][0] = ONE;
     pitchMatrix->m[0][1] = 0;
@@ -1650,17 +1684,19 @@ void _renderTopMenu(int animStep)
     sprintf(sp28, "#%ld", _score);
 
 
-    vs_battle_renderTextRawColor("SCORE", (((animStep * 16) - 120) & 0xFFFF) | (16 << 16),
-        vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 0x1C);
-    vs_battle_renderTextRawColor(sp28, ((animStep * 16) & 0xFFFF) | (16 << 16),
-        vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 0x1C);
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_LEFT, { /* (the score and rank bars hold the left edge) */
+        vs_battle_renderTextRawColor("SCORE", (((animStep * 16) - 120) & 0xFFFF) | (16 << 16),
+            vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 0x1C);
+        vs_battle_renderTextRawColor(sp28, ((animStep * 16) & 0xFFFF) | (16 << 16),
+            vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 0x1C);
 
-    _renderGradientQuad((animStep * 16) - 128, 16, 136, 12, 2);
-    vs_battle_renderTextRawColor("RISK   BREAKER   RANK",
-        (((animStep * 16) - 120) & 0xFFFF) | (184 << 16), vs_getRGB888(128, 128, 128),
-        vs_scratch.unk4 + 0x1C);
+        _renderGradientQuad((animStep * 16) - 128, 16, 136, 12, 2);
+        vs_battle_renderTextRawColor("RISK   BREAKER   RANK",
+            (((animStep * 16) - 120) & 0xFFFF) | (184 << 16), vs_getRGB888(128, 128, 128),
+            vs_scratch_menu()->orderingTable + 0x1C);
 
-    _renderGradientQuad((animStep * 16) - 128, 184, 136, 12, 1);
+        _renderGradientQuad((animStep * 16) - 128, 184, 136, 12, 1);
+    });
     _renderFooterBg(236 - (animStep * 6));
 }
 
@@ -1682,11 +1718,11 @@ void _setTitleRows(void)
         row->disabled = 0;
 
         if (vs_main_scoredata.titles & ((new_var = 1) << i)) {
-            row->unk1 = 1;
+            row->unlocked = 1;
             row->title = (char*)&_titleText[_titleText[i]];
             row->description = (char*)&_titleDescriptions[_titleDescriptions[i]];
         } else {
-            row->unk1 = 0;
+            row->unlocked = 0;
             row->title = (char*)&_miscInfo[_miscInfo[VS_miscInfo_INDEX_noneClear]];
             row->description =
                 (char*)&_miscInfo[_miscInfo[VS_miscInfo_INDEX_conditionsNotMet]];
@@ -1718,7 +1754,7 @@ void _renderTitleMenu(int animState)
                 vs_mainmenu_setInformationMessage(row->description);
             }
             row->selected = 1;
-            if (row->unk1 != 0) {
+            if (row->unlocked != 0) {
                 row->animationState = 8;
             }
         } else {
@@ -1748,7 +1784,7 @@ void _renderTitleMenu(int animState)
 
         menuItem = vs_battle_setMenuItem(0, row->x, y, 200, 0, row->title);
 
-        if (row->unk1 == 0) {
+        if (row->unlocked == 0) {
             menuItem->fontColor = 3;
         }
         menuItem->gradientState = row->animationState;
@@ -1766,7 +1802,7 @@ void _renderTitleMenu(int animState)
         if ((menuItem->isScrollable != menuItem_scrollNone) && (animState == 8)) {
             _renderScrollableMenuItem(menuItem);
         } else {
-            vs_battle_renderMenuItem(menuItem);
+            _renderListRow(menuItem, 40 + i);
         }
     }
 
@@ -1981,7 +2017,7 @@ void _renderEnemyMenu(int animState)
         if ((menuItem->isScrollable != 0) && (animState == 8)) {
             _renderScrollableMenuItem(menuItem);
         } else {
-            vs_battle_renderMenuItem(menuItem);
+            _renderListRow(menuItem, 40 + i);
         }
     }
 
@@ -2037,35 +2073,41 @@ void _renderEnemyDetailScreen(int animState, int state)
     if (_hideUi == 0) {
         temp_s2 = (8 - animState) * 16;
 
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, { /* (the foe's name sits in the class bar's second line) */
         vs_battle_renderMenuItem(vs_battle_setMenuItem(
             0, temp_s2 + 184, 166, 256, 0, &_monBinData[_selectedEnemy].name[2]));
+        });
         vs_battle_getMenuItem(0)->state = 0;
 
         temp_s4 = animState * 16;
 
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_LEFT, { /* (the rotation / zoom controls and the number hold the left edge) */
         vs_mainmenu_renderButton(
-            buttonIdL2, temp_s4 - 120, 15, vs_scratch.unk4 + 24);
+            buttonIdL2, temp_s4 - 120, 15, vs_scratch_menu()->orderingTable + 24);
 
         temp_s0 = (temp_s4 - 100) & 0xFFFF;
 
         vs_battle_renderTextRawColor("ROTATION", temp_s0 | (18 << 16), _rotationColor,
-            vs_scratch.unk4 + 24);
+            vs_scratch_menu()->orderingTable + 24);
 
         temp_s6 = temp_s4 - 112;
 
         _renderEnemyInfoBg(temp_s6, 18, 96, 12, 3);
         vs_mainmenu_renderButton(
-            buttonIdR2, temp_s4 - 120, 34, vs_scratch.unk4 + 24);
+            buttonIdR2, temp_s4 - 120, 34, vs_scratch_menu()->orderingTable + 24);
         vs_battle_renderTextRawColor("ZOOM", temp_s0 | (36 << 16), _zoomColor,
-            vs_scratch.unk4 + 24);
+            vs_scratch_menu()->orderingTable + 24);
         _renderEnemyInfoBg(temp_s6, 36, 78, 12, 3);
         sprintf(sp60, "NO.   %03d/%03d", _selectedEnemy + 1, 78);
         vs_battle_renderTextRawColor(sp60, ((temp_s4 - 120) & 0xFFFF) | 0xA00000,
-            0x808080, vs_scratch.unk4 + 0x1C);
+            0x808080, vs_scratch_menu()->orderingTable + 0x1C);
         _renderGradientQuad(temp_s4 - 128, 160, 100, 12, 2);
+        });
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, { /* (the class name's bar holds the right edge, with the name row above it) */
         vs_battle_renderTextRawColor(enemyClassName[_monBinData[_selectedEnemy].classId],
             ((temp_s2 + 188) & 0xFFFF) | 0x9B0000, 0x808080, NULL);
         _renderGradientQuad(temp_s2 + 180, 155, 140, 26, 1);
+        });
     }
 }
 
@@ -2120,7 +2162,7 @@ void _setStatText(void)
         p->rowIndex = i + 1;
         p->selected = 0;
         p->disabled = 0;
-        p->unk1 = 1;
+        p->unlocked = 1;
     }
 }
 
@@ -2201,7 +2243,7 @@ void _renderBossRushDetails(int animState)
         if ((menuItem->isScrollable != 0) && (animState == 8)) {
             _renderScrollableMenuItem(menuItem);
         } else {
-            vs_battle_renderMenuItem(menuItem);
+            _renderListRow(menuItem, 40 + i);
         }
 
         v1 = new_var->recordTimePage + i;
@@ -2249,7 +2291,7 @@ void _renderBossRushDetails(int animState)
         if ((menuItem->isScrollable != 0) && (animState == 8)) {
             _renderScrollableMenuItem(menuItem);
         } else {
-            vs_battle_renderMenuItem(menuItem);
+            _renderListRow(menuItem, 48 + i);
         }
     }
 
@@ -2392,7 +2434,7 @@ void _printBossRushMenuRow(void)
         }
         row->selected = 0;
         row->animationState = i + 1;
-        row->unk1 = 1;
+        row->unlocked = 1;
     }
 }
 
@@ -2486,14 +2528,14 @@ void _renderBossRushRecords(int selected)
     }
 
     vs_battle_renderTextRawColor("PLAYER TIME", vs_getXY((selected * 0x10) - 0x78, 0x20),
-        0x808080, vs_scratch.unk4 + 0x1C);
+        0x808080, vs_scratch_menu()->orderingTable + 0x1C);
     _renderGradientQuad((selected * 0x10) - 0x80, 0x20, 0x60, 0xC, 1);
     vs_battle_renderTextRawColor("1ST", vs_getXY((selected * 0x10) - 0x68, 0x32),
-        0x808080, vs_scratch.unk4 + 0x1C);
+        0x808080, vs_scratch_menu()->orderingTable + 0x1C);
     vs_battle_renderTextRawColor("2ND", vs_getXY((selected * 0x10) - 0x68, 0x50),
-        0x808080, vs_scratch.unk4 + 0x1C);
+        0x808080, vs_scratch_menu()->orderingTable + 0x1C);
     vs_battle_renderTextRawColor("3RD", vs_getXY((selected * 0x10) - 0x68, 0x6E),
-        0x808080, vs_scratch.unk4 + 0x1C);
+        0x808080, vs_scratch_menu()->orderingTable + 0x1C);
 
     for (j = 0; j < 3; ++j) {
 
@@ -2504,32 +2546,32 @@ void _renderBossRushRecords(int selected)
                 sp28, "$%02d:%02d:%02d", time >> 0x10, (time >> 8) & 0xFF, time & 0xFF);
             vs_battle_renderTextRawColor(sp28,
                 vs_getXY_2((selected * 16) - 40, 50 + j * 30), vs_getRGB(128, 128, 128),
-                vs_scratch.unk4 + 0x1C);
+                vs_scratch_menu()->orderingTable + 0x1C);
             sprintf(sp28, "ROUND    %d",
                 vs_main_scoredata.bossTimeTrialScores[sp38][j].round + 1);
             vs_battle_renderTextRawColor(sp28,
                 vs_getXY_2((selected * 16) - 60, 62 + j * 30), vs_getRGB(128, 128, 128),
-                vs_scratch.unk4 + 0x1C);
+                vs_scratch_menu()->orderingTable + 0x1C);
         } else {
             vs_battle_renderTextRawColor("$--:--:--",
                 vs_getXY_2((selected * 16) - 40, 50 + j * 30), vs_getRGB(80, 80, 80),
-                vs_scratch.unk4 + 0x1C);
+                vs_scratch_menu()->orderingTable + 0x1C);
         }
     }
 
     _renderGradientQuad((selected * 0x10) - 0x70, 0x32, 0x80, 0x54, 2);
     vs_battle_renderTextRawColor("REFERENCE TIME", vs_getXY(selected * 16 - 0x78, 0x8C),
-        vs_getRGB(128, 128, 128), vs_scratch.unk4 + 0x1C);
+        vs_getRGB(128, 128, 128), vs_scratch_menu()->orderingTable + 0x1C);
     _renderGradientQuad((selected * 0x10) - 0x80, 0x8C, 0x70, 0xC, 1);
 
     if ((var_s7 == 8) && (selected == var_s7)) {
         if (sp3C->disabled != 0) {
             vs_battle_renderTextRawColor("$--:--:--", vs_getXY(88, 158),
-                vs_getRGB(80, 80, 80), vs_scratch.unk4 + 0x1C);
+                vs_getRGB(80, 80, 80), vs_scratch_menu()->orderingTable + 0x1C);
         } else {
             vs_battle_renderTextRawColor(_timeAttackReferenceTimes[sp38],
                 vs_getXY(88, 158), vs_getRGB(128, 128, 128),
-                vs_scratch.unk4 + 0x1C);
+                vs_scratch_menu()->orderingTable + 0x1C);
         }
     }
     _renderGradientQuad((selected * 0x10) - 0x70, 0x9E, 0x80, 0xC, 2);

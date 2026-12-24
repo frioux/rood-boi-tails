@@ -6,7 +6,7 @@
 The game draws a message ("No target in range!", the attack with no enemy in reach) in a black box whose dark tile
 widens to the whole 16:9 view; its header label is a sprite at the box's left corner. Left in the 4:3 screen (compressed
 with the rest of the 2D) it floated 160 pixels inside the box (a 1280 x 720 window). It is anchored to the view's left
-edge (game/battle/func_800CD0FC.zig), where the HP / MP HUD sits; a menu's information box (the same function) keeps its label with its text. Checks, in a 1280 x 720 view at 16:9 and a 960 x 720
+edge (pc/src/battle_helpers.c pc_info_box_emit, from game/battle/vs_menu_drawInformationBoxBackdrop.zig), where the HP / MP HUD sits; a menu's information box (the same function) keeps its label with its text. Checks, in a 1280 x 720 view at 16:9 and a 960 x 720
 one at 4:3: the label's ink (bright pixels in its rows) starts within 60 pixels of the left edge in both, at the same
 fraction of the box's width within 2 percent of the screen at 4:3 as the original draws it."""
 import argparse
@@ -92,10 +92,10 @@ def main():
         ok = edge is not None and edge < LEFT_MAX
         print(("ok:   " if ok else "FAIL: ") + f"{aspect}: the header label's first ink column {edge} of {width} (< {LEFT_MAX})")
         failures += not ok
-    # A menu's information box (16:9): the label is above its text, in the 4:3 screen's middle, not at the view's edge.
+    # A menu's information box (16:9): the label holds the view's left edge, under the HP strip, as in 4:3.
     edge, width = label_edge(shot("16:9", card, out, menu=True))
-    ok = edge is not None and edge > 120
-    print(("ok:   " if ok else "FAIL: ") + f"16:9 menu: the information label's first ink column {edge} of {width} (> 120: with its text)")
+    ok = edge is not None and edge < LEFT_MAX
+    print(("ok:   " if ok else "FAIL: ") + f"16:9 menu: the information label's first ink column {edge} of {width} (< {LEFT_MAX}: at the left edge)")
     failures += not ok
     print("FAIL" if failures else "PASS")
     return 1 if failures else 0

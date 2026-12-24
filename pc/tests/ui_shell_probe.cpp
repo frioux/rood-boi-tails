@@ -32,6 +32,8 @@ void pc_present_guard_check(const char*) {}
 
 
 int pc_ui_menus = 1;
+extern "C" int pc_list_page_step;
+int pc_list_page_step = 0; // project_settings.cpp: L1 / R1 list paging (list_paging.h; ui_loot.cpp)
 extern "C" float pc_ui_menu_opacity;
 float pc_ui_menu_opacity = 0.94f; // project_settings.cpp (ui_theme.cpp theme())
 extern "C" int pc_ui_menu_tint, pc_ui_menu_tint_custom[3];
@@ -39,6 +41,7 @@ int pc_ui_menu_tint = 0, pc_ui_menu_tint_custom[3] = {8, 7, 7}; // project_setti
 extern "C" int pc_ui_menu_backdrop(float rgba[4]);              // ui_theme.cpp
 static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
+static std::string read_text(const std::string& path); // (defined with the light tests)
 
 // ---- A stand-in settings model (ui_settings.h) ----
 // Pages of rows "p<page>_<row>"; Interface row 0 is the Menus choice (pc_ui_menus),
@@ -1563,6 +1566,15 @@ static void magick_tests()
 
 // ---- Items ----
 static pc_ui_items items_model_storage;
+// A plugin's item action as the bridge hands it over (what rood.storage registers): after Move, listed on every row.
+static void ext_def(pc_ext_def& d)
+{
+    std::snprintf(d.id, sizeof d.id, "rood.storage/send");
+    std::snprintf(d.label, sizeof d.label, "Send to storage");
+    std::snprintf(d.help, sizeof d.help, "Sends it to your storage container.");
+    std::snprintf(d.after, sizeof d.after, "core/move");
+}
+
 static pc_ui_items& items_model()
 {
     pc_ui_items& m = items_model_storage;
@@ -1582,16 +1594,21 @@ static pc_ui_items& items_model()
             e.parent = e.parent_category = -1;
             std::snprintf(e.name, sizeof e.name, "c%dr%d", c, r);
             e.discard = 1;
+            e.ext_listed = e.ext_enabled = 1; // the plugin's Send to storage: offered unless a test says why not
         }
         m.sort_count[c] = c == PC_UI_IC_MISC ? 2 : 3;
         m.sort_stats[c][0] = 0;
         m.sort_stats[c][1] = c == PC_UI_IC_MISC ? 56 : 8;
         m.sort_stats[c][2] = 9;
     }
+    m.ext_count = 1;
+    ext_def(m.ext[0]);
     // weapons: row 0 equipped (not discardable); blades: row 0 in weapon 1 (row 1 of weapons)
     m.rows[0].mark = PC_UI_MARK_EQUIPPED;
     m.rows[0].discard = 0;
     std::snprintf(m.rows[0].discard_reason, sizeof m.rows[0].discard_reason, "Equipped.");
+    m.rows[0].ext_enabled = 0;
+    std::snprintf(m.rows[0].ext_reason[0], sizeof m.rows[0].ext_reason[0], "Equipped.");
     pc_ui_item_row& blade = m.rows[m.first[PC_UI_IC_BLADE]];
     blade.mark = PC_UI_MARK_SET;
     blade.discard = 0;
@@ -2080,12 +2097,12 @@ static void container_tests()
     std::memset(d, 0, sizeof *d);
     pc_ui_data_reset_mailbox();
     d->framed = 1, d->container = 1, d->published = 1, d->stamped = 1, d->stamp = probe_vsync;
-    d->phase = PC_UI_DATA_PH_CARD;
+    d->phase = PC_UI_DATA_PH_FILES;
     pc_ui_data_post(PC_UI_DATA_GOAL_TAB, 2);
     pc_ui_data_post(PC_UI_DATA_GOAL_CLOSE, 0);
     CHECK(pc_ui_data_goal_slot()->kind == PC_UI_DATA_GOAL_NONE && d->rejected == 2);
-    pc_ui_data_post(PC_UI_DATA_GOAL_CARD, 1);
-    CHECK(pc_ui_data_goal_slot()->kind == PC_UI_DATA_GOAL_CARD);
+    pc_ui_data_post(PC_UI_DATA_GOAL_FILE, 1);
+    CHECK(pc_ui_data_goal_slot()->kind == PC_UI_DATA_GOAL_FILE);
     std::memset(d, 0, sizeof *d);
     pc_ui_data_reset_mailbox();
     std::memset(c, 0, sizeof *c);
@@ -2141,11 +2158,12 @@ static void data_tests()
     int hk, hi;
     pc_ui_data_hover(&hk, &hi);
     CHECK(hk == PC_UI_MOUSE_DATA_OP && hi == 2 && g->kind == 0);
-    // the file list: MENU7's cursor (24, slot * 40 + 62) on page 1 is file 2
+    // the list: MENU7's cursor (24, slot * 40 + 62) over the row element the bridge found (row 2)
     d->state = 8;
+    d->count = 5;
     d->cursor_xy = (102 << 16) | 24;
-    pc_ui_data_decode(d->cursor_xy, 72 - 40, &d->card, &d->file, &d->cancelled);
-    CHECK(d->file == 2 && d->card == -1 && d->cancelled == -1);
+    pc_ui_data_decode(d->cursor_xy, 2, &d->file, &d->cancelled);
+    CHECK(d->file == 2 && d->cancelled == -1);
     d->phase = pc_ui_data_phase(8, 1, 0, 0, d->cursor_xy, PC_UI_DATA_MSG_SELECT_FILE);
     CHECK(d->phase == PC_UI_DATA_PH_FILES);
     pc_ui_data_mouse(PC_UI_MOUSE_DATA_FILE, 4, 1, 0, 0);
@@ -2167,17 +2185,17 @@ static void data_tests()
     CHECK(g->kind == PC_UI_DATA_GOAL_MOVE && g->a == 3);
     CHECK(data_json_has("\"goal\":{\"kind\":\"move\",\"a\":3"));
     pc_ui_data_reset_mailbox();
-    d->cursor_xy = (62 << 16) | 24; // file 0 on page 0: the wheel up has nowhere to go
-    pc_ui_data_decode(d->cursor_xy, 72, &d->card, &d->file, &d->cancelled);
+    d->cursor_xy = (62 << 16) | 24; // row 0: the wheel up has nowhere to go
+    pc_ui_data_decode(d->cursor_xy, 0, &d->file, &d->cancelled);
     pc_ui_data_mouse(PC_UI_MOUSE_NONE, 0, 0, 1, 0);
     CHECK(d->file == 0 && g->kind == 0);
-    d->phase = PC_UI_DATA_PH_CARD; // the wheel elsewhere: nothing
+    d->phase = PC_UI_DATA_PH_OPS; // the wheel elsewhere: nothing
     pc_ui_data_mouse(PC_UI_MOUSE_NONE, 0, 0, -1, 0);
     CHECK(g->kind == 0);
     d->phase = PC_UI_DATA_PH_FILES;
     // a prompt: the dialog's focus is MENU7's cancelled; Yes / No are answers
     d->cursor_xy = 26 << 16;
-    pc_ui_data_decode(d->cursor_xy, 72, &d->card, &d->file, &d->cancelled);
+    pc_ui_data_decode(d->cursor_xy, -1, &d->file, &d->cancelled);
     d->msg = PC_UI_DATA_MSG_OVERWRITE_PROMPT;
     d->phase = pc_ui_data_phase(8, 1, 0, 0, d->cursor_xy, d->msg);
     d->prompt = pc_ui_data_msg_prompt(d->msg);
@@ -2206,6 +2224,8 @@ static void data_tests()
     // the files and their chips in the JSON
     std::memset(d->files, 0, sizeof d->files);
     d->files[0].state = 0x17385CA9, d->files[0].generation = 5, d->files[0].current = 1;
+    d->files[0].slot = 1, d->files[0].file = 3;
+    d->count = 4;
     d->files[0].h = 1, d->files[0].m = 2, d->files[0].s = 3, d->files[0].saves = 5, d->files[0].map = 3;
     std::snprintf(d->files[0].name, sizeof d->files[0].name, "%s", "Blackmarket");
     d->files[1].state = 1;
@@ -2215,9 +2235,9 @@ static void data_tests()
     CHECK(data_json_has("\"phase\":\"wait\""));
     CHECK(data_json_has("\"msg\":\"saved\""));
     CHECK(data_json_has("\"msg_text\":\"Saved \\\"here\\\".\""));
-    CHECK(data_json_has("{\"i\":0,\"state\":389569705,\"generation\":5,\"time\":\"1:02:03\",\"saves\":5"));
+    CHECK(data_json_has("{\"i\":0,\"slot\":1,\"file\":3,\"state\":389569705,\"generation\":5,\"time\":\"1:02:03\",\"saves\":5"));
     CHECK(data_json_has("\"current\":true,\"newest\":false,\"name\":\"Blackmarket\"}"));
-    CHECK(data_json_has("{\"i\":3,\"state\":389569705,\"generation\":7"));
+    CHECK(data_json_has("{\"i\":3,\"slot\":0,\"file\":0,\"state\":389569705,\"generation\":7"));
     CHECK(data_json_has("\"goal\":{\"kind\":\"dismiss\""));
     CHECK(data_json_has("\"cursor\":[0,0]"));
     // finished: hidden, nothing taken
@@ -2397,6 +2417,10 @@ static void loot_tests()
         bag.first[PC_UI_IC_MISC] = 0;
         std::snprintf(bag.rows[0].name, sizeof bag.rows[0].name, "Cure Root");
         bag.rows[0].inventory = 4, bag.rows[0].count = 12, bag.rows[0].discard = 1, bag.rows[0].discard_all = 1;
+        bag.ext_count = 1; // the plugin's Send to storage: the stack can go, the key cannot (listed, greyed)
+        ext_def(bag.ext[0]);
+        bag.rows[0].ext_listed = bag.rows[1].ext_listed = 1;
+        bag.rows[0].ext_enabled = 1;
         std::snprintf(bag.rows[1].name, sizeof bag.rows[1].name, "Silver Key");
         bag.rows[1].inventory = 7, bag.rows[1].count = 1;
         std::snprintf(bag.discard_prompt[2], sizeof bag.discard_prompt[2], "Discard all?");
@@ -2411,10 +2435,15 @@ static void loot_tests()
         CHECK(loot_has("\"mode\":\"bag_actions\"") && loot_has("\"actions\":[{\"id\":\"discard\",\"enabled\":false},"
                                                                  "{\"id\":\"discard_all\",\"enabled\":false},"
                                                                  "{\"id\":\"sort\",\"enabled\":false},"
-                                                                 "{\"id\":\"move\",\"enabled\":true}]"));
+                                                                 "{\"id\":\"move\",\"enabled\":true},"
+                                                                 "{\"id\":\"rood.storage/send\",\"enabled\":false}]"));
         // a key: Discard not selectable (sent: the bridge buzzes), the menu stays
         loot_tick(PC_UI_CONFIRM);
         CHECK(loot_req(PC_UI_REQ_ITEM_DISCARD, PC_UI_IC_MISC, 1, 7, 0) && loot_has("\"mode\":\"bag_actions\""));
+        // Send to storage (the last row; greyed for the key: sent anyway, the bridge buzzes, the menu stays)
+        loot_tick(PC_UI_UP);
+        loot_tick(PC_UI_CONFIRM);
+        CHECK(loot_req(PC_UI_REQ_ITEM_EXT, PC_UI_IC_MISC, 1, 7, 0) && loot_has("\"mode\":\"bag_actions\""));
         loot_tick(PC_UI_BACK);
         CHECK(loot_empty_queue() && loot_has("\"mode\":\"bag\""));
         // a stack: Discard all asks on No; No cancels (what 2), Yes discards it
@@ -2453,6 +2482,11 @@ static void loot_tests()
         CHECK(loot_req(PC_UI_REQ_ITEM_CANCEL, PC_UI_IC_MISC, 0, 4, 0) && loot_has("\"mode\":\"bag\""));
         // Move: the row, then its target (the moved row's record checked)
         loot_tick(PC_UI_CONFIRM);
+        loot_tick(PC_UI_UP); // wraps to Send to storage (enabled for the stack): the request, back to the list
+        loot_tick(PC_UI_CONFIRM);
+        CHECK(loot_req(PC_UI_REQ_ITEM_EXT, PC_UI_IC_MISC, 0, 4, 0) && loot_has("\"mode\":\"bag\""));
+        loot_tick(PC_UI_CONFIRM);
+        loot_tick(PC_UI_UP);
         loot_tick(PC_UI_UP);
         loot_tick(PC_UI_CONFIRM);
         CHECK(loot_has("\"mode\":\"bag_move\"") && loot_has("\"move_from\":0"));
@@ -2519,10 +2553,47 @@ static void loot_tests()
     pc_ui_loot_mouse(PC_UI_MOUSE_BUTTON, PC_UI_ALT, 1, 0);
     loot_tick(0);
     CHECK(loot_req(PC_UI_REQ_LOOT_TAKE_ALL, 0, 0, -1));
+    // Send to storage (the PC's): Organize's third row when the container can take the row, the request names row and record
+    pc_ui_loot_close();
+    pc_ui_loot_open();
+    lm = loot_model(0, 0, 0);
+    lm.rows[0].ext = 1;
+    lm.overflow = 1;
+    pc_ui_loot_set(&lm);
+    CHECK(loot_has("\"overflow\":1") && loot_has("\"ext\":true"));
+    loot_tick(PC_UI_CONFIRM);
+    CHECK(loot_req(PC_UI_REQ_LOOT_SOUND, 1, 0, 0));
+    CHECK(loot_has("\"entries\":[\"disassemble\",\"organize\",\"ext\"]"));
+    loot_tick(PC_UI_UP); // wraps to the last row
+    loot_tick(PC_UI_CONFIRM);
+    CHECK(loot_req(PC_UI_REQ_LOOT_SOUND, 1, 0, 0));
+    CHECK(loot_req(PC_UI_REQ_LOOT_EXT, PC_UI_IC_WEAPON, 0, 0) && loot_has("\"mode\":\"list\""));
+    // Take all with rows that would stay behind asks first (Yes first): Yes sends them to storage, No takes what fits
+    loot_tick(PC_UI_ALT);
+    CHECK(loot_empty_queue() && loot_has("\"mode\":\"confirm\"") && loot_has("\"ask\":\"overflow\",\"yes\":true"));
+    loot_tick(PC_UI_CONFIRM);
+    CHECK(loot_req(PC_UI_REQ_LOOT_TAKE_ALL, 0, 0, -1, 1) && loot_has("\"mode\":\"list\""));
+    loot_tick(PC_UI_ALT);
+    loot_tick(PC_UI_DOWN);
+    loot_tick(PC_UI_CONFIRM);
+    CHECK(loot_req(PC_UI_REQ_LOOT_TAKE_ALL, 0, 0, -1, 0) && loot_has("\"mode\":\"list\""));
+    loot_tick(PC_UI_ALT); // backing out takes nothing
+    loot_tick(PC_UI_BACK);
+    CHECK(loot_req(PC_UI_REQ_LOOT_SOUND, 0, 0, 0) && loot_empty_queue() && loot_has("\"mode\":\"list\""));
     // the shell's JSON carries the screen while it shows; closed: gone
     CHECK(json_has(",\"loot\":{"));
     pc_ui_loot_close();
     CHECK(!pc_ui_loot_visible() && !json_has(",\"loot\":{"));
+    // no plugin's row or hook (the bridge sends no ext flags and no overflow): Organize has no third row, Take all asks nothing
+    pc_ui_loot_open();
+    lm = loot_model(0, 0, 0);
+    lm.rows[0].ext = 0;
+    lm.overflow = 0;
+    pc_ui_loot_set(&lm);
+    loot_tick(PC_UI_CONFIRM);
+    CHECK(loot_has("\"entries\":[\"disassemble\",\"organize\"]"));
+    loot_tick(PC_UI_BACK);
+    pc_ui_loot_close();
 }
 
 static void items_tests()
@@ -2554,7 +2625,8 @@ static void items_tests()
     tick(PC_UI_UP);
     CHECK(tick(PC_UI_CONFIRM) == 0 && json_has("\"mode\":\"actions\""));
     CHECK(json_has("\"actions\":[{\"id\":\"discard\",\"enabled\":false,\"reason\":\"Equipped.\"},{\"id\":\"sort\","
-                   "\"enabled\":true},{\"id\":\"move\",\"enabled\":true},{\"id\":\"original\",\"enabled\":true}]"));
+                   "\"enabled\":true},{\"id\":\"move\",\"enabled\":true},{\"id\":\"rood.storage/send\",\"enabled\":false,"
+                   "\"reason\":\"Equipped.\"},{\"id\":\"original\",\"enabled\":true}]"));
     tick(PC_UI_CONFIRM);
     CHECK(item_req(PC_UI_REQ_ITEM_DISCARD, PC_UI_IC_WEAPON, 0, 2));
     CHECK(json_has("\"mode\":\"actions\""));
@@ -2566,7 +2638,7 @@ static void items_tests()
     CHECK(json_has("\"mode\":\"move\"") && json_has("\"move_from\":0"));
     pc_ui_items_view v;
     pc_ui_shell_items_view(&v);
-    CHECK(v.mode == PC_UI_IT_MOVE && v.move_from == 0 && v.actions == 4 && v.action_kind[2] == PC_UI_ITA_MOVE);
+    CHECK(v.mode == PC_UI_IT_MOVE && v.move_from == 0 && v.actions == 5 && v.action_kind[2] == PC_UI_ITA_MOVE);
     tick(PC_UI_DOWN);
     tick(PC_UI_CONFIRM);
     CHECK(item_req(PC_UI_REQ_ITEM_MOVE, PC_UI_IC_WEAPON, 0, 1, 2)); // the moved row's inventory index as seen
@@ -2627,7 +2699,7 @@ static void items_tests()
     tick(PC_UI_CONFIRM);
     CHECK(json_has("\"actions\":[{\"id\":\"use\",\"enabled\":true},{\"id\":\"discard\",\"enabled\":true},"
                    "{\"id\":\"discard_all\",\"enabled\":true},{\"id\":\"sort\",\"enabled\":true},{\"id\":\"move\","
-                   "\"enabled\":true},{\"id\":\"original\",\"enabled\":true}]"));
+                   "\"enabled\":true},{\"id\":\"rood.storage/send\",\"enabled\":true},{\"id\":\"original\",\"enabled\":true}]"));
     CHECK(tick(PC_UI_CONFIRM) == 0 && pc_ui_shell_visible());
     CHECK(item_req(PC_UI_REQ_ITEM_USE, PC_UI_IC_MISC, 0, 2));
     CHECK(json_has("\"mode\":\"actions\"")); // the bridge closes the menu for it; refused, the menu stays
@@ -2739,7 +2811,8 @@ static void items_tests()
         m.mask = 2;
         std::snprintf(m.locked_reason, sizeof m.locked_reason, "Not while carrying a cube.");
         for (int i = 0; i < PC_UI_ITEM_ROWS; ++i) {
-            m.rows[i].discard = m.rows[i].discard_all = m.rows[i].usable = 0;
+            m.rows[i].discard = m.rows[i].discard_all = m.rows[i].usable = 0, m.rows[i].ext_enabled = 0;
+            std::snprintf(m.rows[i].ext_reason[0], sizeof m.rows[i].ext_reason[0], "Not while carrying a cube.");
             std::snprintf(m.rows[i].use_reason, sizeof m.rows[i].use_reason, "Not while carrying a cube.");
             std::snprintf(m.rows[i].discard_reason, sizeof m.rows[i].discard_reason, "Not while carrying a cube.");
         }
@@ -2747,7 +2820,24 @@ static void items_tests()
         CHECK(json_has("\"locked\":true") && json_has("\"reason\":\"Not while carrying a cube.\""));
         tick(PC_UI_CONFIRM);
         CHECK(json_has("{\"id\":\"sort\",\"enabled\":false,\"reason\":\"Not while carrying a cube.\"},{\"id\":\"move\","
-                       "\"enabled\":false,\"reason\":\"Not while carrying a cube.\"},{\"id\":\"original\",\"enabled\":true}"));
+                       "\"enabled\":false,\"reason\":\"Not while carrying a cube.\"},{\"id\":\"rood.storage/send\",\"enabled\":false,"
+                       "\"reason\":\"Not while carrying a cube.\"},{\"id\":\"original\",\"enabled\":true}"));
+        tick(PC_UI_BACK);
+        pc_ui_shell_set_items(&items_model());
+    }
+    // no plugin's rows (the plugin is off: nothing registered, so the bridge lists none): the original's list and Move only
+    {
+        pc_ui_items& m = items_model();
+        m.ext_count = 0;
+        for (int i = 0; i < PC_UI_ITEM_ROWS; ++i)
+            m.rows[i].ext_listed = m.rows[i].ext_enabled = 0;
+        pc_ui_shell_set_items(&m);
+        tick(PC_UI_CONFIRM);
+        CHECK(json_has("\"mode\":\"actions\"") && !json_has("rood.storage") && json_has("{\"id\":\"original\",\"enabled\":true}"));
+        pc_ui_items_view none;
+        pc_ui_shell_items_view(&none);
+        CHECK(none.actions > 0 && none.action_kind[none.actions - 1] == PC_UI_ITA_ORIGINAL
+            && none.action_kind[none.actions - 2] == PC_UI_ITA_MOVE);
         tick(PC_UI_BACK);
         pc_ui_shell_set_items(&items_model());
     }
@@ -2933,7 +3023,16 @@ static void score_tests()
     pc_ui_shell_mouse(PC_UI_MOUSE_SCORE_ROW, 5, 1, 0);
     tick(0);
     pc_ui_score_view_get(&v);
-    CHECK(v.hint && score_events().empty() && json_has("\"hint\":true"));
+    // (the hint is the Bestiary's viewer now: it opens on that foe, the list's cursor kept)
+    CHECK(v.viewer && v.foe == 5 && v.focus == 5 && !v.hint && json_has("\"viewer\":{\"on\":true"));
+    pc_ui_shell_mouse(PC_UI_MOUSE_SCORE_ROW, 50, 1, 0); // a row click while it shows: nothing
+    tick(0);
+    pc_ui_score_view_get(&v);
+    CHECK(v.viewer && v.focus == 5);
+    tick(PC_UI_BACK); // Cross: back to the list
+    pc_ui_score_view_get(&v);
+    CHECK(!v.viewer && v.foe == -1 && v.focus == 5);
+    score_events();
     pc_ui_shell_mouse(PC_UI_MOUSE_SCORE_ROW, 50, 1, 0);
     tick(0);
     pc_ui_score_view_get(&v);
@@ -3013,6 +3112,20 @@ static void score_tests()
         CHECK(!ui::theme_parse("{\"score\":{\"layout\":{\"wide\":{\"header\":[1]}}}}", t, &err));
         // motion.screen_fade (read by nothing; removed) in an older theme file is ignored, the rest still read
         CHECK(ui::theme_parse("{\"motion\":{\"screen_fade\":0.2,\"tab_slide\":0.3}}", t, &err) && t.tab_slide == 0.3f);
+        // the native map's look (theme.json "map"; ui_map_render.cpp): read, clamped, a bad value refused;
+        // the shipped file's block is the built-in defaults
+        {
+            ui::Theme m;
+            CHECK(ui::theme_parse("{\"map\":{\"grid_step\":64,\"glow_alpha\":3,\"label_size\":1}}", m, &err));
+            CHECK(m.map.grid_step == 64 && m.map.glow_alpha == 1 && m.map.label_size == 4 && m.map.ring_size == 7);
+            CHECK(!ui::theme_parse("{\"map\":{\"cross_size\":\"big\"}}", m, &err) && err.find("map.cross_size") == 0);
+            std::string here = __FILE__;
+            std::string text = read_text(here.substr(0, here.find_last_of('/')) + "/../assets/ui/theme.json");
+            ui::Theme shipped, defaults;
+            shipped.map.grid_step = 1; // overwritten by the file's
+            CHECK(!text.empty() && ui::theme_parse(text.c_str(), shipped, &err));
+            CHECK(std::memcmp(&shipped.map, &defaults.map, sizeof defaults.map) == 0);
+        }
         const float row_h0 = ui::theme().score.row_h, card0 = ui::theme().score.narrow.home_card[1];
         CHECK(row_h0 != 60 && card0 != 480);
         CHECK(ui::score_tune("row_h", 0, 60) && ui::theme().score.row_h == 60);

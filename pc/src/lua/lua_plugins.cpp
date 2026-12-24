@@ -322,6 +322,13 @@ bool parse_manifest(const Value& v, Manifest& m, std::string* error)
         }
         m.default_enabled = on->b;
     }
+    if (const Value* opt = v.get("optional")) {
+        if (opt->kind != Value::BOOLEAN) {
+            *error = "optional must be true or false";
+            return false;
+        }
+        m.optional = opt->b ? 1 : 0;
+    }
     if (const Value* deps = v.get("depends")) {
         if (deps->kind != Value::TABLE) {
             *error = "depends must be a list";
@@ -513,6 +520,11 @@ bool plugin_enabled(const Plugin* p)
 {
     auto it = enabled_override.find(p->id());
     return it != enabled_override.end() ? it->second : p->manifest.default_enabled;
+}
+
+bool plugin_optional(const Plugin* p)
+{
+    return p->manifest.optional >= 0 ? p->manifest.optional != 0 : !p->shipped;
 }
 
 void set_enabled(const std::string& id, bool enabled)
@@ -712,7 +724,7 @@ void poll_files()
  * until its files change). The plugin gets "plugin.recovered" {reason} after its load. */
 void revive_due(const char* action)
 {
-    if (calls_in_progress() > 0)
+    if (calls_in_progress() > 0 || tick_running())
         return;
     double now = now_seconds();
     for (auto& up : all()) {
@@ -751,8 +763,9 @@ void revive_due(const char* action)
 
 void settle()
 {
-    if (calls_in_progress() > 0)
-        return;
+    if (calls_in_progress() > 0 || tick_running())
+        return; /* (loads and unloads wait for the cut: no tick is out then) */
+    collect_garbage();
     for (auto& up : all()) {
         Plugin* p = up.get();
         if (p->disable_reason.empty())
@@ -809,10 +822,14 @@ bool initialized() { return started; }
 
 void tick()
 {
+    tick_join(); /* the last cut's tick, on the plugin thread: the game waits for it if it has not finished (lua_pipeline.cpp) */
     ++ticks;
     for (Hook hook : tick_hooks())
         hook();
-    tick_events(pc_vsync_count ? pc_vsync_count() : ticks);
+    view_apply_writes(); /* its queued writes, then the cut's view, before this cut's tick (lua_view.cpp) */
+    view_publish();
+    Value payload;
+    std::vector<TickItem> items = tick_work(pc_vsync_count ? pc_vsync_count() : ticks, &payload);
     for (Hook hook : poll_hooks())
         hook();
     step_tests(true);
@@ -821,6 +838,7 @@ void tick()
     if (config.watch_vsyncs > 0 && ticks % (unsigned)config.watch_vsyncs == 0)
         poll_files();
     settle();
+    tick_start(std::move(items), payload); /* runs during the next field, on the plugin thread */
 }
 
 void frame(double dt)
@@ -850,6 +868,12 @@ const std::vector<Tunable>& tunables()
         { "plugin_load_budget_instructions", "load_budget_instructions", "Load budget (instructions)", nullptr,
             &config.load_budget_instructions, nullptr, 1000, 1e12 },
         { "plugin_memory_mb", "memory_mb", "Memory per plugin (MB)", &config.memory_mb, nullptr, nullptr, 1, 4096 },
+        { "plugin_gc_budget_ms", "gc_budget_ms", "Collection per frame (ms)", &config.gc_budget_ms, nullptr, nullptr,
+            0.05, 100 },
+        { "plugin_gc_pause", "gc_pause", "Collection starts at heap growth (x)", &config.gc_pause, nullptr, nullptr,
+            1.1, 100 },
+        { "plugin_gc_full_fraction", "gc_full_fraction", "Full collection near the cap (fraction)",
+            &config.gc_full_fraction, nullptr, nullptr, 0.1, 0.99 },
         { "plugin_fault_limit", "fault_limit", "Faults before disabling", nullptr, nullptr, &config.fault_limit, 1,
             1000 },
         { "plugin_fault_window", "fault_window_s", "Fault window (s)", &config.fault_window_s, nullptr, nullptr, 0.1,
@@ -858,6 +882,10 @@ const std::vector<Tunable>& tunables()
             nullptr, 0, 3600 },
         { "plugin_fault_revivals", "fault_revivals", "Revivals in 10 minutes", nullptr, nullptr, &config.fault_revivals,
             0, 100 },
+        { "plugin_wait_warn_ms", "wait_warn_ms", "Plugin thread: warn at a wait of (ms)", &config.wait_warn_ms, nullptr,
+            nullptr, 0, 1000 },
+        { "plugin_view_keep", "view_keep", "View: cuts a read is kept unasked", nullptr, nullptr, &config.view_keep, 1,
+            100000 },
         { "plugin_watch_vsyncs", "watch_vsyncs", "Hot reload check (vsyncs)", nullptr, nullptr, &config.watch_vsyncs, 1,
             3600 },
     };
@@ -878,6 +906,40 @@ void set_tunable(const Tunable& t, double value)
 
 } // namespace rl
 
+/* Host data follows the same sorted user folders as plugin discovery. */
+extern "C" char* pc_user_plugin_file(const char* relative)
+{
+    const std::string root = rl::user_root();
+    if (root.empty())
+        return nullptr;
+    for (const std::string& name : rl::list_dir(root)) {
+        if (name[0] == '.')
+            continue;
+        const std::string path = root + "/" + name + "/" + relative;
+        bool is_dir;
+        if (rl::file_stat(path, nullptr, nullptr, &is_dir) && !is_dir) {
+            char* copy = static_cast<char*>(std::malloc(path.size() + 1));
+            if (copy)
+                std::memcpy(copy, path.c_str(), path.size() + 1);
+            return copy;
+        }
+    }
+    return nullptr;
+}
+
+/* The data layer engine's plugin layers (data_layers.cpp): every plugin in load order with its data/ folder, enabled
+ * or not (the engine decides which apply). A plugin without the folder still has its place in the order: its code's
+ * rood.data.patch applies there, below the user layer. Nothing before discovery. */
+extern "C" void pc_lua_data_dirs(void (*fn)(const char* id, const char* dir, int enabled, void* ud), void* ud)
+{
+    for (rl::Plugin* p : rl::load_order()) {
+        if (p->dir.empty())
+            continue;
+        const std::string dir = p->dir + "/data";
+        fn(p->id().c_str(), dir.c_str(), rl::plugin_enabled(p) ? 1 : 0, ud);
+    }
+}
+
 extern "C" void pc_lua_init(void)
 {
     if (rl::initialized())
@@ -890,6 +952,7 @@ extern "C" void pc_lua_shutdown(void)
 {
     if (!rl::initialized() || !rl::on_game_thread())
         return;
+    rl::tick_shutdown(); /* the tick out ends (its calls to the game refused); no Lua runs here */
     for (rl::Hook hook : rl::flush_hooks())
         hook();
     for (auto& up : rl::all())
@@ -915,8 +978,14 @@ extern "C" void pc_lua_frame(double dt)
         rl::frame(dt);
 }
 
+/* The old setting qol_storage_anywhere (Options > Gameplay > Storage anywhere, before Send to storage and Take all's overflow
+ * question became the shipped plugin rood.storage, off by default): a file that has it on turns the plugin on, unless the file
+ * says plugin_enabled rood.storage itself; the key is not written back. */
+static int legacy_storage_anywhere;
+
 extern "C" void pc_lua_settings_begin(void)
 {
+    legacy_storage_anywhere = 0;
     rl::enabled_override.clear();
     rl::order.clear();
     rl::grants().clear();
@@ -936,6 +1005,10 @@ extern "C" int pc_lua_settings_parse(const char* key, const char* rest)
         if (std::sscanf(rest, "%lld", &n) == 1)
             rl::config.elevated = n != 0;
         rl::config_changed();
+        return 1;
+    }
+    if (!std::strcmp(key, "qol_storage_anywhere")) {
+        legacy_storage_anywhere = std::sscanf(rest, "%lld", &n) == 1 && n != 0;
         return 1;
     }
     if (!std::strcmp(key, "plugin_enabled")) {
@@ -980,7 +1053,13 @@ extern "C" int pc_lua_settings_parse(const char* key, const char* rest)
     return 0;
 }
 
-extern "C" void pc_lua_settings_end(void) { rl::config_changed(); }
+extern "C" void pc_lua_settings_end(void)
+{
+    if (legacy_storage_anywhere && !rl::enabled_override.count("rood.storage"))
+        rl::enabled_override["rood.storage"] = true;
+    legacy_storage_anywhere = 0;
+    rl::config_changed();
+}
 
 extern "C" void pc_lua_settings_write(FILE* f)
 {

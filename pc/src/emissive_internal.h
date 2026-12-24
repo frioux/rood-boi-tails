@@ -126,10 +126,12 @@ void restore_paint_state(const std::string& text);
 void set_user_text(const std::string& text);
 
 /* Textures and the map */
-uint16_t vram_at(int x, int y);
+std::vector<uint16_t> clut_colours(unsigned tpage, unsigned clut); /* a CLUT's colours now (16 or 256; none at 16 bits) */
 uint16_t texel(unsigned u, unsigned v, unsigned tpage, unsigned clut, unsigned* index);
 std::string content_key(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1);
 std::string clut_key(unsigned tpage, unsigned clut);
+int palette_extent(unsigned tpage, unsigned clut, const uint8_t box[4]); /* the palette entries a texture's texels index (256 colours; else 0) */
+std::string object_palette_key(unsigned tpage, unsigned clut, int extent); /* a model's palette key: its first `extent` colours (clut_key without one) */
 const std::vector<UseInfo> use_list(bool compute_keys);
 int marked_use_count();
 int marked_cell_count();
@@ -151,6 +153,7 @@ bool filters_pass(const Mask& m, unsigned index, uint16_t t, unsigned depth);
 uint32_t map_serial();
 /* The amount (0..255) of a marked texel: its painted map's value, else 255. */
 int amount_at(unsigned u, unsigned v, unsigned tpage);
+int colour_at(unsigned u, unsigned v, unsigned tpage, float rgb[3]); /* a painted glow colour (emissive_rgb), 0..1; 0: none painted */
 /* A matched use of an entry with a painted map whose channel is missing or
  * of another size (the editor lists them). */
 struct MapProblem {

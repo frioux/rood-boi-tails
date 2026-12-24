@@ -1,4 +1,5 @@
 //! Turns a battle actor toward a tile (pc/src/game/BATTLE/BATTLE.PRG/40564.c).
+const fixed_angle = @import("common").fixed_angle;
 const common = @import("common");
 const psx = common.psx;
 const v = @import("views_40564");
@@ -10,17 +11,17 @@ pub fn vs_actors_setActorTileTurn(slot: c_int, target: ?*v.func_8006EBF8_t_field
     const actor = psx.at(v.g.vs_actors_actorRecords(), slot).* orelse return;
     const t = target.?;
 
-    var angle: c_int = @as(c_int, psx.getBits(t, "unk0_0")) -% @as(c_int, actor.unk0.currentTileX);
-    const dz: c_int = @as(c_int, psx.getBits(t, "unk0_16")) -% @as(c_int, actor.unk0.currentTileZ);
+    var angle: c_int = @as(c_int, psx.getBits(t, "tileX")) -% @as(c_int, actor.instance.currentTileX);
+    const dz: c_int = @as(c_int, psx.getBits(t, "tileZ")) -% @as(c_int, actor.instance.currentTileZ);
 
     if (angle == 0 and dz == 0) {
-        angle = @as(c_int, psx.getBits(t, "unk0_24")) *% 16;
+        angle = @as(c_int, psx.getBits(t, "facing")) *% 16;
     } else {
-        angle = 0xC00 -% c.ratan2(dz, angle);
+        angle = 0xC00 -% fixed_angle.atan2Angle(dz, angle);
         angle = @rem(angle, 4096);
     }
 
-    angle -%= @as(c_int, actor.unk0.facing);
+    angle -%= @as(c_int, actor.instance.facing);
 
     if (angle >= 4096 / 2) {
         angle -%= 4096;
@@ -29,15 +30,15 @@ pub fn vs_actors_setActorTileTurn(slot: c_int, target: ?*v.func_8006EBF8_t_field
         angle +%= 4096;
     }
 
-    actor.unk0.facingDelta = psx.conv(i16, angle);
-    actor.unk0.rotationStepX = 0;
-    actor.unk0.rotationStepZ = 0;
+    actor.instance.facingDelta = psx.conv(i16, angle);
+    actor.instance.rotationStepX = 0;
+    actor.instance.rotationStepZ = 0;
 
     if (angle == 0) return;
 
     turn: {
         if (mode == 0) {
-            actor.unk0.turnFrames = 0;
+            actor.instance.turnFrames = 0;
             break :turn;
         }
         if (mode == -1) {
@@ -45,18 +46,18 @@ pub fn vs_actors_setActorTileTurn(slot: c_int, target: ?*v.func_8006EBF8_t_field
                 angle = -%angle;
             }
             angle *%= rate;
-            actor.unk0.turnFrames = psx.conv(u16, @divTrunc(angle, 4096));
+            actor.instance.turnFrames = psx.conv(u16, @divTrunc(angle, 4096));
             if ((angle & 0xFFF) != 0) {
-                actor.unk0.turnFrames = psx.conv(u16, @divTrunc(angle, 4096) +% 1);
+                actor.instance.turnFrames = psx.conv(u16, @divTrunc(angle, 4096) +% 1);
             }
-            if (actor.unk0.turnFrames == 0) {
+            if (actor.instance.turnFrames == 0) {
                 break :turn;
             }
             return;
         }
-        actor.unk0.turnFrames = psx.conv(u16, mode);
+        actor.instance.turnFrames = psx.conv(u16, mode);
         return;
     }
 
-    actor.unk0.facing = psx.conv(i16, (@as(c_int, actor.unk0.facing) +% @as(c_int, actor.unk0.facingDelta)) & 0xFFF);
+    actor.instance.facing = psx.conv(i16, (@as(c_int, actor.instance.facing) +% @as(c_int, actor.instance.facingDelta)) & 0xFFF);
 }

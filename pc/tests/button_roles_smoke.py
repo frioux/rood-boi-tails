@@ -98,7 +98,7 @@ def main():
         r = roles()
         check(r["context"] == "menus" and r["swap"] == 1, f"the title: context menus, Circle and Cross exchanged ({r})")
         game.press("start", vsyncs=4, settle=90)
-        for _ in range(3):  # Continue, the card, its first save
+        for _ in range(2):  # Continue, the newest save (the list comes straight up)
             game.press("cross", vsyncs=3, settle=90)
         game.run(400)
         state = game.state()
@@ -332,7 +332,7 @@ def main():
         game.press("cross", vsyncs=3, settle=60)
         game.press("cross", vsyncs=3, settle=40)
         r = roles()
-        mode, phase = game.data("D_800F196C", 1)[0], game.data("_cameraMode", 1)[0]
+        mode, phase = game.data("vs_battle_execMode", 1)[0], game.data("_cameraMode", 1)[0]
         check(r["context"] == "targeting" and r["swap"] == 1,
               f"both on, drawn: Cross opens targeting (mode {mode}, phase {phase}, {r['context']}, swap {r['swap']})")
         for _ in range(4):

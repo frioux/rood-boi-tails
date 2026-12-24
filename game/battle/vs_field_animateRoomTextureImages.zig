@@ -2,7 +2,10 @@
 const common = @import("common");
 const psx = common.psx;
 const v = @import("views_2842C");
-const c = @import("c_2842C");
+extern fn pc_room_texture_scroll(x: c_int, y: c_int, width: c_int, height: c_int,
+    previous: c_int, current: c_int, half_dest_x: c_int, half_dest_y: c_int,
+    half_source_x: c_int, half_source_y: c_int) void;
+extern fn pc_texture_copy(sx: c_int, sy: c_int, dx: c_int, dy: c_int, width: c_int, height: c_int) void;
 
 /// orig: vs_field_animateRoomTextureImages (pc/src/game/BATTLE/BATTLE.PRG/2842C.c)
 /// Advances a scrolling image's tick and, when it is due, moves its rect and copies its frame and half-size twin.
@@ -16,6 +19,7 @@ pub fn vs_field_animateRoomTextureImages(arg0: ?*v.func_80091FE8_t) callconv(.c)
         self.rect.x = psx.conv(i16, @as(c_int, self.rect.x) -% 320);
         self.rect.y = psx.conv(i16, @as(c_int, self.rect.y) +% 256);
         self.tick = 0;
+        const previousFrame = self.frame;
         if (self.scrollStep == 0) {
             self.frame +%= 1;
             if (@as(c_int, self.frame) > @as(c_int, self.frameCount)) {
@@ -55,8 +59,12 @@ pub fn vs_field_animateRoomTextureImages(arg0: ?*v.func_80091FE8_t) callconv(.c)
         halfSource.w = psx.conv(i16, @divTrunc(@as(c_int, source.w), 2));
         halfSource.h = psx.conv(i16, @divTrunc(@as(c_int, source.h), 2));
 
-        _ = c.MoveImage(psx.cptr(c.RECT, &source), @as(c_int, self.rect.x), @as(c_int, self.rect.y));
-        _ = c.MoveImage(psx.cptr(c.RECT, &halfSource), destX, destY);
+        if (self.scrollStep != 0) {
+            pc_room_texture_scroll(self.rect.x, self.rect.y, source.w, self.rect.h, previousFrame, self.frame,
+                destX, destY, halfSource.x, @divTrunc(@rem(@as(c_int, self.rect.y), 256), 2) + (@as(c_int, self.rect.y) & 0x100));
+        }
+        pc_texture_copy(source.x, source.y, self.rect.x, self.rect.y, source.w, source.h);
+        pc_texture_copy(halfSource.x, halfSource.y, destX, destY, halfSource.w, halfSource.h);
 
         if (self.scrollStep != 0 and self.frame != 0) {
             source.y = self.rect.y;
@@ -66,8 +74,8 @@ pub fn vs_field_animateRoomTextureImages(arg0: ?*v.func_80091FE8_t) callconv(.c)
             halfSource.y = psx.conv(i16, @divTrunc(@as(c_int, psx.conv(i16, @rem(@as(c_int, source.y), 256))), 2) +%
                 (@as(c_int, source.y) & 0x100));
             halfSource.h = psx.conv(i16, @divTrunc(@as(c_int, source.h), 2));
-            _ = c.MoveImage(psx.cptr(c.RECT, &source), @as(c_int, self.rect.x), wrapY);
-            _ = c.MoveImage(psx.cptr(c.RECT, &halfSource), destX, destY);
+            pc_texture_copy(source.x, source.y, self.rect.x, wrapY, source.w, source.h);
+            pc_texture_copy(halfSource.x, halfSource.y, destX, destY, halfSource.w, halfSource.h);
         }
 
         self.rect.x = psx.conv(i16, @as(c_int, self.rect.x) +% 320);

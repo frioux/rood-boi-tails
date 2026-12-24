@@ -15,6 +15,14 @@
 #define PC_MTIME_NS(st) ((long long)(st).st_mtim.tv_sec * 1000000000LL + (st).st_mtim.tv_nsec)
 #endif
 
+/* The calling thread's name as ps, top and a debugger show it (15 characters at most; Linux). */
+#ifdef __linux__
+#include <sys/prctl.h>
+static inline void pc_thread_name(const char* name) { prctl(PR_SET_NAME, name, 0, 0, 0); }
+#else
+static inline void pc_thread_name(const char* name) { (void)name; }
+#endif
+
 /* setenv(name, value, 1) and unsetenv(name): Windows has _putenv_s (an
  * empty value removes the variable). */
 static inline int pc_setenv(const char* name, const char* value)
@@ -59,6 +67,27 @@ static inline int pc_replace_file(const char* temp, const char* path)
     }
 #else
     return rename(temp, path);
+#endif
+}
+
+/* A change stamp for a file: its modification time in ns plus its size, 0
+ * when it is missing. On Windows stat() runs a directory search per call
+ * (FindFirstFile), several times slower than reading the attributes, and the
+ * renderer looks at hundreds of files (materials::poll). */
+static inline long long pc_file_stamp(const char* path)
+{
+#ifdef _WIN32
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a))
+        return 0;
+    long long t = (long long)(((unsigned long long)a.ftLastWriteTime.dwHighDateTime << 32) | a.ftLastWriteTime.dwLowDateTime);
+    long long size = (long long)(((unsigned long long)a.nFileSizeHigh << 32) | a.nFileSizeLow);
+    return (t - 116444736000000000LL) * 100 + size; /* 100 ns ticks since 1601 -> ns since 1970 */
+#else
+    struct stat st;
+    if (stat(path, &st))
+        return 0;
+    return PC_MTIME_NS(st) + st.st_size;
 #endif
 }
 

@@ -6,6 +6,52 @@ normals) and whether it is metal. The emissive
 texels ([Emissive.md](Emissive.md)) are the first consumer; the layout and
 the loader are meant for every channel.
 
+## Importing TextureCan sets
+
+Download ZIPs **by hand in a browser** from the pages listed in
+`pc/assets/materials/texturecan-manifest.json` (start with 1K). The site refuses
+scripted requests with HTTP 406; there is no downloader or HTTP code in the import
+tool. Only manifest-listed texture slugs are accepted.
+
+The external cache defaults to `$ROOD_TEXTURECAN_CACHE`, then
+`$XDG_CACHE_HOME/rood-boi/texturecan`, then `~/.cache/rood-boi/texturecan`.
+Every command accepts `--cache DIR`; the cache must be outside the checkout.
+
+```sh
+python3 pc/tools/texturecan_import.py import /tmp/metal_0067_1k_AdqCdW.zip
+python3 pc/tools/texturecan_import.py stats
+python3 pc/tools/texturecan_import.py suggest
+```
+
+Dependencies are Python, numpy and Pillow. Import safely extracts each archive to
+`<cache>/<asset id>/<resolution>/<payload sha256>/files`, retains `payload.zip`,
+and writes `receipt.json`: exact payload hash, file dimensions/channels/bit depth,
+map kinds, GL/DX normal convention and the manifest's licence evidence. Unlabelled
+normals use the site's documented DX default and are marked as inferred.
+
+`stats` writes `statistics.json` beside each receipt and prints roughness/metallic
+mean, population standard deviation and p10/p50/p90; height median/p10/p90; and
+normal slope variance (X/Z and Y/Z, GL/Y+ convention). Maps are linear data with
+no sRGB transform. Results describe the whole map, with no crop or bare-metal/oxide
+mask; normal samples with Z <= 1e-6 are excluded and counted. Scalar PNG16 precision
+is retained; multichannel 16-bit images that Pillow would truncate are refused.
+`suggest` prints each `game_*` preset's current values beside measurements of its
+source asset ids, explicitly marking missing imports. It refreshes cached stats
+but never edits presets. A person reviews proxies, masks and captures before
+adopting values; retain the artistic metal cap.
+
+`derive [ID...]` builds the renderer's detail tile of each imported set (or those
+named) into `<receipt dir>/derived/detail-v1/` (`tile.png`, `tile.json`): 256x256,
+the surface slope and the roughness minus its mean (so the modulation averages 0),
+each scaled to use the 8 bits (the polished metals' normal maps are far below one
+8-bit normal step), 16-bit normals read at full depth, averaged down from the 1K
+maps. `--crop X Y SIZE` takes a part of a map that does not tile. Used by
+[material detail](#material-detail-texturecan-normal-and-roughness).
+
+Nothing from the cache is ever committed: ZIPs, images, receipts, statistics and
+derived outputs stay external. The repository carries only the manifest, presets,
+steering and tools. Imported colour maps never enter the game's colour path.
+
 ## Layout
 
 A map belongs to a **texture**, named by its content key: the fixture
@@ -17,8 +63,10 @@ everywhere the texture is drawn.
 
 ```
 <materials>/<key>/emissive.png     how much each texel glows (0 none, 255 fully)
+<materials>/<key>/emissive_rgb.png each texel's glow colour (RGB8; absent or 0,0,0: the entry's; Emissive.md)
 <materials>/<key>/height.png       height: 0 lowest, 255 highest (the relief)
 <materials>/<key>/metal.png        metal: 0 dielectric, 255 bare metal
+<materials>/<key>/detail.png       material detail: the binding id of each texel (0 none), detail_cover.png its coverage
 <materials>/<key>/roughness.png    roughness: 0 mirror, 255 fully rough
 ```
 
@@ -44,7 +92,7 @@ everywhere the texture is drawn.
   user's, else the shipped one, else the baked one) and reloads a file that changed on disk
   (`poll()`, about once a second: mtime and size), so a map painted in an
   outside editor shows live. Consumers ask for the channels they know
-  (`known_channel`: `emissive`, `roughness`, `height`, `metal`). Blank
+  (`known_channel`: `emissive`, `emissive_rgb` (RGB8, the only three-byte map), `roughness`, `height`, `metal`). Blank
   templates: roughness 255, height 128 (flat, room to carve down or raise),
   the rest 0.
 
@@ -90,6 +138,10 @@ with `pc/tools/check_material_maps.py`) lets only
 `pc/assets/materials/<10-hex-digit key>/<allowed channel>.png` through, and
 only as single-channel grayscale PNGs of at most 256 x 256; every other
 image still fails the publish. References never leave the export folder.
+
+## Shipped weapon materials
+
+`pc/assets/materials/catalog.json` also holds 13,930 entries (`where: weapon_materials`) for every weapon blade and shield in the game materials it comes in: one per texture of a model and palette (`PT-<texture key>-m<model key>-c<palette key>`, `match {key, size, clut}`, `object {models}`), with their maps in `<texture key>/@m<model key>-c<palette key>/{metal,roughness}.png` (26,032 flat, single-channel files, 2.2 MB: a layer's mask times one value, nothing of the texture's brightness or colour). The user's layer wins by entry id and by map file; `find_object_match` indexes entries that name content-keyed models only. How they are made and why they hold no art: `Material_Agent.md`, "Shipped". `check_material_maps.py` and `publish.sh` allow the `@<object>` folder.
 
 ## Roughness and the catalog
 
@@ -142,7 +194,11 @@ specular 0.5); organic: `foliage` (0.7, specular 0.7: leaves, a faint waxy
 sheen, no relief: they are cut-outs), `grass` (0.9, specular 0.6,
 auto_height, bump 0.5), `earth` (0.95, specular 0.7, auto_height, bump
 0.6), `bark` (0.88, specular 0.8, auto_height, bump 1.2: deep furrows),
-`moss` (0.97, specular 0.5, auto_height, bump 0.4).
+`moss` (0.97, specular 0.5, auto_height, bump 0.4); `paper` (0.9, specular 0.6, no auto_height, bump 0: flat printed pages).
+
+The council table's printed pages (zone 20 room 0, the title's attract cutscene; M017-M027) have entries of their own, `paper`:
+the eleven textures of their palette are the pages', and a palette entry for it (flagstone, in a review) gave the print an estimated
+relief. A texture's own entry wins over a palette entry of any layer, so the pages stay flat paper whatever the palette says.
 
 The seeded entries (M001-M011) are provisional (`review: "new"`): wet stone
 in the rain (the manor courtyard 2/0, Snowfly Forest 40/13), a damp cellar
@@ -160,7 +216,7 @@ the boxes overlap M010's and M011's texels, so their maps are M010's and
 M011's hand-made maps re-cut to the box: the same texels, studs metal), and
 the glyph tile (M016, `flagstone`). With the door's M010/M011 that is 96%
 of the textured view; the rest is the black void beyond the walls (a 1 x 1
-box), Ashley (actor materials: Next) and the lantern. The look, on Vulkan
+box), Ashley and the lantern. The look, on Vulkan
 from the game camera: without a dynamic light about 3% of the pixels
 change by more than 4 levels (mean 1 level): the floor and walls take a
 faint sheen of the baked lantern light and their mortar seams a little
@@ -178,7 +234,7 @@ keyed by one frame's colours matched only on the frames that showed them, and
 the material switched on and off (the bulk-accepted review entries were keyed
 by whatever frame the survey saw).
 
-Decision (mine, the palette-flicker worker, 2026-10-31): **a CLUT slot (colour depth and
+**A CLUT slot (colour depth and
 CLUT position) is one palette while the player stays in a room, whatever its
 colours do.** Every frame the drawn palettes' colours are read (cheap: a
 comparison per slot; hashed only when they change); each key a slot shows is
@@ -192,17 +248,13 @@ applies from the first frame its colours appear and then stays. Its
 that flashes or cycles now and then: its resting colours); the survey, the
 Material review's proposals, the picker (Accept, Details > Material, the
 Inspector), the review's highlight and Focus name and find a palette by it.
-Entries written before (by any variant) keep working without being accepted
-again: they apply as soon as that variant is drawn. A palette that never
-animates has one variant, its key: matching is exactly as before (the frames
-and uses in the Keep 29/3 and the Catacombs 13/3 are byte-identical with
-the user's 399 entries, GL and Vulkan). Not covered: a palette whose slot the
+An entry keyed by any variant applies as soon as that variant is drawn. A palette
+that never animates has one variant, its key. Not covered: a palette whose slot the
 game refills with unrelated art in the same room (its variants then include
 both).
 `material_palette_anim_smoke` checks it.
 
-Emissive entries' `clut` follow the same rule (the emissive-palettes
-worker, 2026-10-31): a match's palette is met when it names the colours now
+Emissive entries' `clut` follow the same rule: a match's palette is met when it names the colours now
 or any variant of the use's slot, a slot's new variant has its textures
 matched again at once (the last matching entry winning as ever), and the
 emissive picker (Details > Emissive, RPC `emissive pick`'s `clut_key`, what
@@ -210,16 +262,10 @@ emissive picker (Details > Emissive, RPC `emissive pick`'s `clut_key`, what
 identity; the checkbox shows ticked for any variant. A window light pattern
 qualified by a palette (`key@palette` in `pattern_faces`) finds the slot by
 any variant too. A glow on an animated palette therefore stays on through
-the animation: in 9/0 with its enemies an entry on a slot's identity, read
-while another variant showed, was late 4 times of 4 and missing on 42 of 240
-frames before, 0 after (`emissive_palette_anim_smoke`). A slot's growth is a
+the animation (`emissive_palette_anim_smoke`). A slot's growth is a
 flag on the slot (taken by the frame's palette pass), so a look at a slot
-earlier in the frame (matching, an RPC between frames) no longer hides a new
-variant from the material planes. Rooms without animated palettes are
-unchanged: the Keep 29/3, the Catacombs 13/3, the town houses 34/0 and 35/0,
-the forge 43/0 and the magic crates 53/21 (with enemies) give the same frame
-buffer, presented image, matched emissive uses and material uses as the
-previous binary, GL and Vulkan. (Every room shows a few 4-bit slots with two
+earlier in the frame (matching, an RPC between frames) does not hide a new
+variant from the material planes. (Every room shows a few 4-bit slots with two
 variants: the colours left in the slot from before the room's own upload;
 an entry naming such a leftover could match in the new room's first frames.
 Not seen with the shipped entries.)
@@ -243,13 +289,12 @@ read as instances, losslessly and without rewriting: every preset is a root
 instance (id = its name) and every entry an instance whose parent is its
 preset and whose own values are its explicit fields; the entries that shade
 (`Entry` in `materials.h`) are derived from the assigned instances, so a
-converted layer renders exactly as before (`material_instances_smoke`; a
+converted layer renders as the catalog did (`material_instances_smoke`; a
 real layer: `pc/tests/material_migration_check.py --user FILE`, on a copy).
 Values resolve live: an instance's value is its own, else its parent's, up
 to the root, else the master's default, so editing a preset changes every
-instance under it (the one difference from the old reader, which copied a
-preset's values at parse time). An entry naming an unknown preset or parent
-is listed unresolved, makes no entry (as before) and is reported.
+instance under it. An entry naming an unknown preset or parent
+is listed unresolved, makes no entry and is reported.
 
 Edits are in memory: the two files are read on load, on Revert, on
 `material reload` and when one changes on disk, and written on Save only.
@@ -259,6 +304,17 @@ below it, so a dragged slider shows on the very next frame with no file
 read; a graph instance's value only refills the values table (the include
 is regenerated for structure only). RPC `material_instance status` counts
 the reads.
+
+The dev RPCs keep their replies small, because the shipped catalog holds
+thousands of entries. `material list` answers the switches, tunables and
+uses; its `entries` are left out unless asked: `entries: true` (all, too
+large for one reply on the shipped catalog) or an origin (`"user"`,
+`"curated"`, `"preview"`). `material_instance list` pages (`offset`,
+`limit`, a hundred by default, eight hundred with `brief`; `count` is what
+`origin` or `user: true` leaves, `total` all, `next_offset` is null at the
+end); the edit actions (`select`, `save`, `revert`, `remove`) answer the
+summary and the touched `instance`. `material_graph get` pages the graph's
+instances (`instance_count`, `next_offset`) and `values` pages the table.
 
 Writing (Save) keeps the files' layout and format: a root goes into
 `presets`, the rest into `entries` with `preset` naming the root preset at
@@ -294,7 +350,7 @@ times `bump_strength` and `material_preview_relief`; the cavity darkens the
 ambient by `bump_occlusion`); a texture drawn by another entry uses the
 instance's own painted maps. **Lit like the room** (`material_preview_room`,
 on by default): the key light is the room's light that delivers most at
-Ashley (`material_preview_room_height` units above her feet; its colour
+Ashley (`material_preview_room_height` units above his feet; its colour
 times the renderers' window (1 - x^2)^2; the environment's sun competes by
 its colour), turned into the game camera's view, times
 `material_preview_room_key`; the ambient is the game's own room light
@@ -304,9 +360,7 @@ preview's own key light (with the room's ambient); off, or with no room,
 the preview's own key light and ambient (`material_preview_light`, `_yaw`,
 `_pitch`, `_ambient`). The swatch's grey and the size are
 `material_preview_swatch` and `_size` (Graphics, RPC `graphics`). Lantern,
-candle and emissive intensities are read, never changed. It is the same
-picture on GL and Vulkan (`material_instances_smoke` compares the two runs'
-digests). RPC `material_instance` and `material_preview`: Extensions.md.
+candle and emissive intensities are read, never changed. RPC `material_instance` and `material_preview`: Extensions.md.
 
 ## Node graphs
 
@@ -388,7 +442,7 @@ the lighting is the one GGX model as ever. A structural graph edit: the
 include is rewritten and swapped in within about a second; a graph that does not generate keeps the last good file
 (and the editor outlines the node); a node file whose GLSL does not compile
 is reported by RPC `shaders` like any shader error and the last good
-pipeline stays. OpenGL draws no material response, so no graph either.
+pipeline stays.
 
 **Window > Material graph** (`pc/plugins/rood.material_graph`, Lua on
 `rood.imgui`): the node palette left, the canvas in the middle, the
@@ -647,7 +701,7 @@ and `object` (its cells drawn by object lists).
    MSAA keeps the representative sample's.
 4. **Lighting** (`scaled.frag`, the present pass): where the target says
    material, an energy-conserving GGX lobe (below) is added; elsewhere the
-   expression is the old one, untouched.
+   expression is unchanged.
 5. **Reflections** (`rt_reflect.comp`, `rt_reflect_filter.comp`, path
    tracing on): the surface pass copies the material at each GI pixel; one
    ray per pixel drawn from the GGX lobe (visible normals) brings back the
@@ -784,10 +838,8 @@ with it, Vulkan only:
   ambient (`env_ambient`, rooms where nothing traces the sky) by the same
   difference at the bent normals.
 - **Strength 0** (either term) and pixels without a relief take exactly
-  the old expressions: the frame is byte-identical to the renderer before
-  (checked against the old binary in the Keep and Snowfly Forest, preset
-  Low, and by `material_relief_smoke` against the terms on with nothing to
-  give a direction).
+  the plain expressions: the frame is unchanged (`material_relief_smoke`
+  checks it against the terms on with nothing to give a direction).
 - **Measured** (the Keep 29/3 at the game camera, no dynamic light, the
   defaults): the walls' high-pass luminance deviation rises 12-15 %, their
   mean luminance changes by under 1 %; over every material pixel of the
@@ -812,8 +864,8 @@ Materials, RPC `graphics`):
 | `relief_footprint` | texels per pixel (long side) where the relief starts to fade, gone at twice; 0: no limit | 3 |
 | `env_specular` | the baked (and indirect) light reflected as the surround, 0..1 | 1 |
 | `baked_energy` | the baked light under the material's energy split, 0..1 | 1 |
-| `relief_baked` | the relief under the game's baked light: the directional share of that light, 0..4; 0: as before (byte-identical) | 2 |
-| `relief_indirect` | the relief under the indirect light (probes, path traced) and the sky's ambient, 0..4; 0: as before | 2 |
+| `relief_baked` | the relief under the game's baked light: the directional share of that light, 0..4; 0: off | 2 |
+| `relief_indirect` | the relief under the indirect light (probes, path traced) and the sky's ambient, 0..4; 0: off | 2 |
 | `relief_reach` | world units that turn the light's relative change along the surface into its tilt (about the light's height over the surface); also sets the gradient's footprint (reach / 8, 8..64); 0: no tilt from it | 96 |
 | `relief_overhead` | the tilt toward the world's up added on walls (light from above), 0..1 | 0.6 |
 | `baked_texture_relief` | how much of a texture's own relief estimate (mortar, grain: `auto_height` entries) goes on top of a *baked* height map, which holds only what the geometry shows; 0: the bake alone | 1 |
@@ -833,17 +885,12 @@ quality > Materials, and RPC `graphics` set them):
 | `roughness_bias` | added to every roughness, -1..1 | 0 |
 | `reflection_bounces` | the path tracer's reflection rays: 0 none (the lights' highlights only), 1 the hit lit by the lights and sun, 2 plus one diffuse bounce at the hit | 1 |
 
-With no entry matching anything in view (or `specular 0`) the frame is
-byte-identical to the renderer before materials (checked with captures of
-the old and new binaries; `material_smoke` checks the switch and empty
-catalogs). View modes for debugging (RPC `graphics view_mode`): 6 the
+With no entry matching anything in view (or `specular 0`) the frame has no
+material response (`material_smoke` checks the switch and empty catalogs). View modes for debugging (RPC `graphics view_mode`): 6 the
 material target, 7 the specular term alone, 8 the traced reflections, 9
 the shading normals with the relief (world xyz as rgb), 10 the cavities.
 
-**OpenGL** draws no material response, relief or metal: the catalog and
-the maps match (RPC, the editor, the planes on the CPU) but the GL
-G-buffer has no material target and the GL present pass is unchanged
-(material_smoke checks the frame is identical). Rooms without dynamic lights show no highlights either
+Rooms without dynamic lights show no highlights either
 (the game's baked light has no direction).
 
 ## The key light
@@ -851,7 +898,7 @@ G-buffer has no material target and the GL present pass is unchanged
 The baked maps only shade light that has a direction, and most of a room's light does not: the PS1's vertex colours ignore
 normals, and some rooms (City Walls South) have no dynamic light at all. The key light is a soft, directional light per room
 whose main job is to **show the relief**: by default it only reshapes the room's own light by the normal map and adds nothing
-to its brightness, so the original art's lighting and mood stay. Vulkan only (OpenGL draws no relief or material).
+to its brightness, so the original art's lighting and mood stay. Vulkan only.
 
 - **Relief share** (`key_relief`, 0..1, default 1). With share `k` the light reshapes the baked, indirect and sky light by the
   relief: `1 + k G I dot(n_s - n, l)` per unit of flat area (`G` the gain, `I` the intensity, `l` the light's direction,
@@ -885,6 +932,43 @@ to its brightness, so the original art's lighting and mood stay. Vulkan only (Op
 - **Not touched.** Lanterns, candles, glows and every emissive's intensity; the dynamic lights' own relief; shadows,
   GI and the traced reflections' rays.
 
+## Material detail (TextureCan normal and roughness)
+
+Fine surface detail from the CC0 TextureCan sets on top of the game's own material, weapons first
+(design: `docs/plans/2026-12-04-material-detail.md`). It is a bent normal and a moved roughness, nothing else: the
+game's colour, the metal, the emissive and every light are untouched, and the tile is read nearest (no filtering).
+
+- **Data.** `pc/assets/materials/material-detail.json` (your `material-detail.json` in the user lighting folder over it):
+  `defaults` (`enabled`, `fade_start`/`fade_end` in tile texels per pixel, `distance_near`/`distance_far`, `strength`,
+  `roughness`) and `bindings` (`id` 1..255, never renumbered, what the baked map stores; `name`; `set`, the TextureCan
+  asset id; `slope_rms` and `roughness_std`, the strength: the rms slope and the roughness modulation's standard deviation
+  at full coverage; `max_gain`; `roughness_min`/`max`; `tile_units`, model-space units per tile repeat; `along`, the
+  axis the tile's long direction follows). Presets name a binding (`"detail_binding": "hagane"`: `game_hagane`, `game_damascus`,
+  `game_iron`, `game_bronze`, `game_wood`); applying one puts it on the layer; the stack file keeps the name.
+- **Tiles** come from `texturecan_import.py derive` in the external cache; a binding whose set has no tile there does
+  nothing (the log says so once). Nothing from the cache is in the repository.
+- **The bake** writes `detail.png` (the binding id) and `detail_cover.png` (its coverage) beside `roughness.png` for each
+  texture, where a layer carries a binding; the strongest visible detail layer owns a texel, a plain roughness/metal
+  layer above takes coverage off it, two bindings are never blended. The slot map and the variants' map have two more
+  planes (7 and 8) for them (`PC_MATERIAL_PLANES` 9). The live preview pushes the same maps.
+- **Drawing** (Vulkan, the native lists): the vertex's model-space position goes to the fragment stage; per face the
+  dominant axis of its model-space normal picks the plane; the detail slope is carried into view space by the same
+  screen-derivative frame as the relief (the gradients add: the gradient of a sum of heights) and the roughness is moved
+  within the binding's range. The detail fades by the tile texels a pixel spans (`fade_start` to `fade_end`), the
+  relief's stretch limit and the optional distance envelope; it never blurs. The packet draws show the scalar
+  maps only.
+- **Settings** (Graphics > Lighting quality, RPC `graphics`): `material_detail` (1 on; the data's default), `material_detail_strength`,
+  `material_detail_roughness` (multipliers), `material_detail_fade_start`, `material_detail_fade_end`,
+  `material_detail_distance_near`, `material_detail_distance_far`. A negative value is "the data's" and the first frame
+  replaces it. Off, a missing tile, strength 0 and roughness 0 give the picture without the feature, exactly
+  (`pc/tests/material_detail_smoke.py`).
+- **Actors** (characters and enemies, `docs/plans/2026-12-04-actor-materials.md`): a skinned mesh carries the bind pose's
+  bone origins (`render_mesh_rest`) so the detail's coordinate is one object frame across the bone seams, not each vertex's
+  bone-local one; a bound texel with no material of its own (a dielectric) takes the bent normal with specular 0. Bindings
+  6 to 11 are for humanoid-size parts, 12 to 17 (`golem_*`) for the golems; the presets `actor_plate_*`, `actor_stone` and
+  `actor_moss` carry them. The layers are data (`actor-materials.json`, built and shipped by `pc/tools/actor_materials.py`);
+  proof on an original stand-in: `pc/tests/actor_detail_smoke.py`.
+
 ## Materials by object
 
 An entry may be keyed by an object as well as by texture or palette (plan in
@@ -903,9 +987,9 @@ draw: a polygon of the object carries a **variant** (a 16-bit vertex attribute, 
 use); the variant's seven planes (made as a use's, with the entry's values) sit box-relative in a second image,
 `vk_hw.variants` (R8_UINT, 4096 wide, grown on demand up to the device's limit): rows 0-127 hold an 8-byte record per
 variant (box origin and size, cells' place), the planes below are shelf-packed. `variant_texel` (`native_frag.glsl`)
-reads it for polygons with a variant, else `material_texel` as before (a texel outside the variant's box too). Past the
+reads it for polygons with a variant, else `material_texel` (a texel outside the variant's box too). Past the
 limit the rest use the texture's own entry (log line; RPC `material list` `variants {count, rows, overflow}`). A model
-drawn with another page and CLUT over its own takes its first instance's. The packet path and OpenGL have no variants
+drawn with another page and CLUT over its own takes its first instance's. The packet path has no variants
 (as for scopes). An object entry with no texture hashes every size of texture while it exists (as a palette entry
 does).
 
@@ -940,7 +1024,7 @@ into `<key>@g<offset>` primitives and materials, and `import` writes their maps 
 `<out>/materials/<key>/@g<offset>/` (`materials::channel(key, name, object)`: the object's folder over the texture's own,
 in each layer), so the texels they share stop taking whichever baked last. `shot` writes an object entry for each such
 (texture, group) (`object {groups}`, scoped to the room), which is what gives the group its variant (Materials by object);
-a texture on a single group keeps one entry and its maps in `<key>/` as before.
+a texture on a single group keeps one entry and its maps in `<key>/`.
 
 ### A model through the same bake
 
@@ -1079,6 +1163,43 @@ stays where nothing is painted over it (the game reads that relief from the bake
 painted normal replaces the relief of its object (the game reads `normal_x.png` and `normal_y.png` from the user layer only, and
 uses them in place of the height, with the strength recorded in `normal.json` beside them: the bake's `maps.normal_strength`, so the two cannot drift). The occlusion map is kept for other tools: the game does not read it yet. Everything exported is
 game art: it stays in `pc/user` or `pc/build`, never in git.
+
+### Generated mask sources in the studio
+
+In **Material layers**, select a layer, then open **Mask source**. Each source uses the model's bind-pose geometry at
+the stack page's texel resolution.
+
+| Source | Controls and output |
+| --- | --- |
+| Ambient occlusion | Rays point out from the surface. White means open and nearby blockers darken the mask. Use **Invert** for cavities. |
+| Curvature | Convex edges brighten, concave creases darken and flat areas sit at 50%. **Radius** sets the distance from each edge as a fraction of the longest model axis. Edges use signed dihedral angles between faces joined by bind position, including across UV seams. Open and non-manifold edges contribute no curvature. |
+| Thickness | Rays point into the surface. Short hits brighten the mask. Long hits and misses darken it. A single sample follows the inward normal. Keep **Ray offset** smaller than the features you want to measure. |
+| Facing | Select **Up (−Y)**, **Down (+Y)**, either X or Z direction, or a custom vector in bind coordinates. The positive part of the dot product with the face normal is raised to **Falloff**. Higher falloff narrows the range of lit angles. |
+| Position gradient | Choose X, Y or Z and move **Start** (black) and **End** (white) within that axis's bounds. Reverse the endpoints to reverse the ramp, or match them for a hard step. An axis with zero extent samples its midpoint. |
+
+**Preview generated mask** shows the source in the layer's ID colour before multiplication by the painted mask.
+**Use full mask** fills the painted mask with white in one undoable edit, so the source controls the entire layer.
+Paint is preserved when changing the source or its settings.
+
+Bakes run in the background. The panel shows progress and the original bake time on a cache hit. **Rebuild** runs
+pending work and returns immediately if the result is ready. The stack folder stores the recipe in `stack.json` and
+the raw result in `mask-<kind>-<hash>.bin`, keyed by the bind mesh, pages, source kind and source parameters. Adjustments
+reuse the raw result. Removing the cache while the studio is closed makes it regenerate on the next open.
+
+Defaults and slider bounds come from `pc/assets/materials/mask-sources.json`. Ray offset and distance are fractions
+of the model's longest axis. Each triangle touching a texel contributes one sample at the texel centre. AO reports the
+mean nearest-hit distance divided by maximum ray distance. Thickness subtracts that same fraction from one. Both treat
+misses as maximum distance. Overlapping UV claims average. Blur stays within each connected UV island. With `v` the
+source value, adjustments are optional inversion (`v = 1 - v`), `clamp(v * intensity)`,
+`clamp((v - position) / width + 0.5)` and `black + v * (white - black)`. Bleed fills the specified rings of empty
+texels from the adjusted coverage.
+
+For RPC, use `studio {action: "layers", op: "mask_source", layer: 0, mode: "set", kind: "ao"}`. Supply `params` or
+`adjust` to patch fields. Changing `kind` starts with the new kind's defaults before applying any patches in the same
+call. Pass `source: null` to remove the source, or pass a whole recipe in `source` to replace it.
+`mode: "get"` reports the recipe and progress or the ready result's covered texel count, mean, min, max and bake
+milliseconds. Statistics cover the adjusted texels before bleed. `mode: "rebuild"` uses the current recipe and returns
+`no_op: true` on an already ready result. `get_plane` accepts `target: "generated_mask"` for the adjusted source plane.
 
 ### Painting height, metal and roughness per pixel in Aseprite (live)
 
@@ -1283,10 +1404,6 @@ palettes).
 
 ## Next
 
-- Actor materials: characters and enemies (slimes: gel, wet; armour:
-  metal) draw through the same native lists, so their textures can take
-  entries; their relief needs the same frame (it is built per pixel, so it
-  follows the animation).
 - Transparency: translucent surfaces (glass, water, slime bodies) write no
   material today (the translucent passes keep the opaque G-buffer); a
   material there needs its own pass.
@@ -1297,15 +1414,15 @@ palettes).
 
 ### Model keys (materials of a model follow the model)
 
-A model's paint used to be keyed by `m` + 8 hex digits, the hash `actor_native.c mesh_for` makes of the model and the texture page it was loaded into, so
-one character had two ids (Ashley at two pages) and a pack made on one machine might not match another. Models now also have a **content key**:
+A model's older (**legacy**) id is `m` + 8 hex digits, the hash `actor_native.c mesh_for` makes of the model and the texture page it was loaded into, so
+one character can have two ids (Ashley at two pages). A model's **content key** is
 `m` + 10 hex digits, `pc_model_content_key` (`pc/src/model_key.c`, tested by `model_key_test`), a hash of the object header, vertex groups, vertices and
 polygon records with each texture-coordinate v taken relative to the first polygon's page bits (the loader adds the texture slot's row to every v: the page
-enters a model only there). The same model has the same key at any slot, in any room, on any machine. (Spike S2: no collisions over 657 files.)
+enters a model only there). The same model has the same key at any slot, in any room, on any machine.
 
-- `object.models` in an entry takes either: a 10 digit content key, or an 8 digit legacy id. A legacy id matches the model drawn with that id (as before) and
+- `object.models` in an entry takes either: a 10 digit content key, or an 8 digit legacy id. A legacy id matches the model drawn with that id and
   any model its alias names: `<lighting>/model_aliases.json` (`$ROOD_MODEL_ALIASES`), `{"4b8870d7": "1a2b3c4d5e"}`, read with the catalogs (RPC `material
-  action=reload` re-reads it), plus the pairs the game has seen drawn this run. Map folders are the entry's own text (`<texture>/@m<id>/`), so an unmigrated tree
+  action=reload` re-reads it), plus the pairs the game has seen drawn this run. Map folders are the entry's own text (`<texture>/@m<id>/`; a texture's entry for a model that names a palette adds `-c<palette key>` (a room's group or polygon never does), `materials::entry_maps_object`, and wins over the object's entry for every palette), so an unmigrated tree
   keeps working untouched.
 - `material pick` names a model by its content key (`object.text` = `m<key>`, `object.legacy` the legacy id). `material model_ids` lists every model mesh known:
   `{legacy, content}`. `model_dump` takes either id. New exports (`paint_roundtrip.py export model`) key the package, its entries and its map folders by the content

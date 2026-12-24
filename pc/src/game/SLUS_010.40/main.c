@@ -1,5 +1,9 @@
 #include "main.h"
 #include "common.h"
+#include "pc/src/game/immediateItem.h"
+#include "pc/src/hud/ui_damage.h"
+#include "pc/src/overlay_module.h"
+#include "gpu.h"
 #include "overlay.h"
 #include "../TITLE/TITLE.PRG/22C.h"
 #include "../BATTLE/BATTLE.PRG/146C.h"
@@ -7,40 +11,56 @@
 #include "../BATTLE/BATTLE.PRG/3A1A0.h"
 #include "../ENDING/ENDING.PRG/D4.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
+extern int pc_asset_at(int lba, int* offset); /* asset_catalog.c */
+extern int pc_asset_after(int base, int sectors);
+extern int pc_overlay_kind_of(int asset); /* overlay_modules.c */
+extern int pc_module_open(int asset);
+extern const char* pc_asset_path(int id);
+void pc_queue_trace(const char* event, const char* file, int slot, int detail); /* boot_sdk.c */
+extern void pc_xa_attenuation(const unsigned char atv[4]); /* xa_audio.c: CD(L)->L, CD(L)->R, CD(R)->R, CD(R)->L */
+extern void pc_xa_stream_start(int asset);
+extern void pc_xa_stream_stop(void);
+extern void pc_unimplemented(const char*) __attribute__((noreturn));
 #include <libapi.h>
-#include <libds.h>
 #include <libetc.h>
 #include <libpad.h>
 #include <libsnd.h>
 #include <libspu.h>
 #include <libgpu.h>
-#include <rand.h>
+#include "pc/src/game_random.h"
 #include "pc/src/psx_types.h"
 #include "pc/src/gte_value.h"
+#ifdef ROOD_PC
+#endif
 
-/* Where a loaded overlay file lands (overlay.c on the PS1). The files' code is linked natively, so what is
- * read into slots 1, 2 and 4 (the main menu with the menu background after it, INITBTL, SCREFF2; the
- * submenus; EFFPURGE) is not looked at beyond the background: those slots are buffers of this program.
- * The main menu's read is 0xF000 bytes (MAINMENU.PRG's 0x9000 and the background), the largest submenu
- * file, MENUC, 0x9800. Slot 3 (the effect plug-ins) is a buffer too: native code reads their tables
- * through imports the link places in it, and no native code turns a pointer word of those files into a
- * pointer (the declared types hold none). Only slot 0 (BATTLE, ENDING) is guest RAM (T10). */
+/* Where a loaded overlay file lands (overlay.c on the PS1). The files' code and data are linked natively, so
+ * a read of an overlay file copies nothing (_readSlot), and its loader opens the module once the load is in
+ * (vs_main_openOverlay: its statics restart); the slot pointers the loaders pass are tokens. The one exception is the main menu's read
+ * (MAINMENU.PRG's 0x9000 bytes and the menu background after it, 0xF000 in all): the background is data, so slot 1
+ * is a buffer of this program. */
 static char _mainMenuSlot[0xF000] __attribute__((aligned(16)));
-static char _submenuSlot[0x9800] __attribute__((aligned(16)));
-static char _effPurgeSlot[0x4800] __attribute__((aligned(16)));
-/* The plug-ins' tables are imports placed in it by the link (imports.ld: pc_plugin_slot + their offset). */
-char pc_plugin_slot[0x9000] __attribute__((aligned(16)));
-_Static_assert(VS_MAIN_HEAP_SIZE == ROOD_HEAP_SIZE, "the heap arena: psx_types.h and main.h agree");
-static char _overlaySlot[0x8E000] __attribute__((aligned(16)));
-void* const vs_overlay_slots[5] = { _overlaySlot, _mainMenuSlot, _submenuSlot,
-    pc_plugin_slot, _effPurgeSlot };
+static char _noSlot[16];
+/* Whether slot 0 holds BATTLE.PRG (not TITLE or ENDING): ui_text.c's small-capital font. */
+int pc_battle_overlay_loaded;
+void* const vs_overlay_slots[5] = { _noSlot, _mainMenuSlot, _noSlot, _noSlot, _noSlot };
 
 typedef struct {
-    int unk0[2];
+    int active;
+    int level;
+    int levelStep;
+    int targetLevel;
+} padMotorLevel_t;
+
+typedef struct {
+    int mixedLevels[2];
     u_short active;
     u_short ownerTag;
     char* pattern;
-    int unk10[10];
+    padMotorLevel_t smallMotor;
+    int smallMotorCursor;
+    int smallMotorTicks;
+    padMotorLevel_t largeMotor;
 } padAct_t;
 
 typedef struct {
@@ -95,50 +115,19 @@ typedef struct {
 
 enum diskState_e {
     diskIdle = 0,
-    diskSeekReady = 1,
-    diskReadReady = 2,
-    diskReadError = 4,
-    diskReadInit = 5,
     diskReadXaInit = 6,
     diskStreamXa = 7,
-    diskCommandFailed = 8,
     diskStreamXaEnd = 9,
-};
-
-enum cdBufferModes_e {
-    cdBufferModeNone = 0,
-    cdBufferModeBuffered = 1,
-    cdBufferModeManual = 2,
 };
 
 typedef struct {
     char state;
-    char unk1;
-    char unk2;
-    char failureCount;
-    u_int sectorsReceived;
-    u_int sectorCount;
-    int cdSector;
-    int byteCount;
-    void* vram;
-    DslFILTER pcm;
-    DslLOC cdLoc;
-    int commandId;
-    int unk24;
-    int unk28;
-    enum cdBufferModes_e bufferMode;
-    u_int sectorBufIndex;
-    int bufferedSectors;
-    u_int ringSectorsWritten;
-    u_int ringWriteIndex;
-    u_int ringBufIndex;
-    int framesSinceLastRead;
+    int xaAsset;  /* the stream asset being played, and the disc volume word it began with */
+    int xaVolume;
 } vs_main_disk_t;
 
-void __main(void);
-static void _unlockPadModeSwitch(void);
-static void _padResetDefaults(int, char[34]);
 static void _padSetActData(int arg0, int arg1, int arg2);
+
 static void _initCdQueue(void);
 static void _diskReset(void);
 static void _processCdQueue(void);
@@ -157,112 +146,111 @@ extern u_long _nowLoading_data[];
 
 char vs_input_vibrationPresets[] = { 1, 0, 0, 0, 8, 0, 0, 0, 7, 6, 0, 4, 1, 0, 0, 1, 17, 8, 2, 6, 255, 0,
     0, 0 };
-char _actParams[] = { 0, 1, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0 };
 int vs_main_titleScreenCount = 0;
 int vs_render_isFrameStepPaused = 0;
-int _soundLBAs[] = { VS_WAVE0000_DAT_LBA, VS_WAVE0001_DAT_LBA, VS_WAVE0002_DAT_LBA,
-    VS_WAVE0003_DAT_LBA, VS_WAVE0004_DAT_LBA, VS_WAVE0005_DAT_LBA, VS_WAVE0006_DAT_LBA,
-    VS_WAVE0007_DAT_LBA, VS_WAVE0008_DAT_LBA, VS_WAVE0009_DAT_LBA, VS_WAVE0010_DAT_LBA,
-    VS_WAVE0011_DAT_LBA, VS_WAVE0012_DAT_LBA, VS_WAVE0013_DAT_LBA, VS_WAVE0014_DAT_LBA,
-    VS_WAVE0015_DAT_LBA, VS_WAVE0016_DAT_LBA, VS_WAVE0017_DAT_LBA, VS_WAVE0018_DAT_LBA,
-    VS_WAVE0019_DAT_LBA, VS_WAVE0020_DAT_LBA, VS_WAVE0021_DAT_LBA, VS_WAVE0022_DAT_LBA,
-    VS_WAVE0023_DAT_LBA, VS_WAVE0024_DAT_LBA, VS_WAVE0025_DAT_LBA, VS_WAVE0026_DAT_LBA,
-    VS_WAVE0027_DAT_LBA, VS_WAVE0028_DAT_LBA, VS_WAVE0029_DAT_LBA, VS_WAVE0030_DAT_LBA,
-    VS_WAVE0031_DAT_LBA, VS_WAVE0032_DAT_LBA, VS_WAVE0033_DAT_LBA, VS_WAVE0034_DAT_LBA,
-    VS_WAVE0035_DAT_LBA, VS_WAVE0036_DAT_LBA, VS_WAVE0037_DAT_LBA, VS_WAVE0038_DAT_LBA,
-    VS_WAVE0039_DAT_LBA, VS_WAVE0040_DAT_LBA, VS_WAVE0041_DAT_LBA, VS_WAVE0042_DAT_LBA,
-    VS_WAVE0043_DAT_LBA, VS_WAVE0044_DAT_LBA, VS_WAVE0045_DAT_LBA, VS_WAVE0046_DAT_LBA,
-    VS_WAVE0047_DAT_LBA, VS_WAVE0048_DAT_LBA, VS_WAVE0049_DAT_LBA, VS_WAVE0050_DAT_LBA,
-    VS_WAVE0051_DAT_LBA, VS_WAVE0052_DAT_LBA, VS_WAVE0053_DAT_LBA, VS_WAVE0054_DAT_LBA,
-    VS_WAVE0055_DAT_LBA, VS_WAVE0056_DAT_LBA, VS_WAVE0057_DAT_LBA, VS_WAVE0058_DAT_LBA,
-    VS_WAVE0059_DAT_LBA, VS_WAVE0060_DAT_LBA, VS_WAVE0061_DAT_LBA, VS_WAVE0062_DAT_LBA,
-    VS_WAVE0063_DAT_LBA, VS_WAVE0064_DAT_LBA, VS_WAVE0065_DAT_LBA, VS_WAVE0066_DAT_LBA,
-    VS_WAVE0067_DAT_LBA, VS_WAVE0068_DAT_LBA, VS_WAVE0069_DAT_LBA, VS_WAVE0070_DAT_LBA,
-    VS_WAVE0071_DAT_LBA, VS_WAVE0072_DAT_LBA, VS_WAVE0073_DAT_LBA, VS_WAVE0074_DAT_LBA,
-    VS_WAVE0075_DAT_LBA, VS_WAVE0076_DAT_LBA, VS_WAVE0077_DAT_LBA, VS_WAVE0078_DAT_LBA,
-    VS_WAVE0079_DAT_LBA, VS_WAVE0080_DAT_LBA, VS_WAVE0081_DAT_LBA, VS_WAVE0082_DAT_LBA,
-    VS_WAVE0083_DAT_LBA, VS_WAVE0084_DAT_LBA, VS_WAVE0085_DAT_LBA, VS_WAVE0086_DAT_LBA,
-    VS_WAVE0087_DAT_LBA, VS_WAVE0088_DAT_LBA, VS_WAVE0089_DAT_LBA, VS_WAVE0090_DAT_LBA,
-    VS_WAVE0091_DAT_LBA, VS_WAVE0092_DAT_LBA, VS_WAVE0093_DAT_LBA, VS_WAVE0094_DAT_LBA,
-    VS_WAVE0095_DAT_LBA, VS_WAVE0096_DAT_LBA, VS_WAVE0097_DAT_LBA, VS_WAVE0098_DAT_LBA,
-    VS_WAVE0099_DAT_LBA };
-int _musicLBAs[] = { VS_MUSIC000_DAT_LBA, VS_MUSIC001_DAT_LBA, VS_MUSIC002_DAT_LBA,
-    VS_MUSIC003_DAT_LBA, VS_MUSIC004_DAT_LBA, VS_MUSIC005_DAT_LBA, VS_MUSIC006_DAT_LBA,
-    VS_MUSIC007_DAT_LBA, VS_MUSIC008_DAT_LBA, VS_MUSIC009_DAT_LBA, VS_MUSIC010_DAT_LBA,
-    VS_MUSIC011_DAT_LBA, VS_MUSIC012_DAT_LBA, VS_MUSIC013_DAT_LBA, VS_MUSIC014_DAT_LBA,
-    VS_MUSIC015_DAT_LBA, VS_MUSIC016_DAT_LBA, VS_MUSIC017_DAT_LBA, VS_MUSIC018_DAT_LBA,
-    VS_MUSIC019_DAT_LBA, VS_MUSIC020_DAT_LBA, VS_MUSIC021_DAT_LBA, VS_MUSIC022_DAT_LBA,
-    VS_MUSIC023_DAT_LBA, VS_MUSIC024_DAT_LBA, VS_MUSIC025_DAT_LBA, VS_MUSIC026_DAT_LBA,
-    VS_MUSIC027_DAT_LBA, VS_MUSIC028_DAT_LBA, VS_MUSIC029_DAT_LBA, VS_MUSIC030_DAT_LBA,
-    VS_MUSIC031_DAT_LBA, VS_MUSIC032_DAT_LBA, VS_MUSIC033_DAT_LBA, VS_MUSIC034_DAT_LBA,
-    VS_MUSIC035_DAT_LBA, VS_MUSIC036_DAT_LBA, VS_MUSIC037_DAT_LBA, VS_MUSIC038_DAT_LBA,
-    VS_MUSIC039_DAT_LBA, VS_MUSIC040_DAT_LBA, VS_MUSIC041_DAT_LBA, VS_MUSIC042_DAT_LBA,
-    VS_MUSIC043_DAT_LBA, VS_MUSIC044_DAT_LBA, VS_MUSIC045_DAT_LBA, VS_MUSIC046_DAT_LBA,
-    VS_MUSIC047_DAT_LBA, VS_MUSIC048_DAT_LBA, VS_MUSIC049_DAT_LBA, VS_MUSIC050_DAT_LBA,
-    VS_MUSIC051_DAT_LBA, VS_MUSIC052_DAT_LBA, VS_MUSIC053_DAT_LBA, VS_MUSIC054_DAT_LBA,
-    VS_MUSIC055_DAT_LBA, VS_MUSIC056_DAT_LBA, VS_MUSIC057_DAT_LBA, VS_MUSIC058_DAT_LBA,
-    VS_MUSIC059_DAT_LBA, VS_MUSIC060_DAT_LBA, VS_MUSIC061_DAT_LBA, VS_MUSIC062_DAT_LBA,
-    VS_MUSIC063_DAT_LBA, VS_MUSIC064_DAT_LBA, VS_MUSIC065_DAT_LBA, VS_MUSIC066_DAT_LBA,
-    VS_MUSIC067_DAT_LBA, VS_MUSIC068_DAT_LBA, VS_MUSIC069_DAT_LBA, VS_MUSIC070_DAT_LBA,
-    VS_MUSIC071_DAT_LBA, VS_MUSIC072_DAT_LBA, VS_MUSIC073_DAT_LBA, VS_MUSIC074_DAT_LBA,
-    VS_MUSIC075_DAT_LBA, VS_MUSIC076_DAT_LBA, VS_MUSIC077_DAT_LBA, VS_MUSIC078_DAT_LBA,
-    VS_MUSIC079_DAT_LBA, VS_MUSIC080_DAT_LBA, VS_MUSIC081_DAT_LBA, VS_MUSIC082_DAT_LBA,
-    VS_MUSIC083_DAT_LBA, VS_MUSIC084_DAT_LBA, VS_MUSIC085_DAT_LBA, VS_MUSIC086_DAT_LBA,
-    VS_MUSIC087_DAT_LBA, VS_MUSIC088_DAT_LBA, VS_MUSIC089_DAT_LBA, VS_MUSIC090_DAT_LBA,
-    VS_MUSIC091_DAT_LBA, VS_MUSIC092_DAT_LBA, VS_MUSIC093_DAT_LBA, VS_MUSIC094_DAT_LBA,
-    VS_MUSIC095_DAT_LBA, VS_MUSIC096_DAT_LBA, VS_MUSIC097_DAT_LBA, VS_MUSIC098_DAT_LBA,
-    VS_MUSIC099_DAT_LBA, VS_MUSIC100_DAT_LBA, VS_MUSIC101_DAT_LBA, VS_MUSIC100_DAT_LBA,
-    VS_MUSIC100_DAT_LBA, VS_MUSIC100_DAT_LBA, VS_MUSIC100_DAT_LBA, VS_MUSIC100_DAT_LBA,
-    VS_MUSIC100_DAT_LBA, VS_MUSIC100_DAT_LBA, VS_MUSIC100_DAT_LBA, VS_MUSIC110_DAT_LBA,
-    VS_MUSIC111_DAT_LBA, VS_MUSIC112_DAT_LBA, VS_MUSIC113_DAT_LBA, VS_MUSIC114_DAT_LBA,
-    VS_MUSIC115_DAT_LBA, VS_MUSIC116_DAT_LBA, VS_MUSIC117_DAT_LBA, VS_MUSIC118_DAT_LBA,
-    VS_MUSIC119_DAT_LBA, VS_MUSIC120_DAT_LBA, VS_MUSIC121_DAT_LBA, VS_MUSIC122_DAT_LBA,
-    VS_MUSIC123_DAT_LBA, VS_MUSIC124_DAT_LBA, VS_MUSIC125_DAT_LBA, VS_MUSIC126_DAT_LBA,
-    VS_MUSIC127_DAT_LBA, VS_MUSIC128_DAT_LBA, VS_MUSIC129_DAT_LBA, VS_MUSIC130_DAT_LBA,
-    VS_MUSIC131_DAT_LBA, VS_MUSIC132_DAT_LBA, VS_MUSIC133_DAT_LBA, VS_MUSIC134_DAT_LBA,
-    VS_MUSIC135_DAT_LBA, VS_MUSIC136_DAT_LBA, VS_MUSIC137_DAT_LBA, VS_MUSIC138_DAT_LBA,
-    VS_MUSIC139_DAT_LBA, VS_MUSIC140_DAT_LBA, VS_MUSIC141_DAT_LBA, VS_MUSIC142_DAT_LBA,
-    VS_MUSIC143_DAT_LBA, VS_MUSIC144_DAT_LBA, VS_MUSIC145_DAT_LBA, VS_MUSIC146_DAT_LBA,
-    VS_MUSIC147_DAT_LBA, VS_MUSIC148_DAT_LBA, VS_MUSIC149_DAT_LBA, VS_MUSIC150_DAT_LBA,
-    VS_MUSIC151_DAT_LBA, VS_MUSIC152_DAT_LBA, VS_MUSIC153_DAT_LBA, VS_MUSIC154_DAT_LBA,
-    VS_MUSIC155_DAT_LBA, VS_MUSIC156_DAT_LBA, VS_MUSIC157_DAT_LBA, VS_MUSIC158_DAT_LBA,
-    VS_MUSIC159_DAT_LBA, VS_MUSIC160_DAT_LBA, VS_MUSIC161_DAT_LBA, VS_MUSIC162_DAT_LBA,
-    VS_MUSIC163_DAT_LBA, VS_MUSIC164_DAT_LBA, VS_MUSIC165_DAT_LBA, VS_MUSIC166_DAT_LBA,
-    VS_MUSIC167_DAT_LBA, VS_MUSIC168_DAT_LBA, VS_MUSIC169_DAT_LBA, VS_MUSIC170_DAT_LBA,
-    VS_MUSIC171_DAT_LBA, VS_MUSIC172_DAT_LBA, VS_MUSIC173_DAT_LBA, VS_MUSIC174_DAT_LBA,
-    VS_MUSIC175_DAT_LBA, VS_MUSIC176_DAT_LBA, VS_MUSIC177_DAT_LBA, VS_MUSIC178_DAT_LBA,
-    VS_MUSIC179_DAT_LBA, VS_MUSIC180_DAT_LBA, VS_MUSIC181_DAT_LBA, VS_MUSIC182_DAT_LBA,
-    VS_MUSIC183_DAT_LBA, VS_MUSIC184_DAT_LBA, VS_MUSIC185_DAT_LBA, VS_MUSIC186_DAT_LBA,
-    VS_MUSIC187_DAT_LBA, VS_MUSIC188_DAT_LBA, VS_MUSIC189_DAT_LBA, VS_MUSIC190_DAT_LBA,
-    VS_MUSIC191_DAT_LBA, VS_MUSIC192_DAT_LBA, VS_MUSIC193_DAT_LBA, VS_MUSIC194_DAT_LBA,
-    VS_MUSIC195_DAT_LBA, VS_MUSIC196_DAT_LBA, VS_MUSIC197_DAT_LBA, VS_MUSIC198_DAT_LBA,
-    VS_MUSIC199_DAT_LBA };
-int _seLBAs[] = { VS_SEP00000_DAT_LBA, VS_SEP00001_DAT_LBA, VS_SEP00002_DAT_LBA,
-    VS_SEP00003_DAT_LBA, VS_SEP00004_DAT_LBA, VS_SEP00005_DAT_LBA, VS_SEP00006_DAT_LBA,
-    VS_SEP00007_DAT_LBA, VS_SEP00008_DAT_LBA, VS_SEP00009_DAT_LBA, VS_SEP00010_DAT_LBA,
-    VS_SEP00011_DAT_LBA, VS_SEP00012_DAT_LBA, VS_SEP00013_DAT_LBA, VS_SEP00014_DAT_LBA,
-    VS_SEP00015_DAT_LBA, VS_SEP00016_DAT_LBA, VS_SEP00017_DAT_LBA, VS_SEP00018_DAT_LBA,
-    VS_SEP00019_DAT_LBA, VS_SEP00020_DAT_LBA, VS_SEP00021_DAT_LBA, VS_SEP00022_DAT_LBA,
-    VS_SEP00023_DAT_LBA, VS_SEP00024_DAT_LBA, VS_SEP00025_DAT_LBA, VS_SEP00026_DAT_LBA,
-    VS_SEP00027_DAT_LBA, VS_SEP00028_DAT_LBA, VS_SEP00029_DAT_LBA, VS_SEP00030_DAT_LBA,
-    VS_SEP00031_DAT_LBA, VS_SEP00032_DAT_LBA, VS_SEP00033_DAT_LBA, VS_SEP00034_DAT_LBA,
-    VS_SEP00035_DAT_LBA, VS_SEP00036_DAT_LBA, VS_SEP00037_DAT_LBA, VS_SEP00038_DAT_LBA,
-    VS_SEP00039_DAT_LBA, VS_SEP00040_DAT_LBA, VS_SEP00041_DAT_LBA, VS_SEP00042_DAT_LBA,
-    VS_SEP00043_DAT_LBA, VS_SEP00044_DAT_LBA, VS_SEP00045_DAT_LBA, VS_SEP00046_DAT_LBA,
-    VS_SEP00047_DAT_LBA, VS_SEP00048_DAT_LBA, VS_SEP00049_DAT_LBA, VS_SEP00050_DAT_LBA,
-    VS_SEP00051_DAT_LBA, VS_SEP00052_DAT_LBA, VS_SEP00053_DAT_LBA, VS_SEP00054_DAT_LBA,
-    VS_SEP00055_DAT_LBA, VS_SEP00056_DAT_LBA, VS_SEP00057_DAT_LBA, VS_SEP00058_DAT_LBA,
-    VS_SEP00059_DAT_LBA, VS_SEP00060_DAT_LBA, VS_SEP00061_DAT_LBA, VS_SEP00062_DAT_LBA,
-    VS_SEP00063_DAT_LBA, VS_SEP00064_DAT_LBA, VS_SEP00065_DAT_LBA, VS_SEP00066_DAT_LBA,
-    VS_SEP00067_DAT_LBA, VS_SEP00068_DAT_LBA, VS_SEP00069_DAT_LBA, VS_SEP00070_DAT_LBA,
-    VS_SEP00071_DAT_LBA, VS_SEP00072_DAT_LBA, VS_SEP00073_DAT_LBA, VS_SEP00074_DAT_LBA,
-    VS_SEP00075_DAT_LBA, VS_SEP00076_DAT_LBA, VS_SEP00077_DAT_LBA, VS_SEP00078_DAT_LBA,
-    VS_SEP00079_DAT_LBA, VS_SEP00080_DAT_LBA, VS_SEP00081_DAT_LBA, VS_SEP00082_DAT_LBA,
-    VS_SEP00083_DAT_LBA, VS_SEP00084_DAT_LBA, VS_SEP00085_DAT_LBA, VS_SEP00086_DAT_LBA,
-    VS_SEP00087_DAT_LBA, VS_SEP00088_DAT_LBA, VS_SEP00089_DAT_LBA, VS_SEP00090_DAT_LBA,
-    VS_SEP00091_DAT_LBA, VS_SEP00092_DAT_LBA, VS_SEP00093_DAT_LBA, VS_SEP00094_DAT_LBA,
-    VS_SEP00095_DAT_LBA, VS_SEP00096_DAT_LBA, VS_SEP00097_DAT_LBA, VS_SEP00098_DAT_LBA,
-    VS_SEP00099_DAT_LBA };
+int _soundAssets[] = { VS_WAVE0000_DAT_ASSET, VS_WAVE0001_DAT_ASSET, VS_WAVE0002_DAT_ASSET,
+    VS_WAVE0003_DAT_ASSET, VS_WAVE0004_DAT_ASSET, VS_WAVE0005_DAT_ASSET, VS_WAVE0006_DAT_ASSET,
+    VS_WAVE0007_DAT_ASSET, VS_WAVE0008_DAT_ASSET, VS_WAVE0009_DAT_ASSET, VS_WAVE0010_DAT_ASSET,
+    VS_WAVE0011_DAT_ASSET, VS_WAVE0012_DAT_ASSET, VS_WAVE0013_DAT_ASSET, VS_WAVE0014_DAT_ASSET,
+    VS_WAVE0015_DAT_ASSET, VS_WAVE0016_DAT_ASSET, VS_WAVE0017_DAT_ASSET, VS_WAVE0018_DAT_ASSET,
+    VS_WAVE0019_DAT_ASSET, VS_WAVE0020_DAT_ASSET, VS_WAVE0021_DAT_ASSET, VS_WAVE0022_DAT_ASSET,
+    VS_WAVE0023_DAT_ASSET, VS_WAVE0024_DAT_ASSET, VS_WAVE0025_DAT_ASSET, VS_WAVE0026_DAT_ASSET,
+    VS_WAVE0027_DAT_ASSET, VS_WAVE0028_DAT_ASSET, VS_WAVE0029_DAT_ASSET, VS_WAVE0030_DAT_ASSET,
+    VS_WAVE0031_DAT_ASSET, VS_WAVE0032_DAT_ASSET, VS_WAVE0033_DAT_ASSET, VS_WAVE0034_DAT_ASSET,
+    VS_WAVE0035_DAT_ASSET, VS_WAVE0036_DAT_ASSET, VS_WAVE0037_DAT_ASSET, VS_WAVE0038_DAT_ASSET,
+    VS_WAVE0039_DAT_ASSET, VS_WAVE0040_DAT_ASSET, VS_WAVE0041_DAT_ASSET, VS_WAVE0042_DAT_ASSET,
+    VS_WAVE0043_DAT_ASSET, VS_WAVE0044_DAT_ASSET, VS_WAVE0045_DAT_ASSET, VS_WAVE0046_DAT_ASSET,
+    VS_WAVE0047_DAT_ASSET, VS_WAVE0048_DAT_ASSET, VS_WAVE0049_DAT_ASSET, VS_WAVE0050_DAT_ASSET,
+    VS_WAVE0051_DAT_ASSET, VS_WAVE0052_DAT_ASSET, VS_WAVE0053_DAT_ASSET, VS_WAVE0054_DAT_ASSET,
+    VS_WAVE0055_DAT_ASSET, VS_WAVE0056_DAT_ASSET, VS_WAVE0057_DAT_ASSET, VS_WAVE0058_DAT_ASSET,
+    VS_WAVE0059_DAT_ASSET, VS_WAVE0060_DAT_ASSET, VS_WAVE0061_DAT_ASSET, VS_WAVE0062_DAT_ASSET,
+    VS_WAVE0063_DAT_ASSET, VS_WAVE0064_DAT_ASSET, VS_WAVE0065_DAT_ASSET, VS_WAVE0066_DAT_ASSET,
+    VS_WAVE0067_DAT_ASSET, VS_WAVE0068_DAT_ASSET, VS_WAVE0069_DAT_ASSET, VS_WAVE0070_DAT_ASSET,
+    VS_WAVE0071_DAT_ASSET, VS_WAVE0072_DAT_ASSET, VS_WAVE0073_DAT_ASSET, VS_WAVE0074_DAT_ASSET,
+    VS_WAVE0075_DAT_ASSET, VS_WAVE0076_DAT_ASSET, VS_WAVE0077_DAT_ASSET, VS_WAVE0078_DAT_ASSET,
+    VS_WAVE0079_DAT_ASSET, VS_WAVE0080_DAT_ASSET, VS_WAVE0081_DAT_ASSET, VS_WAVE0082_DAT_ASSET,
+    VS_WAVE0083_DAT_ASSET, VS_WAVE0084_DAT_ASSET, VS_WAVE0085_DAT_ASSET, VS_WAVE0086_DAT_ASSET,
+    VS_WAVE0087_DAT_ASSET, VS_WAVE0088_DAT_ASSET, VS_WAVE0089_DAT_ASSET, VS_WAVE0090_DAT_ASSET,
+    VS_WAVE0091_DAT_ASSET, VS_WAVE0092_DAT_ASSET, VS_WAVE0093_DAT_ASSET, VS_WAVE0094_DAT_ASSET,
+    VS_WAVE0095_DAT_ASSET, VS_WAVE0096_DAT_ASSET, VS_WAVE0097_DAT_ASSET, VS_WAVE0098_DAT_ASSET,
+    VS_WAVE0099_DAT_ASSET };
+int _musicAssets[] = { VS_MUSIC000_DAT_ASSET, VS_MUSIC001_DAT_ASSET, VS_MUSIC002_DAT_ASSET,
+    VS_MUSIC003_DAT_ASSET, VS_MUSIC004_DAT_ASSET, VS_MUSIC005_DAT_ASSET, VS_MUSIC006_DAT_ASSET,
+    VS_MUSIC007_DAT_ASSET, VS_MUSIC008_DAT_ASSET, VS_MUSIC009_DAT_ASSET, VS_MUSIC010_DAT_ASSET,
+    VS_MUSIC011_DAT_ASSET, VS_MUSIC012_DAT_ASSET, VS_MUSIC013_DAT_ASSET, VS_MUSIC014_DAT_ASSET,
+    VS_MUSIC015_DAT_ASSET, VS_MUSIC016_DAT_ASSET, VS_MUSIC017_DAT_ASSET, VS_MUSIC018_DAT_ASSET,
+    VS_MUSIC019_DAT_ASSET, VS_MUSIC020_DAT_ASSET, VS_MUSIC021_DAT_ASSET, VS_MUSIC022_DAT_ASSET,
+    VS_MUSIC023_DAT_ASSET, VS_MUSIC024_DAT_ASSET, VS_MUSIC025_DAT_ASSET, VS_MUSIC026_DAT_ASSET,
+    VS_MUSIC027_DAT_ASSET, VS_MUSIC028_DAT_ASSET, VS_MUSIC029_DAT_ASSET, VS_MUSIC030_DAT_ASSET,
+    VS_MUSIC031_DAT_ASSET, VS_MUSIC032_DAT_ASSET, VS_MUSIC033_DAT_ASSET, VS_MUSIC034_DAT_ASSET,
+    VS_MUSIC035_DAT_ASSET, VS_MUSIC036_DAT_ASSET, VS_MUSIC037_DAT_ASSET, VS_MUSIC038_DAT_ASSET,
+    VS_MUSIC039_DAT_ASSET, VS_MUSIC040_DAT_ASSET, VS_MUSIC041_DAT_ASSET, VS_MUSIC042_DAT_ASSET,
+    VS_MUSIC043_DAT_ASSET, VS_MUSIC044_DAT_ASSET, VS_MUSIC045_DAT_ASSET, VS_MUSIC046_DAT_ASSET,
+    VS_MUSIC047_DAT_ASSET, VS_MUSIC048_DAT_ASSET, VS_MUSIC049_DAT_ASSET, VS_MUSIC050_DAT_ASSET,
+    VS_MUSIC051_DAT_ASSET, VS_MUSIC052_DAT_ASSET, VS_MUSIC053_DAT_ASSET, VS_MUSIC054_DAT_ASSET,
+    VS_MUSIC055_DAT_ASSET, VS_MUSIC056_DAT_ASSET, VS_MUSIC057_DAT_ASSET, VS_MUSIC058_DAT_ASSET,
+    VS_MUSIC059_DAT_ASSET, VS_MUSIC060_DAT_ASSET, VS_MUSIC061_DAT_ASSET, VS_MUSIC062_DAT_ASSET,
+    VS_MUSIC063_DAT_ASSET, VS_MUSIC064_DAT_ASSET, VS_MUSIC065_DAT_ASSET, VS_MUSIC066_DAT_ASSET,
+    VS_MUSIC067_DAT_ASSET, VS_MUSIC068_DAT_ASSET, VS_MUSIC069_DAT_ASSET, VS_MUSIC070_DAT_ASSET,
+    VS_MUSIC071_DAT_ASSET, VS_MUSIC072_DAT_ASSET, VS_MUSIC073_DAT_ASSET, VS_MUSIC074_DAT_ASSET,
+    VS_MUSIC075_DAT_ASSET, VS_MUSIC076_DAT_ASSET, VS_MUSIC077_DAT_ASSET, VS_MUSIC078_DAT_ASSET,
+    VS_MUSIC079_DAT_ASSET, VS_MUSIC080_DAT_ASSET, VS_MUSIC081_DAT_ASSET, VS_MUSIC082_DAT_ASSET,
+    VS_MUSIC083_DAT_ASSET, VS_MUSIC084_DAT_ASSET, VS_MUSIC085_DAT_ASSET, VS_MUSIC086_DAT_ASSET,
+    VS_MUSIC087_DAT_ASSET, VS_MUSIC088_DAT_ASSET, VS_MUSIC089_DAT_ASSET, VS_MUSIC090_DAT_ASSET,
+    VS_MUSIC091_DAT_ASSET, VS_MUSIC092_DAT_ASSET, VS_MUSIC093_DAT_ASSET, VS_MUSIC094_DAT_ASSET,
+    VS_MUSIC095_DAT_ASSET, VS_MUSIC096_DAT_ASSET, VS_MUSIC097_DAT_ASSET, VS_MUSIC098_DAT_ASSET,
+    VS_MUSIC099_DAT_ASSET, VS_MUSIC100_DAT_ASSET, VS_MUSIC101_DAT_ASSET, VS_MUSIC100_DAT_ASSET,
+    VS_MUSIC100_DAT_ASSET, VS_MUSIC100_DAT_ASSET, VS_MUSIC100_DAT_ASSET, VS_MUSIC100_DAT_ASSET,
+    VS_MUSIC100_DAT_ASSET, VS_MUSIC100_DAT_ASSET, VS_MUSIC100_DAT_ASSET, VS_MUSIC110_DAT_ASSET,
+    VS_MUSIC111_DAT_ASSET, VS_MUSIC112_DAT_ASSET, VS_MUSIC113_DAT_ASSET, VS_MUSIC114_DAT_ASSET,
+    VS_MUSIC115_DAT_ASSET, VS_MUSIC116_DAT_ASSET, VS_MUSIC117_DAT_ASSET, VS_MUSIC118_DAT_ASSET,
+    VS_MUSIC119_DAT_ASSET, VS_MUSIC120_DAT_ASSET, VS_MUSIC121_DAT_ASSET, VS_MUSIC122_DAT_ASSET,
+    VS_MUSIC123_DAT_ASSET, VS_MUSIC124_DAT_ASSET, VS_MUSIC125_DAT_ASSET, VS_MUSIC126_DAT_ASSET,
+    VS_MUSIC127_DAT_ASSET, VS_MUSIC128_DAT_ASSET, VS_MUSIC129_DAT_ASSET, VS_MUSIC130_DAT_ASSET,
+    VS_MUSIC131_DAT_ASSET, VS_MUSIC132_DAT_ASSET, VS_MUSIC133_DAT_ASSET, VS_MUSIC134_DAT_ASSET,
+    VS_MUSIC135_DAT_ASSET, VS_MUSIC136_DAT_ASSET, VS_MUSIC137_DAT_ASSET, VS_MUSIC138_DAT_ASSET,
+    VS_MUSIC139_DAT_ASSET, VS_MUSIC140_DAT_ASSET, VS_MUSIC141_DAT_ASSET, VS_MUSIC142_DAT_ASSET,
+    VS_MUSIC143_DAT_ASSET, VS_MUSIC144_DAT_ASSET, VS_MUSIC145_DAT_ASSET, VS_MUSIC146_DAT_ASSET,
+    VS_MUSIC147_DAT_ASSET, VS_MUSIC148_DAT_ASSET, VS_MUSIC149_DAT_ASSET, VS_MUSIC150_DAT_ASSET,
+    VS_MUSIC151_DAT_ASSET, VS_MUSIC152_DAT_ASSET, VS_MUSIC153_DAT_ASSET, VS_MUSIC154_DAT_ASSET,
+    VS_MUSIC155_DAT_ASSET, VS_MUSIC156_DAT_ASSET, VS_MUSIC157_DAT_ASSET, VS_MUSIC158_DAT_ASSET,
+    VS_MUSIC159_DAT_ASSET, VS_MUSIC160_DAT_ASSET, VS_MUSIC161_DAT_ASSET, VS_MUSIC162_DAT_ASSET,
+    VS_MUSIC163_DAT_ASSET, VS_MUSIC164_DAT_ASSET, VS_MUSIC165_DAT_ASSET, VS_MUSIC166_DAT_ASSET,
+    VS_MUSIC167_DAT_ASSET, VS_MUSIC168_DAT_ASSET, VS_MUSIC169_DAT_ASSET, VS_MUSIC170_DAT_ASSET,
+    VS_MUSIC171_DAT_ASSET, VS_MUSIC172_DAT_ASSET, VS_MUSIC173_DAT_ASSET, VS_MUSIC174_DAT_ASSET,
+    VS_MUSIC175_DAT_ASSET, VS_MUSIC176_DAT_ASSET, VS_MUSIC177_DAT_ASSET, VS_MUSIC178_DAT_ASSET,
+    VS_MUSIC179_DAT_ASSET, VS_MUSIC180_DAT_ASSET, VS_MUSIC181_DAT_ASSET, VS_MUSIC182_DAT_ASSET,
+    VS_MUSIC183_DAT_ASSET, VS_MUSIC184_DAT_ASSET, VS_MUSIC185_DAT_ASSET, VS_MUSIC186_DAT_ASSET,
+    VS_MUSIC187_DAT_ASSET, VS_MUSIC188_DAT_ASSET, VS_MUSIC189_DAT_ASSET, VS_MUSIC190_DAT_ASSET,
+    VS_MUSIC191_DAT_ASSET, VS_MUSIC192_DAT_ASSET, VS_MUSIC193_DAT_ASSET, VS_MUSIC194_DAT_ASSET,
+    VS_MUSIC195_DAT_ASSET, VS_MUSIC196_DAT_ASSET, VS_MUSIC197_DAT_ASSET, VS_MUSIC198_DAT_ASSET,
+    VS_MUSIC199_DAT_ASSET };
+int _seAssets[] = { VS_SEP00000_DAT_ASSET, VS_SEP00001_DAT_ASSET, VS_SEP00002_DAT_ASSET,
+    VS_SEP00003_DAT_ASSET, VS_SEP00004_DAT_ASSET, VS_SEP00005_DAT_ASSET, VS_SEP00006_DAT_ASSET,
+    VS_SEP00007_DAT_ASSET, VS_SEP00008_DAT_ASSET, VS_SEP00009_DAT_ASSET, VS_SEP00010_DAT_ASSET,
+    VS_SEP00011_DAT_ASSET, VS_SEP00012_DAT_ASSET, VS_SEP00013_DAT_ASSET, VS_SEP00014_DAT_ASSET,
+    VS_SEP00015_DAT_ASSET, VS_SEP00016_DAT_ASSET, VS_SEP00017_DAT_ASSET, VS_SEP00018_DAT_ASSET,
+    VS_SEP00019_DAT_ASSET, VS_SEP00020_DAT_ASSET, VS_SEP00021_DAT_ASSET, VS_SEP00022_DAT_ASSET,
+    VS_SEP00023_DAT_ASSET, VS_SEP00024_DAT_ASSET, VS_SEP00025_DAT_ASSET, VS_SEP00026_DAT_ASSET,
+    VS_SEP00027_DAT_ASSET, VS_SEP00028_DAT_ASSET, VS_SEP00029_DAT_ASSET, VS_SEP00030_DAT_ASSET,
+    VS_SEP00031_DAT_ASSET, VS_SEP00032_DAT_ASSET, VS_SEP00033_DAT_ASSET, VS_SEP00034_DAT_ASSET,
+    VS_SEP00035_DAT_ASSET, VS_SEP00036_DAT_ASSET, VS_SEP00037_DAT_ASSET, VS_SEP00038_DAT_ASSET,
+    VS_SEP00039_DAT_ASSET, VS_SEP00040_DAT_ASSET, VS_SEP00041_DAT_ASSET, VS_SEP00042_DAT_ASSET,
+    VS_SEP00043_DAT_ASSET, VS_SEP00044_DAT_ASSET, VS_SEP00045_DAT_ASSET, VS_SEP00046_DAT_ASSET,
+    VS_SEP00047_DAT_ASSET, VS_SEP00048_DAT_ASSET, VS_SEP00049_DAT_ASSET, VS_SEP00050_DAT_ASSET,
+    VS_SEP00051_DAT_ASSET, VS_SEP00052_DAT_ASSET, VS_SEP00053_DAT_ASSET, VS_SEP00054_DAT_ASSET,
+    VS_SEP00055_DAT_ASSET, VS_SEP00056_DAT_ASSET, VS_SEP00057_DAT_ASSET, VS_SEP00058_DAT_ASSET,
+    VS_SEP00059_DAT_ASSET, VS_SEP00060_DAT_ASSET, VS_SEP00061_DAT_ASSET, VS_SEP00062_DAT_ASSET,
+    VS_SEP00063_DAT_ASSET, VS_SEP00064_DAT_ASSET, VS_SEP00065_DAT_ASSET, VS_SEP00066_DAT_ASSET,
+    VS_SEP00067_DAT_ASSET, VS_SEP00068_DAT_ASSET, VS_SEP00069_DAT_ASSET, VS_SEP00070_DAT_ASSET,
+    VS_SEP00071_DAT_ASSET, VS_SEP00072_DAT_ASSET, VS_SEP00073_DAT_ASSET, VS_SEP00074_DAT_ASSET,
+    VS_SEP00075_DAT_ASSET, VS_SEP00076_DAT_ASSET, VS_SEP00077_DAT_ASSET, VS_SEP00078_DAT_ASSET,
+    VS_SEP00079_DAT_ASSET, VS_SEP00080_DAT_ASSET, VS_SEP00081_DAT_ASSET, VS_SEP00082_DAT_ASSET,
+    VS_SEP00083_DAT_ASSET, VS_SEP00084_DAT_ASSET, VS_SEP00085_DAT_ASSET, VS_SEP00086_DAT_ASSET,
+    VS_SEP00087_DAT_ASSET, VS_SEP00088_DAT_ASSET, VS_SEP00089_DAT_ASSET, VS_SEP00090_DAT_ASSET,
+    VS_SEP00091_DAT_ASSET, VS_SEP00092_DAT_ASSET, VS_SEP00093_DAT_ASSET, VS_SEP00094_DAT_ASSET,
+    VS_SEP00095_DAT_ASSET, VS_SEP00096_DAT_ASSET, VS_SEP00097_DAT_ASSET, VS_SEP00098_DAT_ASSET,
+    VS_SEP00099_DAT_ASSET };
 int _soundFileSizes[] = { VS_WAVE0000_DAT_SIZE, VS_WAVE0001_DAT_SIZE,
     VS_WAVE0002_DAT_SIZE, VS_WAVE0003_DAT_SIZE, VS_WAVE0004_DAT_SIZE,
     VS_WAVE0005_DAT_SIZE, VS_WAVE0006_DAT_SIZE, VS_WAVE0007_DAT_SIZE,
@@ -7966,52 +7954,45 @@ vs_action_t vs_main_actions[] = { { .id = 0,
         .name = "AGL-down\000\000cel\000\000\000er|>6|100\000" } };
 #pragma vsstring(end)
 
-char vs_main_materialModifiers[][30] = { { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, { 0, 0, 0, 0, 0, 0, 4, 6, 248, 248, 6, 4, 4,
-0, 4, 250, 8, 8, 250, 252, 252, 0, 172, 13, 1, 0, 6, 0, 0, 0 }, { 0, 0, 0, 0, 0, 0, 2,
-251, 251, 1, 1, 5, 5, 0, 2, 5, 5, 255, 255, 251, 251, 0, 208, 7, 0, 0, 5, 0, 0, 0 }, {
-255, 255, 254, 255, 255, 251, 8, 5, 5, 253, 253, 2, 2, 0, 8, 251, 251, 3, 3, 254, 254, 0,
-136, 19, 2, 0, 1, 0, 254, 255 }, { 1, 1, 254, 1, 1, 0, 10, 0, 4, 4, 0, 1, 1, 0, 10, 0,
-252, 252, 0, 255, 255, 0, 100, 25, 4, 0, 1, 0, 254, 255 }, { 5, 5, 1, 0, 5, 5, 14, 253,
-253, 5, 5, 5, 5, 0, 14, 3, 3, 251, 251, 251, 251, 0, 88, 27, 6, 0, 2, 0, 255, 255 }, { 0,
-0, 20, 15, 0, 5, 5, 5, 5, 5, 5, 20, 251, 0, 5, 251, 251, 251, 251, 251, 20, 0, 160, 15, 3,
-0, 1, 0, 255, 255 }, { 10, 10, 254, 0, 10, 10, 20, 5, 5, 5, 5, 246, 10, 0, 20, 251, 251,
-251, 251, 20, 236, 0, 64, 31, 8, 0, 3, 0, 255, 255 } };
-
-int vs_main_statusEffectParams[][4] = { { 1, 0, 4096, 0 }, { 2, 0, 0, 0 }, { 4, 0, 0, 0 },
-{ 8, 0, 0, 0 }, { 16, 0, 2048, 0 } }; int D_8004EF1C = 32;
+int D_8004EF1C = 32;
 */
 
 extern int randArr[97];
-extern u_char* _cdReadBuffer;
-/* [2] and a spare: _padAct[i].unk10[10..11] is _padAct[i + 1].unk0, which for i = 1 is past the array. */
+/* Each large motor's cursor and ticks occupy the next slot's two leading words. */
 padAct_t _padAct[3];
+#ifdef ROOD_PC
+void* pc_snapshot_vibration_pattern(unsigned slot)
+{
+    return &_padAct[slot].pattern;
+}
+#endif
 /* The heap's two list heads: native, the header holds real pointers. */
 vs_main_HeapHeader heapA;
+/* The heap's capacity: the original's, until a request does not fit (_growHeap). */
+u_int vs_main_heapCapacity = ROOD_HEAP_ORIGINAL;
 soundData_t vs_main_soundData; /* defined here: it mixes words with pointers (LP64) */
 vs_main_HeapHeader heapB;
 extern int randIndex;
-extern DslLOC cdReadLoc;
-extern int D_800501CC;
-extern int D_800501D0;
-extern int D_800501D4;
-extern int vs_content_xaReadyMetadataWord;
 /* Native: a slot holds a real pointer. */
 vs_main_CdQueueSlot _cdQueue[32];
-extern struct {
-    short processing;
-    short queued;
-} _cdQueueCount;
+
 extern u_short _sfxData[];
-extern int sp2;
 extern int _resetEnabled;
 extern u_int _buttonHeldFrameCount[];
 vs_main_disk_t vs_main_disk;
-/* The DslSetmode parameter: the PS1 reached it through the buffer that overlays cdLoc.minute. */
-#define _dsControlBuf ((char*)&vs_main_disk.cdLoc.minute)
 extern _clutState_t _clutState;
-extern int sp;
-extern int D_8005DBF4[5][6];
+#ifdef ROOD_PC
+/* Field menus mark the interaction paused until their restore starts.
+ * Target selection freezes platforms too, including behind a CAUTION box. */
+extern int vs_field_isInteractionPaused;
+static unsigned roomRestoreSlots __attribute__((section(".data.rood_host")));
+/* Room slots (bits 0..2) the command-menu dim (mode 13: the palette at three quarters, less a little) holds now, and how far the
+ * Option pages' preview has faded it out (option_peek.h): the commit shows the base palette that far. */
+static unsigned roomDimSlots __attribute__((section(".data.rood_host")));
+static float peekRoomLevel __attribute__((section(".data.rood_host")));
+static u_short peekRoomClut[14][256] __attribute__((section(".data.rood_host")));
+extern float pc_option_peek_level(void) __attribute__((weak));
+#endif
 extern int vs_main_saveGameClearData;
 extern int _inGame;
 extern u_short _clutBuffer[14][256];
@@ -8023,80 +8004,99 @@ extern int vs_audio_nextSfxChannelGroupFF000;
 extern int vs_audio_nextSfxChannelGroupF00000;
 extern int vs_main_buttonsReleased;
 
-static void _loadBattlePrg(void)
+#ifdef ROOD_PC
+/* The load paths' state (host, not game state: a resumed save state is not in a load): 1 from a load's start (_loadBegin) until its end
+ * (_loadEnd). While it runs and load_screen is auto, a wait for the next vertical blank (vs_main_gametimeUpdate(0): the game's
+ * frame countdowns and its fixed waits) takes none: the loops run as often as before, so the game's counters are the same, they just
+ * do not sleep. The picture (_showLoadingPicture) comes when the load has gone on for load_screen_delay. */
+extern int pc_load_screen_auto(void);
+extern void pc_load_clock_begin(void); /* boot_sdk.c: the load's start, kept in the host (no wall-clock value on the game's stack) */
+extern void pc_scanlines_new_field(void); /* boot_runtime.c */
+extern void pc_audio_frame(void);       /* audio_libspu.c */
+extern int pc_audio_device_clocked(void); /* audio_output.c */
+extern int pc_load_clock_due(void);   /* 1 when load_screen_delay has passed since it */
+void pc_load_mark(const char*); /* boot_sdk.c: the ROOD_LOAD_TRACE log */
+static int _loadPhase __attribute__((section(".data.rood_host")));
+static int _loadShown __attribute__((section(".data.rood_host")));
+static int _loadSkipped __attribute__((section(".data.rood_host")));
+static int _loadAudible __attribute__((section(".data.rood_host"))); /* 1: waits that play sound on a device's clock (pc_room_load_audible) */
+static int _loadRoom __attribute__((section(".data.rood_host"))); /* 1: a room-to-room load (pc_room_load_begin): no picture, the screen stays black */
+static void _showLoadingPicture(void);
+#endif
+
+static vs_main_CdQueueSlot* _programLoadSlot;
+static int _programLoadFieldPending;
+
+int vs_main_beginGametimeFieldWait(int vsync);
+void vs_main_endGametimeFieldWait(void);
+
+/* A program owns its queue slot until the read commits the overlay's state. */
+static int _stepProgramLoad(int asset, int size, int overlay)
 {
-    vs_main_CdFile cdFile;
-    vs_main_CdQueueSlot* slot;
-
-    cdFile.lba = VS_BATTLE_PRG_LBA;
-    cdFile.size = VS_BATTLE_PRG_SIZE;
-    slot = vs_main_allocateCdQueueSlot(&cdFile);
-    vs_main_cdEnqueuePriority(slot, vs_overlay_slots[0]);
-
-    while (slot->state != vs_main_CdQueueStateLoaded) {
-        vs_main_gametimeUpdate(0);
+    if (!_programLoadSlot) {
+        _programLoadSlot = vs_main_allocateAssetSlot(asset, size);
+        vs_main_cdEnqueuePriority(_programLoadSlot, vs_overlay_slots[overlay]);
+    }
+    if (_programLoadFieldPending) {
+        _programLoadFieldPending = 0;
+        vs_main_endGametimeFieldWait();
     }
 
-    vs_main_freeCdQueueSlot(slot);
-
-    cdFile.lba = VS_INITBTL_PRG_LBA;
-    cdFile.size = VS_INITBTL_PRG_SIZE;
-    slot = vs_main_allocateCdQueueSlot(&cdFile);
-    vs_main_cdEnqueuePriority(slot, vs_overlay_slots[1]);
-
-    while (slot->state != vs_main_CdQueueStateLoaded) {
-        vs_main_gametimeUpdate(0);
+    while (!vs_main_cdSlotLoaded(_programLoadSlot)) {
+        if (vs_main_beginGametimeFieldWait(0) != 0) {
+            _programLoadFieldPending = 1;
+            return 0;
+        }
+        vs_main_endGametimeFieldWait();
     }
-
-    vs_main_freeCdQueueSlot(slot);
+    vs_main_openOverlay(asset);
+    vs_main_freeCdQueueSlot(_programLoadSlot);
+    _programLoadSlot = NULL;
     vs_main_wait();
-}
-
-static void _loadTitlePrg(void)
-{
-    vs_main_CdFile cdFile;
-    vs_main_CdQueueSlot* slot;
-
-    cdFile.lba = VS_TITLE_PRG_LBA;
-    cdFile.size = VS_TITLE_PRG_SIZE;
-
-    slot = vs_main_allocateCdQueueSlot(&cdFile);
-    vs_main_cdEnqueuePriority(slot, vs_overlay_slots[0]);
-
-    while (slot->state != vs_main_CdQueueStateLoaded) {
-        vs_main_gametimeUpdate(0);
-    }
-
-    vs_main_freeCdQueueSlot(slot);
-    vs_main_wait();
-}
-
-static void _loadEndingPrg(void)
-{
-    vs_main_CdFile cdFile;
-    vs_main_CdQueueSlot* slot;
-
-    cdFile.lba = VS_ENDING_PRG_LBA;
-    cdFile.size = VS_ENDING_PRG_SIZE;
-
-    slot = vs_main_allocateCdQueueSlot(&cdFile);
-    vs_main_cdEnqueuePriority(slot, vs_overlay_slots[0]);
-
-    while (slot->state != vs_main_CdQueueStateLoaded) {
-        vs_main_gametimeUpdate(0);
-    }
-
-    vs_main_freeCdQueueSlot(slot);
-    vs_main_wait();
+    return 1;
 }
 
 static void _initScreen(int w, int h, int arg2 __attribute__((unused)),
     __attribute__((unused)) int arg3, __attribute__((unused)) int arg4,
     __attribute__((unused)) int arg5)
 {
-    SetDefDispEnv(vs_main_dispEnv, 0, 0, w, h - 16);
-    setRECT(&vs_main_dispEnv[0].screen, 0, 8, 256, 224);
-    PutDispEnv(vs_main_dispEnv);
+    vs_main_setDisplay(PC_FRAME_0, &(RECT) { 0, 0, w, h - 16 }, 224, 0);
+}
+
+vs_main_Frame vs_main_frames[2];
+
+/* Both frame buffers for a width and height: each is drawn in and the other shown (the left half and the right of a double-width area). */
+void vs_main_setFrames(int width, int height, int bg, int r, int g, int b)
+{
+    int i;
+    for (i = 0; i < 2; ++i) {
+        vs_main_Frame* f = &vs_main_frames[i];
+        f->draw = i ? PC_FRAME_1 : PC_FRAME_0;
+        f->disp = i ? PC_FRAME_0 : PC_FRAME_1;
+        f->w = width;
+        f->h = height - 16;
+        f->bg = bg;
+        f->tpage = 10;
+        f->r = r;
+        f->g = g;
+        f->b = b;
+    }
+    pc_frames_reset(); /* (the buffers alone in use: what the title's frames took holds texture pages again) */
+}
+
+void vs_main_showFrame(int buffer)
+{
+    vs_main_Frame* f = &vs_main_frames[buffer];
+    vs_main_setDisplay(f->disp, NULL, 224, 0);
+    vs_main_setDrawArea(f->draw, NULL, f->tpage, f->bg, f->r, f->g, f->b);
+}
+
+RECT vs_main_drawPlace(int buffer)
+{
+    const vs_main_Frame* f = &vs_main_frames[buffer & 1];
+    int local[4] = { 0, 0, f->w, f->h }, r[4] = { 0, 0, 0, 0 };
+    pc_frames_place(f->draw, local, r);
+    return (RECT) { r[0], r[1], r[2], r[3] };
 }
 
 #define IMG_W(header) (header.wLo + (header.wHi << 8))
@@ -8107,40 +8107,180 @@ int pc_gim_text_loading(void);
 void pc_gim_text_loading_draw(int w, int h);
 #endif
 
+void pc_load_mark(const char*);
+static void _drawLoadingPicture(void);
+
+#ifdef ROOD_PC
+static void _loadBegin(void)
+{
+    _loadPhase = pc_load_screen_auto() ? 1 : 2; /* 2: load_screen always, only traced */
+    _loadShown = 0;
+    _loadSkipped = 0;
+    _loadRoom = 0;
+    _loadAudible = 0;
+    pc_load_clock_begin();
+}
+
+/* A room change (battle_exec, after the screen transition has covered the screen, before the room is unloaded): the zone and room files, the
+ * sound slots and the object-data queue's drain wait for vblanks as the PS1's reads did (about 22 vblanks per room entry). The same
+ * load as the title's into the game: while it runs its waits are not slept (_loadSkipsVSync), it ends at the first field frame. Past
+ * load_screen_delay the waits are real vblanks again so the window presents (the screen is still the transition's black: no picture). */
+/* The room load's waits during which the sound that is playing is still heard to change (the old music's fade-out while the zone file loads:
+ * finish_load_znd.zig). With an audio device the sound runs by the wall clock (its own thread), where no field can be added, so these waits
+ * stay real vblanks there; the other sound's clock is the fields, and each skipped wait runs one (_loadSkipsVSync). */
+void pc_room_load_audible(int on) { _loadAudible = on; }
+
+void pc_room_load_begin(void)
+{
+    _loadBegin();
+    _loadRoom = 1;
+    pc_load_mark("room load begin");
+}
+
+static void _loadEnd(int unmask)
+{
+    if (_loadPhase) {
+        int was = _loadPhase;
+
+        _loadPhase = 0;
+        if (unmask && !_loadShown && was == 1) {
+            vs_main_setDisplayOn(1);
+        }
+        pc_load_mark(_loadRoom ? "room load ended" : "load ended");
+    }
+}
+
+/* One wait for a vertical blank during a load: 1 when it is not slept. */
+static int _loadSkipsVSync(void)
+{
+    if (!_loadShown && pc_load_clock_due()) {
+        _loadShown = 1;
+        if (!_loadRoom) {
+            _showLoadingPicture();
+        }
+    }
+    /* once the picture is up (the load has outlasted the delay) every wait is a real vblank, the window presents; before that no wait is
+     * slept, whatever the host's timing: a load shorter than the delay takes the same vblanks on every run (a wall-clock rule here would
+     * make the vsync of the game's first frame vary with the machine's load). The count is a guard against a loop that never ends. */
+    if (_loadShown || ++_loadSkipped > 2000) {
+        return 0;
+    }
+    if (_loadRoom && _loadAudible && pc_audio_device_clocked()) {
+        return 0;
+    }
+    if (_loadRoom) {
+        pc_audio_frame(); /* the field's sound as the vblank would have played it (field-clocked sound: recordings, no device; a device's thread runs on its own) */
+    }
+    pc_scanlines_new_field(); /* the vblank this wait stands for would have begun a new field's scanline budget (boot_runtime.c) */
+    return 1;
+}
+#endif
+
+extern void pc_vblank_wait(void);
+#ifdef ROOD_PC
+extern void pc_vsync_boundary(void) __attribute__((weak));
+extern int pc_snapshot_enter_restored_phase(void) __attribute__((weak));
+int vs_main_phaseFieldWait;
+#endif
+
+static void _waitPhaseField(void)
+{
+#ifdef ROOD_PC
+    vs_main_phaseFieldWait = 1;
+#endif
+    pc_vblank_wait();
+#ifdef ROOD_PC
+    vs_main_phaseFieldWait = 0;
+#endif
+}
+static int _loadingScreenFields;
+static int _loadingScreenDrawPending;
+
 static void _displayLoadingScreen(void)
 {
     RECT rect;
+    _loadingScreenFields = 0;
+    _loadingScreenDrawPending = 0;
+#ifdef ROOD_PC
+    if (pc_load_screen_auto()) {
+        /* load_screen auto: the screen is black (the title's fade ends there; a restart has blanked the display) and the picture waits for
+         * load_screen_delay (_loadSkipsVSync). */
+        _initScreen(0x140, 0xF0, vs_main_projectionDistance, 0, 0, 0);
+        setRECT(&rect, 0, 0, 1024, 512);
+        pc_surface_clear(&rect, 0, 0, 0);
+        vs_main_setDisplayOn(0);
+        _loadBegin();
+        return;
+    }
+#endif
+#ifdef ROOD_PC
+    pc_load_mark("loading screen begin");
+    _loadBegin();
+#endif
 
     _initScreen(0x140, 0xF0, vs_main_projectionDistance, 0, 0, 0);
     setRECT(&rect, 0, 0, 1024, 512);
-    ClearImage2(&rect, 0, 0, 0);
-    DrawSync(0);
-    VSync(2);
+    pc_surface_clear(&rect, 0, 0, 0);
+    vs_main_elapsedTicks();
+    _loadingScreenFields = 2;
+    _loadingScreenDrawPending = 1;
+}
+
+/* Let the root return to the host until the loading picture can be drawn. */
+static int _finishLoadingScreen(void)
+{
+    if (_loadingScreenFields != 0) {
+        --_loadingScreenFields;
+        _waitPhaseField();
+        return 0;
+    }
+    if (_loadingScreenDrawPending) {
+        _loadingScreenDrawPending = 0;
+        _drawLoadingPicture();
+    }
+    return 1;
+}
+
+static void _drawLoadingPicture(void)
+{
+    RECT rect;
 #ifdef ROOD_PC
     /* The words as real text (pc/src/gim_text.cpp): with the modern fonts and the player's NOWLOADING text pack the picture is not uploaded; its
      * lines are drawn into the frame buffer shown (carrier sprites drawn at once, ui_text.c). */
     if (pc_gim_text_loading()) {
-        DRAWENV draw;
-
-        SetDefDrawEnv(&draw, 0, 0, 320, 240);
-        PutDrawEnv(&draw);
+        vs_main_setDrawArea(PC_FRAME_0, &(RECT) { 0, 0, 320, 240 }, 10, 0, 0, 0, 0);
         pc_gim_text_loading_draw(IMG_W(_nowLoading_header), IMG_H(_nowLoading_header));
-        DrawSync(0);
-        SetDispMask(1);
+        vs_main_setDisplayOn(1);
+        pc_load_mark("loading screen drawn");
         return;
     }
 #endif
     setRECT(&rect, (320 - IMG_W(_nowLoading_header)) / 2,
         (224 - IMG_H(_nowLoading_header)) / 2, IMG_W(_nowLoading_header),
         IMG_H(_nowLoading_header));
-    LoadImage(&rect, (u_long*)&_nowLoading_header + 1);
+    pc_picture_upload(&rect, (u_long*)&_nowLoading_header + 1, "main.now_loading");
     setRECT(&rect, ((320 - IMG_W(_nowLoading_header)) / 2) + 320,
         (224 - IMG_H(_nowLoading_header)) / 2, IMG_W(_nowLoading_header),
         IMG_H(_nowLoading_header));
-    LoadImage(&rect, (u_long*)&_nowLoading_header + 1);
-    DrawSync(0);
-    SetDispMask(1);
+    pc_picture_upload(&rect, (u_long*)&_nowLoading_header + 1, "main.now_loading");
+    vs_main_setDisplayOn(1);
+#ifdef ROOD_PC
+    pc_load_mark("loading screen drawn");
+#endif
 }
+
+#ifdef ROOD_PC
+static void _showLoadingPicture(void)
+{
+    RECT rect;
+
+    _initScreen(0x140, 0xF0, vs_main_projectionDistance, 0, 0, 0);
+    setRECT(&rect, 0, 0, 1024, 512);
+    pc_surface_clear(&rect, 0, 0, 0);
+    pc_load_mark("loading screen shown (delay)");
+    _drawLoadingPicture();
+}
+#endif
 
 static void _bufferLoadingScreen(void)
 {
@@ -8155,108 +8295,258 @@ static void _bufferLoadingScreen(void)
             (224 - IMG_H(_nowLoading_header)) / 2, IMG_W(_nowLoading_header),
             IMG_H(_nowLoading_header));
     }
-    LoadImage(&rect, _nowLoading_data);
-    DrawSync(0);
+    pc_picture_upload(&rect, _nowLoading_data, "main.now_loading");
 }
+
+#ifdef ROOD_PC
+/* Subtract from both frame buffers so the last visible image fades without
+ * a redraw. The reset program advances this once per requested field. */
+static void _drawResetFade(void)
+{
+    int first = vs_now_begin();
+    vs_now_tile(vs_getTpage(0, 0, direct16Bit, semiTransparencySubtract, ditheringOff), 1,
+        vs_getRGB0(primTileSemiTrans, 24, 24, 24), vs_getXY(0, 0), vs_getWH(640, 224));
+    vs_now_end(first);
+    pc_screen_fade_step(24, 0);
+}
+#endif
+
+/* The title, battle and ending run one after the other from vs_main_exec.
+ * Leaving one for the other happens from deep inside the program that runs (a soft reset in a menu, the ending, a load from the
+ * game-over menu), so the way out is a jump to the loop's frame: _phase names the program to run next. */
+enum { _phaseTitle, _phaseGame, _phaseEnding, _phaseReset, _phaseTitleLoad, _phaseBattleLoad,
+    _phaseTitleRun, _phaseTitleOverlay, _phaseBattleOverlay, _phaseBattleInitOverlay, _phaseEndingOverlay };
+static void* _phaseJump[5]; /* __builtin_setjmp's buffer: the SDK's jmp_buf is smaller */
+static int _phase;
+static int _jumpToBattleLoad;
+#ifdef ROOD_PC
+/* The battle's field continuation is part of the saved game state. */
+int vs_battle_execPhase;
+int vs_battle_fieldsRemaining;
+int vs_field_unloadFadeBuffers;
+int vs_field_pendingZoneMusicId;
+int vs_field_pendingZoneMusicSlot;
+int vs_field_roomScriptSetup;
+int vs_field_spawnSlots[16];
+u_char vs_field_spawnPlacement[4];
+u_short vs_field_spawnParam;
+int vs_field_spawnIndex;
+int vs_field_pendingEnemySlot;
+vs_battle_actor* vs_field_pendingRoomObject;
+vs_battle_actor* vs_actors_pendingSpawn;
+int vs_actors_spawnLoadPhase;
+int vs_battle_skipCameraUpdate;
+func_8006EBF8_t vs_battle_lastActorPlacement;
+#endif
+/* ui/menu_bridge.c: the modern menus end a session the jump leaves behind; weapon_slots.c forgets the battle it was in. */
+extern void pc_ui_menu_reset(void) __attribute__((weak));
+/* room_catalog.c: the Room Browser's warp belongs to the game being left: both programs replace the game's state (the title,
+ * then New Game or Continue; MENU7's load after a game over enters the game). */
+extern void pc_room_warp_reset(void) __attribute__((weak));
+/* fast_travel.c: the old game's room and actors are stale until a room loads (the RPC report reads none meanwhile) */
+extern void pc_fast_travel_reset(void) __attribute__((weak));
+/* ui/workshop_screen.c: a plugin's workshop screen (Setup > Combine) ends with the menu it was in: a soft reset never reaches MENUC's state 11 */
+extern void pc_ws_screen_close(void) __attribute__((weak));
+/* boot_runtime.c, saved in save states: what the game is in (1 the title), for host features that only belong in play. */
+extern int pc_game_phase;
+static void _enterPhase(int phase)
+{
+    if (phase == _phaseTitle)
+        pc_game_phase = 1;
+    if (pc_ui_menu_reset)
+        pc_ui_menu_reset();
+    if (pc_room_warp_reset)
+        pc_room_warp_reset();
+    if (pc_fast_travel_reset)
+        pc_fast_travel_reset();
+    if (pc_ws_screen_close)
+        pc_ws_screen_close();
+#ifdef ROOD_PC
+    vs_battle_execPhase = 0;
+#endif
+    _phase = phase;
+    __builtin_longjmp(_phaseJump, 1);
+}
+
+static void _tearDownForReset(void)
+{
+#ifdef ROOD_PC
+    pc_load_mark("resetGame");
+#endif
+    vs_main_setDisplayOn(0);
+    pc_xa_stream_stop();
+    _padSetActData(0, 0, 0);
+    _padSetActData(0, 1, 0);
+    vs_main_padConnect(0);
+    vs_main_padConnect(1);
+    TeardownSound();
+    SpuQuit();
+}
+
+#ifdef ROOD_PC
+enum resetPhase { _resetFade, _resetTearDown, _resetFinish };
+static enum resetPhase _resetPhase;
+static int _resetFadeDraws;
+static int _resetFieldsRemaining;
 
 void vs_main_resetGame(void)
 {
-    DrawSync(0);
-    DrawSync(0);
-    SetDispMask(0);
-    while (DsControlB(DslPause, NULL, NULL) == 0)
-        ;
-    DsFlush();
-    _padSetActData(0, 0, 0);
-    _padSetActData(0, 1, 0);
-    vs_main_padConnect(0, vs_main_padBuffer[0]);
-    vs_main_padConnect(0x10, vs_main_padBuffer[1]);
-    TeardownSound();
-    SpuQuit();
-    ResetGraph(3);
-    VSync(10);
-    vs_overlay_jumpToTitle(&sp2);
+    if (pc_load_screen_auto() && _inGame) {
+        vs_main_setDrawArea(PC_FRAME_0, &(RECT) { 0, 0, 640, 224 }, 10, 0, 0, 0, 0);
+        _resetPhase = _resetFade;
+        _resetFadeDraws = 12;
+        vs_main_elapsedTicks();
+        _resetFieldsRemaining = 1;
+    } else {
+        _resetPhase = _resetTearDown;
+        _resetFieldsRemaining = 0;
+    }
+    _phase = _phaseReset;
+    __builtin_longjmp(_phaseJump, 1);
 }
+
+static void _runReset(void)
+{
+    for (;;) {
+        if (_resetFieldsRemaining > 0) {
+            --_resetFieldsRemaining;
+            _waitPhaseField();
+            return;
+        }
+
+        switch (_resetPhase) {
+        case _resetFade:
+            _drawResetFade();
+            vs_main_elapsedTicks();
+            _resetFieldsRemaining = 1;
+            if (--_resetFadeDraws == 0)
+                _resetPhase = _resetTearDown;
+            break;
+        case _resetTearDown:
+            _tearDownForReset();
+            if (!pc_load_screen_auto()) {
+                vs_main_elapsedTicks();
+                _resetFieldsRemaining = 10;
+            }
+            _resetPhase = _resetFinish;
+            break;
+        case _resetFinish:
+            pc_load_mark("resetGame after VSync10");
+            _enterPhase(_phaseTitle);
+            break;
+        }
+    }
+}
+#endif
 
 void vs_main_jumpToBattle(void)
 {
-    DrawSync(0);
-    DrawSync(0);
-    SetDispMask(0);
+#ifdef ROOD_PC
+    pc_load_mark("jumpToBattle");
+#endif
+    vs_main_setDisplayOn(0);
     _padSetActData(0, 0, 0);
     _padSetActData(0, 1, 0);
-    vs_main_padConnect(0, vs_main_padBuffer[0]);
-    vs_main_padConnect(0x10, vs_main_padBuffer[1]);
-    ResetGraph(3);
+    vs_main_padConnect(0);
+    vs_main_padConnect(1);
     vs_audio_controlStopAllMusic();
     vs_audio_controlStopSceneSoundEffects();
     vs_audio_playbackInvalidateSavedMusicId();
     vs_audio_samplesClearMusicBankIds();
     _displayLoadingScreen();
-    _loadBattlePrg();
-    vs_main_startState = 1;
-    vs_overlay_jumpToBattle(&sp);
+    _jumpToBattleLoad = 1;
+    _phase = _phaseBattleLoad;
+    __builtin_longjmp(_phaseJump, 1);
 }
 
 void vs_main_showEndingAndReturnToTitle(void)
 {
     _inGame = 0;
-    DrawSync(0);
-    DrawSync(0);
-    SetDispMask(0);
+    vs_main_setDisplayOn(0);
     _padSetActData(0, 0, 0);
     _padSetActData(0, 1, 0);
-    vs_main_padConnect(0, vs_main_padBuffer[0]);
-    vs_main_padConnect(0x10, vs_main_padBuffer[1]);
-    ResetGraph(3);
+    vs_main_padConnect(0);
+    vs_main_padConnect(1);
     vs_audio_controlStopAllMusic();
     vs_audio_controlStopSceneSoundEffects();
     vs_save_captureAshleySnapshot();
-    _loadEndingPrg();
-    vs_ending_exec();
-    DrawSync(0);
-    DrawSync(0);
-    SetDispMask(0);
-    _padSetActData(0, 0, 0);
-    _padSetActData(0, 1, 0);
-    vs_main_padConnect(0, vs_main_padBuffer[0]);
-    vs_main_padConnect(0x10, vs_main_padBuffer[1]);
-    TeardownSound();
-    SpuQuit();
-    ResetGraph(3);
-    vs_main_saveGameClearData = 1;
-    vs_overlay_jumpToTitle(&sp2);
+    _phase = _phaseEndingOverlay;
+    __builtin_longjmp(_phaseJump, 1);
 }
 
-int vs_main_gametimeUpdate(int vsync)
+static void _runEnding(void)
 {
-    int vs = VSync(vsync);
-    if (vsync != 1) {
-        _asmNop();
+    if (vs_ending_exec()) {
+        _waitPhaseField();
+        return;
     }
+    vs_main_setDisplayOn(0);
+    _padSetActData(0, 0, 0);
+    _padSetActData(0, 1, 0);
+    vs_main_padConnect(0);
+    vs_main_padConnect(1);
+    TeardownSound();
+    SpuQuit();
+    vs_main_saveGameClearData = 1;
+    _enterPhase(_phaseTitle);
+}
 
+#ifdef ROOD_PC
+/* The synchronous and field-based waits use the same load-screen policy. */
+static int _gametimeUsesVSync(int vsync)
+{
+    if (_loadPhase) {
+        if (vsync != 0) { /* the game's own frames begin: the load is over */
+            _loadEnd(1);
+        } else if (_loadPhase == 1 && _loadSkipsVSync()) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+__attribute__((noinline)) static int _gametimeVSync(int vsync)
+{
+    return _gametimeUsesVSync(vsync) ? vs_main_waitFrames(vsync) : vs_main_frameCount();
+}
+
+/* The field dispatcher only needs the wait length. Sample the budget at
+ * the same point as a synchronous wait, even though its result is unused. */
+int vs_main_beginGametimeFieldWait(int vsync)
+{
+    if (!_gametimeUsesVSync(vsync) || vsync < 0)
+        return 0;
+    vs_main_elapsedTicks();
+    if (vsync == 1)
+        return 0;
+    return vsync > 1 ? vsync : 1;
+}
+#endif
+
+void vs_main_endGametimeFieldWait(void)
+{
     _processCdQueue();
 
     if (vs_main_gametime.t.h >= 100) {
-        return vs;
+        return;
     }
 
     vs_main_gametime.t.f += vs_gametime_tickspeed;
 
     if (vs_main_gametime.t.f < 60) {
-        return vs;
+        return;
     }
 
     vs_main_gametime.t.f = 0;
 
     if (++vs_main_gametime.t.s < 60) {
-        return vs;
+        return;
     }
 
     vs_main_gametime.t.s = 0;
 
     if (++vs_main_gametime.t.m < 60) {
-        return vs;
+        return;
     }
 
     vs_main_gametime.t.m = 0;
@@ -8264,12 +8554,17 @@ int vs_main_gametimeUpdate(int vsync)
     if (++vs_main_gametime.t.h >= 100) {
         vs_main_gametime.t.h = 100;
     }
+}
+
+int vs_main_gametimeUpdate(int vsync)
+{
+    int vs = _gametimeVSync(vsync);
+    vs_main_endGametimeFieldWait();
     return vs;
 }
 
 static void _gpuSyncVoidCallback(void) { }
 
-static void _vSyncVoidCallback(void) { }
 
 static void _nop0(void) { }
 
@@ -8283,38 +8578,24 @@ static void _initRand(void)
 {
     int i;
 
-    srand(1);
+    vs_main_seedRandom(1);
 
     for (i = 0; i < (int)(sizeof randArr / sizeof randArr[0]); ++i) {
-        randArr[i] = rand();
+        randArr[i] = vs_main_nextRandom15();
     }
     randIndex = (sizeof randArr / sizeof randArr[0]) - 1;
 }
 
 int vs_main_getRand(int max)
 {
-    int temp_s0;
-    int var_a0;
-    int var_v0;
+    const int sampleRange = 0x8000;
+    int slot = randArr[randIndex] * (int)(sizeof randArr / sizeof randArr[0]);
+    randIndex = slot / sampleRange;
 
-    var_v0 = randArr[randIndex] * (sizeof randArr / sizeof randArr[0]);
+    int value = sampleRange - 1 - randArr[randIndex];
+    randArr[randIndex] = vs_main_nextRandom15();
 
-    if (var_v0 < 0) {
-        var_v0 += 0x7FFF;
-    }
-
-    randIndex = var_v0 >> 0xF;
-
-    temp_s0 = 0x7FFF - randArr[randIndex];
-    randArr[randIndex] = rand();
-
-    var_a0 = temp_s0 * max;
-
-    if (var_a0 < 0) {
-        var_a0 += 0x7FFF;
-    }
-
-    return var_a0 >> 0xF;
+    return value * max / sampleRange;
 }
 
 int vs_main_getRandSmoothed(int arg0)
@@ -8328,22 +8609,12 @@ int vs_main_getRandSmoothed(int arg0)
 
 static void _sysInit(void)
 {
-    SetVideoMode(MODE_NTSC);
-    SetDispMask(0);
-    ResetCallback();
-    ResetGraph(0);
-    SetGraphDebug(0);
-    InitCARD(0);
-    StartCARD();
-    _bu_init();
-    PadInitDirect(vs_main_padBuffer[0], vs_main_padBuffer[1]);
-    _padResetDefaults(0, vs_main_padBuffer[0]);
-    _padResetDefaults(0x10, vs_main_padBuffer[1]);
-    PadStartCom();
-    _unlockPadModeSwitch();
+    vs_main_setDisplayOn(0);
+    _padSetActData(0, 0, 0);
+    _padSetActData(0, 1, 0);
+    vs_main_padDisconnectAll();
     vs_main_resetPadAct();
     SsUtReverbOff();
-    DsInit();
     _initRand();
     _resetEnabled = 1;
     vs_main_saveGameClearData = 0;
@@ -8354,25 +8625,24 @@ static void _sysReinit(void)
     int i;
     RECT rect0 __attribute__((unused));
     RECT rect1 __attribute__((unused)) = { .x = 819, .y = 819, .w = 819, .h = 0 };
-    RECT rect2 = { .x = 0, .y = 0, .w = 1024, .h = 512 };
-
-    ResetCallback();
-    ResetGraph(1);
-    SetGraphDebug(0);
-    ClearImage(&rect2, 0, 0, 0);
-    DrawSync(0);
-    _displayLoadingScreen();
     SsUtReverbOn();
-    InitGeom();
-    DrawSyncCallback(_gpuSyncVoidCallback);
-    VSyncCallback(_vSyncVoidCallback);
-    vs_main_initHeap((vs_main_HeapHeader*)ROOD_HEAP_BASE, VS_MAIN_HEAP_SIZE);
+    vs_gte_reset_projection();
+    vs_main_initHeap();
     _initCdQueue();
+#ifdef ROOD_PC
+    pc_load_mark("before diskReset");
+#endif
     _diskReset();
+#ifdef ROOD_PC
+    pc_load_mark("diskReset done");
+#endif
     _loadMenuSound();
+#ifdef ROOD_PC
+    pc_load_mark("menu sound loaded");
+#endif
     vs_main_resetPadAct();
     _inGame = 0;
-    _unlockPadModeSwitch();
+    vs_main_padDisconnectAll();
 
     for (i = 31; i >= 0; --i) {
         _buttonHeldFrameCount[i] = 0;
@@ -8381,16 +8651,50 @@ static void _sysReinit(void)
     vs_main_gametime.t.m = 0;
     vs_main_gametime.t.s = 0;
     vs_main_gametime.t.f = 0;
-    vs_state_ashleySnapshot.stats.unk0 = 0;
+    vs_state_ashleySnapshot.stats.isPending = 0;
 }
 
-int vs_main_execTitle(void)
+/* The title program: start-up, the title, then the game's files; the game runs next. */
+static void _beginTitleLoad(void)
 {
-    vs_overlay_getSp(&sp);
+    RECT rect = { .x = 0, .y = 0, .w = 1024, .h = 512 };
+    pc_load_mark("execTitle");
+    pc_surface_clear(&rect, 0, 0, 0);
+    _displayLoadingScreen();
+    _phase = _phaseTitleLoad;
+}
+
+static void _finishTitleLoad(void)
+{
+    if (!_finishLoadingScreen())
+        return;
     _sysReinit();
-    _loadTitlePrg();
-    vs_main_startState = vs_title_exec();
-#ifdef ROOD_PC
+    pc_load_mark("sysReinit done");
+    _phase = _phaseTitleOverlay;
+}
+
+static void _finishTitleOverlay(void)
+{
+    if (!_stepProgramLoad(VS_TITLE_PRG_ASSET, VS_TITLE_PRG_SIZE, 0)) {
+        _waitPhaseField();
+        return;
+    }
+    _loadEnd(0);
+    pc_load_mark("title prg loaded");
+    {
+        extern int pc_load_watch;
+        pc_load_watch = 4;
+    }
+    vs_title_begin();
+    _phase = _phaseTitleRun;
+}
+
+static void _runTitle(void)
+{
+    if (!vs_title_exec(&vs_main_startState)) {
+        _waitPhaseField();
+        return;
+    }
     {
         /* The cutscene viewer: New Game into a story scene (pc/src/story_boot.c). */
         extern void pc_story_title_exit(int) __attribute__((weak));
@@ -8398,50 +8702,138 @@ int vs_main_execTitle(void)
             pc_story_title_exit(vs_main_startState);
         }
     }
-#endif
     vs_main_saveGameClearData = 0;
+    pc_load_mark("title left");
     _displayLoadingScreen();
-    _loadBattlePrg();
-    vs_overlay_getSp(&sp);
-#ifdef ROOD_PC
-    /* vs_overlay_jumpToBattle resumes here with this frame's stack. */
+    _jumpToBattleLoad = 0;
+    _phase = _phaseBattleLoad;
+}
+
+static void _runBattleLoad(void)
+{
+    if (!_finishLoadingScreen())
+        return;
+    _phase = _phaseBattleOverlay;
+}
+
+static void _runBattleOverlay(void)
+{
+    if (!_stepProgramLoad(VS_BATTLE_PRG_ASSET, VS_BATTLE_PRG_SIZE, 0)) {
+        _waitPhaseField();
+        return;
+    }
+    _phase = _phaseBattleInitOverlay;
+}
+
+static void _runBattleInitOverlay(void)
+{
+    if (!_stepProgramLoad(VS_INITBTL_PRG_ASSET, VS_INITBTL_PRG_SIZE, 1)) {
+        _waitPhaseField();
+        return;
+    }
+    if (_jumpToBattleLoad) {
+        pc_load_mark("jumpToBattle loaded");
+        vs_main_startState = 1;
+        _enterPhase(_phaseGame);
+    }
+    pc_load_mark("battle prg loaded");
     {
-        extern void* pc_battle_jump[5];
-        if (__builtin_setjmp(pc_battle_jump)) {
-            vs_battle_exec();
-            SetDispMask(0);
-            vs_main_stopMusic();
-            return 0;
-        }
+        extern int pc_load_watch;
+        pc_load_watch = 4;
+    }
+    _inGame = 1;
+    _phase = _phaseGame;
+}
+
+/* The game program: runs until the game ends (it is left by _enterPhase otherwise). */
+static void _runGame(void)
+{
+    vs_battle_exec();
+#ifdef ROOD_PC
+    if (vs_battle_execPhase != 0) {
+        _waitPhaseField();
+        return;
     }
 #endif
-    _inGame = 1;
-    vs_battle_exec();
-    SetDispMask(0);
+    vs_main_setDisplayOn(0);
     vs_main_stopMusic();
-    return 0;
+    _phase = -1;
+}
+
+#ifdef ROOD_PC
+__attribute__((noinline)) void pc_main_run_phases(int resume)
+#else
+static void pc_main_run_phases(int resume)
+#endif
+{
+    /* Where _enterPhase lands: the frames of the program that was running are dropped, the next one starts from here. */
+#ifdef ROOD_PC
+    if (__builtin_setjmp(_phaseJump) == 0 && resume) {
+        pc_vsync_boundary();
+        vs_main_phaseFieldWait = 0;
+    }
+#else
+    (void)resume;
+    __builtin_setjmp(_phaseJump);
+#endif
+    while (_phase >= 0) {
+        if (_phase == _phaseTitle)
+            _beginTitleLoad();
+        else if (_phase == _phaseTitleLoad)
+            _finishTitleLoad();
+        else if (_phase == _phaseTitleOverlay)
+            _finishTitleOverlay();
+        else if (_phase == _phaseTitleRun)
+            _runTitle();
+        else if (_phase == _phaseBattleLoad)
+            _runBattleLoad();
+        else if (_phase == _phaseBattleOverlay)
+            _runBattleOverlay();
+        else if (_phase == _phaseBattleInitOverlay)
+            _runBattleInitOverlay();
+        else if (_phase == _phaseEndingOverlay) {
+            if (_stepProgramLoad(VS_ENDING_PRG_ASSET, VS_ENDING_PRG_SIZE, 0))
+                _phase = _phaseEnding;
+            else
+                _waitPhaseField();
+        } else if (_phase == _phaseEnding)
+            _runEnding();
+#ifdef ROOD_PC
+        else if (_phase == _phaseReset)
+            _runReset();
+#endif
+        else
+            _runGame();
+    }
 }
 
 void vs_main_exec(void)
 {
-    __main();
-    _sysInit();
-    vs_overlay_getSp(&sp2);
+    int resume = 0;
 #ifdef ROOD_PC
-    /* vs_overlay_jumpToTitle restarts the title from this frame's stack. */
-    {
-        extern void* pc_title_jump[5];
-        __builtin_setjmp(pc_title_jump);
-    }
+    if (pc_snapshot_enter_restored_phase)
+        resume = pc_snapshot_enter_restored_phase();
 #endif
-    vs_main_execTitle();
+    if (!resume) {
+        _sysInit();
+        _phase = _phaseTitle;
+    }
+    pc_main_run_phases(resume);
 }
 
-void vs_main_wait(void) { vs_overlay_wait(); }
+#ifdef ROOD_PC
+void* pc_field_phase_jump(unsigned* bytes)
+{
+    *bytes = sizeof _phaseJump;
+    return _phaseJump;
+}
+#endif
+
+void vs_main_wait(void) { }
 
 void vs_main_enableReset(int enable) { _resetEnabled = enable; }
 
-void vs_save_markAshleySnapshotValid(void) { vs_state_ashleySnapshot.stats.unk0 = 1; }
+void vs_save_markAshleySnapshotValid(void) { vs_state_ashleySnapshot.stats.isPending = 1; }
 
 void vs_save_captureAshleySnapshot(void)
 {
@@ -8463,11 +8855,11 @@ void vs_save_captureAshleySnapshot(void)
     vs_state_savedEntryDoor = vs_field_pendingDestinationDoor;
     vs_actors_actorPlacement(0, &sp10);
 
-    vs_state_savedEntryDoor.unk4_8 = sp10.location.packedTile.fields.unk0_0;
-    vs_state_savedEntryDoor.unk6_10 = sp10.location.packedTile.fields.unk0_16;
-    vs_state_savedEntryDoor.tileLocation.unk0_13 = sp10.location.packedTile.fields.unk0_8;
-    vs_state_savedEntryDoor.unk4_13 = sp10.location.packedTile.fields.unk0_24 >> 6;
-    vs_state_savedEntryDoor.unk6_0 = _zoneContext.currentSceneId & 0x3FF;
+    vs_state_savedEntryDoor.entryTileX = sp10.location.packedTile.fields.tileX;
+    vs_state_savedEntryDoor.entryWord.entry.entryTileZ = sp10.location.packedTile.fields.tileZ;
+    vs_state_savedEntryDoor.tileLocation.entrySurface = sp10.location.packedTile.fields.tileLayer;
+    vs_state_savedEntryDoor.entryFacing = sp10.location.packedTile.fields.facing >> 6;
+    vs_state_savedEntryDoor.entryWord.entry.sceneId = _zoneContext.currentSceneId & 0x3FF;
 
     for (var_s1 = 0; var_s1 < 32; ++var_s1) {
         for (actionsLearned = 0, i = 0; i < 8; ++i) {
@@ -8476,7 +8868,7 @@ void vs_save_captureAshleySnapshot(void)
         }
         vs_main_actionsLearned[var_s1] = actionsLearned;
     }
-    temp_t0 = vs_battle_characterState->unk3C;
+    temp_t0 = vs_battle_actorStats(vs_battle_characterState);
     temp_t5 = &vs_state_ashleySnapshot;
     temp_t5->stats.currentHP = temp_t0->currentHP;
     temp_t5->stats.maxHP = temp_t0->maxHP;
@@ -8522,115 +8914,48 @@ void vs_save_captureAshleySnapshot(void)
     vs_battle_setDoorEntered();
 }
 
+/* The pad is the host's snapshot (vs_main_padInput, written at each vertical blank: pad_input.h). A disconnect leaves the port's rumble to be
+ * cleared the next time the pad is polled, as a pad that connects again starts with its motors off. */
+vs_main_PadInput vs_main_padInput[2];
+
 void vs_main_padDisconnectAll(void)
 {
-    _portInfo[0].connected = 0;
-    _portInfo[1].connected = 0;
+    vs_main_padInput[0].resetPending = 1;
+    vs_main_padInput[1].resetPending = 1;
 }
 
-static void _unlockPadModeSwitch(void)
+/* The buttons held on a port (a bit per button), 0 without a pad; without a pad the sticks are centred. */
+int vs_main_readPad(int port)
 {
-    vs_main_padDisconnectAll();
-    if (PadInfoMode(0, InfoModeCurExID, 0) != 0) {
-        PadSetMainMode(0, 1, 2);
-    }
-}
+    vs_main_PadInput* pad = &vs_main_padInput[port];
 
-static void _padResetDefaults(int portID, char padBuf[34] __attribute__((unused)))
-{
-    portInfo_t* port = &_portInfo[portID >> 4];
-    port->exId = PadInfoMode(portID, InfoModeCurExID, 0);
-
-    if (port->exId) {
-        port->actData[0] = 0;
-        port->actData[1] = 0;
-        port->lock = 2;
-        PadSetMainMode(portID, PadInfoMode(portID, InfoModeCurExOffs, 0), port->lock);
-    } else {
-        port->actData[0] = 0x40;
-        port->actData[1] = 0;
-    }
-    PadSetAct(portID, port->actData, sizeof port->actData);
-    PadSetActAlign(portID, _actParams);
-}
-
-int vs_main_updatePadState(int portID, char padBuf[34])
-{
-    portInfo_t* port;
-    char mode;
-    int btnStates;
-
-    if (padBuf[0] != 0) {
-        port = &_portInfo[portID >> 4];
-        port->lStickY = 128;
-        port->lStickX = 128;
-        port->rStickY = 128;
-        port->rStickX = 128;
+    if (!pad->connected) {
+        pad->lStickX = pad->lStickY = pad->rStickX = pad->rStickY = 128;
         return 0;
     }
-    port = &_portInfo[portID >> 4];
-    mode = PadInfoMode(portID, InfoModeCurID, 0);
-    port->mode = mode;
-    switch (mode) {
-    case 1:
-    case 2:
-    case 3:
-    case 6:
-        btnStates = 0;
-        break;
-    default:
-        btnStates = ~((padBuf[2] << 8) | padBuf[3]);
-        break;
-    }
-
-    port->mode = PadInfoMode(portID, InfoModeCurID, 0);
-    if ((port->mode == 5) || (port->mode == 7)) {
-        port->rStickX = padBuf[6];
-        port->rStickY = padBuf[7];
-        port->lStickX = padBuf[4];
-        port->lStickY = padBuf[5];
-    } else {
-        port->lStickY = 128;
-        port->lStickX = 128;
-        port->rStickY = 128;
-        port->rStickX = 128;
-    }
-    port->states = btnStates;
-    return btnStates;
+    return pad->buttons;
 }
 
-void vs_main_padConnect(int portID, char padBuf[34])
+/* The port's rumble clears once after a disconnect. */
+void vs_main_padConnect(int port)
 {
-    int dummy[5] __attribute__((unused));
+    vs_main_PadInput* pad = &vs_main_padInput[port];
 
-    portInfo_t* port = &_portInfo[portID >> 4];
-    int state = PadGetState(portID);
-
-    if (state == PadStateFindPad) {
-        port->connected = 0;
-    }
-    if (port->connected == 0) {
-        PadSetAct(portID, port->actData, sizeof port->actData);
-        if ((state == PadStateFindCTP1)
-            || ((state == PadStateStable) && (PadSetActAlign(portID, _actParams) != 0))) {
-            _padResetDefaults(portID, padBuf);
-            port->connected = 1;
-        }
+    if (pad->resetPending && pad->connected) {
+        pad->smallMotor = 0;
+        pad->largeMotor = 0;
+        pad->resetPending = 0;
     }
 }
 
 static void _padSetActData(int port, int pos, int val)
 {
     if (pos != 0) {
-        _portInfo[port].actData[pos] = val;
-    } else if (_portInfo[port].exId) {
-        _portInfo[port].actData[0] = val;
+        vs_main_padInput[port].largeMotor = val;
     } else {
-        _portInfo[port].actData[0] = 0x40;
+        vs_main_padInput[port].smallMotor = val;
     }
 }
-
-static char _padGetActData(int port, int pos) { return _portInfo[port].actData[pos]; }
 
 int vs_input_startVibrationPattern(char* arg0, u_int arg1, int arg2)
 {
@@ -8651,12 +8976,12 @@ int vs_input_startVibrationPattern(char* arg0, u_int arg1, int arg2)
     if (ret != 0) {
         i = ret - 1;
         _padAct[i].pattern = arg0;
-        _padAct[i].unk10[4] = 1;
-        _padAct[i].unk10[10] = *arg0;
-        _padAct[i].unk10[11] = 0;
-        _padAct[i].unk10[5] = 0;
-        _padAct[i].unk10[7] = 0;
-        _padAct[i].unk10[1] = 0;
+        _padAct[i].smallMotorCursor = 1;
+        _padAct[i + 1].mixedLevels[0] = *arg0;
+        _padAct[i + 1].mixedLevels[1] = 0;
+        _padAct[i].smallMotorTicks = 0;
+        _padAct[i].largeMotor.level = 0;
+        _padAct[i].smallMotor.level = 0;
         _padAct[i].active = 1;
         _padAct[i].ownerTag = arg2;
         return ret;
@@ -8667,8 +8992,8 @@ int vs_input_startVibrationPattern(char* arg0, u_int arg1, int arg2)
 static int vs_input_clearVibrationSlot(int arg0)
 {
     int i = arg0 - 1;
-    _padAct[i].unk10[7] = 0;
-    _padAct[i].unk10[1] = 0;
+    _padAct[i].largeMotor.level = 0;
+    _padAct[i].smallMotor.level = 0;
     _padAct[i].pattern = 0;
     _padAct[i].active = 0;
 
@@ -8758,8 +9083,8 @@ void vs_main_resetPadAct(void)
 
     for (i = 0; i < 2; ++i) {
         _padAct[i].pattern = NULL;
-        _padAct[i].unk10[7] = 0;
-        _padAct[i].unk10[1] = 0;
+        _padAct[i].largeMotor.level = 0;
+        _padAct[i].smallMotor.level = 0;
         _padAct[i].active = 0;
     }
 }
@@ -8768,16 +9093,12 @@ static inline int _abs2(int arg) { return arg < 0 ? arg += 0xFF : arg; }
 
 void vs_main_setVibrateParams(void)
 {
-    int temp_a0;
-    int var_a2_2;
     int i;
     int j;
-    int var_v0;
     char* temp_t1;
-    int new_var;
 
-    _padAct[0].unk0[1] = 0;
-    _padAct[0].unk0[0] = 0;
+    _padAct[0].mixedLevels[1] = 0;
+    _padAct[0].mixedLevels[0] = 0;
 
     for (j = 0; j < 2; ++j) {
         if (_padAct[j].active == 0) {
@@ -8788,41 +9109,42 @@ void vs_main_setVibrateParams(void)
 
         if (temp_t1 != 0) {
             for (i = 0; i < 2; ++i) {
-                int (*a1)[6] = (int (*)[6])_padAct[j].unk10;
-                if (a1[i][5] == 0) {
-                    temp_a0 = a1[i][4];
-                    a1[i][5] = temp_t1[temp_a0++];
-                    a1[i][1] = a1[i][3] = temp_t1[temp_a0++] << 8;
-                    if (a1[i][5] == 0) {
-                        a1[i][1] = 0;
-                        a1[i][0] = 0;
+                padMotorLevel_t* motor = i == 0 ? &_padAct[j].smallMotor : &_padAct[j].largeMotor;
+                int* cursor = i == 0 ? &_padAct[j].smallMotorCursor : &_padAct[j + 1].mixedLevels[0];
+                int* ticks = i == 0 ? &_padAct[j].smallMotorTicks : &_padAct[j + 1].mixedLevels[1];
+                if (*ticks == 0) {
+                    int cursorOffset = *cursor;
+                    *ticks = temp_t1[cursorOffset++];
+                    motor->level = motor->targetLevel = temp_t1[cursorOffset++] << 8;
+                    if (*ticks == 0) {
+                        motor->level = 0;
+                        motor->active = 0;
                     } else {
-                        new_var = i != 0;
-                        a1[i][3] = temp_t1[temp_a0 + 1] << 8;
-                        if (new_var) {
-                            a1[i][2] = ((a1[i][3] - a1[i][1]) / a1[i][5]);
+                        motor->targetLevel = temp_t1[cursorOffset + 1] << 8;
+                        if (i != 0) {
+                            motor->levelStep = ((motor->targetLevel - motor->level) / *ticks);
                         } else {
-                            a1[i][2] = 0;
+                            motor->levelStep = 0;
                         }
-                        a1[i][0] = 1;
-                        a1[i][4] += 2;
+                        motor->active = 1;
+                        *cursor += 2;
                     }
                 }
-                if (a1[i][5] != 0) {
-                    a1[i][1] += a1[i][2];
-                    a1[i][5] -= 1;
+                if (*ticks != 0) {
+                    motor->level += motor->levelStep;
+                    *ticks -= 1;
                 } else {
-                    a1[i][1] = a1[i][3];
+                    motor->level = motor->targetLevel;
                 }
 
-                _padAct[0].unk0[i] += a1[i][1];
-                if (_padAct[0].unk0[i] > 0xFF00) {
-                    _padAct[0].unk0[i] = 0xFF00;
-                } else if (_padAct[0].unk0[i] < 0) {
-                    _padAct[0].unk0[i] = 0;
+                _padAct[0].mixedLevels[i] += motor->level;
+                if (_padAct[0].mixedLevels[i] > 0xFF00) {
+                    _padAct[0].mixedLevels[i] = 0xFF00;
+                } else if (_padAct[0].mixedLevels[i] < 0) {
+                    _padAct[0].mixedLevels[i] = 0;
                 }
             }
-            _padAct[j].active = _padAct[j].unk10[0] | _padAct[j].unk10[6];
+            _padAct[j].active = _padAct[j].smallMotor.active | _padAct[j].largeMotor.active;
             if (_padAct[j].active == 0) {
                 _padAct[j].pattern = 0;
             }
@@ -8832,8 +9154,8 @@ void vs_main_setVibrateParams(void)
     }
 
     if (vs_main_settings.vibrationOn != 0) {
-        _padSetActData(0, 0, _abs2(_padAct[0].unk0[0]) >> 8);
-        _padSetActData(0, 1, _abs2(_padAct[0].unk0[1]) >> 8);
+        _padSetActData(0, 0, _abs2(_padAct[0].mixedLevels[0]) >> 8);
+        _padSetActData(0, 1, _abs2(_padAct[0].mixedLevels[1]) >> 8);
     }
 }
 
@@ -8863,49 +9185,43 @@ int vs_main_processPadState(void)
     int i;
     u_int btnState;
 
-    vs_main_buttonsState = vs_main_updatePadState(0, vs_main_padBuffer[0]) & 0xFFFF;
-    vs_main_buttonsState |= vs_main_updatePadState(16, vs_main_padBuffer[1]) << 16;
-    vs_main_padConnect(0, vs_main_padBuffer[0]);
-    vs_main_padConnect(16, vs_main_padBuffer[1]);
+    vs_main_buttonsState = vs_main_readPad(0) & 0xFFFF;
+    vs_main_buttonsState |= vs_main_readPad(1) << 16;
+    vs_main_padConnect(0);
+    vs_main_padConnect(1);
 
-    switch (_portInfo[0].mode) {
-    case 4:
-        vs_main_stickPosBuf.lStickY = 128;
-        vs_main_stickPosBuf.lStickX = 128;
-        vs_main_stickPosBuf.rStickY = 128;
-        vs_main_stickPosBuf.rStickX = 128;
-        break;
-    case 7:
-        vs_main_stickPosBuf.rStickX = _portInfo[0].rStickX;
-        vs_main_stickPosBuf.rStickY = _portInfo[0].rStickY;
-        vs_main_stickPosBuf.lStickX = _portInfo[0].lStickX;
-        vs_main_stickPosBuf.lStickY = _portInfo[0].lStickY;
+    switch (vs_main_padInput[0].analog) {
+    case 1:
+        vs_main_stickPosBuf.rStickX = vs_main_padInput[0].rStickX;
+        vs_main_stickPosBuf.rStickY = vs_main_padInput[0].rStickY;
+        vs_main_stickPosBuf.lStickX = vs_main_padInput[0].lStickX;
+        vs_main_stickPosBuf.lStickY = vs_main_padInput[0].lStickY;
 
-        if (_portInfo[0].rStickX < 16) {
+        if (vs_main_padInput[0].rStickX < 16) {
             vs_main_buttonsState |= PADLleft;
         }
-        if (_portInfo[0].rStickX >= 241) {
+        if (vs_main_padInput[0].rStickX >= 241) {
             vs_main_buttonsState |= PADLright;
         }
 
-        if (_portInfo[0].rStickY < 16) {
+        if (vs_main_padInput[0].rStickY < 16) {
             vs_main_buttonsState |= PADLup;
         }
-        if (_portInfo[0].rStickY >= 241) {
+        if (vs_main_padInput[0].rStickY >= 241) {
             vs_main_buttonsState |= PADLdown;
         }
 
-        if (_portInfo[0].lStickX < 32) {
+        if (vs_main_padInput[0].lStickX < 32) {
             vs_main_buttonsState |= PADj;
         }
-        if (_portInfo[0].lStickX >= 225) {
+        if (vs_main_padInput[0].lStickX >= 225) {
             vs_main_buttonsState |= PADj;
         }
 
-        if (_portInfo[0].lStickY < 32) {
+        if (vs_main_padInput[0].lStickY < 32) {
             vs_main_buttonsState |= PADj;
         }
-        if (_portInfo[0].lStickY >= 225) {
+        if (vs_main_padInput[0].lStickY >= 225) {
             vs_main_buttonsState |= PADj;
         }
         break;
@@ -8965,8 +9281,62 @@ int vs_main_processPadState(void)
     return 1;
 }
 
+/* ROOD_HEAP_CHECK=1 (a developer setting): every free first checks that its block is one the heap handed out and still
+ * holds, and stops the game at the first that is not, naming the block and the code that freed it (pc/tools/where.sh
+ * resolves the address). A block freed twice otherwise goes back on the free list a second time, perhaps after it was
+ * handed out again, and the list breaks far from the cause. */
+extern char* getenv(const char*);
+
+static void heap_check_stop(const char* what, const void* block, const void* caller)
+{
+    char text[160];
+    int n = 0;
+    for (const char* c = what; *c; c++) {
+        text[n++] = *c;
+    }
+    for (int k = 0; k < 2; k++) {
+        const char* label = k == 0 ? " (block 0x" : ", freed from 0x";
+        for (const char* c = label; *c; c++) {
+            text[n++] = *c;
+        }
+        unsigned long long value = (unsigned long long)(__UINTPTR_TYPE__)(k == 0 ? block : caller);
+        for (int shift = 60; shift >= 0; shift -= 4) {
+            text[n++] = "0123456789abcdef"[(value >> shift) & 15];
+        }
+    }
+    text[n++] = ')';
+    text[n] = 0;
+    pc_unimplemented(text);
+}
+
+static void heap_check_free(vs_main_HeapHeader* target, const void* caller)
+{
+    static int enabled __attribute__((section(".data.rood_host"))) = -1;
+    if (enabled < 0) {
+        const char* v = getenv("ROOD_HEAP_CHECK");
+        enabled = v && *v && *v != '0';
+    }
+    if (!enabled) {
+        return;
+    }
+    vs_main_HeapHeader* b = (vs_main_HeapHeader*)ROOD_HEAP_BASE;
+    vs_main_HeapHeader* end = b + vs_main_heapCapacity / VS_HEAP_UNIT;
+    while (b < target && b->blockSz && b + b->blockSz <= end) {
+        b += b->blockSz;
+    }
+    if (b != target) {
+        heap_check_stop("heap check: a free of a block the heap did not hand out", target + 1, caller);
+    }
+    for (vs_main_HeapHeader* f = heapA.next; f != &heapA; f = f->next) {
+        if (f == target) {
+            heap_check_stop("heap check: a free of a block that is already free", target + 1, caller);
+        }
+    }
+}
+
 void vs_main_freeHeapR(void* block)
 {
+    heap_check_free((vs_main_HeapHeader*)block - 1, __builtin_return_address(0));
     vs_main_HeapHeader* var_a1 = heapA.prev;
     vs_main_HeapHeader* target = (vs_main_HeapHeader*)block - 1;
 
@@ -8997,99 +9367,11 @@ void vs_main_freeHeapR(void* block)
     target->prev = var_a1;
 }
 
-/* ROOD_HEAP_CHECK=1 (a debugging aid; pc/tests/tails_soak.py --heap-check): the heap is verified at every allocation and free and once a
- * logic frame (pc_heap_verify), and the game stops at the first check that fails, with the stack of that check and the last one that passed.
- * Verified: the blocks tile the arena from its base to its end by their sizes (a write past a block's end lands in the next block's header),
- * the free list is exactly the free blocks in address order with matching links, and no block is freed twice (a freed block's spare header
- * word holds a mark until it is allocated again). */
-extern void pc_heap_fail(const char* when, const char* problem, const char* last_ok, void* frame); /* boot_runtime.c: reports and stops */
-extern char* getenv(const char*);
-extern int snprintf(char*, unsigned long, const char*, ...);
-static int heap_check = -1;
-static const char* heap_last_ok = "start";
-#define heap_base ((vs_main_HeapHeader*)ROOD_HEAP_BASE)
-#define heap_end (heap_base + (VS_MAIN_HEAP_SIZE / VS_HEAP_UNIT - 1))
-#define HEAP_FREED_MARK 0x46524545
-static const char* heap_problem(void)
-{
-    static char text[160];
-    vs_main_HeapHeader *p = heap_base, *f = heapA.next, *last = &heapA;
-    int blocks = 0;
-    if (!f) /* (no heap yet) */
-        return NULL;
-    while (p < heap_end) {
-        if (p->blockSz == 0 || p->blockSz > (u_int)(heap_end - p)) {
-            snprintf(text, sizeof text, "block %d at %p has size %u units (%ld to the end): its header was written over", blocks, (void*)p,
-                p->blockSz, (long)(heap_end - p));
-            return text;
-        }
-        if (p == f) {
-            if (f->prev != last) {
-                snprintf(text, sizeof text, "free block %p: prev %p, the list came from %p", (void*)f, (void*)f->prev, (void*)last);
-                return text;
-            }
-            last = f;
-            f = f->next;
-            if (f != &heapA && (f <= p || f >= heap_end)) {
-                snprintf(text, sizeof text, "free block %p: next %p is not a later block", (void*)p, (void*)f);
-                return text;
-            }
-        }
-        p += p->blockSz;
-        ++blocks;
-    }
-    if (f != &heapA) {
-        snprintf(text, sizeof text, "the free list names %p, which is not a block", (void*)f);
-        return text;
-    }
-    if (heapA.prev != last) {
-        snprintf(text, sizeof text, "the free list's end is %p, its head says %p", (void*)last, (void*)heapA.prev);
-        return text;
-    }
-    return NULL;
-}
-void pc_heap_verify(const char* when)
-{
-    const char* problem;
-    if (heap_check < 0) {
-        const char* e = getenv("ROOD_HEAP_CHECK");
-        heap_check = e && e[0] && e[0] != '0';
-    }
-    if (!heap_check || !(problem = heap_problem())) {
-        heap_last_ok = when;
-        return;
-    }
-    heap_check = 0;
-    pc_heap_fail(when, problem, heap_last_ok, __builtin_frame_address(0));
-}
-
 void vs_main_freeHeap(void* block)
 {
+    heap_check_free((vs_main_HeapHeader*)block - 1, __builtin_return_address(0));
     vs_main_HeapHeader* var_a1 = heapA.next;
     vs_main_HeapHeader* target = (vs_main_HeapHeader*)block - 1;
-
-    pc_heap_verify("a free");
-    if (heap_check) {
-        void** fp = __builtin_frame_address(0);
-        void** kept = (void**)(target + 1);
-        int k, room = target >= heap_base && target < heap_end ? (int)((target->blockSz - 1) * VS_HEAP_UNIT / sizeof(void*)) : 0;
-        if (target < heap_base || target >= heap_end || target->unkC == HEAP_FREED_MARK) {
-            static char text[200];
-            int bad = target < heap_base || target >= heap_end;
-            heap_check = 0;
-            /* (a freed block's first words hold the stack of its free: below) */
-            snprintf(text, sizeof text, bad ? "%p is not a heap block" : "%p is freed twice; its first free's stack: %p %p %p %p %p %p", block,
-                !bad && room > 0 ? kept[0] : 0, !bad && room > 1 ? kept[1] : 0, !bad && room > 2 ? kept[2] : 0, !bad && room > 3 ? kept[3] : 0,
-                !bad && room > 4 ? kept[4] : 0, !bad && room > 5 ? kept[5] : 0);
-            pc_heap_fail("a free", text, heap_last_ok, __builtin_frame_address(0));
-        }
-        target->unkC = HEAP_FREED_MARK;
-        for (k = 0; k < room && k < 6; ++k) {
-            void** next = fp ? (void**)fp[0] : NULL;
-            kept[k] = fp ? fp[1] : NULL;
-            fp = next > fp && (char*)next - (char*)fp < (1 << 20) ? next : NULL;
-        }
-    }
 
     for (; var_a1 >= target || target >= var_a1->next;
         var_a1 = var_a1->next) {
@@ -9119,12 +9401,43 @@ void vs_main_freeHeap(void* block)
 }
 
 /* Blocks start zeroed. The game has reads of memory it never wrote (spell particles among them), so on the
- * original heap their result depended on the block's old contents and placement. */
+ * original heap their result depended on the block's old contents and placement. A handed-out block's header keeps
+ * only its size: its list links were the free list's places, which nothing reads until the block is freed and relinked
+ * (and some owners write over them), so they go too, and no saved block holds an old address. */
 static void* heap_zeroed(vs_main_HeapHeader* block)
 {
-    block->unkC = 0; /* (the heap check's freed mark) */
+    block->prev = block->next = 0;
     __builtin_memset(block + 1, 0, (block->blockSz - 1) * VS_HEAP_UNIT);
     return block + 1;
+}
+
+/* The heap grows when a request does not fit (owner decision D1, 2026-12-22). It starts at the original's capacity, so
+ * until the original would have run out it hands out the same blocks in the same order; a request the original would
+ * have refused extends it past its end instead, by enough for the request rounded up to a step, inside its reservation
+ * (psx_types.h ROOD_HEAP_RESERVE). The new space is zeroed (a rewind can leave bytes there from another timeline) and
+ * is freed into the list as one block, joining a free block it ends. The blocks always end one unit short of the
+ * capacity, as vs_main_initHeap lays them out. A request even the reservation cannot hold fails as before, into the
+ * game's own handling, and the host logs it. */
+#define HEAP_GROWTH_STEP 0x10000
+extern int pc_heap_commit(__SIZE_TYPE__ bytes);                 /* boot_runtime.c */
+extern void pc_heap_grown(u_int from, u_int to, u_int request); /* boot_runtime.c: the log line and the count */
+extern void pc_heap_exhausted(u_int request);                   /* boot_runtime.c */
+static int _growHeap(u_int blockSz)
+{
+    u_int from = vs_main_heapCapacity;
+    unsigned long long want = from + (unsigned long long)blockSz * VS_HEAP_UNIT;
+    want = (want + HEAP_GROWTH_STEP - 1) / HEAP_GROWTH_STEP * HEAP_GROWTH_STEP;
+    if (want > ROOD_HEAP_RESERVE || !pc_heap_commit((__SIZE_TYPE__)want)) {
+        pc_heap_exhausted(blockSz * VS_HEAP_UNIT);
+        return 0;
+    }
+    vs_main_HeapHeader* block = (vs_main_HeapHeader*)ROOD_HEAP_BASE + (from / VS_HEAP_UNIT - 1);
+    __builtin_memset(block, 0, (__SIZE_TYPE__)(want - (from / VS_HEAP_UNIT - 1) * VS_HEAP_UNIT));
+    block->blockSz = (u_int)(want / VS_HEAP_UNIT) - from / VS_HEAP_UNIT;
+    vs_main_heapCapacity = (u_int)want;
+    vs_main_freeHeap(block + 1);
+    pc_heap_grown(from, vs_main_heapCapacity, blockSz * VS_HEAP_UNIT);
+    return 1;
 }
 
 void* vs_main_allocHeapR(u_int size)
@@ -9133,7 +9446,6 @@ void* vs_main_allocHeapR(u_int size)
     vs_main_HeapHeader* var_a2;
     u_int blockSz;
 
-    pc_heap_verify("an allocation");
     blockSz = (size + VS_HEAP_UNIT - 1) / VS_HEAP_UNIT + 1;
     var_a2 = &heapA;
     var_a1 = heapA.prev;
@@ -9152,7 +9464,7 @@ void* vs_main_allocHeapR(u_int size)
         }
         var_a2 = var_a1;
         if (var_a1 == &heapA) {
-            return 0;
+            return _growHeap(blockSz) ? vs_main_allocHeapR(size) : 0;
         }
         var_a1 = var_a1->prev;
     }
@@ -9164,7 +9476,6 @@ void* vs_main_allocHeap(u_int size)
     vs_main_HeapHeader* var_a1;
     vs_main_HeapHeader* var_v1;
 
-    pc_heap_verify("an allocation");
     var_v1 = &heapA;
     var_a1 = heapA.next;
     blockSz = (size + VS_HEAP_UNIT - 1) / VS_HEAP_UNIT + 1;
@@ -9187,385 +9498,134 @@ void* vs_main_allocHeap(u_int size)
         }
         var_v1 = var_a1;
         if (var_a1 == &heapA) {
-            return 0;
+            return _growHeap(blockSz) ? vs_main_allocHeap(size) : 0;
         }
         var_a1 = var_a1->next;
     }
 }
 
-void vs_main_initHeap(vs_main_HeapHeader* node, u_int value)
+/* The heap starts over at the original's capacity: everything in it is given up (the boot, a soft reset, INITBTL's
+ * start of play, the ending's credits), so nothing lives past that end, and the original's order of blocks holds
+ * again until it would run out (_growHeap). What was made usable stays so (pc_heap_commit). */
+void vs_main_initHeap(void)
 {
+    vs_main_HeapHeader* node = (vs_main_HeapHeader*)ROOD_HEAP_BASE;
+    const u_int end = (ROOD_HEAP_ORIGINAL / VS_HEAP_UNIT - 1) * VS_HEAP_UNIT;
+
+    /* Past the blocks' end nothing is state: a heap grown before starts over with its old layout's headers there, so
+     * they go (the bytes up to the old capacity; a save holds the heap up to the new one). */
+    __builtin_memset((char*)ROOD_HEAP_BASE + end, 0,
+        (vs_main_heapCapacity > ROOD_HEAP_ORIGINAL ? vs_main_heapCapacity : ROOD_HEAP_ORIGINAL) - end);
+    vs_main_heapCapacity = ROOD_HEAP_ORIGINAL;
     extern void pc_tails_heap_reset(void) __attribute__((weak)); /* pc/src/tails.c: its actor is gone with the heap */
-    if (pc_tails_heap_reset)
+    if (pc_tails_heap_reset) {
         pc_tails_heap_reset();
+    }
     heapA.prev = node;
     heapA.next = node;
     heapA.blockSz = 0;
     node->prev = &heapA;
     node->next = &heapA;
-    node->blockSz = value / VS_HEAP_UNIT - 1;
+    node->blockSz = vs_main_heapCapacity / VS_HEAP_UNIT - 1;
     heapB.prev = &heapB;
     heapB.next = &heapB;
     heapB.blockSz = 0;
+    /* Every place in the old heap is gone: the owners' pointer slots into it are cleared (snapshot.c). */
+    extern void pc_snapshot_heap_restarted(void) __attribute__((weak));
+    if (pc_snapshot_heap_restarted)
+        pc_snapshot_heap_restarted();
 }
 
-static void _diskReadCallback(u_char intr, u_char result[] __attribute__((unused)),
-    u_long* arg2 __attribute__((unused)))
+/* A read of the catalog's file: synchronous (nothing is waited for). */
+static int _diskInitRead(int asset, int sector, u_int bytes, void* dest)
 {
+    extern int pc_asset_read(int asset, int sector, unsigned int size, void* dest); /* asset_catalog.c */
+    return pc_asset_read(asset, sector, bytes, dest);
+}
 
-    if ((intr == DslDiskError) || (intr == DslNoIntr)
-        || (vs_main_disk.state == diskReadError)) {
-        DsReadyCallback(0);
-        DsEndReadySystem();
-        vs_main_disk.state = diskReadError;
+/* Two of the game's reads ask for a file and the one after it in one go (the original laid them out together): the main menu's
+ * program and its background, the memory card screen's data and its text. Each is read from its own file. */
+static int _companionOf(int asset)
+{
+    return asset == VS_MAINMENU_PRG_ASSET ? VS_MENUBG_BIN_ASSET : asset == VS_MCDATA_BIN_ASSET ? VS_MCMAN_BIN_ASSET : -1;
+}
+
+static void _readFiles(int asset, int sector, u_int bytes, void* dest)
+{
+    extern unsigned pc_asset_bytes(int id); /* asset_catalog.c */
+    int companion = _companionOf(asset);
+    u_int own = (pc_asset_bytes(asset) + 2047) / 2048 * 2048 - (u_int)sector * 2048;
+
+    if (companion < 0 || bytes <= own) {
+        _diskInitRead(asset, sector, bytes, dest);
         return;
     }
+    _diskInitRead(asset, sector, own, dest);
+    _diskInitRead(companion, 0, bytes - own, (char*)dest + own);
+}
 
-    if (intr != DslDataReady) {
+static void _setLoaded(vs_main_CdQueueSlot* slot)
+{
+    pc_queue_trace("L", pc_asset_path(slot->asset), (int)(slot - _cdQueue), 0);
+    slot->state = vs_main_CdQueueStateLoaded;
+}
+
+/* The queue's read of a slot's file. An overlay file's code and data are native, so its read copies nothing, but for the main
+ * menu's file, whose background (data) comes with it; the module itself starts when its loader opens it (vs_main_openOverlay). */
+static void _readSlot(vs_main_CdQueueSlot* slot)
+{
+    pc_queue_trace("R", pc_asset_path(slot->asset), (int)(slot - _cdQueue), slot->size);
+    int kind = pc_overlay_kind_of(slot->asset);
+    if (kind && kind != PC_OVERLAY_MAINMENU) {
         return;
     }
-
-    vs_main_disk.state = diskReadReady;
-
-    if (vs_main_disk.bufferMode == cdBufferModeNone) {
-        DsGetSector(vs_main_disk.vram + vs_main_disk.sectorBufIndex * 2048, 512);
-    } else {
-        DsGetSector(_cdReadBuffer + vs_main_disk.ringWriteIndex * 2048, 512);
-        if (++vs_main_disk.ringWriteIndex >= 16) {
-            vs_main_disk.ringWriteIndex = 0;
-        }
-    }
-
-    switch (vs_main_disk.bufferMode) {
-    case cdBufferModeNone:
-        if (++vs_main_disk.sectorBufIndex >= vs_main_disk.sectorCount) {
-            vs_main_disk.state = diskIdle;
-        }
-        break;
-    case cdBufferModeBuffered:
-        ++vs_main_disk.ringSectorsWritten;
-        ++vs_main_disk.bufferedSectors;
-        break;
-    case cdBufferModeManual:
-        ++vs_main_disk.ringSectorsWritten;
-        if (++vs_main_disk.ringBufIndex >= 16) {
-            vs_main_disk.ringBufIndex = 0;
-        }
-        break;
-    default:
-        break;
-    }
-
-    if (++vs_main_disk.sectorsReceived >= vs_main_disk.sectorCount) {
-        DsEndReadySystem();
-    }
+    _readFiles(slot->asset, slot->sector, slot->size, slot->dest);
 }
 
-static void _diskReadCommandCallback(u_char intr, u_char result[] __attribute__((unused)))
+/* An overlay's start, by its loader once the load is in: its statics restart (on the PS1 the read of its image did that). */
+void vs_main_openOverlay(int asset)
 {
-    switch (intr) {
-    case DslComplete:
-        DsStartReadySystem(_diskReadCallback, -1);
-        return;
-    case DslDiskError:
-        break;
-    default:
-        break;
-    case DslNoResult:
-    case DslNoIntr:
-        return;
-    }
-    vs_main_disk.state = diskReadError;
-}
-
-static void _diskSeekCommandCallback(u_char intr, u_char result[] __attribute__((unused)))
-{
-    switch (intr) {
-    case DslNoIntr:
-        break;
-    case DslComplete:
-        vs_main_disk.state = diskIdle;
-        break;
-    case DslDiskError:
-        vs_main_disk.state = diskReadError;
-        break;
-    case DslNoResult:
-        break;
-    default:
-        vs_main_disk.state = diskReadError;
-        break;
+    int kind = pc_module_open(asset);
+    if (kind == PC_OVERLAY_BATTLE || kind == PC_OVERLAY_SLOT0) {
+        pc_battle_overlay_loaded = kind == PC_OVERLAY_BATTLE;
     }
 }
 
-static void _diskPcmReadReady(u_char intr, u_char result[])
-{
-    switch (intr) {
-    case DslComplete:
-        DsReadyCallback(NULL);
-        vs_main_disk.state = diskIdle;
-        break;
-    case DslDataReady:
-        if (!(result[4] & 0x80)) {
-            D_800501CC = ((result[1] >> 4) * 0xA) + (result[1] & 0xF);
-            D_800501D0 = result[3];
-            D_800501D4 = result[4];
-            vs_content_xaReadyMetadataWord = (result[6] << 8) | result[7];
-        }
-        break;
-    case DslDiskError:
-        DsReadyCallback(NULL);
-        vs_main_disk.state = diskCommandFailed;
-        break;
-    }
-}
+void vs_main_openLoadedOverlay(vs_main_CdQueueSlot const* slot) { vs_main_openOverlay(slot->asset); }
 
-static int _diskGetState(void) { return vs_main_disk.state; }
-
-static void _diskClearError(void)
-{
-    if (vs_main_disk.state == diskReadError) {
-        vs_main_disk.state = diskIdle;
-    }
-}
-
-static int _diskInitRead(int sector, u_int bytes, void* vram)
-{
-#ifdef ROOD_PC_BOOT_DIAGNOSTIC
-    extern int pc_disc_read(int, unsigned int, void*);
-    if (!pc_disc_read(sector, bytes, vram)) {
-        return 0;
-    }
-    vs_main_disk.state = diskIdle;
-    return 1;
-#endif
-
-    if (vs_main_disk.state == diskIdle) {
-        vs_main_disk.cdSector = sector;
-        vs_main_disk.byteCount = bytes;
-        vs_main_disk.vram = vram;
-        vs_main_disk.ringBufIndex = 0;
-        vs_main_disk.ringWriteIndex = 0;
-        vs_main_disk.sectorBufIndex = 0;
-        vs_main_disk.bufferedSectors = 0;
-        vs_main_disk.sectorsReceived = 0;
-        vs_main_disk.failureCount = 0;
-        vs_main_disk.ringSectorsWritten = 0;
-        vs_main_disk.sectorCount = bytes / 2048;
-        if (bytes % 2048) {
-            ++vs_main_disk.sectorCount;
-        }
-        DsIntToPos(sector, &vs_main_disk.cdLoc);
-        vs_main_disk.state = diskReadInit;
-        return 1;
-    }
-    return 0;
-}
-
+/* The ending's music (xa_audio.c plays the stream): started and stopped at the next frame's queue pass, as the game's call asks. */
 static void vs_content_updateDiscCommands(void)
 {
-    DslATV vol;
-    int i;
-    u_int seconds;
-
     switch (vs_main_disk.state) {
     case diskIdle:
     default:
         break;
     case diskReadXaInit:
-        if (DsSystemStatus() == DslReady) {
-            vs_main_disk.unk1 = 0;
-            vs_main_disk.cdLoc.minute = 0;
-            while (DsControlB(DslSetmode, _dsControlBuf, NULL) == 0)
-                ;
-            VSync(3);
-            vol.val2 = 0x80;
-            vol.val0 = 0x80;
-            vol.val3 = 0;
-            vol.val1 = 0;
-            DsMix(&vol);
-            vs_audio_controlSetDiscVolume(vs_main_disk.byteCount);
-            vs_sound_setCdVol(0x7F);
-            vs_main_disk.pcm.file = 1;
-            vs_main_disk.pcm.chan = 0;
-            DsControl(DslSetfilter, (char*)&vs_main_disk.pcm, NULL);
-            DsIntToPos(vs_main_disk.cdSector, &vs_main_disk.cdLoc);
-            vs_main_disk.commandId =
-                DsPacket(DslModeRT | DslModeSF, &vs_main_disk.cdLoc, DslReadS, NULL, -1);
-            DsReadyCallback(_diskPcmReadReady);
-            vs_main_disk.state = diskStreamXa;
-        }
-        if (vs_main_disk.commandId == 0) {
-            DsReadyCallback(0);
-            vs_main_disk.state = diskCommandFailed;
-            ++vs_main_disk.failureCount;
-        }
+        pc_xa_attenuation((const unsigned char[4]) { 0x80, 0, 0x80, 0 });
+        vs_audio_controlSetDiscVolume(vs_main_disk.xaVolume);
+        vs_sound_setCdVol(0x7F);
+        pc_xa_stream_start(vs_main_disk.xaAsset);
+        vs_main_disk.state = diskStreamXa;
         break;
-    case diskReadInit: {
-        int status = DsSystemStatus();
-        if (status == DslReady) {
-            vs_main_disk.sectorsReceived = 0;
-            vs_main_disk.sectorBufIndex = 0;
-            if (vs_main_disk.byteCount != 0) {
-                vs_main_disk.state = diskReadReady;
-                vs_main_disk.commandId = DsPacket(DslModeSpeed | DslModeSize1,
-                    &vs_main_disk.cdLoc, DslReadN, _diskReadCommandCallback, -1);
-            } else {
-                vs_main_disk.state = diskSeekReady;
-                vs_main_disk.commandId = DsPacket(DslModeSpeed | DslModeSize1,
-                    &vs_main_disk.cdLoc, DslSeekL, _diskSeekCommandCallback, -1);
-            }
-
-            if (vs_main_disk.commandId == 0) {
-                vs_main_disk.state = diskReadError;
-                ++vs_main_disk.failureCount;
-            }
-        }
-        break;
-    }
-    case diskCommandFailed: {
-        int status = DsSystemStatus();
-        if (status == DslReady) {
-            vs_main_disk.sectorsReceived = 0;
-            ++vs_main_disk.failureCount;
-            seconds = vs_main_frameDuration / 60;
-            if (seconds < 420) {
-                DsIntToPos(
-                    vs_main_disk.cdSector + (seconds * 75) + (vs_main_frameDuration % 60),
-                    &cdReadLoc);
-                vol.val2 = 0x80;
-                vol.val0 = 0x80;
-                vol.val3 = 0;
-                vol.val1 = 0;
-                DsMix(&vol);
-                vs_audio_controlSetDiscVolume(0);
-                vs_audio_controlFadeDiscVolume(0x3C, vs_main_disk.byteCount);
-                vs_main_disk.pcm.file = 1;
-                vs_main_disk.pcm.chan = 0;
-                DsControl(DslSetfilter, (char*)&vs_main_disk.pcm, NULL);
-                vs_main_disk.commandId =
-                    DsPacket(DslModeRT | DslModeSF, &cdReadLoc, DslReadS, NULL, -1);
-                DsReadyCallback(_diskPcmReadReady);
-                vs_main_disk.state = diskStreamXa;
-            } else {
-                vs_main_disk.commandId = DsCommand(DslModeSF | DslModeDA, NULL, NULL, -1);
-                vs_main_disk.state = diskIdle;
-                DsReadyCallback(0);
-            }
-        }
-        if (vs_main_disk.commandId == 0) {
-            vs_main_disk.state = diskCommandFailed;
-            ++vs_main_disk.failureCount;
-        }
-        break;
-    }
-    case diskReadError: {
-        int status = DsSystemStatus();
-        if (status == DslReady) {
-            vs_main_disk.sectorsReceived = 0;
-            vs_main_disk.sectorBufIndex = 0;
-            ++vs_main_disk.failureCount;
-
-            if (vs_main_disk.byteCount != 0) {
-                vs_main_disk.state = diskReadReady;
-                vs_main_disk.commandId = DsPacket(DslModeSpeed | DslModeSize1,
-                    &vs_main_disk.cdLoc, DslReadN, _diskReadCommandCallback, -1);
-            } else {
-                vs_main_disk.state = diskSeekReady;
-                vs_main_disk.commandId = DsPacket(DslModeSpeed | DslModeSize1,
-                    &vs_main_disk.cdLoc, DslSeekL, _diskSeekCommandCallback, -1);
-            }
-
-            if (vs_main_disk.commandId == 0) {
-                vs_main_disk.state = diskReadError;
-                ++vs_main_disk.failureCount;
-            }
-        }
-        break;
-    }
     case diskStreamXaEnd:
         vs_audio_controlSetDiscVolume(0);
-        vs_main_disk.commandId = DsCommand(DslPause, NULL, NULL, -1);
-        if (vs_main_disk.commandId > 0) {
-            vs_main_disk.state = diskIdle;
-        }
-        DsReadyCallback(NULL);
-        vs_main_disk.unk1 = 128;
-        vs_main_disk.cdLoc.minute = 128;
-        while (DsControlB(DslSetmode, _dsControlBuf, NULL) == 0)
-            ;
-        VSync(3);
+        pc_xa_stream_stop();
+        vs_main_disk.state = diskIdle;
         break;
     }
-
-    if (vs_main_disk.bufferMode != cdBufferModeNone) {
-        for (i = 0; i < 16; ++i) {
-            if (vs_main_disk.sectorBufIndex >= vs_main_disk.ringSectorsWritten) {
-                return;
-            }
-            if (vs_main_disk.bufferMode == cdBufferModeBuffered) {
-                vs_main_memcpy(((char*)vs_main_disk.vram
-                                   + (vs_main_disk.sectorBufIndex * 2048)),
-                    _cdReadBuffer + (vs_main_disk.ringBufIndex * 2048), 2048);
-
-                ++vs_main_disk.ringBufIndex;
-                if (vs_main_disk.ringBufIndex >= 16) {
-                    vs_main_disk.ringBufIndex = 0;
-                }
-                --vs_main_disk.bufferedSectors;
-                ++vs_main_disk.sectorBufIndex;
-                if (vs_main_disk.sectorBufIndex >= vs_main_disk.sectorCount) {
-                    vs_main_disk.state = diskIdle;
-                    vs_main_freeHeapR(_cdReadBuffer);
-                    _cdReadBuffer = NULL;
-                }
-            } else if (vs_main_disk.bufferMode == cdBufferModeManual) {
-                ++vs_main_disk.sectorBufIndex;
-                if ((vs_main_disk.sectorBufIndex >= vs_main_disk.sectorCount)
-                    && (vs_sound_spuTransferring() == 0)) {
-                    vs_main_disk.state = diskIdle;
-                    vs_main_freeHeapR(_cdReadBuffer);
-                    _cdReadBuffer = NULL;
-                }
-            }
-        }
-    }
 }
 
-int vs_main_diskLoadFile(int sector, int bytes, void* vram)
+int vs_main_diskLoadAsset(int asset, int bytes, void* dest)
 {
-    int result = _diskInitRead(sector, bytes, vram);
-    if (result != 0) {
-        int seekReady = diskSeekReady;
-        int readReady = diskReadReady;
-
-        while (1) {
-            if (_diskGetState() == seekReady) {
-                vs_main_gametimeUpdate(0);
-            } else if (_diskGetState() == readReady) {
-                vs_main_gametimeUpdate(0);
-            } else if (_diskGetState() == 3) {
-                vs_main_gametimeUpdate(0);
-            } else if (_diskGetState() == diskReadInit) {
-                vs_main_gametimeUpdate(0);
-            } else
-                break;
-        }
-    }
-    return result;
+    return _diskInitRead(asset, 0, bytes, dest);
 }
 
-int vs_main_streamXa(int sector, int byteCount)
+/* Plays a stream asset of the disc (the ending's ENDING.XA) through the CD mixer, `volume` the game's disc volume word. */
+int vs_main_streamXa(int asset, int volume)
 {
     if (vs_main_disk.state == diskIdle) {
-        vs_main_disk.cdSector = sector;
-        vs_main_disk.byteCount = byteCount;
-        vs_main_disk.ringBufIndex = 0;
-        vs_main_disk.ringWriteIndex = 0;
-        vs_main_disk.sectorBufIndex = 0;
-        vs_main_disk.bufferedSectors = 0;
-        vs_main_disk.sectorsReceived = 0;
-        vs_main_disk.failureCount = 0;
-        vs_main_disk.ringSectorsWritten = 0;
+        vs_main_disk.xaAsset = asset;
+        vs_main_disk.xaVolume = volume;
         vs_main_disk.state = diskReadXaInit;
         return 1;
     }
@@ -9581,137 +9641,109 @@ int vs_main_checkStreamXaEnd(void)
     return 0;
 }
 
-static void _diskReset(void)
-{
-#ifdef ROOD_PC_BOOT_DIAGNOSTIC
-    vs_main_disk.state = diskIdle;
-    vs_main_disk.bufferMode = cdBufferModeNone;
-    _cdReadBuffer = NULL;
-    return;
-#endif
-
-    while (DsControlB(DslPause, NULL, NULL) == 0)
-        ;
-    DsFlush();
-    vs_main_disk.unk1 = 128;
-    vs_main_disk.cdLoc.minute = 128;
-    vs_main_disk.unk2 = 0;
-    vs_main_disk.state = diskIdle;
-    vs_main_disk.bufferMode = cdBufferModeNone;
-    _cdReadBuffer = NULL;
-    while (DsControlB(DslSetmode, _dsControlBuf, NULL) == 0)
-        ;
-    VSync(3);
-}
+static void _diskReset(void) { vs_main_disk.state = diskIdle; }
 
 static void _initCdQueue(void)
 {
     int i;
 
     for (i = 31; i >= 0; --i) {
+        _cdQueue[i].dest = NULL; /* (a free slot holds no place: a save state's reader checks it) */
         _cdQueue[i].state = vs_main_CdQueueStateFree;
     }
-    *(int*)&_cdQueueCount = 0;
 }
 
-vs_main_CdQueueSlot* vs_main_allocateCdQueueSlot(vs_main_CdFile const* file)
+static vs_main_CdQueueSlot* _allocateCdQueueSlot(int asset, int sector, int size)
 {
     int i;
 
     for (i = 0; i < 32; ++i) {
         if (_cdQueue[i].state == vs_main_CdQueueStateFree) {
             _cdQueue[i].state = vs_main_CdQueueStateAllocated;
-            _cdQueue[i].cdFile = *file;
+            _cdQueue[i].asset = asset;
+            _cdQueue[i].sector = sector;
+            _cdQueue[i].size = size;
+            pc_queue_trace("A", pc_asset_path(asset), i, size);
             return &_cdQueue[i];
         }
     }
-    vs_main_nop9(162, 0);
+    pc_unimplemented("the load queue is full: 32 files are waiting or held");
 }
+
+/* A file the game's tables name: a catalog id (asset_ids.h) and the bytes to read from its start. */
+vs_main_CdQueueSlot* vs_main_allocateAssetSlot(int asset, int size)
+{
+    return _allocateCdQueueSlot(asset, 0, size);
+}
+
+/* The file that starts `sectors` sectors after file `base`'s first sector: the executable's offset tables (a weapon's, a shape's, a
+ * texture's, a sequence's file) count sectors from the first file of their kind. */
+int vs_main_assetAfter(int base, int sectors)
+{
+    int asset = pc_asset_after(base, sectors);
+
+    if (asset < 0) {
+        pc_unimplemented("an offset table names a sector that starts no disc file");
+    }
+    return asset;
+}
+
+vs_main_CdQueueSlot* vs_main_allocateAssetFileSlot(vs_main_AssetFile const* file)
+{
+    return vs_main_allocateAssetSlot(file->asset, file->size);
+}
+
+/* A file a disc's own data names by sector (a zone's MPD and ZUD tables, the room's background, an actor's sequence): the file and the
+ * sector in it the record starts at. This is the one place the game reads such a sector. */
+void vs_main_dataFileOf(vs_main_CdFile const* record, vs_main_DataFile* out)
+{
+    out->asset = pc_asset_at(record->lba, &out->sector);
+    out->size = record->size;
+}
+
+vs_main_CdQueueSlot* vs_main_allocateDataSlot(vs_main_DataFile const* file)
+{
+    return _allocateCdQueueSlot(file->asset, file->sector, file->size);
+}
+
+void vs_main_cdWait(vs_main_CdQueueSlot const* slot)
+{
+    while (!vs_main_cdSlotLoaded(slot)) {
+        vs_main_gametimeUpdate(0);
+    }
+}
+
+int vs_main_cdSlotLoaded(vs_main_CdQueueSlot const* slot) { return slot->state == vs_main_CdQueueStateLoaded; }
+
+/* The sound bank's slot is handed to the sound chip's transfer once Loaded; its transfer ends the slot's life. */
+int vs_main_cdSlotDispatched(vs_main_CdQueueSlot const* slot) { return slot->state == vs_main_CdQueueStateDispatched; }
+
+void vs_main_cdSlotDispatch(vs_main_CdQueueSlot* slot) { slot->state = vs_main_CdQueueStateDispatched; }
 
 void vs_main_freeCdQueueSlot(vs_main_CdQueueSlot* slot)
 {
-    u_short state = slot->state - 2;
-    if (state < vs_main_CdQueueStateLoaded - 2) {
-        vs_main_nop9(163, 0);
-    }
+    pc_queue_trace("F", pc_asset_path(slot->asset), (int)(slot - _cdQueue), 0);
     slot->state = vs_main_CdQueueStateFree;
+    slot->dest = NULL; /* (its buffer is the owner's again: a free slot holds no place) */
 }
 
-void vs_main_cdEnqueue(vs_main_CdQueueSlot* slot, void* vram)
+/* A file is read when it is asked for: the slot is Loaded at once (the host's reads are synchronous), and the game's waits for its
+ * loads find it there. The priority enqueue is the same (nothing waits in line). */
+void vs_main_cdEnqueue(vs_main_CdQueueSlot* slot, void* dest)
 {
-    slot->state = vs_main_CdQueueStateEnqueued;
-    slot->vram = vram;
-    slot->unkC = 0;
-    slot->priority = _cdQueueCount.queued++;
+    pc_queue_trace("E", pc_asset_path(slot->asset), (int)(slot - _cdQueue), 0);
+    slot->dest = dest;
+    _readSlot(slot);
+    _setLoaded(slot);
 }
 
-void vs_main_cdEnqueuePriority(vs_main_CdQueueSlot* slot, void* vram)
-{
-    int i;
-    vs_main_CdQueueSlot* queue = _cdQueue;
-
-    for (i = 0; i < 32; ++i, ++queue) {
-        if (queue->state == vs_main_CdQueueStateEnqueued) {
-            ++queue->priority;
-        }
-    }
-    slot->state = vs_main_CdQueueStateEnqueued;
-    slot->vram = vram;
-    slot->unkC = 0;
-    slot->priority = 0;
-    ++_cdQueueCount.queued;
-}
+void vs_main_cdEnqueuePriority(vs_main_CdQueueSlot* slot, void* dest) { vs_main_cdEnqueue(slot, dest); }
 
 static void _nop4(void) { }
 
-static void _processCdQueue(void)
-{
-    ++vs_main_disk.framesSinceLastRead;
+static void _processCdQueue(void) { vs_content_updateDiscCommands(); }
 
-    if (*(int*)&_cdQueueCount != 0) {
-        vs_main_CdQueueSlot* slot = _cdQueue;
-        int i = _diskGetState();
-        if (i == diskIdle) {
-            for (i = 0; i < 32; ++i, ++slot) {
-                if (slot->state == vs_main_CdQueueStateEnqueued) {
-                    if (slot->priority == 0) {
-                        slot->state = vs_main_CdQueueStateReading;
-                        _diskInitRead(
-                            slot->cdFile.lba, slot->cdFile.size, slot->vram);
-                        vs_main_disk.framesSinceLastRead = 0;
-                        --_cdQueueCount.queued;
-                        ++_cdQueueCount.processing;
-                    } else {
-                        --slot->priority;
-                    }
-                } else if (slot->state == vs_main_CdQueueStateReading) {
-                    slot->state = vs_main_CdQueueStateLoaded;
-                    --_cdQueueCount.processing;
-                }
-            }
-        }
-    }
-    vs_content_updateDiscCommands();
-}
-
-#ifdef ROOD_PC
-/* pc/src/charge_skip.inc: `slot` read now, as the queue would over the next
- * two vertical blanks (the host's disc reads are synchronous). */
-int pc_cd_queue_load(vs_main_CdQueueSlot* slot)
-{
-    if (slot == NULL || slot->state != vs_main_CdQueueStateEnqueued || slot->priority != 0
-        || _diskGetState() != diskIdle) {
-        return 0;
-    }
-    _diskInitRead(slot->cdFile.lba, slot->cdFile.size, slot->vram);
-    vs_main_disk.framesSinceLastRead = 0;
-    --_cdQueueCount.queued;
-    slot->state = vs_main_CdQueueStateLoaded;
-    return 1;
-}
-#endif
-
-int vs_audio_musicBeatPosition(void) { return func_80011F90(); }
+int vs_audio_musicBeatPosition(void) { return vs_Sound_GetMusicPosition(); }
 
 void vs_audio_saveMusicPlaybackState(void) { vs_audio_playbackSaveMusicState(); }
 
@@ -9728,30 +9760,30 @@ int vs_audio_stopMusicSlotPlayback(int id)
     int var_a1;
 
     if (id != 0) {
-        if (vs_main_soundData.unk14[id - 1] != 0xFFFF) {
-            vs_audio_playbackStopMusic(vs_main_soundData.unk14[id - 1]);
-            vs_main_soundData.unk14[id - 1] = 0xFFFF;
+        if (vs_main_soundData.musicHandleBySlot[id - 1] != 0xFFFF) {
+            vs_audio_playbackStopMusic(vs_main_soundData.musicHandleBySlot[id - 1]);
+            vs_main_soundData.musicHandleBySlot[id - 1] = 0xFFFF;
         }
         if (vs_main_soundData.currentMusicSlot == id) {
             vs_main_soundData.currentMusicSlot = 0;
             vs_main_soundData.currentMusicData = NULL;
-            vs_main_soundData.unk4 = 0xFFFF;
+            vs_main_soundData.currentMusicHandle = 0xFFFF;
         }
         return 1;
     }
     vs_audio_controlStopAllMusic();
     vs_main_soundData.currentMusicSlot = 0;
     vs_main_soundData.currentMusicData = NULL;
-    vs_main_soundData.unk4 = 0xFFFF;
+    vs_main_soundData.currentMusicHandle = 0xFFFF;
 
     new_var = 0xFFFF;
     for (var_a1 = 3; var_a1 >= 0; --var_a1) {
-        vs_main_soundData.unk14[var_a1] = new_var;
+        vs_main_soundData.musicHandleBySlot[var_a1] = new_var;
     }
     return 1;
 }
 
-int func_80044EC8(int id)
+int vs_main_queueMusicSlot(int id)
 {
 #ifdef ROOD_PC_NO_AUDIO
     extern void pc_log(const char*);
@@ -9767,12 +9799,12 @@ int func_80044EC8(int id)
             vs_main_soundData.currentMusicData = vs_main_soundData.musicData[id - 1];
             temp_v0 = vs_audio_playbackQueueMusicTransition(vs_main_soundData.currentMusicData);
             if (temp_v0 != 0) {
-                vs_main_soundData.unk14[id - 1] = temp_v0;
-                vs_main_soundData.unk4 = temp_v0;
+                vs_main_soundData.musicHandleBySlot[id - 1] = temp_v0;
+                vs_main_soundData.currentMusicHandle = temp_v0;
             }
-            vs_main_soundData.unk8 = vs_main_soundData.musicIds[id - 1];
+            vs_main_soundData.currentMusicId = vs_main_soundData.musicIds[id - 1];
         }
-        return vs_main_soundData.unk4;
+        return vs_main_soundData.currentMusicHandle;
     }
     return 0;
 }
@@ -9788,12 +9820,12 @@ int vs_audio_crossfadeMusicSlot(int id, int arg1, u_int arg2)
             temp_v0 =
                 vs_audio_playbackCrossfadeMusic(vs_main_soundData.currentMusicData, arg2, arg1);
             if (temp_v0 != 0) {
-                vs_main_soundData.unk14[id - 1] = temp_v0;
-                vs_main_soundData.unk4 = temp_v0;
+                vs_main_soundData.musicHandleBySlot[id - 1] = temp_v0;
+                vs_main_soundData.currentMusicHandle = temp_v0;
             }
-            vs_main_soundData.unk8 = vs_main_soundData.musicIds[id - 1];
+            vs_main_soundData.currentMusicId = vs_main_soundData.musicIds[id - 1];
         }
-        return vs_main_soundData.unk4;
+        return vs_main_soundData.currentMusicHandle;
     }
     return 0;
 }
@@ -9815,13 +9847,13 @@ int vs_audio_playMusicSlot(int id, int arg1, int arg2)
             vs_audio_controlFadeMusicVolume(0, arg2, arg1);
             temp_v0 = vs_audio_playbackStartMusic(vs_main_soundData.currentMusicData);
             if (temp_v0 != 0) {
-                vs_main_soundData.unk14[id - 1] = temp_v0;
-                vs_main_soundData.unk4 = temp_v0;
+                vs_main_soundData.musicHandleBySlot[id - 1] = temp_v0;
+                vs_main_soundData.currentMusicHandle = temp_v0;
                 vs_audio_controlFadeMusicVolume(0, arg2, arg1);
             }
-            vs_main_soundData.unk8 = vs_main_soundData.musicIds[id - 1];
+            vs_main_soundData.currentMusicId = vs_main_soundData.musicIds[id - 1];
         }
-        return vs_main_soundData.unk4;
+        return vs_main_soundData.currentMusicHandle;
     }
     return 0;
 }
@@ -9846,7 +9878,7 @@ int vs_main_getCurrentMusicId(void)
 
 int vs_main_loadMusicSlot(int id, int targetSlot)
 {
-    vs_main_CdFile cdFile;
+    int size;
 
     if (id > 0 && targetSlot > 0) {
         int slot = targetSlot - 1;
@@ -9860,8 +9892,7 @@ int vs_main_loadMusicSlot(int id, int targetSlot)
                     }
                 } while (0);
 
-                cdFile.lba = _musicLBAs[id];
-                cdFile.size = _musicFileSizes[id];
+                size = _musicFileSizes[id];
 
                 if ((vs_main_soundData.musicQueueSlot[slot] != 0)
                     && (vs_main_soundData.musicQueueSlot[slot]
@@ -9869,12 +9900,12 @@ int vs_main_loadMusicSlot(int id, int targetSlot)
                     vs_main_nop9(0x98, 0);
                 }
 
-                vs_main_soundData.musicQueueSlot[slot] = vs_main_allocateCdQueueSlot(&cdFile);
+                vs_main_soundData.musicQueueSlot[slot] = vs_main_allocateAssetSlot(_musicAssets[id], size);
 
                 if (vs_main_soundData.musicData[slot] != 0) {
                     vs_main_nop9(0x8E, 0);
                 }
-                vs_main_soundData.musicData[slot] = vs_main_allocHeapR(cdFile.size);
+                vs_main_soundData.musicData[slot] = vs_main_allocHeapR(size);
                 vs_main_cdEnqueue(vs_main_soundData.musicQueueSlot[slot],
                     vs_main_soundData.musicData[slot]);
                 vs_main_soundData.musicIds[slot] = id;
@@ -9886,35 +9917,15 @@ int vs_main_loadMusicSlot(int id, int targetSlot)
     return 0;
 }
 
-static int _loadMusicIntoFreeSlot(int id)
-{
-    int i;
-
-    for (i = 0; i < 4; ++i) {
-        if (vs_main_soundData.musicData[i] == 0) {
-            return vs_main_loadMusicSlot(id, i + 1);
-        }
-    }
-    return 0;
-}
-
 int vs_main_clearMusicLoadSlot(u_int slot)
 {
     if ((slot - 1) < 4) {
         if (vs_main_soundData.musicQueueSlot[slot - 1] != 0) {
-            if (vs_main_soundData.musicQueueSlot[slot - 1]->state
-                == vs_main_CdQueueStateLoaded) {
+            if (vs_main_cdSlotLoaded(vs_main_soundData.musicQueueSlot[slot - 1])) {
                 vs_main_freeCdQueueSlot(
                     vs_main_soundData.musicQueueSlot[slot - 1]);
                 vs_main_soundData.musicQueueSlot[slot - 1] = NULL;
                 return 0;
-            }
-            if (vs_main_soundData.musicQueueSlot[slot - 1]->state
-                == vs_main_CdQueueStateError) {
-                vs_main_freeCdQueueSlot(
-                    vs_main_soundData.musicQueueSlot[slot - 1]);
-                vs_main_soundData.musicQueueSlot[slot - 1] = (vs_main_CdQueueSlot*)(__INTPTR_TYPE__)-1;
-                return -1;
             }
             return 1;
         }
@@ -9933,32 +9944,6 @@ int vs_main_clearMusicLoadQueue(void)
         ret |= vs_main_clearMusicLoadSlot(++i);
     } while (i < 4);
 
-    return ret;
-}
-
-int vs_main_loadAndWaitMusicSlot(int id, int targetSlot)
-{
-    int ret;
-
-    ret = vs_main_loadMusicSlot(id, targetSlot);
-    if (ret != 0) {
-        while (vs_main_clearMusicLoadSlot(targetSlot) != 0) {
-            vs_main_gametimeUpdate(0);
-        }
-    }
-    return ret;
-}
-
-static int _loadMusicIntoFreeSlotAndClearQueue(int id)
-{
-    int ret;
-
-    ret = _loadMusicIntoFreeSlot(id);
-    if (ret != 0) {
-        while (vs_main_clearMusicLoadQueue() != 0) {
-            vs_main_gametimeUpdate(0);
-        }
-    }
     return ret;
 }
 
@@ -9981,8 +9966,8 @@ static int nop5(void) { return 0; }
 int vs_audio_musicSlotVolume(int arg0)
 {
     if (arg0 != 0) {
-        if (vs_main_soundData.unk14[arg0 - 1] != 0xFFFF) {
-            return vs_audio_playbackMusicVolume(vs_main_soundData.unk14[arg0 - 1]);
+        if (vs_main_soundData.musicHandleBySlot[arg0 - 1] != 0xFFFF) {
+            return vs_audio_playbackMusicVolume(vs_main_soundData.musicHandleBySlot[arg0 - 1]);
         }
     }
     return 0;
@@ -9994,7 +9979,7 @@ int vs_audio_fadeMusicSlotVolume(int id, int arg1, int arg2)
 {
     if (vs_main_soundData.currentMusicSlot == id) {
 #ifndef ROOD_PC_NO_AUDIO
-        vs_audio_controlFadeMusicVolume(vs_main_soundData.unk4, arg2, arg1);
+        vs_audio_controlFadeMusicVolume(vs_main_soundData.currentMusicHandle, arg2, arg1);
 #endif
         return 1;
     }
@@ -10074,7 +10059,7 @@ void vs_main_playSfx(int arg0, long id, int arg2, int arg3)
     switch (arg0) {
     case 0x7E:
     case 0xFE:
-        if (func_800123C8((void*)(id & 0xFFFF)) != 0) {
+        if (vs_audio_isBuiltInSfx((void*)(id & 0xFFFF)) != 0) {
             vs_audio_playBuiltInSfxChannel(id & 0xFFFF, vs_audio_nextSfxChannelGroup7E, arg2, arg3);
             vs_audio_nextSfxChannelGroup7E *= 2;
             if (!(vs_audio_nextSfxChannelGroup7E & 0x7E)) {
@@ -10087,7 +10072,7 @@ void vs_main_playSfx(int arg0, long id, int arg2, int arg3)
 
     case 0x100:
     case 0x200:
-        if (func_800123C8((void*)(id & 0xFFFF)) != 0) {
+        if (vs_audio_isBuiltInSfx((void*)(id & 0xFFFF)) != 0) {
             vs_audio_playBuiltInSfxChannel(id & 0xFFFF, vs_audio_nextSfxChannelGroup200, arg2, arg3);
         } else {
             vs_audio_playBuiltInSfxChannel(id & 0xFFFF, 0, arg2, arg3);
@@ -10107,7 +10092,7 @@ void vs_main_playSfx(int arg0, long id, int arg2, int arg3)
 #endif
         var_s0_2 = vs_main_soundData.sfxData[vs_main_soundData.currentSfxId - 1];
         var_s0_2 += *((int*)var_s0_2 + id + 1);
-        if (func_800123C8(var_s0_2) != 0) {
+        if (vs_audio_isBuiltInSfx(var_s0_2) != 0) {
             vs_audio_playSfxProgramChannel(var_s0_2, vs_audio_nextSfxChannelGroupFF000, arg2, arg3);
             vs_audio_nextSfxChannelGroupFF000 *= 2;
             if (!(vs_audio_nextSfxChannelGroupFF000 & arg0)) {
@@ -10121,7 +10106,7 @@ void vs_main_playSfx(int arg0, long id, int arg2, int arg3)
     case 0xF00000:
         var_s0_2 = vs_main_soundData.sfxData[2];
         var_s0_2 += *((int*)var_s0_2 + id + 1);
-        if (func_800123C8(var_s0_2) != 0) {
+        if (vs_audio_isBuiltInSfx(var_s0_2) != 0) {
             vs_audio_playSfxProgramChannel(var_s0_2, vs_audio_nextSfxChannelGroupF00000, arg2, arg3);
             vs_audio_nextSfxChannelGroupF00000 *= 2;
             if (!(vs_audio_nextSfxChannelGroupF00000 & arg0)) {
@@ -10147,6 +10132,47 @@ void vs_main_playSfxDefault(int arg0, int id)
 #endif
     vs_main_playSfx(arg0, id, 0x80, 0x7F);
 }
+
+#ifdef ROOD_PC
+/* The file screens' beat between the select sound and the file's own sound (MENU7 260.c, TITLE 22C.c: load, save).
+ * On the PS1 the card's access time stood between the select sound (a file chosen) and the done sound (loaded, saved);
+ * the JSON saves finish in a frame, so the two ran together. The file step (_loadSaveData, _saveFile) now waits, once
+ * it starts, while the select sound still runs on its effect channel (25AC.c pc_sfx_id_running) and then
+ * file_cue_extra_ms more, file_cue_max_ms at most in all. Settings (project_settings.cpp: the settings RPC, the
+ * developer overlay's Saves panel; defined there, 100 and 2000). Times count vsyncs at 60 Hz. */
+extern int pc_file_cue_extra_ms, pc_file_cue_max_ms;
+/* The last wait (RPC sfx file_cue): the vsync it began, the vsync the select sound was last seen running (the begin
+ * when it had already ended), the vsync the file step went on, and the waits so far. */
+unsigned pc_file_cue_report[4];
+extern unsigned pc_vsync_count(void);
+extern int pc_sfx_id_running(u_int id);
+
+void pc_file_cue_begin(unsigned state[3])
+{
+    state[0] = state[1] = pc_vsync_count();
+    state[2] = 1;
+    pc_file_cue_report[0] = pc_file_cue_report[1] = state[0];
+    pc_file_cue_report[2] = 0;
+}
+
+int pc_file_cue_hold(unsigned state[3])
+{
+    unsigned now = pc_vsync_count();
+    if (!state[2])
+        return 0;
+    if (pc_sfx_id_running(5)) /* VS_SFX_MENUSELECT */
+        state[1] = now;
+    pc_file_cue_report[1] = state[1];
+    int extra = pc_file_cue_extra_ms < 0 ? 0 : pc_file_cue_extra_ms;
+    int most = pc_file_cue_max_ms < 0 ? 0 : pc_file_cue_max_ms;
+    if ((now - state[1]) * 1000u < (unsigned)extra * 60u && (now - state[0]) * 1000u < (unsigned)most * 60u)
+        return 1;
+    state[2] = 0;
+    pc_file_cue_report[2] = now;
+    ++pc_file_cue_report[3];
+    return 0;
+}
+#endif
 
 int vs_main_computeSfxPan(int coords, int z)
 {
@@ -10345,13 +10371,12 @@ void vs_audio_stopAllSfxPlayback(void)
 
 int vs_main_loadSfxSlot(int id, u_int slot)
 {
-    vs_main_CdFile cdFile;
+    int size;
 
     if (slot - 1 < 3) {
         if (vs_main_soundData.sfxData[slot - 1] == NULL) {
             u_int index = slot - 1;
-            cdFile.lba = _seLBAs[id];
-            cdFile.size = _seFileSizes[id];
+            size = _seFileSizes[id];
 
             if ((vs_main_soundData.sfxQueueSlot[index] != NULL)
                 && (vs_main_soundData.sfxQueueSlot[index]
@@ -10359,14 +10384,14 @@ int vs_main_loadSfxSlot(int id, u_int slot)
                 vs_main_nop9(0x8F, 0);
             }
 
-            vs_main_soundData.sfxQueueSlot[index] = vs_main_allocateCdQueueSlot(&cdFile);
+            vs_main_soundData.sfxQueueSlot[index] = vs_main_allocateAssetSlot(_seAssets[id], size);
 
             if (vs_main_soundData.sfxData[index] != NULL) {
                 vs_main_nop9(0x90, 0);
             }
 
             vs_main_soundData.sfxIds[index] = id;
-            vs_main_soundData.sfxData[index] = vs_main_allocHeapR(cdFile.size);
+            vs_main_soundData.sfxData[index] = vs_main_allocHeapR(size);
             vs_main_cdEnqueue(vs_main_soundData.sfxQueueSlot[index],
                 vs_main_soundData.sfxData[index]);
 
@@ -10376,63 +10401,20 @@ int vs_main_loadSfxSlot(int id, u_int slot)
     return 0;
 }
 
-static int _loadSfx(int id)
-{
-    int i;
-
-    for (i = 0; i < 3; ++i) {
-        if (vs_main_soundData.sfxData[i] == NULL) {
-            return vs_main_loadSfxSlot(id, i + 1);
-        }
-    }
-    return 0;
-}
-
 int vs_main_freeSfxQueueSlot(u_int slot)
 {
     if ((slot - 1) < 3) {
         if (vs_main_soundData.sfxQueueSlot[slot - 1] != NULL) {
-            if (vs_main_soundData.sfxQueueSlot[slot - 1]->state
-                == vs_main_CdQueueStateLoaded) {
+            if (vs_main_cdSlotLoaded(vs_main_soundData.sfxQueueSlot[slot - 1])) {
                 vs_main_freeCdQueueSlot(
                     vs_main_soundData.sfxQueueSlot[slot - 1]);
                 vs_main_soundData.sfxQueueSlot[slot - 1] = NULL;
                 return 0;
             }
-            if (vs_main_soundData.sfxQueueSlot[slot - 1]->state
-                == vs_main_CdQueueStateError) {
-                vs_main_freeCdQueueSlot(
-                    vs_main_soundData.sfxQueueSlot[slot - 1]);
-                vs_main_soundData.sfxQueueSlot[slot - 1] = (vs_main_CdQueueSlot*)(__INTPTR_TYPE__)-1;
-                return -1;
-            }
             return 1;
         }
     }
     return 0;
-}
-
-static int _freeSfxSlots(void)
-{
-    int i;
-    int ret = 0;
-    for (i = 0; i < 3; ++i) {
-        ret |= vs_main_freeSfxQueueSlot(i + 1);
-    }
-    return ret;
-}
-
-static int _loadAndFreeSfx(int id)
-{
-    int slot;
-
-    slot = _loadSfx(id);
-    if (slot != 0) {
-        while (_freeSfxSlots() != 0) {
-            vs_main_gametimeUpdate(0);
-        }
-    }
-    return slot;
 }
 
 int vs_main_setCurrentSfx(int id)
@@ -10623,9 +10605,9 @@ static void vs_audio_stopCutsceneStream(void) { vs_audio_controlStopCutsceneStre
 static int vs_audio_playCutsceneStreamSlot(int arg0, int arg1, int arg2)
 {
     if ((arg0 - 1u) < 3) {
-        if (vs_main_soundData.unk64[arg0 - 1] != 0) {
+        if (vs_main_soundData.sfxStreamData[arg0 - 1] != 0) {
             vs_audio_controlFadeCutsceneVolume(0, arg2);
-            vs_audio_controlStartCutsceneStream(vs_main_soundData.unk64[arg0 - 1], arg1, 1);
+            vs_audio_controlStartCutsceneStream(vs_main_soundData.sfxStreamData[arg0 - 1], arg1, 1);
             return 1;
         }
     }
@@ -10637,10 +10619,10 @@ static void vs_audio_playCutsceneStreamSlotCentered(int arg0) { vs_audio_playCut
 static int vs_audio_freeCutsceneStreamSlot(int arg0)
 {
     if ((arg0 - 1u) < 3) {
-        if (vs_main_soundData.unk64[arg0 - 1] != 0) {
+        if (vs_main_soundData.sfxStreamData[arg0 - 1] != 0) {
             vs_audio_controlStopCutsceneStream();
-            vs_main_freeHeapR(vs_main_soundData.unk64[arg0 - 1]);
-            vs_main_soundData.unk64[arg0 - 1] = 0;
+            vs_main_freeHeapR(vs_main_soundData.sfxStreamData[arg0 - 1]);
+            vs_main_soundData.sfxStreamData[arg0 - 1] = 0;
             return 1;
         }
     }
@@ -10649,9 +10631,9 @@ static int vs_audio_freeCutsceneStreamSlot(int arg0)
 
 int vs_audio_bindRoomCutsceneStream(void* arg0)
 {
-    /* the PS1 reached unk64[2] as unk14[22] */
-    if (vs_main_soundData.unk64[2] == 0) {
-        vs_main_soundData.unk64[2] = arg0;
+    /* the PS1 reached sfxStreamData[2] through the music handle array at index 22 */
+    if (vs_main_soundData.sfxStreamData[2] == 0) {
+        vs_main_soundData.sfxStreamData[2] = arg0;
         return 3;
     }
     return 0;
@@ -10660,9 +10642,9 @@ int vs_audio_bindRoomCutsceneStream(void* arg0)
 int vs_audio_unbindRoomCutsceneStream(void)
 {
 
-    if (vs_main_soundData.unk64[2] != 0) {
+    if (vs_main_soundData.sfxStreamData[2] != 0) {
         vs_audio_controlStopCutsceneStream();
-        vs_main_soundData.unk64[2] = 0;
+        vs_main_soundData.sfxStreamData[2] = 0;
         return 1;
     }
     return 0;
@@ -10676,7 +10658,7 @@ static void _loadSoundFile(int file)
     return;
 #endif
 
-    vs_main_CdFile cdFile;
+    int size;
     int new_var;
     int temp_v1;
     int var_a0;
@@ -10691,20 +10673,19 @@ static void _loadSoundFile(int file)
     if (((new_var - (var_a0 << 0x10)) == file) || (var_a0 == file)) {
         return;
     }
-    cdFile.lba = _soundLBAs[file];
-    cdFile.size = _soundFileSizes[file];
+    size = _soundFileSizes[file];
 
     if (vs_main_soundData.soundQueueSlot) {
         if ((__INTPTR_TYPE__)vs_main_soundData.soundQueueSlot != -1) {
             vs_main_nop9(0x93 & 0xFFu, 0);
         }
     }
-    vs_main_soundData.soundQueueSlot = vs_main_allocateCdQueueSlot(&cdFile);
+    vs_main_soundData.soundQueueSlot = vs_main_allocateAssetSlot(_soundAssets[file], size);
     if (vs_main_soundData.soundData != 0) {
         vs_main_nop9(0x94, 0);
     }
     new_var = 1;
-    vs_main_soundData.soundData = vs_main_allocHeapR(cdFile.size);
+    vs_main_soundData.soundData = vs_main_allocHeapR(size);
     vs_main_soundData.soundFileId = file;
     vs_main_cdEnqueue(
         vs_main_soundData.soundQueueSlot, vs_main_soundData.soundData);
@@ -10717,8 +10698,7 @@ int vs_main_processSoundQueue(void)
     int temp_v0;
 
     if (vs_main_soundData.soundQueueSlot != NULL) {
-        if (vs_main_soundData.soundQueueSlot->state
-            == vs_main_CdQueueStateDispatched) {
+        if (vs_main_cdSlotDispatched(vs_main_soundData.soundQueueSlot)) {
             temp_v0 = vs_sound_spuTransferring();
             if (temp_v0 == 0) {
                 vs_main_freeCdQueueSlot(vs_main_soundData.soundQueueSlot);
@@ -10738,34 +10718,14 @@ int vs_main_processSoundQueue(void)
             }
             return 1;
         }
-        if (vs_main_soundData.soundQueueSlot->state
-            == vs_main_CdQueueStateLoaded) {
-            vs_main_soundData.soundQueueSlot->state =
-                vs_main_CdQueueStateDispatched;
+        if (vs_main_cdSlotLoaded(vs_main_soundData.soundQueueSlot)) {
+            vs_main_cdSlotDispatch(vs_main_soundData.soundQueueSlot);
             vs_audio_samplesLoadMusicBank(vs_main_soundData.soundData, 0);
             return 1;
-        }
-        if (vs_main_soundData.soundQueueSlot->state
-            == vs_main_CdQueueStateError) {
-            vs_main_freeCdQueueSlot(vs_main_soundData.soundQueueSlot);
-            vs_main_soundData.soundQueueSlot = NULL;
-            vs_main_freeHeapR(vs_main_soundData.soundData);
-            vs_main_soundData.soundData = NULL;
-            vs_main_soundData.soundFileId = 0;
-            return -1;
         }
         return 1;
     }
     return 0;
-}
-
-void vs_main_loadAndWaitSoundSlot(int id)
-{
-    vs_main_loadSoundFile(id);
-
-    while (vs_main_processSoundQueue() != 0) {
-        vs_main_gametimeUpdate(0);
-    }
 }
 
 void vs_main_setMonoSound(int set) { vs_sound_setMonoSound(set); }
@@ -10786,18 +10746,18 @@ static void _loadMenuSound(void)
     InitSound();
     vs_sound_setCdVol(0x7F);
     buf = vs_main_allocHeapR(VS_WAVE0000_DAT_SIZE);
-    vs_main_diskLoadFile(VS_WAVE0000_DAT_LBA, VS_WAVE0000_DAT_SIZE, buf);
+    vs_main_diskLoadAsset(VS_WAVE0000_DAT_ASSET, VS_WAVE0000_DAT_SIZE, buf);
     vs_audio_samplesLoadBank(buf, 1);
     vs_main_freeHeapR(buf);
     buf = vs_main_allocHeapR(VS_WAVE0005_DAT_SIZE);
-    vs_main_diskLoadFile(VS_WAVE0005_DAT_LBA, VS_WAVE0005_DAT_SIZE, buf);
+    vs_main_diskLoadAsset(VS_WAVE0005_DAT_ASSET, VS_WAVE0005_DAT_SIZE, buf);
     vs_audio_samplesLoadBank(buf, 1);
     vs_main_freeHeapR(buf);
     buf = vs_main_allocHeapR(VS_WAVE0200_DAT_SIZE);
-    vs_main_diskLoadFile(VS_WAVE0200_DAT_LBA, VS_WAVE0200_DAT_SIZE, buf);
+    vs_main_diskLoadAsset(VS_WAVE0200_DAT_ASSET, VS_WAVE0200_DAT_SIZE, buf);
     vs_audio_samplesLoadSoundEffectBank(buf, 0, 1);
     vs_main_freeHeapR(buf);
-    vs_main_diskLoadFile(VS_EFFECT00_DAT_LBA, VS_EFFECT00_DAT_SIZE, _sfxData);
+    vs_main_diskLoadAsset(VS_EFFECT00_DAT_ASSET, VS_EFFECT00_DAT_SIZE, _sfxData);
     Sound_BindAkaoSfxBlob(_sfxData);
     vs_audio_nextSfxChannelGroup1 = 1;
     vs_audio_nextSfxChannelGroup7E = 2;
@@ -10813,13 +10773,13 @@ void vs_main_resetSound(void)
 
     vs_main_soundData.currentMusicSlot = 0;
     vs_main_soundData.currentMusicData = NULL;
-    vs_main_soundData.unk8 = 0xFFFF;
-    vs_main_soundData.unk4 = 0xFFFF;
+    vs_main_soundData.currentMusicId = 0xFFFF;
+    vs_main_soundData.currentMusicHandle = 0xFFFF;
     vs_main_soundData.currentSfxId = 0;
 
     for (i = 0; i < 4; ++i) {
         vs_main_soundData.musicIds[i] = 0;
-        vs_main_soundData.unk14[i] = 0xFFFF;
+        vs_main_soundData.musicHandleBySlot[i] = 0xFFFF;
         vs_main_soundData.musicData[i] = NULL;
         vs_main_soundData.musicQueueSlot[i] = NULL;
     }
@@ -10831,8 +10791,8 @@ void vs_main_resetSound(void)
     }
 
     for (i = 0; i < 3; ++i) {
-        vs_main_soundData.unk64[i] = NULL;
-        vs_main_soundData.unk70[i] = NULL;
+        vs_main_soundData.sfxStreamData[i] = NULL;
+        vs_main_soundData.unused[i] = NULL;
     }
 
     vs_main_soundData.soundFileId = 0;
@@ -10884,6 +10844,9 @@ void vs_main_loadClutTransition(
     int duration, int slot, u_short* sourceClut, int clutOffset)
 {
     if (_clutState.active != 0) {
+#ifdef ROOD_PC
+        roomDimSlots &= ~(1u << slot);
+#endif
         _loadClutTransition(duration, slot, sourceClut + (clutOffset * 16));
         _clutState.uploadPending = 1;
     }
@@ -10928,6 +10891,17 @@ static void _transformClutSlot(
     int gOffsetU = (u_short)gOffset;
     int bOffsetU = (u_short)bOffset;
     struct ColorInfo* colors = _clutState.slots[slot].colorInfo;
+
+#ifdef ROOD_PC
+    if ((unsigned)slot < 3) {
+        unsigned bit = 1u << slot;
+        roomRestoreSlots &= ~bit;
+        roomDimSlots = mode == 13 ? roomDimSlots | bit : roomDimSlots & ~bit;
+        if (mode == 8 && duration && vs_field_isInteractionPaused
+            && _clutState.slots[slot].animState.transitionMode == 13)
+            roomRestoreSlots |= bit;
+    }
+#endif
 
     for (i = 0; i < 256; ++i) {
 
@@ -11323,7 +11297,7 @@ void vs_render_requestBackgroundGradientTransform(int arg0, int arg1, int arg2, 
     }
 }
 
-void func_80047910(int arg0, int arg1, vs_render_ColorRgb8* arg2)
+void vs_render_setModelTint(int arg0, int arg1, vs_render_ColorRgb8* arg2)
 {
     D_800F4538_unk58_2 sp10;
     vs_render_ModelColorFade* temp_t0;
@@ -11361,10 +11335,10 @@ void func_80047910(int arg0, int arg1, vs_render_ColorRgb8* arg2)
     }
 
     temp_t0->progress[0] = 0;
-    sp10.unk0 = (temp_a3[0] / 65536) - 64;
-    sp10.unk1 = (temp_a3[1] / 65536) - 64;
-    sp10.unk2 = (temp_a3[2] / 65536) - 64;
-    sp10.unk3 = 0;
+    sp10.red = (temp_a3[0] / 65536) - 64;
+    sp10.green = (temp_a3[1] / 65536) - 64;
+    sp10.blue = (temp_a3[2] / 65536) - 64;
+    sp10.code = 0;
 
     if (arg1 != 0) {
         vs_actors_setActorFadeParameters(arg1 - 1, &sp10);
@@ -11373,15 +11347,15 @@ void func_80047910(int arg0, int arg1, vs_render_ColorRgb8* arg2)
     }
 }
 
-static void func_80047AB4(int arg0, int arg1, vs_render_ColorRgb8* arg2)
+static void vs_render_setModelTintBase(int arg0, int arg1, vs_render_ColorRgb8* arg2)
 {
     if (_clutState.active != 0) {
-        func_80047910(arg0, arg1, arg2);
+        vs_render_setModelTint(arg0, arg1, arg2);
         _clutState.modelColorFades[arg1].baseColor = *arg2;
     }
 }
 
-void func_80047B30(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5)
+void vs_render_transformModelTint(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5)
 {
     D_800F4538_unk58_2 sp10;
     short var_t4;
@@ -11526,20 +11500,20 @@ void func_80047B30(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5)
             var_v1 = t2[0] + 0xFFFF;
             var_v0 = var_v1 >> 0x10;
         }
-        sp10.unk0 = var_v0 - 0x40;
+        sp10.red = var_v0 - 0x40;
         var_v0 = t2[1] >> 0x10;
         if (t2[1] < 0) {
             var_v1 = t2[1] + 0xFFFF;
             var_v0 = var_v1 >> 0x10;
         }
-        sp10.unk1 = var_v0 - 0x40;
+        sp10.green = var_v0 - 0x40;
         var_v0 = t2[2] >> 0x10;
         if (t2[2] < 0) {
             var_v1 = t2[2] + 0xFFFF;
             var_v0 = var_v1 >> 0x10;
         }
-        sp10.unk2 = var_v0 - 0x40;
-        sp10.unk3 = 0;
+        sp10.blue = var_v0 - 0x40;
+        sp10.code = 0;
         if (arg2 != 0) {
             vs_actors_setActorFadeParameters(arg2 - 1, &sp10);
         } else {
@@ -11548,10 +11522,10 @@ void func_80047B30(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5)
     }
 }
 
-void func_80047FC0(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5)
+void vs_render_requestModelTintTransform(int arg0, int arg1, int arg2, int arg3, int arg4, int arg5)
 {
     if (_clutState.active != 0) {
-        func_80047B30(arg0, arg1, arg2, arg3, arg4, arg5);
+        vs_render_transformModelTint(arg0, arg1, arg2, arg3, arg4, arg5);
     }
 }
 
@@ -11631,18 +11605,18 @@ void vs_render_updateModelTintTransitions(void)
             if (var_v0 < 0) {
                 var_v0 += 0xFFFF;
             }
-            sp18.unk0 = (var_v0 >> 16) - 0x40;
+            sp18.red = (var_v0 >> 16) - 0x40;
             var_v0 = a2[1];
             if (var_v0 < 0) {
                 var_v0 += 0xFFFF;
             }
-            sp18.unk1 = (var_v0 >> 16) - 0x40;
+            sp18.green = (var_v0 >> 16) - 0x40;
             var_v0 = a2[2];
             if (var_v0 < 0) {
                 var_v0 += 0xFFFF;
             }
-            sp18.unk2 = (var_v0 >> 16) - 0x40;
-            sp18.unk3 = 0;
+            sp18.blue = (var_v0 >> 16) - 0x40;
+            sp18.code = 0;
 
             if (i != 0) {
                 vs_actors_setActorFadeParameters(i - 1, &sp18);
@@ -11653,15 +11627,15 @@ void vs_render_updateModelTintTransitions(void)
             ++p[i].progress[1];
             if (p[i].progress[1] >= (p[i].progress[3] * 2)) {
                 if (p[i].progress[4] == 9) {
-                    func_80047FC0(4, p[i].progress[3], i, p[i].blendParams[0] / 2, p[i].blendParams[1] / 2,
+                    vs_render_requestModelTintTransform(4, p[i].progress[3], i, p[i].blendParams[0] / 2, p[i].blendParams[1] / 2,
                         p[i].blendParams[2] / 2);
                     p[i].progress[4] = 10;
                 } else if (p[i].progress[4] == 10) {
-                    func_80047B30(
+                    vs_render_transformModelTint(
                         9, p[i].progress[3], i, p[i].blendParams[0], p[i].blendParams[1], p[i].blendParams[2]);
                     p[i].progress[4] = 9;
                 } else if (p[i].progress[4] == 14) {
-                    func_80047B30(15, p[i].progress[3], i, 0, 0, 0);
+                    vs_render_transformModelTint(15, p[i].progress[3], i, 0, 0, 0);
                     p[i].progress[4] = 15;
                 } else {
                     p[i].progress[0] = 0;
@@ -11670,6 +11644,11 @@ void vs_render_updateModelTintTransitions(void)
         }
     }
 }
+
+#ifdef ROOD_PC
+/* Set when the palette update advances the room's dim before the next upload. */
+static int roomDimUpload __attribute__((section(".data.rood_host")));
+#endif
 
 void vs_render_updateClutTransitions(void)
 {
@@ -11690,6 +11669,11 @@ void vs_render_updateClutTransitions(void)
             >= (_clutState.slots[i].animState.speed / 8)) {
 
             _clutState.slots[i].animState.tick = 0;
+#ifdef ROOD_PC
+            if (i < 3 && (_clutState.slots[i].animState.transitionMode == 13
+                    || (_clutState.slots[i].animState.transitionMode == 8 && (roomRestoreSlots & (1u << i)))))
+                roomDimUpload = 1;
+#endif
 
             if (_clutState.slots[i].animState.speed >= 8) {
                 var_t5 = 1;
@@ -11805,12 +11789,15 @@ void vs_main_loadClut(u_short const* img, u_int slot, u_int colorOffset, u_int c
 
     if (slot >= 14) {
         setRECT(&rect, colorOffset + 768, slot + 224, count, 1);
-        LoadImage(&rect, (u_long*)img);
+        pc_palette_upload(&rect, (u_long*)img, "main.palette_row");
         return;
     }
 
     if (_clutState.slots[slot].locked == 0) {
         _clutState.slots[slot].animState.active = 0;
+#ifdef ROOD_PC
+        roomDimSlots &= ~(1u << slot);
+#endif
         for (i = 0; i < count; ++i) {
             px = img[i];
             dst = &_clutState.slots[slot].colorInfo[colorOffset + i];
@@ -11950,10 +11937,43 @@ void vs_render_captureRoomBackgroundColors(void)
 void vs_main_commitClut(void)
 {
     RECT rect;
+#ifdef ROOD_PC
+    float level = pc_option_peek_level ? pc_option_peek_level() : 0.0f;
+    if (roomDimSlots == 0)
+        level = 0.0f; /* (nothing dimmed: the room is as in play) */
+    if (level != peekRoomLevel) { /* the preview fading the room's dim out or back in: a new palette this frame */
+        peekRoomLevel = level;
+        _clutState.uploadPending = 1;
+        roomDimUpload = 1;
+    }
+#endif
 
     if (_clutState.uploadPending != 0) {
         setRECT(&rect, 768, 224, 256, 14);
-        LoadImage(&rect, (u_long*)_clutBuffer[0]);
+#ifdef ROOD_PC
+        pc_upload_role role = roomDimUpload ? PC_UPLOAD_ROOM_DIM : PC_UPLOAD_TEXTURE;
+        const u_short* palettes = _clutBuffer[0];
+        roomDimUpload = 0;
+        if (peekRoomLevel > 0.0f) { /* each dimmed channel that far back to the base palette (what the game's own restore goes to) */
+            memcpy(peekRoomClut, _clutBuffer, sizeof peekRoomClut);
+            for (int s = 0; s < 3; s++) {
+                if (!(roomDimSlots & (1u << s)))
+                    continue;
+                for (int i = 0; i < 256; i++) {
+                    unsigned dim = _clutBuffer[s][i], base = _clutState.slots[s].clutBase[i], out = dim & 0x8000;
+                    for (int shift = 0; shift < 15; shift += 5) {
+                        float d = (float)((dim >> shift) & 31), b = (float)((base >> shift) & 31);
+                        out |= (unsigned)(d + (b - d) * peekRoomLevel + 0.5f) << shift;
+                    }
+                    peekRoomClut[s][i] = (u_short)out;
+                }
+            }
+            palettes = peekRoomClut[0];
+        }
+        pc_surface_upload(&rect, palettes, role, PC_IMAGE_PALETTE, "main.palette_bank");
+#else
+        pc_palette_upload(&rect, (u_long*)_clutBuffer[0], "main.palette_bank");
+#endif
         _clutState.uploadPending = 0;
     }
 }
@@ -11973,6 +11993,9 @@ void vs_main_clutInit(void)
         _clutState.slots[i].animState.transitionMode = 0;
     }
 
+#ifdef ROOD_PC
+    roomRestoreSlots = 0;
+#endif
     _clutState.bgAnimActive = 0;
     _clutState.bgTransitionMode = 0;
 
@@ -11989,9 +12012,6 @@ void vs_main_clutInit(void)
 
 static void _asmNop(void)
 {
-#ifndef ROOD_PC
-    __asm__(".nop;");
-#endif
 }
 
 void vs_main_nop9(int arg0 __attribute__((unused)), int arg1 __attribute__((unused))) { }
@@ -12002,62 +12022,21 @@ static void nop11(void) { }
 
 void vs_main_memcpy(void* dest, void* src, u_int sz)
 {
-#ifdef ROOD_PC
     u_int* out = dest;
     u_int* in = src;
     u_int words = sz >> 2;
     while (words--) {
         *out++ = *in++;
     }
-#else
-    __asm__("srl $t0, %2, 4;"
-            "beqz $t0, 1f;"
-            "and $t5, %2, 12;"
-            "0:"
-            "lw $t1, 0(%1);"
-            "lw $t2, 4(%1);"
-            "lw $t3, 8(%1);"
-            "lw $t4, 12(%1);"
-            "addu $t0, -1;"
-            "sw $t1, 0(%0);"
-            "sw $t2, 4(%0);"
-            "sw $t3, 8(%0);"
-            "sw $t4, 12(%0);"
-            "addu %1, 16;"
-            "bnez $t0, 0b;"
-            "addu %0, 16;"
-            "beqz $t5, 2f;"
-            "1:"
-            "lw $t1, 0(%1);"
-            "addu $t5, -4;"
-            "sw $t1, 0(%0);"
-            "addu %1, 4;"
-            "bnez $t5, 1b;"
-            "addu %0, 4;"
-            "2:" ::"r"(dest),
-        "r"(src), "r"(sz));
-#endif
 }
 
 void vs_main_bzero(void* dest, int sz)
 {
-#ifdef ROOD_PC
     u_int* out = dest;
     u_int words = ((u_int)sz & 0xFFFC) >> 2;
     while (words--) {
         *out++ = 0;
     }
-#else
-    __asm__("and $t0, %1, 0xFFFC;"
-            "beqz $t0, 1f;"
-            "0:"
-            "sw $0, 0(%0);"
-            "addu $t0, -4;"
-            "bnez $t0, 0b;"
-            "addu %0, 4;"
-            "1:" ::"r"(dest),
-        "r"(sz));
-#endif
 }
 
 static void nop12(void) { }

@@ -2,25 +2,26 @@
 #include "pc/src/game/BATTLE/BATTLE.PRG/30DB0.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/3A1A0.h"
 #include <libgte.h>
+#include "gpu.h"
 
-extern char D_800E8F29;
+extern char vs_content_modelParsePass;
 extern char _loadShpState;
-extern char D_800E8F2B;
+extern char vs_content_legacySequenceParsePhase;
 extern char vs_actors_sharedSequenceBankIndex;
 extern char _loadEtmState;
-extern char D_800E8FC0;
-extern char D_800F2450[];
+extern char vs_actors_forceTransitionBlend;
+extern char vs_actors_sharedSequenceBankTexturePages[];
 extern void* vs_actors_sharedSequenceData[]; /* 30DB0.c: heap buffer pointers (8 bytes each on LP64) */
-extern void* D_800F4768;
-extern char D_800F4B18;
-extern char D_800F4B19;
+extern void* vs_actors_sequenceWorkBuffer;
+extern char vs_actors_isActorUpdateComplete;
+extern char vs_actors_pushedGimmickIndex;
 
-void func_800FA7B0(void)
+void vs_actors_actorTextureSlotIds(void)
 {
     VECTOR sp10;
     int i;
 
-    D_800E8FC0 = 0;
+    vs_actors_forceTransitionBlend = 0;
 
     for (i = 0; i < 16; ++i) {
         vs_battle_objectDataSlots[i].dataType = 0;
@@ -31,9 +32,9 @@ void func_800FA7B0(void)
         pc_nm_texture_slot place;
         int palette = i < 12 ? i : 1;
         pc_nm_actor_texture_slot(i, &place);
-        vs_render_legacyActorTextureSlots[i].tpage = GetTPage(0, 0, place.page_x, place.page_y);
-        vs_render_legacyActorTextureSlots[i].clut0 = GetClut(768, pc_nm_actor_palette_row(palette, 0));
-        vs_render_legacyActorTextureSlots[i].clut1 = GetClut(768, pc_nm_actor_palette_row(palette, 1));
+        vs_render_legacyActorTextureSlots[i].tpage = vs_texturePageKey(0, 0, place.page_x, place.page_y);
+        vs_render_legacyActorTextureSlots[i].clut0 = vs_texturePaletteKey(768, pc_nm_actor_palette_row(palette, 0));
+        vs_render_legacyActorTextureSlots[i].clut1 = vs_texturePaletteKey(768, pc_nm_actor_palette_row(palette, 1));
         vs_render_legacyActorTextureSlots[i].refCount = 0;
     }
 
@@ -41,16 +42,16 @@ void func_800FA7B0(void)
         vs_actors_actorRecords[i] = NULL;
     }
 
-    D_800F4930 = vs_main_allocHeap(0x7800);
-    D_800F4768 = vs_main_allocHeap(0x4800);
+    vs_actors_primarySequenceBuffer = vs_main_allocHeap(0x7800);
+    vs_actors_sequenceWorkBuffer = vs_main_allocHeap(0x4800);
 
     for (i = 0; i < 20; ++i) {
         pc_nm_texture_slot place;
         int palette_x, palette_y;
         pc_nm_weapon_texture_slot(i, &place);
         pc_nm_weapon_palette_at(i, &palette_x, &palette_y);
-        vs_battle_wepTextures[i].tpage = GetTPage(1, 0, place.page_x, place.page_y);
-        vs_battle_wepTextures[i].clut0 = GetClut(palette_x, palette_y);
+        vs_battle_wepTextures[i].tpage = vs_texturePageKey(1, 0, place.page_x, place.page_y);
+        vs_battle_wepTextures[i].clut0 = vs_texturePaletteKey(palette_x, palette_y);
         vs_battle_wepTextures[i].refCount = 0;
     }
 
@@ -68,16 +69,16 @@ void func_800FA7B0(void)
     }
 
     vs_actors_sharedSequenceBankIndex = 0;
-    D_800F2450[0] = 0;
-    D_800F2450[1] = 0;
-    D_800F2450[2] = 0;
+    vs_actors_sharedSequenceBankTexturePages[0] = 0;
+    vs_actors_sharedSequenceBankTexturePages[1] = 0;
+    vs_actors_sharedSequenceBankTexturePages[2] = 0;
     vs_actors_sharedSequenceData[0] = 0;
     vs_actors_sharedSequenceData[1] = 0;
     vs_actors_sharedSequenceData[2] = 0;
-    D_800E8F2B = 0;
+    vs_content_legacySequenceParsePhase = 0;
     _loadEtmState = 0;
-    D_800E8FC0 = 0;
-    D_800E8F29 = 0;
+    vs_actors_forceTransitionBlend = 0;
+    vs_content_modelParsePass = 0;
     vs_battle_loadObjectDataState = 0;
     _loadShpState = 0;
     vs_actors_sharedSequenceBankIndex = 0;
@@ -85,6 +86,6 @@ void func_800FA7B0(void)
     sp10.vy = 0x1000;
     sp10.vz = 0x1000;
     vs_actors_setRoomActorScale(&sp10);
-    D_800F4B19 = 0;
-    D_800F4B18 = 0;
+    vs_actors_pushedGimmickIndex = 0;
+    vs_actors_isActorUpdateComplete = 0;
 }

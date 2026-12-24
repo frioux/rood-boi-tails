@@ -10,6 +10,8 @@
 // place, and every layer, file format and the editor know it.
 #include "post.h"
 #include "present_header.h"
+#include "render_thread.h"
+#include <mutex>
 
 #include <math.h>
 #include <time.h>
@@ -40,11 +42,14 @@ extern int pc_scene_camera_get(float (*)[3], float*, float*, float*, float*);
 extern int pc_game_phase __attribute__((weak)); /* boot_runtime.c: 1 title, 2 attract demo, 0 a game */
 extern int pc_battle_field_menu_open(void) __attribute__((weak)); /* weapon_slots.c (battle builds) */
 extern int pc_battle_first_person(void) __attribute__((weak)); /* weapon_slots.c: the first-person view is up */
+extern int pc_camera_eye_drawn(void) __attribute__((weak)); /* camera_stick.c: a plugin's first-person view is drawn */
 extern int pc_gl_view[4] __attribute__((weak)); /* the presented view in the window (gl_present.c / vk_present.c) */
 extern int pc_gl_display[4] __attribute__((weak)); /* the display area in VRAM */
 extern int pc_ui_menu_active(void) __attribute__((weak)); /* ui/menu_bridge.c: the modern menus */
 extern int pc_option_peek_active(void) __attribute__((weak)); /* ui/option_peek.h: the Option pages' preview */
 extern float pc_hw_present_fade(float rect[4]) __attribute__((weak)); /* gpu_hw.c: the shown picture's screen fade */
+extern "C" int pc_hw_present_fade_now(float* fade, float rect[4]) __attribute__((weak)); /* gpu_hw.c: the same, at the image being presented */
+extern "C" float pc_hw_present_fade_2d(void) __attribute__((weak)); /* gpu_hw.c: the level the 2D pixels take (a level held across a change of sign) */
 extern int pc_hw_present_menu_model(void) __attribute__((weak)); /* gpu_hw.c: the shown picture is the menu's model view */
 extern int pc_hw_present_world(void) __attribute__((weak)); /* gpu_hw.c: the shown frame drew 3D */
 extern int pc_hw_active;
@@ -113,11 +118,20 @@ std::vector<Field>& fields()
         "Camera subject (the default): whom the game's camera frames. Ashley in the field; in a battle action the\n"
         "actor the action camera turns to (an enemy's wind-up and cast, Ashley's chain, a counter), the target\n"
         "while targeting (the rules below); eased between them, Ashley whenever no subject is known.\n"
-        "On Ashley: her tracked position always. Neither lets a wall in front steal the focus.\n"
+        "On Ashley: him always (where on him: Focus on). Neither lets a wall in front steal the focus.\n"
         "Screen centre and Cursor: the depth there (the mouse over the picture), measured each frame and eased.\n"
         "Manual: a fixed depth.",
         "ashley\0centre\0manual\0cursor\0subject\0",
         "On Ashley\0Screen centre\0Manual depth\0Cursor\0Camera subject\0", 0 });
+    add({ "dof_focus_on", ENUM, V1(0), 0, 2, "Lens|Depth of Field", "Focus on",
+        "Where on a character the focus sits (On Ashley, and the Camera subject when it is a character): his head (the\n"
+        "default: his face is sharp however close and high the camera is), his chest, or his centre (his tracked\n"
+        "position, halfway up his body). The head is his skeleton's as drawn; not drawn lately: the centre.",
+        "head\0chest\0centre\0", "Head\0Chest\0Centre\0", 0 });
+    add({ "dof_focus_body", FLOAT, V1(1), 0, 1, "Lens|Depth of Field", "Body in focus",
+        "How much of the character's own depth the in-focus zone holds around the focus (from his skeleton as drawn):\n"
+        "1 his whole body (never a sharp face over a soft waist, a close high view), 0 only the plane of the focus.",
+        nullptr, nullptr, 0 });
     add({ "dof_focus_depth", FLOAT, V1(1024), 64, 8000, "Lens|Depth of Field", "Focus depth",
         "Manual focus: the focal plane's view depth (GTE SZ; the RPC `post` reply gives it in metres).", nullptr,
         nullptr, LOG });
@@ -148,17 +162,32 @@ std::vector<Field>& fields()
         "Seconds the focus takes to follow a change (0: at once). Camera cuts and room changes snap.", nullptr, nullptr, 0 });
     /* The camera subject's rules: which situation follows which actor (camera_subject() below; data, so a
      * room, a preset or the user, and later a Lua plugin through the same fields, can change them). */
-    add({ "dof_subject_others", ENUM, V1(0), 0, 3, "Lens|Camera subject", "Another actor's action",
+    add({ "dof_subject_others", ENUM, V1(4), 0, 4, "Lens|Camera subject", "Another actor's action",
         "Camera subject focus while an enemy (any actor but Ashley) acts, from its wind-up to the camera's return:\n"
-        "the actor (the caster), its target, the game camera's look-at point (between the two), or Ashley.",
-        "actor\0target\0look_at\0ashley\0", "The actor\0Its target\0The camera's look-at\0Ashley\0", 0 });
-    add({ "dof_subject_ashley", ENUM, V1(0), 0, 3, "Lens|Camera subject", "Ashley's action",
-        "Camera subject focus while Ashley acts (an attack, a chain, a spell, an item): Ashley herself, her target,\n"
-        "the game camera's look-at point, or Ashley.",
-        "actor\0target\0look_at\0ashley\0", "Ashley (the actor)\0Her target\0The camera's look-at\0Ashley\0", 0 });
+        "the actor (the caster), its target, the game camera's look-at point (between the two), Ashley, or the actor\n"
+        "and its targets together (one in-focus zone spanning their depths; the actor alone when no target has one).",
+        "actor\0target\0look_at\0ashley\0actor_target\0",
+        "The actor\0Its target\0The camera's look-at\0Ashley\0The actor and its targets\0", 0 });
+    add({ "dof_subject_ashley", ENUM, V1(4), 0, 4, "Lens|Camera subject", "Ashley's action",
+        "Camera subject focus while Ashley acts (an attack, a chain, a spell, an item): Ashley himself, his target,\n"
+        "the game camera's look-at point, Ashley, or Ashley and his targets together (one in-focus zone spanning\n"
+        "their depths; Ashley alone when no target has one).",
+        "actor\0target\0look_at\0ashley\0actor_target\0",
+        "Ashley (the actor)\0His target\0The camera's look-at\0Ashley\0Ashley and his targets\0", 0 });
+    add({ "dof_subject_range_margin", FLOAT, V1(0.08f), 0, 1, "Lens|Camera subject", "Range margin",
+        "The actor-and-targets zone reaches this share of the nearest depth in front of it and of the farthest behind it,\n"
+        "so each actor's whole body stays sharp, not only its chest plane (0: exactly their chest depths).", nullptr,
+        nullptr, 0 });
+    add({ "dof_subject_range_max", FLOAT, V1(0), 0, 8192, "Lens|Camera subject", "Range depth cap",
+        "The deepest the actor-and-targets zone may get, in view depth (GTE SZ) units: past it the zone keeps the\n"
+        "actor and reaches toward the targets only that far (0: no cap).", nullptr, nullptr, 0 });
     add({ "dof_subject_keep_ashley", BOOL, V1(0), 0, 1, "Lens|Camera subject",
-        "Keep Ashley when targeted", "Camera subject: an enemy's action aimed at Ashley keeps the focus on her\n"
+        "Keep Ashley when targeted", "Camera subject: an enemy's action aimed at Ashley keeps the focus on him\n"
         "(off: on the enemy, as Another actor's action says).", nullptr, nullptr, 0 });
+    add({ "dof_subject_hold_ashley", BOOL, V1(1), 0, 1, "Lens|Camera subject", "Keep Ashley sharp in a handover",
+        "While the focus moves to a new camera subject whose in-focus zone holds Ashley (the action's end, the camera's\n"
+        "return, the start of his own action), the zone stretches to keep him in it, so that he is never blurred on the\n"
+        "way (off: the focus simply eases, over Subject change time).", nullptr, nullptr, 0 });
     add({ "dof_subject_targeting", ENUM, V1(0), 0, 1, "Lens|Camera subject", "Targeting",
         "Camera subject focus while a target is chosen (the targeting sphere, an area point): the target, or Ashley.",
         "target\0ashley\0", "The target\0Ashley\0", 0 });
@@ -190,7 +219,8 @@ std::vector<Field>& fields()
         "Kernel samples per pixel (half resolution): more is smoother and costs more.", nullptr, nullptr, INT });
     /* The first-person view's own depth of field (focus on what the player looks at). */
     add({ "dof_fp", BOOL, V1(0), 0, 1, "Lens|First-person Depth of Field", "First-person depth of field",
-        "In the first-person view: focus on what is at the centre of the view, refocusing smoothly (this view's own\n"
+        "In the first-person views (the game's look, the First-person camera plugin): focus on what is at the centre of\n"
+        "the view, refocusing smoothly (this view's own\n"
         "settings below; the lens and bokeh above). The third-person depth of field does not apply there.", nullptr,
         nullptr, 0 });
     add({ "dof_fp_fstop", FLOAT, V1(2), 1.2f, 22, "Lens|First-person Depth of Field", "f-stop", "", nullptr, nullptr,
@@ -330,6 +360,8 @@ std::vector<Field>& fields()
     add({ "grain_highlights", FLOAT, V1(0.4f), 0, 2, "Film|Grain", "Response: highlights", "", nullptr, nullptr, 0 });
     add({ "grain_color", FLOAT, V1(0), 0, 1, "Film|Grain", "Colour grain", "0 monochrome, 1 per channel.", nullptr,
         nullptr, 0 });
+    add({ "dither", FLOAT, V1(0), 0, 4, "Film|Dither", "Dither", "Triangular noise of this many 8-bit levels (1: plus or minus one) added before the picture's 8 bits, fixed to the "
+        "screen's pixels: smooth gradients (a sky, a lit floor) show no contour steps. 0 off.", nullptr, nullptr, 0 });
     int offset = 0;
     for (Field& x : f) {
         x.offset = offset;
@@ -839,7 +871,7 @@ bool camera_cut()
 }
 
 /* ---- focus ---- */
-float focus_eased = -1;
+float focus_eased = -1, focus_far_eased = -1; /* the focus (the range's near edge) and its far edge, eased */
 int focus_room = -1, focus_mode = -1;
 bool focus_fp, focus_snap;
 enum { FOCUS_ASHLEY, FOCUS_CENTRE, FOCUS_MANUAL, FOCUS_CURSOR, FOCUS_SUBJECT };
@@ -864,8 +896,8 @@ void cursor_point(float out[2])
     }
     out[0] = cursor_uv[0], out[1] = cursor_uv[1];
 }
-/* The scene's scale for the physical camera: Ashley's height in world units (her standing model, soles to
- * the top of her head, measured from the save room's picture and depth); dof_ashley_height gives it in
+/* The scene's scale for the physical camera: Ashley's height in world units (his standing model, soles to
+ * the top of his head, measured from the save room's picture and depth); dof_ashley_height gives it in
  * metres. */
 constexpr float ASHLEY_HEIGHT_UNITS = 180.0f;
 /* The lens this present used (RPC `post` lens, the panel's readout). */
@@ -874,23 +906,104 @@ struct Lens {
     float focal_mm, fstop, sensor_mm, focus_m, far_px, cap;
 } lens;
 bool bokeh_test; /* the bokeh test card (dof.glsl dof_test_card) */
-/* Ashley's chest depth (GTE SZ), or <= 0 when unknown. */
+/* Where on a character the focus sits (dof_focus_on) and how much of its own body's depth the in-focus zone holds
+ * (dof_focus_body); this present's values (frame() sets them before the focus is measured). */
+enum { PART_HEAD, PART_CHEST, PART_CENTRE };
+int focus_part = PART_HEAD;
+float focus_body = 1;
+/* A character's focus: the view depth (GTE SZ) of its focus point, and the in-focus zone around it (near, far: its
+ * body's depths, by dof_focus_body; both the point's when that is 0). */
+struct Zone {
+    float depth = -1, near = -1, far = -1;
+};
+float point_depth(const float p[3]);
+/* The character in actor slot `slot` (0 Ashley), or false when the slot is empty or there is no camera.
+ *   Centre: its tracked position 96 units up from its feet (Ashley's from the game's player position).
+ *   Head: the middle of its skeleton's head bones as last drawn (actor_native.c pc_dev_actor_body).
+ *   Chest: halfway between the two (about 72% of Ashley's height).
+ * Without a drawn skeleton (not drawn lately) the head and chest are the centre and the zone is its plane. */
+bool actor_zone(int slot, Zone* z)
+{
+    float r[3][3], t[3], h, ox, oy;
+    if (!pc_scene_camera_get(r, t, &h, &ox, &oy))
+        return false;
+    float feet[3], centre[3];
+    bool found = false;
+    struct pc_dev_actor actors[17];
+    int n = pc_dev_actors ? pc_dev_actors(actors, 17) : 0;
+    for (int i = 0; i < n && !found; i++)
+        if (actors[i].slot == slot) {
+            memcpy(feet, actors[i].pos, sizeof feet);
+            found = true;
+        }
+    if (slot == 0) { /* Ashley: the game's player position */
+        struct pc_dev_state s;
+        if (!pc_dev_state)
+            return false;
+        memset(&s, 0, sizeof s);
+        pc_dev_state(&s);
+        if (!s.has_player)
+            return false;
+        centre[0] = (float)s.x, centre[1] = (float)(s.y - 96), centre[2] = (float)s.z;
+        if (!found) /* (the skeleton's offsets are from the drawn feet) */
+            feet[0] = centre[0], feet[1] = centre[1] + 96, feet[2] = centre[2];
+    } else if (found) {
+        centre[0] = feet[0], centre[1] = feet[1] - 96, centre[2] = feet[2];
+    } else
+        return false;
+    static struct pc_dev_body body;
+    bool skeleton = found && pc_dev_actor_body && pc_dev_actor_body(slot, &body);
+    float p[3];
+    memcpy(p, centre, sizeof p);
+    if (skeleton && focus_part != PART_CENTRE)
+        for (int k = 0; k < 3; k++) {
+            float head = feet[k] + body.head[k];
+            p[k] = focus_part == PART_HEAD ? head : 0.5f * (head + centre[k]);
+        }
+    z->depth = point_depth(p);
+    z->near = z->far = z->depth;
+    if (skeleton && focus_body > 0 && z->depth > 16) {
+        float lo = z->depth, hi = z->depth;
+        for (int i = 0; i < body.points; i++) {
+            float q[3] = { feet[0] + body.point[i][0], feet[1] + body.point[i][1], feet[2] + body.point[i][2] };
+            float d = point_depth(q);
+            lo = fminf(lo, d), hi = fmaxf(hi, d);
+        }
+        z->near = z->depth + focus_body * (lo - z->depth);
+        z->far = z->depth + focus_body * (hi - z->depth);
+    }
+    return z->depth > 16;
+}
+/* Ashley's focus points' depths and his zone now (RPC `post` ashley; -1 unknown): the readout the panel and the
+ * tests compare. */
+std::string ashley_parts_json()
+{
+    int keep = focus_part;
+    float depth[3];
+    Zone z;
+    for (int part = PART_HEAD; part <= PART_CENTRE; part++) {
+        focus_part = part;
+        depth[part] = actor_zone(0, &z) ? z.depth : -1;
+    }
+    focus_part = keep;
+    if (!actor_zone(0, &z))
+        z = Zone();
+    static struct pc_dev_body body;
+    bool skeleton = pc_dev_actor_body && pc_dev_actor_body(0, &body);
+    return "{\"head\":" + number(depth[PART_HEAD]) + ",\"chest\":" + number(depth[PART_CHEST]) + ",\"centre\":"
+        + number(depth[PART_CENTRE]) + ",\"near\":" + number(z.near) + ",\"far\":" + number(z.far)
+        + ",\"skeleton\":" + (skeleton ? "true" : "false") + "}";
+}
+/* Ashley's focus depth (GTE SZ: his head by default, dof_focus_on), or <= 0 when unknown. */
 float ashley_depth()
 {
-    struct pc_dev_state s;
-    float r[3][3], t[3], h, ox, oy;
-    if (!pc_dev_state || !pc_scene_camera_get(r, t, &h, &ox, &oy))
-        return -1;
-    memset(&s, 0, sizeof s);
-    pc_dev_state(&s);
-    if (!s.has_player)
-        return -1;
-    return r[2][0] * s.x + r[2][1] * (s.y - 96) + r[2][2] * s.z + t[2];
+    Zone z;
+    return actor_zone(0, &z) ? z.depth : -1;
 }
 
 /* ---- the camera subject (dof_focus subject) ----
  * Whom the game's camera frames, from the game's state (read only; dev_state.c, scene_submit.inc):
- *   - BATTLE's action state (D_800F196C 2), _cameraMode 4 to 10: from the wind-up on, the action camera
+ *   - BATTLE's action state (vs_battle_execMode 2), _cameraMode 4 to 10: from the wind-up on, the action camera
  *     (_handleCombatCameraZoom) steps toward vs_battle_actionCameraMidpoint's point, halfway between the performer and its
  *     first target (or its aim point), and holds the performer through the cast, the release, the chain
  *     steps and the hits; 11 is the camera's return to Ashley. That look-at is no actor's: the subject is
@@ -905,10 +1018,10 @@ struct Situation {
     int performer, target; /* actor slots (-1 none) */
     bool targeting, area; /* modes 1 / 3 with a candidate; mode 2 */
 };
-enum Choice { CHOOSE_ASHLEY, CHOOSE_ACTOR, CHOOSE_TARGET, CHOOSE_LOOK_AT, CHOOSE_CANDIDATE, CHOOSE_AREA };
+enum Choice { CHOOSE_ASHLEY, CHOOSE_ACTOR, CHOOSE_TARGET, CHOOSE_LOOK_AT, CHOOSE_CANDIDATE, CHOOSE_AREA, CHOOSE_BOTH };
 struct Rules {
-    int others, ashley; /* 0 the actor, 1 its target, 2 the look-at, 3 Ashley */
-    bool keep_ashley; /* an action aimed at Ashley keeps her */
+    int others, ashley; /* 0 the actor, 1 its target, 2 the look-at, 3 Ashley, 4 the actor and its targets */
+    bool keep_ashley; /* an action aimed at Ashley keeps him */
     int targeting; /* 0 the target, 1 Ashley */
 };
 Choice pick_subject(const Situation& s, const Rules& r, const char** why)
@@ -924,6 +1037,7 @@ Choice pick_subject(const Situation& s, const Rules& r, const char** why)
         case 0: return s.performer == 0 ? CHOOSE_ASHLEY : CHOOSE_ACTOR;
         case 1: return s.target >= 0 ? CHOOSE_TARGET : CHOOSE_LOOK_AT; /* a point aimed at: the camera frames it */
         case 2: return CHOOSE_LOOK_AT;
+        case 4: return CHOOSE_BOTH;
         default: return CHOOSE_ASHLEY;
         }
     }
@@ -935,13 +1049,22 @@ Choice pick_subject(const Situation& s, const Rules& r, const char** why)
 }
 /* The subject this present (RPC `post` subject, the panel's readout). */
 struct SubjectNow {
-    const char* kind = "ashley"; /* ashley, actor (the performer), target, look_at, point (an area's) */
+    const char* kind = "ashley"; /* ashley, actor (the performer), target, look_at, point (an area's), actor_target (a range) */
     const char* why = "field";
     int actor = 0; /* its actor slot (-1: a point) */
     float depth = -1; /* its view depth (GTE SZ; <= 0 unknown) */
-    bool fallback; /* the choice had no depth: Ashley instead */
-    int state = -1, mode = 0, performer = -1, target = -1; /* the game's: D_800F196C, _cameraMode, the action's */
+    bool fallback = false; /* the choice had no depth: Ashley instead */
+    float near = -1, far = -1; /* the in-focus range's edges (view depth; the actor_target kind, else both = depth) */
+    int targets[8] = {}, target_count = 0; /* the action's target actors with a depth, in the range */
+    int state = -1, mode = 0, performer = -1, target = -1; /* the game's: vs_battle_execMode, _cameraMode, the action's */
 } subject_now;
+std::string targets_json()
+{
+    std::string t = "[";
+    for (int i = 0; i < subject_now.target_count; i++)
+        t += (i ? "," : "") + std::to_string(subject_now.targets[i]);
+    return t + "]";
+}
 std::string subject_key; /* what the focus follows: a change eases over dof_subject_speed */
 bool subject_pulling;
 /* A world point's view depth (GTE SZ), or <= 0 when there is no camera. */
@@ -951,18 +1074,6 @@ float point_depth(const float p[3])
     if (!pc_scene_camera_get(r, t, &h, &ox, &oy))
         return -1;
     return r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2] + t[2];
-}
-/* An actor's chest (its feet 96 units up, as Ashley's: ashley_depth), or false when its slot is empty. */
-bool actor_chest(int slot, float out[3])
-{
-    struct pc_dev_actor actors[17];
-    int n = pc_dev_actors ? pc_dev_actors(actors, 17) : 0;
-    for (int i = 0; i < n; i++)
-        if (actors[i].slot == slot) {
-            out[0] = actors[i].pos[0], out[1] = actors[i].pos[1] - 96, out[2] = actors[i].pos[2];
-            return true;
-        }
-    return false;
 }
 /* The camera subject's depth now (and subject_now); falls back to Ashley's whenever the subject's is unknown. */
 float subject_depth(const Values& v)
@@ -991,14 +1102,46 @@ float subject_depth(const Values& v)
     Choice c = pick_subject(sit, rules, &now.why);
     float p[3];
     bool have = false;
+    Zone zone; /* a character's (the kinds ashley, actor, target): its focus point and its body's zone */
+    bool character = false;
     switch (c) {
+    case CHOOSE_BOTH: { /* the actor's and its targets' zones: one zone around them all */
+        now.kind = "actor", now.actor = sit.performer;
+        Zone a;
+        if (!actor_zone(sit.performer, &a))
+            break;
+        float lo = a.near, hi = a.far;
+        int ids[8], n = pc_dev_battle_targets ? pc_dev_battle_targets(ids, 8) : 0;
+        if (n == 0 && sit.target >= 0)
+            ids[n++] = sit.target;
+        float cap = get(v, "dof_subject_range_max");
+        for (int i = 0; i < n; i++) {
+            Zone z;
+            if (ids[i] == sit.performer || !actor_zone(ids[i], &z))
+                continue;
+            if (cap > 0) /* too deep: reach toward it only as far as the cap */
+                z.near = fminf(fmaxf(z.near, a.depth - cap), a.depth + cap),
+                z.far = fminf(fmaxf(z.far, a.depth - cap), a.depth + cap);
+            if (now.target_count < 8)
+                now.targets[now.target_count++] = ids[i];
+            lo = fminf(lo, z.near), hi = fmaxf(hi, z.far);
+        }
+        zone = a, character = true;
+        if (now.target_count > 0) {
+            float m = get(v, "dof_subject_range_margin");
+            now.kind = "actor_target";
+            zone.near = lo * (1 - m), zone.far = hi * (1 + m);
+        } else if (sit.performer == 0)
+            now.kind = "ashley"; /* Ashley alone */
+        break;
+    }
     case CHOOSE_ACTOR:
     case CHOOSE_TARGET:
         now.kind = c == CHOOSE_ACTOR ? "actor" : "target";
         now.actor = c == CHOOSE_ACTOR ? sit.performer : sit.target;
-        have = now.actor != 0 && actor_chest(now.actor, p);
-        if (now.actor == 0) /* Ashley: her own tracked depth */
+        if (now.actor == 0)
             now.kind = "ashley";
+        character = now.actor >= 0 && actor_zone(now.actor, &zone);
         break;
     case CHOOSE_LOOK_AT:
         now.kind = "look_at", now.actor = -1;
@@ -1018,15 +1161,21 @@ float subject_depth(const Values& v)
     default:
         break;
     }
-    float d = have ? point_depth(p) : -1;
-    if (!(d > 16)) { /* Ashley (her choice, or no subject known) */
+    float d = character ? zone.depth : have ? point_depth(p) : -1;
+    if (!(d > 16)) { /* Ashley (his choice, or no subject known) */
         now.fallback = strcmp(now.kind, "ashley") != 0;
         if (now.fallback)
             now.why = "fallback";
         now.kind = "ashley", now.actor = 0;
-        d = ashley_depth();
+        now.target_count = 0;
+        character = actor_zone(0, &zone);
+        d = character ? zone.depth : -1;
     }
     now.depth = d;
+    if (character) /* the character's zone (an actor_target range: the whole range) */
+        now.near = zone.near, now.far = zone.far;
+    else
+        now.near = now.far = d; /* a point: a single plane */
     subject_now = now;
     return d;
 }
@@ -1175,7 +1324,7 @@ bool grade_needed(const Values& v)
 {
     Values d = defaults();
     static const char* const keys[] = { "exposure", "chromatic_aberration", "vignette", "grain", "tonemapper",
-        "temperature", "tint", "sharpen" };
+        "temperature", "tint", "sharpen", "dither" };
     for (const char* k : keys)
         if (get(v, k) != get(d, k))
             return true;
@@ -1256,9 +1405,38 @@ void add_items(lighting::State& s)
 extern "C" int pc_post_context(void) { return effective_context(); }
 extern "C" int pc_post_event_id(void) { return event_now; }
 
+/* Vulkan publishes readbacks in the other direction. The game applies them
+ * at the next frame evaluation, after the previous present's results are ready. */
+static std::mutex post_feedback_lock;
+static std::vector<std::pair<float, float>> post_focus_feedback;
+static float post_meter_feedback[2];
+static bool post_meter_pending;
+
+static void receive_post_feedback()
+{
+    const std::lock_guard<std::mutex> lock(post_feedback_lock);
+    if (post_meter_pending) {
+        meter_mean = post_meter_feedback[0];
+        meter_weight = post_meter_feedback[1];
+        meter_fresh = true;
+        post_meter_pending = false;
+    }
+    for (const auto& sample : post_focus_feedback) {
+        if (probe_skip > 0) {
+            --probe_skip;
+            continue;
+        }
+        probe_share = sample.second;
+        if (sample.second > 0.05f && isfinite(sample.first))
+            probe_sz = exp2f(sample.first);
+    }
+    post_focus_feedback.clear();
+}
+
 extern "C" void pc_post_frame_get(pc_post_frame* out)
 {
     PC_PRESENT_GUARD("pc_post_frame_get");
+    receive_post_feedback();
     rood_lights::track_room(); /* the room's `post` items */
     unsigned vsync = pc_vsync_count ? pc_vsync_count() : 0;
     static unsigned last_vsync;
@@ -1342,9 +1520,10 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
     pc_post_frame f;
     memset(&f, 0, sizeof f);
     f.context = context;
-    /* Depth of field, tilt-shift, fog: blended on/off as amounts. The first-person view has its own depth
-     * of field (dof_fp_*: focus on what the view looks at); the third-person one does not apply there. */
-    bool fp = pc_battle_first_person && pc_battle_first_person();
+    /* Depth of field, tilt-shift, fog: blended on/off as amounts. The first-person views (the game's look, a
+     * plugin's eye view: camera_stick.c) have their own depth of field (dof_fp_*: focus on what the view looks at);
+     * the third-person one does not apply there (its subject, Ashley, is behind or at the eye). */
+    bool fp = (pc_battle_first_person && pc_battle_first_person()) || (pc_camera_eye_drawn && pc_camera_eye_drawn());
     float dof = get(v, fp ? "dof_fp" : "dof"), tilt = get(v, "tilt_shift"), fog = get(v, "depth_fog");
     f.flags = (dof > 0.001f ? 1 : 0) | (tilt > 0.001f ? 2 : 0) | (fog > 0.001f ? 4 : 0);
     float cap = get(v, fp ? "dof_fp_max_blur" : "dof_max_blur");
@@ -1358,10 +1537,12 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
         f.fog[k] = get(v, "depth_fog_color", k);
     f.fog[3] = get(v, "depth_fog_amount") * fog;
     f.fog_range[0] = get(v, "depth_fog_start"), f.fog_range[1] = get(v, "depth_fog_end");
-    /* Focus: on Ashley from her tracked position (held while she is not there); the screen centre or the
+    /* Focus: on Ashley from his tracked position (held while he is not there); the screen centre or the
      * cursor from the probe (the depth there, measured on the GPU, a few frames late); eased with time. A
      * camera cut, a room change, a change of mode or view snaps (to the probe's first fresh result). */
     int mode = fp ? FOCUS_CENTRE : (int)get(v, "dof_focus");
+    focus_part = (int)get(v, "dof_focus_on");
+    focus_body = get(v, "dof_focus_body");
     struct pc_dev_state s;
     memset(&s, 0, sizeof s);
     if (pc_dev_state)
@@ -1375,18 +1556,24 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
         subject_now = SubjectNow();
         subject_now.why = "";
     }
+    Zone hold_ashley; /* Ashley's zone while a camera subject handover keeps him in focus (depth <= 0: no) */
     if (!(f.flags & 1)) {
-        focus_eased = probe_sz = -1;
+        focus_eased = focus_far_eased = probe_sz = -1;
     } else if (mode == FOCUS_MANUAL) {
         f.focus_sz = get(v, "dof_focus_depth");
-        focus_eased = -1;
+        focus_eased = focus_far_eased = -1;
     } else {
         float d = -1;
+        float d_far = -1; /* the focus range's far edge (the camera subject "actor and target"); <= 0 none */
         bool subject_pull = false; /* easing to a new camera subject: dof_subject_speed */
-        if (mode == FOCUS_ASHLEY)
-            d = ashley_depth();
-        else if (mode == FOCUS_SUBJECT) {
+        if (mode == FOCUS_ASHLEY) {
+            Zone z;
+            if (actor_zone(0, &z)) /* his zone: its near edge is the focus, its far edge the range's */
+                d = z.near, d_far = z.far;
+        } else if (mode == FOCUS_SUBJECT) {
             d = subject_depth(v);
+            if (subject_now.near > 16 && subject_now.far > 16) /* a range: its near edge is the focus */
+                d = subject_now.near, d_far = subject_now.far;
             std::string key = std::string(subject_now.kind) + ":" + std::to_string(subject_now.actor);
             if (key != subject_key && !subject_key.empty())
                 subject_pulling = true;
@@ -1409,16 +1596,35 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
             focus_snap = true;
         if (d > 16) {
             float speed = get(v, fp ? "dof_fp_focus_speed" : subject_pull ? "dof_subject_speed" : "dof_focus_speed");
-            if (focus_eased <= 0 || focus_snap || speed <= 0)
+            float far_to = d_far > d ? d_far : d; /* (a single plane: both edges are the focus) */
+            if (focus_eased <= 0 || focus_far_eased <= 0 || focus_snap || speed <= 0) {
                 focus_eased = d;
-            else
-                focus_eased += (d - focus_eased) * (1.0f - expf(-dt / speed));
+                focus_far_eased = far_to;
+            } else {
+                float k = 1.0f - expf(-dt / speed);
+                focus_eased += (d - focus_eased) * k;
+                focus_far_eased += (far_to - focus_far_eased) * k;
+            }
             focus_snap = false;
+            /* A handover to a zone that holds Ashley (his focus point) keeps his zone in focus on the way (the frame's
+             * edges only: the eased ones go on to the new zone): the focus never passes through depths where he is soft. */
+            if (subject_pull && get(v, "dof_subject_hold_ashley") > 0.5f) {
+                Zone a;
+                if (actor_zone(0, &a) && d <= a.depth * 1.005f && far_to >= a.depth * 0.995f)
+                    hold_ashley = a;
+            }
             /* the subject change is done once the focus is there (then the ordinary pull time again) */
-            if (subject_pulling && fabsf(d - focus_eased) <= 0.02f * d)
+            if (subject_pulling && fabsf(d - focus_eased) <= 0.02f * d && fabsf(far_to - focus_far_eased) <= 0.02f * far_to)
                 subject_pulling = false;
         }
         f.focus_sz = focus_eased > 0 ? focus_eased : 0;
+        f.focus_far = f.focus_sz > 0 && focus_far_eased > f.focus_sz ? focus_far_eased : 0;
+        if (hold_ashley.depth > 16 && f.focus_sz > 0) {
+            float far = f.focus_far > 0 ? f.focus_far : f.focus_sz;
+            f.focus_sz = fminf(f.focus_sz, hold_ashley.near);
+            far = fmaxf(far, hold_ashley.far);
+            f.focus_far = far > f.focus_sz ? far : 0;
+        }
     }
     /* The blur: radius = dof_radius * clamp(aperture * (1 - focus / z), -1, 1) (the present shaders). The
      * physical camera is a thin lens: a blur circle of f^2 / (N (S1 - f)) * (1 - S1 / S2) on the sensor
@@ -1434,7 +1640,7 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
             float lines = &pc_gl_display && pc_gl_display[3] > 0 ? (float)pc_gl_display[3] : 240.0f;
             focal = pc_scene_camera_get(r, t, &h, &ox, &oy) && h > 0 ? sensor * h / lines : 50.0f;
         }
-        float focus = f.focus_sz;
+        float focus = f.focus_far > f.focus_sz ? 0.5f * (f.focus_sz + f.focus_far) : f.focus_sz; /* (a range: its middle) */
         if (focus <= 0) { /* not measured yet (the shader picks the centre): Ashley, else a room's typical depth */
             float d = ashley_depth();
             focus = d > 16 ? d : 1024.0f;
@@ -1469,6 +1675,7 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
     pc_post_active_ev = ev;
     /* The grade pass. */
     f.grade = grade_needed(v) || (blending && grade_needed(from));
+    f.grade_own = f.grade;
     int tonemap = (int)get(v, "tonemapper");
     f.hdr = f.grade && (tonemap != PC_TONEMAP_NONE || (frame_tone_mix < 1 && frame_tone_from != PC_TONEMAP_NONE));
     if (f.grade && get(v, "bloom_intensity") > 0) {
@@ -1490,8 +1697,9 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
     /* The game's screen fade (a door, a cutscene): the 3D fades after lighting and post-processing in
      * the grade pass, whatever the profile (gpu_hw.c BLEND_FADE). */
     f.fade = pc_hw_present_fade ? pc_ph_present_fade(f.fade_rect) : 0.0f;
-    if (f.fade > 0)
+    if (f.fade != 0)
         f.grade = 1;
+    f.meter_own = f.meter;
     if (!f.grade)
         f.meter = 0;
     frame = f;
@@ -1500,6 +1708,13 @@ extern "C" void pc_post_frame_get(pc_post_frame* out)
 
 extern "C" void pc_post_meter_result(float mean_log2, float weight)
 {
+    if (pc_rt_on_thread() || pc_present_inside) {
+        const std::lock_guard<std::mutex> lock(post_feedback_lock);
+        post_meter_feedback[0] = mean_log2;
+        post_meter_feedback[1] = weight;
+        post_meter_pending = true;
+        return;
+    }
     meter_mean = mean_log2;
     meter_weight = weight;
     meter_fresh = true;
@@ -1522,6 +1737,11 @@ extern "C" void pc_post_meter_reduce(const float* texels, int w, int h, int stri
 
 extern "C" void pc_post_focus_result(float mean_log2, float share)
 {
+    if (pc_present_inside) {
+        const std::lock_guard<std::mutex> lock(post_feedback_lock);
+        post_focus_feedback.emplace_back(mean_log2, share);
+        return;
+    }
     if (probe_skip > 0) { /* measured before a jump */
         probe_skip--;
         return;
@@ -1531,10 +1751,44 @@ extern "C" void pc_post_focus_result(float mean_log2, float share)
         probe_sz = exp2f(mean_log2);
 }
 
+struct PostSnapshot {
+    Values values;
+    float tone_from, tone_mix;
+    bool bokeh_test;
+    int lut_size;
+    unsigned lut_serial;
+    std::vector<unsigned char> lut;
+};
+static PostSnapshot post_snapshots[PC_HEADER_SLOTS];
+
+extern "C" void pc_post_publish(int slot)
+{
+    if (pc_rt_on_thread()) {
+        pc_render_guard_refuse("[post] error: publication called from the renderer thread (refused)\n");
+        return;
+    }
+    PostSnapshot& snapshot = post_snapshots[slot];
+    snapshot.values = frame_values;
+    snapshot.tone_from = frame_tone_from;
+    snapshot.tone_mix = frame_tone_mix;
+    snapshot.bokeh_test = bokeh_test;
+    if (snapshot.lut_serial != lut_serial) {
+        snapshot.lut_size = lut_size;
+        snapshot.lut_serial = lut_serial;
+        snapshot.lut = lut_strip;
+    }
+}
+
+static const PostSnapshot& present_post()
+{
+    return post_snapshots[pc_ph() - pc_present_header_slots];
+}
+
 extern "C" void pc_post_dof_pack(pc_post_dof_gpu* out, int lit_w, int lit_h)
 {
     memset(out, 0, sizeof *out);
-    const Values& v = frame_values;
+    const Values& v = pc_present_inside ? present_post().values : frame_values;
+    const pc_post_frame& frame = pc_present_inside ? pc_ph()->post : ::frame;
     float (*g)[4] = out->v;
     float largest = fmaxf(frame.dof_radius, frame.tilt[2]) * lit_h / 720.0f * 0.5f; /* half-size pixels */
     g[1][1] = largest;
@@ -1550,7 +1804,7 @@ extern "C" void pc_post_dof_pack(pc_post_dof_gpu* out, int lit_w, int lit_h)
     g[3][3] = get(v, "bokeh_cats_eye");
     g[4][0] = get(v, "bokeh_highlights");
     g[4][1] = fmaxf(get(v, "bokeh_samples"), 1.0f);
-    g[4][2] = bokeh_test && (frame.flags & 1) ? 1.0f : 0.0f;
+    g[4][2] = (pc_present_inside ? present_post().bokeh_test : bokeh_test) && (frame.flags & 1) ? 1.0f : 0.0f;
     if (g[4][2] != 0)
         g[4][0] = 0; /* the test card shows the kernel as it is (its dots are the highlights) */
     g[4][3] = lit_h > 0 ? (float)lit_w / lit_h : 1.0f;
@@ -1558,6 +1812,12 @@ extern "C" void pc_post_dof_pack(pc_post_dof_gpu* out, int lit_w, int lit_h)
 
 extern "C" const unsigned char* pc_post_lut(int* size, unsigned* serial)
 {
+    if (pc_present_inside) {
+        const PostSnapshot& snapshot = present_post();
+        *size = snapshot.lut_size;
+        *serial = snapshot.lut_serial;
+        return *size ? snapshot.lut.data() : nullptr;
+    }
     *size = lut_size;
     *serial = lut_serial;
     return lut_size ? lut_strip.data() : nullptr;
@@ -1566,7 +1826,8 @@ extern "C" const unsigned char* pc_post_lut(int* size, unsigned* serial)
 extern "C" void pc_post_gpu_pack(pc_post_gpu* out, int lit_w, int lit_h, int view_w, int view_h, const float bloom_uv[4])
 {
     memset(out, 0, sizeof *out);
-    const Values& v = frame_values;
+    const Values& v = pc_present_inside ? present_post().values : frame_values;
+    const pc_post_frame& frame = pc_present_inside ? pc_ph()->post : ::frame;
     float (*g)[4] = out->v;
     g[0][0] = frame.exposure_scale;
     g[0][1] = frame.bloom ? get(v, "bloom_intensity") : 0;
@@ -1581,9 +1842,9 @@ extern "C" void pc_post_gpu_pack(pc_post_gpu* out, int lit_w, int lit_h, int vie
     g[2][3] = get(v, "grain_color");
     g[3][0] = (float)(pc_hw_frame_serial() % 4096u);
     g[3][1] = (float)view_w, g[3][2] = (float)view_h, g[3][3] = view_h > 0 ? (float)view_w / view_h : 1.0f;
-    g[4][0] = frame_tone_from;
+    g[4][0] = pc_present_inside ? present_post().tone_from : frame_tone_from;
     g[4][1] = get(v, "tonemapper");
-    g[4][2] = frame_tone_mix;
+    g[4][2] = pc_present_inside ? present_post().tone_mix : frame_tone_mix;
     g[4][3] = get(v, "tonemap_white");
     float wb[3][3];
     bool wb_on = get(v, "temperature") != 6500 || get(v, "tint") != 0;
@@ -1597,7 +1858,7 @@ extern "C" void pc_post_gpu_pack(pc_post_gpu* out, int lit_w, int lit_h, int vie
     g[8][0] = get(v, "shadows_max");
     g[8][1] = get(v, "highlights_min");
     g[8][2] = frame.lut ? get(v, "lut_intensity") : 0;
-    g[8][3] = frame.lut ? (float)lut_size : 0;
+    g[8][3] = frame.lut ? (float)(pc_present_inside ? present_post().lut_size : lut_size) : 0;
     /* Grading: each region's parameters with the global ones folded in (Unreal's
      * ColorCorrect: saturation, contrast, gamma, gain multiply; offsets add), per channel x master. */
     static const char* const params[5] = { "saturation", "contrast", "gamma", "gain", "offset" };
@@ -1625,15 +1886,24 @@ extern "C" void pc_post_gpu_pack(pc_post_gpu* out, int lit_w, int lit_h, int vie
     g[27][3] = g[0][2] > 0 ? 1.0f : 0.0f;
     g[28][0] = frame.fade;
     memcpy(g[29], frame.fade_rect, sizeof g[29]);
+    { /* the fade at this image's own moment (gpu_hw.c): `frame` was taken once per game frame */
+        float live, rect[4];
+        if (pc_hw_present_fade_now && pc_hw_present_fade_now(&live, rect))
+            g[28][0] = live, memcpy(g[29], rect, sizeof g[29]);
+    }
+    g[28][2] = g[28][0]; /* the 3D pixels' level */
+    g[28][1] = pc_hw_present_fade_2d ? pc_hw_present_fade_2d() : 0.0f; /* the 2D pixels' (0: as drawn) */
     g[30][0] = get(v, "sharpen_gain"), g[30][1] = get(v, "vignette_gain");
     g[30][2] = frame.shoulder[0], g[30][3] = frame.shoulder[1];
     g[31][0] = get(v, "vignette_roundness"), g[31][1] = get(v, "lens_distortion");
+    g[31][2] = get(v, "dither");
 }
 
 /* ------------------------------------------------------------ the convolution kernel */
 
 extern "C" unsigned pc_post_kernel_hash(int n, int picture)
 {
+    const pc_post_frame& frame = pc_present_inside ? pc_ph()->post : ::frame;
     float p[8] = { (float)n, (float)picture, frame.bloom_size, frame.bloom_kernel[0], frame.bloom_kernel[1],
         frame.bloom_kernel[2], frame.bloom_kernel[3], frame.bloom_kernel[4] };
     unsigned h = 2166136261u;
@@ -1649,6 +1919,7 @@ extern "C" unsigned pc_post_kernel_hash(int n, int picture)
  * streaks): its spectrum is real. */
 extern "C" void pc_post_kernel_build(float* out, int n, int picture)
 {
+    const pc_post_frame& frame = pc_present_inside ? pc_ph()->post : ::frame;
     float size = fmaxf(frame.bloom_size, 0.05f), streaks = floorf(frame.bloom_kernel[0] / 2.0f + 0.5f) * 2.0f;
     float streak_share = streaks > 0 ? fminf(fmaxf(frame.bloom_kernel[1], 0.0f), 1.0f) : 0.0f;
     float angle = frame.bloom_kernel[2] * 3.14159265f / 180.0f, falloff = frame.bloom_kernel[3];
@@ -1880,6 +2151,9 @@ Layer* layer_named(const std::string& name)
  * layers are saved with lighting {action: "save"}; the others with settings {action: "save"}. */
 extern "C" int pc_post_rpc(const char* params_text, char* out, int size)
 {
+    if (pc_rt_active())
+        pc_rt_drain();
+    receive_post_feedback();
     prefab::Json params;
     std::string error;
     if (!prefab::json_parse(params_text && *params_text ? params_text : "{}", params, &error)
@@ -1985,12 +2259,16 @@ extern "C" int pc_post_rpc(const char* params_text, char* out, int size)
                                                                                : "none")
         + ",\"fft_available\":" + (pc_post_fft_available ? "true" : "false") + ",\"fft_size\":"
         + std::to_string(pc_post_fft_size) + ",\"ev\":" + number(pc_post_active_ev) + ",\"focus\":"
-        + number(frame.focus_sz) + ",\"subject\":{\"kind\":" + jstr(subject_now.why[0] ? subject_now.kind : "")
+        + number(frame.focus_sz) + ",\"focus_far\":"
+        + number(frame.focus_far > 0 ? frame.focus_far : frame.focus_sz) + ",\"subject\":{\"kind\":" + jstr(subject_now.why[0] ? subject_now.kind : "")
         + ",\"why\":" + jstr(subject_now.why) + ",\"actor\":" + std::to_string(subject_now.actor) + ",\"depth\":"
-        + number(subject_now.depth) + ",\"fallback\":" + (subject_now.fallback ? "true" : "false") + ",\"pulling\":"
+        + number(subject_now.depth) + ",\"near\":" + number(subject_now.near) + ",\"far\":" + number(subject_now.far)
+        + ",\"targets\":"
+        + targets_json() + ",\"fallback\":" + (subject_now.fallback ? "true" : "false") + ",\"pulling\":"
         + (subject_pulling ? "true" : "false") + ",\"state\":" + std::to_string(subject_now.state) + ",\"mode\":"
         + std::to_string(subject_now.mode) + ",\"performer\":" + std::to_string(subject_now.performer)
         + ",\"action_target\":" + std::to_string(subject_now.target) + "}"
+        + ",\"ashley\":" + ashley_parts_json()
         + ",\"first_person\":" + (lens.first_person ? "true" : "false")
         + ",\"lens\":{\"model\":" + jstr(lens.physical ? "physical" : "artistic") + ",\"focal_mm\":"
         + number(lens.focal_mm) + ",\"fstop\":" + number(lens.fstop) + ",\"sensor_mm\":" + number(lens.sensor_mm)

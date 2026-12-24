@@ -2,6 +2,7 @@
 const psx = @import("common").psx;
 const v = @import("views_30DB0");
 const c = @import("c_30DB0");
+const object_payload = @import("object_payload.zig");
 const wep_file = @import("wep_file.zig");
 
 /// The C calls memcpy and memset without a prototype: an int size goes as its 32 bits, zero-extended.
@@ -13,19 +14,19 @@ inline fn intBits(size: c_int) usize {
 }
 
 /// orig: _parseWep (pc/src/game/BATTLE/BATTLE.PRG/30DB0.c)
-/// First pass (D_800E8F29 0): shares an identical model already loaded, or reads the header, the offsets block,
-/// a free texture slot, the palettes and the texture (returns -1, D_800E8F29 1). Second pass (1): shifts the
+/// First pass (vs_content_modelParsePass 0): shares an identical model already loaded, or reads the header, the offsets block,
+/// a free texture slot, the palettes and the texture (returns -1, vs_content_modelParsePass 1). Second pass (1): shifts the
 /// polygons' UVs into the texture slot and copies the bone info. Returns 0 when done, -2/-3 on failure.
 pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
     const memcpy = @extern(Memcpy, .{ .name = "memcpy" });
     const memset = @extern(Memset, .{ .name = "memset" });
     const models = v.g.vs_battle_wepModels();
     var model = psx.at(models, object.index).*;
-    var data: usize = object.dataAddr;
+    const payload = object_payload.of(object);
 
     const Next = enum { parse, copy_slot, fix_prims };
     var next: Next = .parse;
-    const pass = v.g.D_800E8F29();
+    const pass = v.g.vs_content_modelParsePass();
     if (pass.* == 0) {
         if (model == null) {
             psx.at(models, object.index).* = @ptrCast(@alignCast(psx.get(object.destination)));
@@ -36,7 +37,7 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
         }
         if (model.?.nBones != 0) return -3;
 
-        if (data < 20) {
+        if (payload.slot < 20) {
             next = .copy_slot;
         } else {
             var found = false;
@@ -55,21 +56,19 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
                 }
             }
             if (found) {
-                data = object.dataAddr;
                 next = .copy_slot;
             } else {
                 model.?.modelId = psx.conv(u8, object.modelId);
             }
         }
     } else if (pass.* == 1) {
-        data = @intFromPtr((wep_file.current() orelse return -2).bone_info);
         next = .fix_prims;
     }
 
     switch (next) {
         .copy_slot => {
             const m = model.?;
-            const slot: usize = data;
+            const slot: usize = payload.slot;
             c.vs_main_memcpy(m, models[slot], @sizeOf(v.vs_battle_wepModels_t));
             if (m.texSlot != 0xFF) {
                 const textures = v.g.vs_battle_wepTextures();
@@ -79,7 +78,7 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
                 }
             }
             if (object.index < 4) {
-                data = @intFromPtr(psx.get(m.offsets));
+                const source = psx.get(m.offsets);
                 var buf: ?*v._wepModelOffsets = undefined;
                 if (object.index < 2) {
                     buf = v.g.vs_battle_commonWepBuffs()[@intCast(object.index)];
@@ -88,38 +87,40 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
                     buf = @ptrCast(@alignCast(c.vs_main_allocHeap(@sizeOf(v._wepModelOffsets))));
                     psx.put(&m.offsets, buf);
                 }
-                c.vs_main_memcpy(buf, @ptrFromInt(data), @sizeOf(v._wepModelOffsets));
+                c.vs_main_memcpy(buf, source, @sizeOf(v._wepModelOffsets));
             }
-            m.clutSlotOffset = psx.conv(u8, @as(c_int, object.unk11) +% (@as(c_int, object.actorId) << 1) +% 16);
+            m.clutSlotOffset = psx.conv(u8, @as(c_int, object.asset.clutSlotOffset) +% (@as(c_int, object.actorId) << 1) +% 16);
             c._loadMaterialPalette(object.index, object.material);
             m.scale = 64;
-            psx.setBits(m, "unk8_4", 0);
-            psx.setBits(m, "unk8_6", 0);
+            psx.setBits(m, "shown", 0);
+            psx.setBits(m, "brightnessOverride", 0);
             m.scaleSteps = 0;
             psx.setBits(m, "actorId", psx.conv(u4, object.actorId));
-            m.unkC = object.unk11;
-            m.unkD = psx.conv(u8, c.func_800A152C(object.actorId, object.unk11, 0));
+            m.attachmentSlot = object.asset.attachmentSlot;
+            m.attachmentBone = psx.conv(u8, c.vs_actors_findBoneIndex(object.actorId, object.asset.attachmentSlot, 0));
             pass.* = 0;
             return 0;
         },
         .fix_prims => {
+            const file = wep_file.current() orelse return -2;
             const m = model.?;
             const offsets = psx.get(m.offsets).?;
-            const records: [*]u8 = @ptrFromInt(@intFromPtr(offsets) +% @as(u32, @bitCast(offsets.polygonsOffset)));
+            const modelBytes: [*]u8 = @ptrCast(offsets);
+            const records: [*]u8 = @ptrCast(psx.at(modelBytes, @as(u32, @bitCast(offsets.polygonsOffset))));
             var place: c.pc_nm_texture_slot = undefined;
             if (c.pc_nm_weapon_texture_slot(m.texSlot, &place) == 0) return -2;
             // the texture slot's column and row added to every texture coordinate: native_model's, the flat records' layout
             c.pc_nm_fix_records(records, m.nTriangles, m.nQuads, m.nOther, 0, place.u_add, place.v_add);
-            _ = memcpy(&m.unkBoneInfo, @ptrFromInt(data), intBits(@as(c_int, m.nBones) * 8));
+            _ = memcpy(&m.unkBoneInfo, file.boneInfo(payload.file), intBits(@as(c_int, m.nBones) * 8));
             wep_file.release();
             c._loadMaterialPalette(object.index, object.material);
             m.scale = 64;
-            psx.setBits(m, "unk8_4", 0);
-            psx.setBits(m, "unk8_6", 0);
+            psx.setBits(m, "shown", 0);
+            psx.setBits(m, "brightnessOverride", 0);
             m.scaleSteps = 0;
             psx.setBits(m, "actorId", psx.conv(u4, object.actorId));
-            m.unkC = object.unk11;
-            m.unkD = psx.conv(u8, c.func_800A152C(object.actorId, object.unk11, 0));
+            m.attachmentSlot = object.asset.attachmentSlot;
+            m.attachmentBone = psx.conv(u8, c.vs_actors_findBoneIndex(object.actorId, object.asset.attachmentSlot, 0));
             pass.* = 0;
             return 0;
         },
@@ -128,7 +129,7 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
 
     // A pass other than 0 and 1 parses into the slot as it is (null: the C crashes on it).
     const m = model.?;
-    const file = wep_file.decode(data) orelse return -2;
+    const file = wep_file.decode(payload.file) orelse return -2;
     @as(*align(1) c_int, @ptrCast(&m.nBones)).* = file.n_bones;
     @as(*align(1) c_int, @ptrCast(&m.nQuads)).* = file.n_quads;
 
@@ -140,7 +141,7 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
     }
     var dst = buf;
     if (dst == null) dst = @ptrCast(@alignCast(c.vs_main_allocHeap(psx.conv(c_uint, file.offsets_size))));
-    _ = memcpy(dst, file.offsets, intBits(file.offsets_size));
+    _ = memcpy(dst, file.offsets(payload.file), intBits(file.offsets_size));
     psx.put(&m.offsets, dst);
     if (dst == null) return -2;
 
@@ -153,7 +154,7 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
     if (i < 0) return -2;
 
     m.texSlot = psx.conv(u8, i);
-    m.clutSlotOffset = psx.conv(u8, @as(c_int, object.unk11) +% (@as(c_int, object.actorId) << 1) +% 16);
+    m.clutSlotOffset = psx.conv(u8, @as(c_int, object.asset.clutSlotOffset) +% (@as(c_int, object.actorId) << 1) +% 16);
     if (file.doublePalette()) {
         psx.setBits(m, "isDoubleClut", 1);
         m.nClutColors = 96;
@@ -162,7 +163,7 @@ pub fn parseWep(object: *v.vs_battle_objectData) callconv(.c) c_int {
         m.nClutColors = 48;
     }
     // the palettes into the model slot and the texels into the texture slot, from the file decoded by native_model
-    if (c.pc_nm_wep_load_texture(file.offsets - 0x10, i, &m.unk440, &m.palettes, @sizeOf(@TypeOf(m.palettes[0]))) != 0) return -2;
+    if (c.pc_nm_wep_load_texture(payload.file, i, &m.workingPalette, &m.palettes, @sizeOf(@TypeOf(m.palettes[0]))) != 0) return -2;
     pass.* = 1;
     return -1;
 }

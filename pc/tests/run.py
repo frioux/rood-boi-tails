@@ -41,8 +41,8 @@ timeout); the rest are named as deferred (<out>/deferred.txt) and left to the
 daily full lane, so a big change never makes the quick lane run for hours.
 --profile adds <suite>/rpc-profile.txt and python.prof (profile_report.py).
 
-The game binaries are not rebuilt here (pc/tools/build_boot.py --battle, and
-without --battle for rood_boot); a warning names stale ones. Exit status 0
+The game binaries are not rebuilt here (pc/tools/build_boot.py --arch 64, and
+--arch 32 with and without --battle for the retired 32-bit builds); a warning names stale ones. Exit status 0
 when every selected suite passed.
 """
 import argparse
@@ -64,6 +64,7 @@ import traceback
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pc/tools"))
 import rood_rpc  # noqa: E402
+import play_mode  # noqa: E402
 
 TESTS = ROOT / "pc/tests"
 OUT = ROOT / "pc/build/tests"  # --out
@@ -85,12 +86,26 @@ sys.exit(code)
 """
 
 
+# Suites whose checks are field or present timing: under --play they keep play mode's CPUs but not
+# its idle scheduling class, which starves a game whenever anything else wants the CPU and so fails
+# them on a busy machine. host_pump_stall_smoke, rpc_io_stall_smoke, rpc_host_stall_smoke, field_lateness_smoke,
+# plugin_thread_smoke: how late paced fields start (wall clock);
+# present_pacing_smoke: the spacing of presents; photo_pace_smoke: photo mode's pictures a second
+# (wall clock); display_rate_smoke: images per field at the display rate.
+TIMING_SUITES = {"host_pump_stall_smoke", "rpc_io_stall_smoke", "rpc_host_stall_smoke", "field_lateness_smoke", "plugin_thread_smoke", "present_pacing_smoke", "photo_pace_smoke", "display_rate_smoke"}
+# Suites that load play mode's CPUs themselves (determinism_smoke's burners, two a CPU): in the idle class every
+# other task on the machine stops them, games and burners alike, and their time follows the machine's load (four
+# times slower at a load of 40), not the work; they keep play mode's CPUs and nice.
+SELF_LOADED_SUITES = {"determinism_smoke"}
+
+
 class Suite:
     """gpu selects the GPU lane (--gpu-jobs), independently of binary dependencies.
     Explicit null game suites use the CPU lane (--cpu-jobs). sources: files the suite
     reads besides its command's scripts (--changed, affected.py)."""
     def __init__(self, name, command, timeout, binary: "str | None" = "rood_battle_probe", note="", sources=(), gpu=None):
         self.name, self.command, self.timeout, self.binary, self.note = name, command, timeout, binary, note
+        self.idle_exempt = name in TIMING_SUITES | SELF_LOADED_SUITES
         self.gpu = binary is not None if gpu is None else gpu
         self.sources = list(sources)
 
@@ -121,6 +136,10 @@ NULL_SAFE = {"null_backend_smoke", "ownership_smoke", "zig_hotswap_smoke", "engi
              "menu_model_smoke"}
 
 
+CRAFTING_SMOKE_S = 900     # seconds (measured 91 s before the large inventory's search and the overflow lanes)
+CRAFTING_SCREENS_S = 180
+
+
 def suites(args, mode="egl"):
     # Software GL on Xvfb is several times slower than a GPU.
     scale = args.timeout_scale * (3 if mode == "xvfb" else 1)
@@ -142,10 +161,46 @@ def suites(args, mode="egl"):
                   ROOT / "pc/src/state_diff.c", ROOT / "pc/src/snapshot.c", ROOT / "pc/src/input_record.c"]),
         Suite("ps1_address_lint", [PY, str(ROOT / "pc/tools/ps1_address_lint.py")], 60, binary=None,
               note="the PS1 addresses and guest-pointer helpers in the game's code may only go down"),
+        Suite("ps1_inputs", [PY, str(ROOT / "pc/tools/ps1_inputs.py"), "--check"], 1200, binary=None, gpu=False,
+              note="the Linux LP64 build's PS1 input counts may only go down",
+              sources=[TESTS / "ps1_inputs_baseline.json"]),
+        Suite("import_data_absent_check", [PY, str(TESTS / "import_data_absent_check.py")], 300, binary=None, gpu=False,
+              note="the built game holds none of the original's bytes (T11 P4): 64-byte windows of the executable, overlays and effect plug-ins are not in the binary, and the "
+                   "pre-P4 control (--expect-hits) sees them",
+              sources=[TESTS / "import_data_absent_check.py", ROOT / "pc/src/import_data.c"]),
+        Suite("import_tables_check", [PY, str(TESTS / "import_tables_check.py")], 60, binary=None, gpu=False,
+              note="symbolic native import regions and relocations match the build and disc",
+              sources=[TESTS / "import_tables_check.py", ROOT / "pc/tools/import_tables.py"]),
+        Suite("name_table_check", [PY, str(TESTS / "name_table_check.py")], 60, binary=None, gpu=False,
+              note="proposed names cover the current placeholders and can be selected by file",
+              sources=[TESTS / "name_table_check.py", ROOT / "pc/tools/apply_names.py",
+                       ROOT / "pc/tools/name_table.py"]),
+        Suite("function_tables_check", [PY, str(TESTS / "function_tables_check.py")], 60, binary=None, gpu=False,
+              note="the generated function tables and BATTLE callbacks match the extracted PS1 files"),
+        Suite("string_headers_check", [PY, str(TESTS / "string_headers_check.py")], 120, binary=None, gpu=False,
+              note="the committed string headers and table sizes (pc/names/string_headers) equal what the user's disc files make (T11 P6)",
+              sources=[TESTS / "string_headers_check.py", ROOT / "pc/tools/string_assets.py"]),
+        Suite("material_agent", [PY, str(TESTS / "material_agent_test.py")], 120, binary=None,
+              note="the mask maths of the AI-assisted material layers tool (pc/tools/material_agent.py), offline: the texels a triangle covers, islands from "
+                   "shared edges, the colour numbering, a layer's mask (union of colours inside only_islands, outside minus_islands), the plan schema",
+              sources=[TESTS / "material_agent_test.py", ROOT / "pc/tools/material_agent.py", ROOT / "pc/tools/material_agent_schema.json",
+                       ROOT / "pc/tools/material_agent_prompt.md", ROOT / "pc/assets/materials/agent-hints.json", ROOT / "pc/assets/materials/paint-presets.json"]),
+        *([Suite("material_agent_hints_smoke", [PY, str(TESTS / "material_agent_hints_smoke.py")], 600, binary=None,
+                 note="the material agent's hint layers against rood-studio: the Hoplite Shield's three masks (body, embers, glow) by the studio's own colour "
+                      "selection are disjoint, 1430 texels in all, the glow only on the bright vein colours and the body on none, the same in another palette; each "
+                      "selection method (colour with tolerance and Contiguous, island, polygon, region, rect, all, subtract by a layer's name)",
+                 sources=[TESTS / "material_agent_hints_smoke.py", ROOT / "pc/tools/material_agent.py", ROOT / "pc/assets/materials/agent-hints.json"])]
+          if (ROOT / "disks/SLUS-01040.bin").exists() or os.environ.get("ROOD_DISC") else []),
         Suite("ps1_address_lint_test", [PY, str(TESTS / "ps1_address_lint_test.py")], 60, binary=None,
               note="the lint's rules, comment stripping and ratchet"),
         Suite("snapshot_names", [PY, str(TESTS / "snapshot_names_test.py")], 60, binary=None,
               note="a symbol rename (pc/names) leaves the save states' keys as they were"),
+        Suite("asset_catalog", [PY, str(TESTS / "asset_catalog_test.py")], 60, binary=None,
+              note="the disc's file catalog the build generates: sorted, disjoint, every VS_*_LBA file in it",
+              sources=[ROOT / "pc/src/asset_catalog.c"]),
+        Suite("event_catalog", [PY, str(TESTS / "event_catalog_test.py")], 120, binary=None, gpu=False,
+              note="the event opcode catalog: counts, lengths and handlers against BATTLE.PRG, the disc's scripts covered",
+              sources=[ROOT / "pc/assets/events/opcodes.json", ROOT / "pc/tools/story_scan.py"]),
         Suite("lighting_lint", [PY, str(ROOT / "pc/tools/lighting_lint.py")], 60, binary=None,
               note="lighting packs in lighting/: syntax, keys, ids, dangling overrides, rooms"),
         Suite("window_lights", [PY, str(TESTS / "window_lights_test.py")], 60, binary=None,
@@ -153,8 +208,19 @@ def suites(args, mode="egl"):
               sources=[ROOT / "pc/tools/generate_lighting.py"]),
         Suite("material_catalog", [PY, str(TESTS / "material_catalog_test.py")], 60, binary=None,
               sources=[ROOT / "pc/assets/materials/catalog.json", ROOT / "pc/src/materials.cpp",
-                       ROOT / "pc/tools/check_material_maps.py"],
+                       ROOT / "pc/tools/check_material_maps.py", ROOT / "pc/tools/material_agent.py",
+                       ROOT / "pc/tools/material_presets.py", ROOT / "pc/tools/paint_channels.py",
+                       ROOT / "pc/tools/aseprite/channels.json", ROOT / "pc/assets/materials/paint-presets.json",
+                       ROOT / "pc/assets/materials/agent-hints.json", ROOT / "pc/assets/materials/texturecan-manifest.json"],
               note="material catalog schema, presets and grayscale publish guard"),
+        Suite("weapon_materials", [PY, str(TESTS / "weapon_materials_test.py")], 120, binary=None,
+              sources=[TESTS / "weapon_materials_test.py", ROOT / "pc/tools/weapon_materials.py", ROOT / "pc/assets/materials/weapon_materials.json"],
+              note="which weapon exists in which game material: the table covers the 90 blades and 16 shields, no blade in Wood or Leather, the plan follows it, "
+                   "and with the disc the table is derived again from the game's data"),
+        Suite("texturecan_import", [PY, str(TESTS / "texturecan_import_test.py")], 60, binary=None,
+              sources=[TESTS / "texturecan_import_test.py", ROOT / "pc/tools/texturecan_import.py",
+                       ROOT / "pc/assets/materials/texturecan-manifest.json", ROOT / "pc/assets/materials/paint-presets.json"],
+              note="offline TextureCan ZIP allowlist, safe extraction, receipts, linear statistics and preset suggestions"),
         Suite("material_rollout", [PY, str(TESTS / "material_rollout_test.py")], 60, binary=None,
               sources=[ROOT / "pc/tools/material_rollout.py", ROOT / "pc/tools/material_rollout_apply.py",
                        ROOT / "pc/tools/material_rollout_rules.json", ROOT / "pc/assets/materials/catalog.json"],
@@ -181,12 +247,23 @@ def suites(args, mode="egl"):
         Suite("aseprite", [PY, str(TESTS / "aseprite_test.py")], 60, binary=None,
               sources=[ROOT / "pc/tools/aseprite_io.py", ROOT / "pc/tools/miniws.py", ROOT / "pc/tools/paint_live.py",
                        ROOT / "pc/tools/paint_roundtrip.py", ROOT / "pc/tools/room_blender.py", ROOT / "pc/tools/paint_channels.py",
-                       ROOT / "pc/tools/material_presets.py", ROOT / "pc/tools/aseprite/channels.json",
+                       ROOT / "pc/tools/material_presets.py", ROOT / "pc/tools/aseprite/channels.json", ROOT / "pc/tools/paint_layer.py",
                        ROOT / "pc/tools/aseprite/rood-live/rood-live.lua", ROOT / "pc/tools/aseprite/rood-live/package.json",
                        TESTS / "aseprite_extension_test.lua"],
               note="painting height, metal and roughness in Aseprite without Aseprite or the game (the channel table's rows): the .aseprite reader (offsets, linked and "
                    "raw cels, groups, palettes, other colour depths), the export's files, import and watch writing only the painted "
                    "channel and texels, the WebSocket framing, the live bridge up to the RPC call"),
+        Suite("photocraft", [PY, str(TESTS / "photocraft_test.py")], 60, binary=None,
+              sources=[ROOT / "pc/tools/paint_photocraft.py", ROOT / "pc/tools/photocraft_ctl.py", ROOT / "pc/tools/psd_io.py",
+                       ROOT / "pc/tools/paint_roundtrip.py", ROOT / "pc/tools/paint_live.py", ROOT / "pc/tools/paint_channels.py", ROOT / "pc/tools/paint_layer.py", TESTS / "photocraft_fixture.py"],
+              note="painting in PhotoCraft without PhotoCraft or the game: the control handshake against a fake server, the .psd the export writes, a group's "
+                   "picture as the game's map (masks and partial alpha), the link's polling (a revision must settle, only the changed channel pushed, a save imported, closing ends it)"),
+        Suite("photocraft_layer", [PY, str(TESTS / "photocraft_layer_test.py")], 60, binary=None,
+              sources=[ROOT / "pc/tools/paint_layer.py", ROOT / "pc/tools/paint_photocraft.py", ROOT / "pc/tools/photocraft_ctl.py", ROOT / "pc/tools/psd_io.py",
+                       ROOT / "pc/tools/aseprite_io.py", ROOT / "pc/tools/paint_roundtrip.py", ROOT / "pc/tools/paint_live.py", TESTS / "photocraft_fixture.py"],
+              note="editing one layer of a model's material stack in an external painter, against a fake studio and a fake PhotoCraft: the per-channel export of a "
+                   "model with a stack is refused, a layer's mask or attribute exported as a single-layer file, a stroke changing exactly its texels of the stack, and the "
+                   "PhotoCraft link's document listing never probing past the open documents"),
         Suite("build_compare_shaders", [PY, str(TESTS / "build_compare_shaders_test.py")], 60, binary=None,
               sources=[ROOT / "pc/tools/build_compare.py"],
               note="build_compare runs each probe with the shaders it was built with (every lane that launches a game calls own_shaders)"),
@@ -225,6 +302,20 @@ def suites(args, mode="egl"):
               + (["--card", str(args.save)] if args.save.exists() else []), 600,
               note="save states: booting to each test checkpoint and resuming its snapshot give identical "
                    "game state and frames; makes the checkpoints' save states (first job)"),
+        Suite("snapshot_stale_slots_smoke", [PY, str(TESTS / "snapshot_stale_slots_smoke.py")]
+              + (["--card", str(args.save)] if args.save.exists() else []), 300,
+              note="stale slots are not state: draw markers past the count, and free disc-queue destinations "
+                   "holding host places or places past the heap's end after a soft reset never make a "
+                   "save, the encoded hash or the census fail"),
+        Suite("snapshot_census_smoke", [PY, str(TESTS / "snapshot_census_smoke.py")]
+              + (["--card", str(args.save)] if args.save.exists() else []), 600,
+              note="the pointer census: no raw pointer into a saved region, the stack or the image is left in a "
+                   "state at any checkpoint, as taken and after its frames and a menu"),
+        Suite("snapshot_route_census_smoke", [PY, str(TESTS / "snapshot_route_census_smoke.py")]
+              + (["--card", str(args.save)] if args.save.exists() else []), 900,
+              note="the pointer census between the checkpoints: none along determinism's warps through the five "
+                   "platform rooms (every 10 vsyncs), nor through Game Over and Continue's load menu, DATA > SAVE's overwrite "
+                   "prompt or the title's Continue (every vsync)"),
         Suite("snapshot_resume_smoke", [PY, str(TESTS / "snapshot_resume_smoke.py")], 300,
               note="64-bit: the engine relinked elsewhere resumes a snapshot through RPC restart at the same "
                    "moment and state (and as the original build does 60 vsyncs on); other game code refused"),
@@ -268,25 +359,53 @@ def suites(args, mode="egl"):
         Suite("lua_smoke", [PY, str(TESTS / "lua_smoke.py")], 300,
               note="plugins in one game: every Lua test (rood.test), runaway and failing scripts stopped "
                    "within their budgets, sandbox, capabilities, hot reload, settings from Lua"),
+        Suite("lua_stub_test", [PY, str(TESTS / "lua_stub_test.py")], 180,
+              note="the editor's type stub (pc/docs/lua) names exactly what the game binds into rood: a plugin with every "
+                   "capability walks the real table, every name and type must match the stub, and the HUD kinds the source's",
+              sources=[*sorted((ROOT / "pc/docs/lua").glob("*.lua")), ROOT / "pc/src/hud/hud_elements.cpp"]),
         Suite("gi_smoke", [PY, str(TESTS / "gi_smoke.py")], 300),
         Suite("rt_camera_smoke", [PY, str(TESTS / "rt_camera_smoke.py")], 300,
               note="ray-traced surfaces follow the picture's camera (Vulkan)"),
         Suite("nrd_smoke", [PY, str(TESTS / "nrd_smoke.py")], 300,
               note="NVIDIA NRD denoises the indirect light (Vulkan built with NRD)"),
+        Suite("window_light_shadow_smoke", [PY, str(TESTS / "window_light_shadow_smoke.py")], 600,
+              note="the shipped window lights (City Walls East, aperture model) brighten the floor, and shadow toggles change the crates' crop",
+              sources=[ROOT / "pc/assets/emissive/catalog.json", ROOT / "lighting/default/generated/zone28_room14.txt",
+                       ROOT / "pc/src/lights.cpp", ROOT / "pc/src/window_pattern.h", ROOT / "pc/shaders/vulkan/window_pattern.glsl",
+                       ROOT / "pc/shaders/vulkan/rt_lights.glsl", ROOT / "pc/shaders/vulkan/rt_paths.glsl"]),
         Suite("gi_repeat_smoke", [PY, str(TESTS / "gi_repeat_smoke.py")], 300,
               note="a paused game redrawn many times keeps its path-traced picture (the GI target is bit-identical)"),
+        *([Suite("vk_validation_menu_smoke", [PY, str(TESTS / "vk_validation_menu_smoke.py"), "--card", str(args.save)], 600,
+                 note="battle menus opened and closed, an effect load and a rewound save state under the Vulkan validation layer "
+                      "(synchronization validation, GI on): no validation message (issue 31, device lost on AMD)")]
+          if args.save.exists() else []),
         Suite("probe_gi_smoke", [PY, str(TESTS / "probe_gi_smoke.py")], 600,
               note="probe GI: converges, energy vs path traced, stable, no wall leak, light/room changes"),
         Suite("hw_calls_smoke", [PY, str(TESTS / "hw_calls_smoke.py")], 300,
               note="every game-side request into the renderer (hw_calls.c) has a definition and answers, in render_thread 0, 1 and 2"),
         Suite("interpolation_smoke", [PY, str(TESTS / "interpolation_smoke.py")], 180,
               note="interpolated frames move the camera (opening pan)"),
+        Suite("vertex_jitter_smoke", [PY, str(TESTS / "vertex_jitter_smoke.py")], 400,
+              note="vertex positions are smooth: the opening pan's vertex paths, the camera and the room groups' origins with vertex_snap 0 against the PS1's whole-unit snapping (vertex_snap 1)"),
+        *([Suite("vertex_seams_smoke", [PY, str(TESTS / "vertex_seams_smoke.py"), "--card", str(args.save)], 600,
+                 note="no seams between a room's polygons at 4x without vertex snapping (depth view gap pixels, three rooms)")]
+          if args.save.exists() else []),
+        *([Suite("render_thread_room_smoke", [PY, str(TESTS / "render_thread_room_smoke.py"), "--card", str(args.save)], 600,
+                 note="async Vulkan through the title idle cutscene, a door and a native save/load, with present guards"),
+           Suite("render_thread_room_fatal_smoke",
+                 [PY, str(TESTS / "render_thread_room_smoke.py"), "--card", str(args.save), "--fatal-guards"], 600,
+                 note="the same async room route with fatal renderer ownership guards")]
+          if args.save.exists() and args.renderer == "vulkan" else []),
         Suite("render_thread_tsan", [PY, str(TESTS / "render_thread_tsan.py")], 300,
               note="the renderer thread's mailbox under ThreadSanitizer, lockstep and async (order, copies, calls, drains)"),
+        Suite("render_exit_smoke", [PY, str(TESTS / "render_exit_smoke.py")], 300,
+              note="every way the game ends with the renderer thread on (quit, exit(), SIGTERM/SIGINT/SIGHUP, a fatal signal): ends at once, thread stopped where the process tears down, no hang"),
         Suite("stack_selftest_smoke", [PY, str(TESTS / "stack_selftest_smoke.py")], 180,
               note="the present-thread stack switch (context code) runs and returns"),
         Suite("present_pacing_smoke", [PY, str(TESTS / "present_pacing_smoke.py")], 600,
               note="present_pacing display/classic: phase-locked images per field at 60/90/140 Hz and VRR"),
+        Suite("vsync_row_smoke", [PY, str(TESTS / "vsync_row_smoke.py")], 300,
+              note="vsync held on under display pacing (choice kept), really off under classic pacing; present mode FIFO / mailbox"),
         Suite("present_canary_smoke", [PY, str(TESTS / "present_canary_smoke.py")], 900,
               note="scramble canary: the presenter reads only the frame header, not live game state"),
         Suite("render_jitter_smoke", [PY, str(TESTS / "render_jitter_smoke.py")], 1500,
@@ -301,6 +420,10 @@ def suites(args, mode="egl"):
               + (["--card", str(args.save)] if args.save.exists() else []), 300,
               note="character in-betweens: held poses, fast rotations, weapons in hand"),
         Suite("movie_smoke", [PY, str(TESTS / "movie_smoke.py")], 300),
+        Suite("movie_resume_smoke", [PY, str(TESTS / "movie_resume_smoke.py")], 600),
+        Suite("stream_smoke", [PY, str(TESTS / "stream_smoke.py"), "--card", str(args.save)], 300,
+              note="the intro movie (TITLE.STR) and the ending's XA (ENDING.XA) through the catalog: pictures and sound, "
+                   "the same from the image, the tree (ROOD_ASSETS=files) and with no image (ROOD_DISC=a missing file)"),
         Suite("skip_intro_smoke", [PY, str(TESTS / "skip_intro_smoke.py")], 300,
               note="skip_intro 1: straight to the title (no logos, no movie), same title; off = the original start"),
         Suite("verify_args_test", [PY, str(TESTS / "verify_args_test.py")], 60, binary=None,
@@ -318,6 +441,25 @@ def suites(args, mode="egl"):
                    "Windows build under Wine when installed"),
         Suite("window_smoke", [PY, str(TESTS / "window_smoke.py")], 180, binary="rood_boot",
               note="X11 events on Xvfb"),
+        Suite("focus_pause_smoke", [PY, str(TESTS / "focus_pause_smoke.py")], 300,
+              note="a window told it lost the focus holds the game (vsync and battle frame stand, still presenting; "
+                   "no key reaches it) and runs on from the same vsync; pause_unfocused 0 and test windows never hold"),
+        Suite("host_pump_stall_smoke", [PY, str(TESTS / "host_pump_stall_smoke.py")], 300,
+              note="the window's event pump held 80 ms every 5 pumps: no paced field starts more than 40 ms late "
+                   "(the pump runs on the window thread, not the game's: T1 W1)"),
+        Suite("rpc_io_stall_smoke", [PY, str(TESTS / "rpc_io_stall_smoke.py")], 300,
+              note="the RPC's socket work held 80 ms every 3 reads, a client that never reads its replies, another that sends "
+                   "half a line: no paced field starts more than 40 ms late (the socket work runs on the RPC thread: T1 W2)"),
+        Suite("rpc_host_stall_smoke", [PY, str(TESTS / "rpc_host_stall_smoke.py")], 300,
+              note="a host request (symbols) held 80 ms each, asked for again and again: no paced field starts more than 40 ms "
+                   "late (host methods are answered on the RPC thread: T1 W3); the method table and the boundary's handlers agree"),
+        Suite("field_lateness_smoke", [PY, str(TESTS / "field_lateness_smoke.py")], 300,
+              note="the game's clock counts every paced field: none late after the game is held between steps, and every one "
+                   "late when the game thread takes 25 ms a field (T1 W6)"),
+        Suite("plugin_thread_smoke", [PY, str(TESTS / "plugin_thread_smoke.py"), "--card", str(args.save)], 600,
+              note="plugins' ticks on the plugin thread (T1 W4): a 10 ms tick beside 8 ms of the game's own a field leaves "
+                   "paced fields on time, a 40 ms one makes the game wait and is named for it; a ticking plugin's trace and the game's state the same whether its "
+                   "ticks take no time or a random 0..30 ms"),
         Suite("opening_smoke", [PY, str(TESTS / "opening_smoke.py")], 120),
         Suite("scene_smoke", [PY, str(TESTS / "scene_smoke.py")], 300,
               note="the title's idle cutscene presented: a lit 3D scene and dialogue bubbles in the presented picture"),
@@ -353,7 +495,8 @@ def suites(args, mode="egl"):
                        "and a wall per kind (one undo step, selected), a real drag from a tile, the panel's views, "
                        "Save as prefab round trips (lights, an actor, a fog volume)"),
             Suite("facing_cutaway_smoke", [PY, str(TESTS / "facing_cutaway_smoke.py"), "--card", str(args.save)], 300,
-                  note="game camera cutaway walls: native = packet path at 8 yaws, during turns (save room, room 13)"),
+                  note="game camera cutaway walls: native = packet path at 8 yaws, during turns (save room, room 13); the "
+                       "cutaway angle (45 the game's mask, 30/15/0 the model's narrower cut, also while turning)"),
             Suite("camera_stick_smoke", [PY, str(TESTS / "camera_stick_smoke.py"), "--card", str(args.save)], 300,
                   note="right-stick camera: continuous yaw, facing masks, L1/R1, zoom limits, walls, R3, "
                        "first-person/targeting, RT camera (Vulkan), opening's scripted camera unchanged"),
@@ -364,6 +507,9 @@ def suites(args, mode="egl"):
             Suite("analog_move_smoke", [PY, str(TESTS / "analog_move_smoke.py"), "--card", str(args.save)], 300,
                   note="analog movement (stick angle, walk/run, dead zone; off: unchanged) and rumble (actuator "
                        "bytes to the host motors, strength)"),
+            Suite("actor_subunit_smoke", [PY, str(TESTS / "actor_subunit_smoke.py"), "--card", str(args.save)], 300,
+                  note="characters move smoothly: the fraction of a unit the game's whole-unit position loses (a slow walk's 0, 0, 1 steps) is "
+                       "kept beside it and the actor drawn there, never a unit from the game's position; vertex_snap 1 and warps and rewinds as before"),
             Suite("analog_angle_smoke", [PY, str(TESTS / "analog_angle_smoke.py"), "--card", str(args.save)], 300,
                   note="analog movement at odd angles: displacement and facing follow the stick (70, 110, 160, "
                        "200 degrees) to 1.5 degrees (the step's lost fraction carried), walls slide; screenshots"),
@@ -371,10 +517,16 @@ def suites(args, mode="egl"):
                   note="analog speed by pressure at 30/60/100%, the stride's rate follows it (feet do not slide), "
                        "analog_anim_rate 0 and analog_pace 0 as the original, curve, floor, deterministic"),
             Suite("analog_turn_smoke", [PY, str(TESTS / "analog_turn_smoke.py"), "--card", str(args.save)], 300,
-                  note="her turn takes the same time at 30%, 60% and 100% of the stick (only the stride's frame is gated by its pace)"),
+                  note="his turn takes the same time at 30%, 60% and 100% of the stick (only the stride's frame is gated by its pace)"),
             Suite("analog_corner_smoke", [PY, str(TESTS / "analog_corner_smoke.py"), "--card", str(args.save)], 300,
                   note="a stick pressed into stair-stepped walls at odd headings does not ratchet: no back-and-forth over "
                        "120 game frames (Snowfly Forest 290-320 degrees and three more rooms)"),
+            Suite("ledge_grab_smoke", [PY, str(TESTS / "ledge_grab_smoke.py"), "--card", str(args.save)], 300,
+                  note="a stick's running jump reaches a ledge as the D-pad's does: Forest River's rocks to its banks, five "
+                       "distances each, every jump ends on the bank with either input (issue 80)"),
+            Suite("input_replay_stick_smoke", [PY, str(TESTS / "input_replay_stick_smoke.py"), "--card", str(args.save)], 300,
+                  note="an input recording keeps the left stick (L lines): Forest River, a stick walk at off-D-pad angles "
+                       "and the stick jump recorded, rewound and replayed: position and facing equal at every vsync"),
             Suite("pose_blend_smoke", [PY, str(TESTS / "pose_blend_smoke.py"), "--card", str(args.save)], 300,
                   note="anim_blend: Ashley's slowed stride (30% stick) is drawn between its ticks: a new pose on every "
                        "image, bones keep their length, game state bit-identical on and off, a full push unchanged"),
@@ -395,6 +547,9 @@ def suites(args, mode="egl"):
             Suite("editor_roomload_smoke", [PY, str(TESTS / "editor_roomload_smoke.py"), "--card", str(args.save)],
                   600, note="editor open through room loads (warps, a walked door) stepped every vsync: its room "
                             "groups are the loaded block's or none (never a freed one), no crash"),
+            Suite("editor_roomload_auto_smoke", [PY, str(TESTS / "editor_roomload_smoke.py"), "--card", str(args.save), "--load-screen", "auto"],
+                  600, note="the same with the default load_screen auto: a room change is one load, no vsync presented between the "
+                            "freed block and the new one (no 'loading' or unloaded sample, the block changes between two vsyncs)"),
             Suite("editor_shell_smoke", [PY, str(TESTS / "editor_shell_smoke.py"), "--card", str(args.save)], 600,
                   note="editor shell: docking, the game picture as the Game panel (picking through it), the default "
                        "layout and Reset layout, the command registry and palette (Ctrl+Shift+P), plugin windows and "
@@ -422,6 +577,11 @@ def suites(args, mode="egl"):
                        "only, the file keeps `object`, groups without a room are refused",
                   sources=[TESTS / "material_object_smoke.py", ROOT / "pc/src/materials.cpp",
                            ROOT / "pc/src/material_instances.cpp", ROOT / "pc/src/material_editor.cpp"]),
+            Suite("weapon_held_smoke", [PY, str(TESTS / "weapon_held_smoke.py"), "--card", str(args.save)], 600,
+                  note="the shipped weapon materials apply in play: the card's weapon and shield in battle mode, then a Short Sword and a Tower Shield in "
+                       "Hagane (the weapon slots' swap) carry variants of the shipped entries, and the model studio gives the same model and palette keys",
+                  sources=[TESTS / "weapon_held_smoke.py", ROOT / "pc/src/model_key.c", ROOT / "pc/src/emissive.cpp", ROOT / "pc/src/studio.cpp",
+                           ROOT / "pc/src/actor_prepare.c", ROOT / "pc/tools/weapon_materials.py", ROOT / "pc/assets/materials/catalog.json"]),
             Suite("paint_roundtrip_smoke", [PY, str(TESTS / "paint_roundtrip_smoke.py"), "--card", str(args.save)], 900,
                   note="the paint round trip: the room as a glTF per object, imported unpainted writes nothing, one texel painted metal lands "
                        "on one object, painting while the game runs shows without a reload, maps found by name",
@@ -434,7 +594,7 @@ def suites(args, mode="egl"):
                            ROOT / "pc/tools/paint_channels.py", ROOT / "pc/tools/aseprite/channels.json", ROOT / "pc/tools/miniws.py", ROOT / "pc/src/materials.cpp", ROOT / "pc/src/material_editor.cpp"]),
             Suite("model_blender_smoke", [PY, str(TESTS / "model_blender_smoke.py"), "--card", str(args.save)], 600,
                   note="a model through Blender and back: Ashley's glTF opens in Blender (one mesh, welded, outward, UVs in the atlas), the "
-                       "bake and import make her textures' maps in the folder of her model, and they change her picture in the game",
+                       "bake and import make his textures' maps in the folder of his model, and they change his picture in the game",
                   sources=[TESTS / "model_blender_smoke.py", ROOT / "pc/tools/model_blender.py", ROOT / "pc/tools/room_blender.py",
                            ROOT / "pc/tools/paint_roundtrip.py", ROOT / "pc/tools/blender/check_gltf.py", ROOT / "pc/tools/blender/bake_room.py"]),
             Suite("material_graph_smoke", [PY, str(TESTS / "material_graph_smoke.py"), "--card", str(args.save)], 600,
@@ -478,6 +638,39 @@ def suites(args, mode="egl"):
             Suite("game_sky_smoke", [PY, str(TESTS / "game_sky_smoke.py"), "--card", str(args.save)], 300,
                   note="the sky's light from the game's own sky: the town's sphere, the forest's backdrop, "
                        "source game/manual, game_scale, save; a roofed room and a black-sky room unchanged"),
+            Suite("sky_native_smoke", [PY, str(TESTS / "sky_native_smoke.py"), "--card", str(args.save)], 1800,
+                  note="the sky is the renderer's: one draw item a frame, the RPC's kind and colours, runs agree, the dome's tuning shows "
+                       "in the free camera's pictures (sphere) and not in the flat backdrop's; --against a recording: pixel-identical"),
+            Suite("weather_native_smoke", [PY, str(TESTS / "weather_native_smoke.py"), "--card", str(args.save)], 1800,
+                  note="the weather is the renderer's: Snowfly's sparkles are one draw item a frame, the opening's rain and forced rain, snow and streaks are weather items the renderer projects, the RPC's counts, runs agree, "
+                       "weather_density / size / brightness change the pictures and the defaults do not; --against a recording: pixel-identical"),
+            Suite("prims_native_smoke", [PY, str(TESTS / "prims_native_smoke.py"), "--card", str(args.save)], 1800,
+                  note="the effect plugins' items are primitives: the casts' census sees prim items and the RPC prims names patches and batches, effect_brightness changes the cast's "
+                       "picture and its default draws the first one again, rood.effects retains a ring drawn in the battle and drops it on remove and on unload"),
+            Suite("effects_world_smoke", [PY, str(TESTS / "effects_world_smoke.py"), "--card", str(args.save)], 1800,
+                  note="a spell's rings and surfaces are world-space polygons of an effects list: the casts' patches are native, a free camera draws them where its view puts them (turned, moved, "
+                       "gone when turned away), the replay between two game frames blends them"),
+            Suite("effects_world_attached_smoke", [PY, str(TESTS / "effects_world_smoke.py"), "--card", str(args.save), "--spell", "100"], 1800,
+                  note="the same for a spell drawn in an actor's space (the 0x20000 flag, spell 100): the patches are native and attached, a free camera draws them where its view puts them (turned, moved, "
+                       "gone when turned away), the replay between two game frames blends them"),
+            Suite("effects_stage_native_smoke", [PY, str(TESTS / "effects_stage_native_smoke.py"), "--card", str(args.save)], 1800,
+                  note="spell 122's trails and spell 98's particle ribbons, 4:3 and widescreen: every staged batch is drawn from an effects list as ribbons the renderer builds "
+                       "from samples in the world, and the effect is in the pictures; --against a recording of the build before: within a one-pixel shift"),
+            Suite("effects_particles_native_smoke", [PY, str(TESTS / "effects_particles_native_smoke.py"), "--card", str(args.save)], 1800,
+                  note="Blasphemous Howl's ring, a particle node on the game's front layer, 4:3 and widescreen: the fixed layers' nodes are native sprites and none is left "
+                       "to the game's draw items; --against a recording of the build before: within a one-pixel shift"),
+            Suite("actor_action_smoke", [PY, str(TESTS / "actor_action_smoke.py"), "--card", str(args.save)], 1800,
+                  note="the action driver's actor actions: a Hellhound's Fire Breath from its own ability entry plays to its end, Bloody Sin by an enemy "
+                       "that does not carry it starts and the game runs on, the action table's unused slots (166, 183) are refused, saying why"),
+            Suite("effects_native_census_smoke", [PY, str(TESTS / "effects_native_census_smoke.py")], 3600,
+                  note="every spell and the room's enemies' abilities, played through the action driver: none leaves a patch or a staged batch on the screen path (its native ones equal its made)"),
+            Suite("weather_box_smoke", [PY, str(TESTS / "weather_box_smoke.py"), "--card", str(args.save)], 1800,
+                  note="the box of rain, snow and streaks about a free camera (forced in Snowfly): not drawn at the game's camera, no pop at the handover, "
+                       "the game's density per volume where the free camera looks, box size / density / fade at run time"),
+            Suite("bubbles_native_smoke", [PY, str(TESTS / "bubbles_native_smoke.py"), "--card", str(args.save)], 900,
+                  note="the talk bubbles are the renderer's: the opening's first bubble is two draw items a box and no polygon, the RPC's boxes and cells, "
+                       "runs agree, the shadow's offset / colour and the outline's colour / width change the pictures and the game's values do not; "
+                       "--against a recording: pixel-identical"),
             Suite("atmosphere_smoke", [PY, str(TESTS / "atmosphere_smoke.py"), "--card", str(args.save)], 300,
                   note="haze, ground fog, fog volumes: fog follows height, volumes keep to their bounds, save/load, "
                        "generated forest fog, the moon's shafts in the haze, steady frame to frame"),
@@ -489,7 +682,7 @@ def suites(args, mode="egl"):
                   note="the void past cut-away walls (Undercity, zone 48 room 0) stays black with the fog and "
                        "haze on; fog still on the floor; interior/void switches; ghost walls; a volume draws"),
             Suite("fog_sim_smoke", [PY, str(TESTS / "fog_sim_smoke.py"), "--card", str(args.save)], 300,
-                  note="interactive fog prototype (sim=1, off by default): Ashley clears her footprint, a wake "
+                  note="interactive fog prototype (sim=1, off by default): Ashley clears his footprint, a wake "
                        "when walking, settles back"),
             Suite("fog_volume_smoke", [PY, str(TESTS / "fog_volume_smoke.py"), "--card", str(args.save)], 300,
                   note="fog volumes' own renderer: thick (opacity >= 0.9), its own opacity cap, depth, a light "
@@ -505,6 +698,9 @@ def suites(args, mode="egl"):
                        "nothing else changes, curated entries found in their rooms, editor mask saved and "
                        "reloaded, scopes (room, surfaces, models) and show other uses, filtered masks still "
                        "lights; Vulkan: the coals light the hood (path traced), narrowed too"),
+            Suite("emissive_colour_map_smoke", [PY, str(TESTS / "emissive_colour_map_smoke.py"), "--card", str(args.save)], 300,
+                  note="emissive_rgb map: a half red, half blue colour map shows red and blue in the emissive view, "
+                       "the CPU glow sampling agrees, wrong size refused, map_clear gives the entry's colour back"),
             Suite("material_smoke", [PY, str(TESTS / "material_smoke.py"), "--card", str(args.save)], 300,
                   note="material response: catalog layers, scopes and live edits, roughness maps painted, written "
                        "on disk, of another size; no entries or specular off is pixel-identical; Vulkan: only "
@@ -518,6 +714,9 @@ def suites(args, mode="egl"):
             Suite("material_relief_smoke", [PY, str(TESTS / "material_relief_smoke.py"), "--card", str(args.save)], 300,
                   note="the relief fades to flat where the texture is stretched: the Keep's arch side smooth, the broad "
                        "faces unchanged and still bumped; the limits are tunables"),
+            Suite("relief_shade_steps_smoke", [PY, str(TESTS / "relief_shade_steps_smoke.py"), "--card", str(args.save)], 300,
+                  note="the baked light's tilt under the relief (9/4's wall as rough stone) is smooth: no steps along the light's contours "
+                       "from a shade target of too few bits"),
             Suite("material_height_paint_smoke", [PY, str(TESTS / "material_height_paint_smoke.py"), "--card", str(args.save)], 300,
                   note="a painted height map (RPC material map_set, what the Aseprite Height layer sends) shades as the baked one does: "
                        "a flat one is the estimate's picture, painted_texture_relief 0 makes it the whole relief, a ramp painted equals the "
@@ -527,7 +726,7 @@ def suites(args, mode="egl"):
             Suite("model_key_smoke", [PY, str(TESTS / "model_key_smoke.py"), "--card", str(args.save)], 300,
                   note="a model's paint follows its content key: Ashley is named by it (pick, model_ids), the user's own Ashley paint (copied, "
                        "never written) is the same picture migrated to content keys, from the content folders alone, and through an alias line "
-                       "for a legacy id that is not hers (skipped without that paint)",
+                       "for a legacy id that is not his (skipped without that paint)",
                   sources=[TESTS / "model_key_smoke.py", ROOT / "pc/src/model_key.c", ROOT / "pc/src/actor_native.c",
                            ROOT / "pc/src/materials.cpp", ROOT / "pc/src/emissive.cpp", ROOT / "pc/tools/paint_roundtrip.py"]),
             Suite("material_key_light_smoke", [PY, str(TESTS / "material_key_light_smoke.py"), "--card", str(args.save)], 300,
@@ -571,9 +770,27 @@ def suites(args, mode="egl"):
         Suite("widescreen_undrawn_smoke", [PY, str(TESTS / "widescreen_undrawn_smoke.py")], 420,
               note="16:9: every pixel of the view drawn every frame through the opening (no trails); "
                    "the background sphere's old placement left the sides undrawn"),
+        Suite("view_aspect_smoke", [PY, str(TESTS / "view_aspect_smoke.py")], 600,
+              note="the picture takes the window's shape (view_aspect auto): 16:9, 21:9 and a tall window fill it, 21:9 holds the 16:9 picture "
+                   "in its middle, narrower than 4:3 clamps to 4:3, the old widescreen key reads as 16:9"),
+        Suite("view_square_smoke", [PY, str(TESTS / "view_square_smoke.py")], 600,
+              note="square pixels at any shape (render thread 2, internal resolution auto): at 21:9 an internal column covers at most one window "
+                   "pixel (it covered 1.44 with the height alone), 16:9 no softer, 4:3 the same picture with either setting"),
         *([Suite("save_menu_smoke", [PY, str(TESTS / "save_menu_smoke.py"), "--card", str(args.save)], 300,
                  note="DATA > LOAD slot images = disc data decode, on interpolated frames too (CLUT swaps); "
                       "16:9 save confirm rows; Game Over > LOAD without the room flickering in the side")]
+          if args.save.exists() else []),
+        *([Suite("save_native_smoke", [PY, str(TESTS / "save_native_smoke.py"), "--card", str(args.save)], 420,
+                 note="native saves: the card is imported once (card untouched), the game Continues from it, DATA > SAVE "
+                      "writes a native file, export to a card image, a second start loads the new save")]
+          if args.save.exists() else []),
+        *([Suite("save_picture_smoke", [PY, str(TESTS / "save_picture_smoke.py"), "--card", str(args.save)], 420,
+                 note="the save list: Continue shows it without a card step; DATA > SAVE stores a picture of the room (HUD and "
+                      "save point hidden) next to the JSON; a save without one still loads")]
+          if args.save.exists() else []),
+        *([Suite("file_cue_smoke", [PY, str(TESTS / "file_cue_smoke.py"), "--card", str(args.save)], 420,
+                 note="the file screens' select and done sounds stay two cues: the done sound starts after the select sound "
+                      "has ended and file_cue_extra_ms more (title Continue, DATA > SAVE, DATA > LOAD with the setting raised)")]
           if args.save.exists() else []),
         *([Suite("screen_owner_smoke", [PY, str(TESTS / "screen_owner_smoke.py"), "--card", str(args.save)], 300,
                  note="16:9: Game Over (opaque 2D over the whole 4:3 screen) clears the room from the view's sides; "
@@ -590,6 +807,18 @@ def suites(args, mode="egl"):
                    "(plain / original fade, classic claims; 4:3 control)"),
         Suite("camera_stick_close_smoke", [PY, str(TESTS / "camera_stick_close_smoke.py")], 600,
               note="the follow camera does not pull out and ease back when COMMAND closes (Cross on the virtual gamepad) with the right stick's zoom away from 1"),
+        Suite("camera_stick_action_smoke", [PY, str(TESTS / "camera_stick_action_smoke.py")], 2100,
+              note="the right stick orbits and zooms the view drawn during an attack, a spell and a Break Art; the game's modes, camera and actors the same every vsync of the action; "
+                   "back in the field the follow camera takes the turn over without a jump"),
+        Suite("camera_return_smoke", [PY, str(TESTS / "camera_return_smoke.py")], 900,
+              note="with the right stick's zoom in, the view after an attack and after a kill returns to the player's distance without passing it "
+                   "(before: out to the game's own distance at the action's close, then back)"),
+        Suite("fps_camera_smoke", [PY, str(TESTS / "fps_camera_smoke.py")], 1200,
+              note="the optional first-person camera (rood.fps_camera): off, the views as before; on (its button), the view at "
+                   "Ashley's eyes on his head, his head hidden and his body drawn, walking where the view looks; an attack and a "
+                   "kill keep the eye at his head; menus and photo mode suspend it; in a corridor the eye never inside a wall"),
+        Suite("camera_stick_sphere_smoke", [PY, str(TESTS / "camera_stick_sphere_smoke.py")], 600,
+              note="the follow camera does not pull out and ease back when the targeting sphere closes (No target in range) with the right stick's zoom away from 1"),
         Suite("menu_open_slide_smoke", [PY, str(TESTS / "menu_open_slide_smoke.py")], 900,
               note="16:9 (1760x1216): ITEMS opened from COMMAND: the label and rows slide in from the view's own edges (menu_slide 1; 0: "
                    "clipped at the 4:3 screen's), the 4:3 part of every frame the 4:3 slide's, no pop at the 4:3 edge"),
@@ -597,7 +826,7 @@ def suites(args, mode="egl"):
               note="Data > LOAD: the slot's completion flash ends clean (no bright band above the file for two frames: its last step "
                    "read past the table), from two rooms, 16:9 and 4:3; qol_file_flash_fix 0 keeps the game's read"),
         Suite("effect_opcode_smoke", [PY, str(TESTS / "effect_opcode_smoke.py")], 300,
-              note="an effect script whose cursor is not on a command (Rending Gale, zone 29 room 0: effect id 188 past the bound block 8) "
+              note="an effect script whose cursor is not on a command (Rending Gale by an enemy that does not carry it, zone 24 room 1: effect id 188 past the bound block 8) "
                    "ends with a report instead of calling the byte past the handler table; no crash"),
         *([Suite("narrowed_2d_smoke", [PY, str(TESTS / "narrowed_2d_smoke.py"), "--card", str(args.save)], 600,
                  note="16:9: menu bars and headers never drawn as projected 2D with the menu's Ashley on screen "
@@ -605,9 +834,38 @@ def suites(args, mode="egl"):
                       "enemy in their compressed boxes on every landing frame; the area-targeting floor "
                       "fill drawn projected (no bands beside it) with smooth edges")]
           if args.save.exists() else []),
+        *([Suite("hud_figure_smoke", [PY, str(TESTS / "hud_figure_smoke.py"), "--card", str(args.save)], 600,
+                 note="the battle HUD's figure as Ashley's shaded model (hud_figure model): each of the five conditions takes its hue on every part, "
+                      "each limb's part its own, the toggle live both ways with the sprites unchanged, and the model fades with the screen")]
+          if args.save.exists() and args.arch == "64" and args.renderer == "vulkan" else []),
+        *([Suite("range_disk_smoke", [PY, str(TESTS / "range_disk_smoke.py"), "--card", str(args.save)], 900,
+                 note="the battle range disk (the floor circle of the targeting sphere; Explosion's target on the Wine Cellar's stairs): range_disk decal draws one "
+                      "disk the presenter paints on the scene, and changing the collision tiles under it changes nothing; the game's own fill (classic) "
+                      "is cut by those tiles (the control)")]
+          if args.save.exists() and args.arch == "64" and args.renderer == "vulkan" else []),
         *([Suite("tex_resources_smoke", [PY, str(TESTS / "tex_resources_smoke.py"), "--card", str(args.save)], 300,
                  note="T5-7b: the page and palette resources (ROOD_TEX_CHECK) equal the sampled copy of VRAM over every box a draw samples")]
           if args.save.exists() and args.renderer == "vulkan" else []),
+        *([Suite("image_table_smoke", [PY, str(TESTS / "image_table_smoke.py"), "--card", str(args.save)], 600,
+                 note="T5 slice 2: every write into the texture space is named where the game made it (title, save room, field menu, a fight: 0 unnamed)")]
+          if args.save.exists() else []),
+        *([Suite("tex_list_halved_smoke", [PY, str(TESTS / "tex_list_halved_smoke.py"), "--card", str(args.save)], 600,
+                 note="a native list that reads the resources has the pages its polygons halve to (tpage - 1) current too, after a rewind (ROOD_TEX_CHECK list audit)")]
+          if args.save.exists() and args.renderer == "vulkan" else []),
+        *([Suite("gimmick_fall_heap_smoke", [PY, str(TESTS / "gimmick_fall_heap_smoke.py"), "--card", str(args.save)], 300,
+                 note="internal issue #88: a crate that falls keeps its object id, and the two 9/12 crates sharing a model "
+                      "free it once when the room is left (ROOD_HEAP_CHECK on, heap walked over RPC)")]
+          if args.save.exists() else []),
+        *([Suite("address_taken_smoke", [PY, str(TESTS / "address_taken_smoke.py"), "--card", str(args.save)], 600,
+                 note="T12: with the heap's and the port arena's default addresses taken (a preloaded mapping), the game "
+                      "says so, maps them where the system chooses, boots cold to the save room and plays: a room change, "
+                      "a mark and a rewind")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("heap_growth_smoke", [PY, str(TESTS / "heap_growth_smoke.py"), "--card", str(args.save)], 600,
+                 note="T12: the game heap grows when a request does not fit (from the original's capacity, in its 256 MB "
+                      "reservation): the log line, whole blocks, the Ashley tab's model with the heap full, a rewind and "
+                      "a new process across the growth, a soft reset back to the original's capacity")]
+          if args.save.exists() and args.arch == "64" else []),
         *([Suite("port_arena_smoke", [PY, str(TESTS / "port_arena_smoke.py"), "--card", str(args.save)], 300,
                  note="memory lane S6: the port arena is a snapshot range, holds the decoded weapon file's header "
                       "and nothing left over, and a rewind restores it")]
@@ -669,13 +927,11 @@ def suites(args, mode="egl"):
           if args.save.exists() else []),
         *([Suite("photo_pose_smoke", [PY, str(TESTS / "photo_pose_smoke.py"), "--card", str(args.save)], 300,
                  note="photo mode: the left stick (analog_move, anim_blend on) never changes the held picture of Ashley: "
-                      "a render sees no stick, so her pose and place are the held moment's whatever the camera "
-                      "or the stick does")]
+                      "the retained pose and position stay fixed through camera moves")]
           if args.save.exists() else []),
         *([Suite("photo_firstmove_smoke", [PY, str(TESTS / "photo_firstmove_smoke.py"), "--card", str(args.save)], 300,
-                 note="photo mode: a hold asked while the game runs lands render_frames later with its last frames kept; "
-                      "a render replays them, so the first render is the held picture exactly (Ashley walking, the column, "
-                      "the NPC), and held, rendered and resumed the game is the run that never held")]
+                 note="photo mode: the first redraw keeps Ashley walking, the column and the NPC at their displayed poses; "
+                      "holding, redrawing and resuming preserves the game state")]
           if args.save.exists() else []),
         *([Suite("photo_savepoint_smoke", [PY, str(TESTS / "photo_savepoint_smoke.py"), "--card", str(args.save)], 300,
                  note="photo mode hides save points (rood.ui.hide{savepoints}): the save room's circle and column leave the "
@@ -689,6 +945,10 @@ def suites(args, mode="egl"):
                  300, note="the photo mode's free camera sees the whole room (every group: no facing cutaway, no "
                            "hide list; the picture not black where the mesh projects) and the sky (Rue Vermillion, "
                            "looking up); the game's camera and culling exactly as before afterwards")]
+          if args.save.exists() else []),
+        *([Suite("photo_equipment_smoke", [PY, str(TESTS / "photo_equipment_smoke.py"), "--card", str(args.save)],
+                 300, note="the reversed game camera rejects Ashley's weapon and shield; the retained moved view "
+                           "matches the equipment's live footprint at the same frame")]
           if args.save.exists() else []),
         *([Suite("studio_smoke", [PY, str(TESTS / "studio_smoke.py"), "--card", str(args.save)], 600,
                  note="the model studio (photo mode holds the game, every picture a render): the catalog (every "
@@ -706,6 +966,18 @@ def suites(args, mode="egl"):
                  sources=[TESTS / "grouped_mesh_smoke.py", ROOT / "pc/src/actor_native.c", ROOT / "pc/src/native_model/native_model.c",
                           ROOT / "pc/src/native_model/native_model.h"])]
           if args.save.exists() else []),
+        *([Suite("room_reload_flat_smoke", [PY, str(TESTS / "room_reload_flat_smoke.py"), "--card", str(args.save)], 300,
+                 note="reloading rooms leaves nothing behind (issue 28): five rounds through the Keep's run of identical corridor rooms by the "
+                      "game's door transitions, and after each the meshes, instances, emissive uses, shadow casters, counted frame work and "
+                      "resident memory are what the second round had",
+                 sources=[TESTS / "room_reload_flat_smoke.py", ROOT / "pc/src/room_native.c", ROOT / "pc/src/scene_capture.c",
+                          ROOT / "pc/src/emissive.cpp", ROOT / "pc/src/render.c"])]
+          if args.save.exists() else []),
+        *([Suite("room_pairs_tour_smoke", [PY, str(TESTS / "room_reload_flat_smoke.py"), "--card", str(args.save), "--tour"], 600,
+                 note="the (page, palette) pairs the rays keep as resources (issue 28): a tour of 40 rooms with the ray-query lighting engaged, and back in the "
+                      "save room the table holds what it did the first time; with gi_tex_pairs_max lowered it never holds more and counts what did not fit",
+                 sources=[TESTS / "room_reload_flat_smoke.py", ROOT / "pc/src/gpu_hw.c", ROOT / "pc/src/ptgi.c", ROOT / "pc/src/project_settings.cpp"])]
+          if args.save.exists() else []),
         *([Suite("rood_studio_smoke", [PY, str(TESTS / "rood_studio_smoke.py")], 900,
                  note="rood-studio, the standalone model studio (no game): the native SHP/WEP/ZUD decoders against the in-game studio "
                       "(polygons, texture words, CLUT words, content keys, the skeleton's chain: characters of both record layouts, an "
@@ -714,6 +986,108 @@ def suites(args, mode="egl"):
                  sources=[TESTS / "rood_studio_smoke.py", ROOT / "pc/src/rood_studio.c", ROOT / "pc/src/native_model/native_model.c",
                           ROOT / "pc/src/native_model/native_model.h", ROOT / "pc/src/studio_stage.c", ROOT / "pc/src/studio.cpp",
                           ROOT / "pc/src/studio.c", ROOT / "pc/assets/studio/studio.json", ROOT / "pc/assets/studio/catalog.json"])]
+          if (ROOT / "disks/SLUS-01040.bin").exists() or os.environ.get("ROOD_DISC") else []),
+        *([Suite("mesh_race_stress_test", [PY, str(TESTS / "mesh_race_stress_test.py")], 300,
+                 note="rood-studio with path tracing and the renderer thread on summons 600 models in a row: the game thread creates, replaces and destroys "
+                      "meshes while the renderer thread's GI movers walk them (the slot table, the polygons and the vertex ranges are freed only once the "
+                      "thread is done with the frames posted before); the app must survive",
+                 sources=[TESTS / "mesh_race_stress_test.py", ROOT / "pc/src/render.c", ROOT / "pc/src/vk_render.inc", ROOT / "pc/src/render_thread.c"])]
+          if (ROOT / "disks/SLUS-01040.bin").exists() or os.environ.get("ROOD_DISC") else []),
+        *([Suite("studio_names_smoke", [PY, str(TESTS / "studio_names_smoke.py")], 600,
+                 note="the model studio's names as data (rood-studio): names.json and the user's overlay merged by id, the disc's names where the data has none "
+                      "(Bestiary names, a character file that is an enemy's model named and hidden, weapons named by their blades), the list sorted by category "
+                      "and natural name, hidden only with all=true, a model key resolving to the enemy entry, RPC names reload applying an edit and reporting a "
+                      "malformed entry or file",
+                 sources=[TESTS / "studio_names_smoke.py", ROOT / "pc/src/studio.cpp", ROOT / "pc/assets/studio/names.json",
+                          ROOT / "pc/assets/studio/catalog.json"]),
+              Suite("studio_lights_smoke", [PY, str(TESTS / "studio_lights_smoke.py")], 900,
+                 note="the studio's light setups in rood-studio: the looks strips (softbox rect lights on a dark surround) and three_point (key, fill, rim) load and "
+                      "draw the empty stage and the Arbalest with no black hole; polished steel differs clearly from rough steel over the model's pixels on strips, "
+                      "more in the shape of its light than on neutral, and on three_point; the key's shadow is on the floor; the lights go round with the turntable's "
+                      "light angle; the pointer light (RPC studio pointer_light) lights the model near it, follows the pointer to the other side and is gone when off",
+                 sources=[TESTS / "studio_lights_smoke.py", ROOT / "pc/src/studio.cpp", ROOT / "pc/src/studio.h", ROOT / "pc/src/lights.cpp",
+                          ROOT / "pc/assets/studio/studio.json", ROOT / "pc/assets/materials/paint-presets.json"]),
+              Suite("studio_ghost_smoke", [PY, str(TESTS / "studio_ghost_smoke.py")], 900,
+                 note="the studio's shadow of a moving model leaves no trail: the Arbalest turned by the turntable at a fixed step, each presented image matched to the "
+                      "converged picture of its angle; the lit floor far from the true shadow is no darker than 4 levels in more than a few pixels with the "
+                      "visibility's history clipped to the neighbourhood (shadow_motion_clip), the trail is there with the clip off (the measurement sees it), and a "
+                      "still shadow is unchanged by the clip",
+                 sources=[TESTS / "studio_ghost_smoke.py", ROOT / "pc/shaders/vulkan/rt_temporal.comp", ROOT / "pc/src/vk_rt.inc", ROOT / "pc/src/studio.cpp"])]
+          if (ROOT / "disks/SLUS-01040.bin").exists() or os.environ.get("ROOD_DISC") else []),
+        *([Suite("studio_orient_smoke", [PY, str(TESTS / "studio_orient_smoke.py")], 600,
+                 note="the model's orientation in rood-studio: shields carry the group shield (list, state), a shield summons with the group's default, RPC orient "
+                      "changes the picture and is kept per file in the user's overlay and back on a summon, reset restores the default and its picture, the turned "
+                      "model is framed with its lowest point where it was, the facing still turns it about the vertical, a pick on a turned shield returns a "
+                      "texel of its texture, a blade has no default",
+                 sources=[TESTS / "studio_orient_smoke.py", ROOT / "pc/src/studio.cpp", ROOT / "pc/src/rood_studio.c", ROOT / "pc/assets/studio/studio.json"])]
+          if (ROOT / "disks/SLUS-01040.bin").exists() or os.environ.get("ROOD_DISC") else []),
+        *([Suite("studio_layers_smoke", [PY, str(TESTS / "studio_layers_smoke.py")], 900,
+                 note="the material layer stack in rood-studio (RPC studio layers): open makes the summoned model's stack and its stack.json, "
+                      "add gives distinct ID colours, fill and a preset put the maps in the renderer's live layer and hiding or deleting the layer takes "
+                      "them away again, paint changes single texels, every edit autosaves, a stack of a model that does not exist is listed unplaced "
+                      "and left byte for byte as it was; the brushes (Fill island is exactly the island's rasterised texels, round dabs, a stroke is one undo entry) and "
+                      "the Texture and Split views' pictures differ from the Model view's; painting on the model (paint_screen: a texel on two places is painted once, "
+                      "texels seen only from behind the disc stay untouched, a stroke is one undo entry over every page, a left drag with the brush paints and "
+                      "does not orbit, with the tool Off it orbits)",
+                 sources=[TESTS / "studio_layers_smoke.py", TESTS / "material_stack_io_test.py", ROOT / "pc/src/studio_layers.cpp",
+                          ROOT / "pc/src/studio_locate.cpp", ROOT / "pc/src/studio_locate.h",
+                          ROOT / "pc/src/studio_brush.cpp", ROOT / "pc/src/studio_brush.h",
+                          ROOT / "pc/src/studio_layers.h", ROOT / "pc/src/material_stack.cpp", ROOT / "pc/src/material_stack.h",
+                          ROOT / "pc/src/material_stack_io.cpp", ROOT / "pc/src/png_io.cpp", ROOT / "pc/src/studio.cpp",
+                          ROOT / "pc/assets/studio/studio.json", ROOT / "pc/assets/materials/paint-presets.json"]),
+              Suite("material_stack_io", [PY, str(TESTS / "material_stack_io_test.py")], 900,
+                 note="a material stack whose model key resolves nowhere (the model's id changed) is listed unplaced by the studio and its folder is "
+                      "never rewritten, dropped or blanked",
+                 sources=[TESTS / "material_stack_io_test.py", ROOT / "pc/src/studio_layers.cpp", ROOT / "pc/src/material_stack_io.cpp",
+                          ROOT / "pc/src/studio.cpp"]),
+              Suite("material_layers_bake", [PY, str(TESTS / "material_layers_bake_test.py")], 1200,
+                 note="Save of a material layer stack (RPC studio layers bake) writes the maps and catalog entries the import of a painter's package "
+                      "writes (same maps, same entries), writes nothing for a stack that changes nothing, and a second bake gives the same maps "
+                      "(the game layer is the snapshot, not the earlier bake)",
+                 sources=[TESTS / "material_layers_bake_test.py", TESTS / "material_stack_io_test.py", ROOT / "pc/src/studio_layers.cpp",
+                          ROOT / "pc/src/material_stack.cpp", ROOT / "pc/src/png_io.cpp", ROOT / "pc/src/materials.cpp", ROOT / "pc/src/studio.cpp",
+                          ROOT / "pc/tools/paint_roundtrip.py", ROOT / "pc/tools/paint_channels.py", ROOT / "pc/tools/aseprite/channels.json"]),
+              Suite("studio_mask_source", [PY, str(TESTS / "studio_mask_source_test.py")], 360,
+                 note="live AO on an original skinned stand-in: painted coverage, disk cache reuse, adjustments, round-trip and legacy PNG parity",
+                 sources=[TESTS / "studio_mask_source_test.py", TESTS / "actor_standin.py", ROOT / "pc/src/generated_mask.cpp",
+                          ROOT / "pc/src/studio_mask_bake.cpp", ROOT / "pc/src/studio_layers.cpp", ROOT / "pc/src/studio.cpp",
+                          ROOT / "pc/src/render.c", ROOT / "pc/assets/materials/mask-sources.json"]),
+              Suite("studio_layers_live", [PY, str(TESTS / "studio_layers_live_test.py")], 600,
+                 note="a material layer edit shows on a model with no catalog entry before any Save (the Arbalest: polished steel changes the "
+                      "picture, nothing is written; hidden or undone, the game's own look is back; Save keeps the preview's look)",
+                 sources=[TESTS / "studio_layers_live_test.py", ROOT / "pc/src/studio_layers.cpp", ROOT / "pc/src/materials.cpp",
+                          ROOT / "pc/src/emissive.cpp", ROOT / "pc/src/studio.cpp"]),
+              Suite("studio_layers_vary", [PY, str(TESTS / "studio_layers_vary_test.py")], 900,
+                 note="presets with variation: worn_steel on a weapon's layer gives metal and roughness maps that vary across the texels and follow the "
+                      "texture's brightness (bright = smoother, more metallic), vary 0 and noise 0 give the flat maps exactly, a second bake writes the same "
+                      "files, a preset without ranges is flat as before, and a format 1 stack file (no variation) loads and bakes flat",
+                 sources=[TESTS / "studio_layers_vary_test.py", ROOT / "pc/src/studio_layers.cpp", ROOT / "pc/src/material_stack.cpp",
+                          ROOT / "pc/src/material_stack.h", ROOT / "pc/src/material_stack_io.cpp", ROOT / "pc/assets/materials/paint-presets.json"]),
+              Suite("studio_layers_palette", [PY, str(TESTS / "studio_layers_palette_test.py")], 1200,
+                 note="material layers per palette: a weapon's game materials are palettes of one texture and each has its own stack, maps and catalog "
+                      "entry (a bake in Wood leaves Hagane as it was, Hagane's own bake leaves Wood's); a stack made before palettes opens as All materials, "
+                      "shows on every material, and Copy to this material makes the material's own stack and leaves the old files byte for byte",
+                 sources=[TESTS / "studio_layers_palette_test.py", ROOT / "pc/src/studio_layers.cpp", ROOT / "pc/src/material_stack_io.cpp",
+                          ROOT / "pc/src/materials.cpp", ROOT / "pc/src/emissive.cpp", ROOT / "pc/src/studio.cpp"]),
+              Suite("shipped_stacks", [PY, str(TESTS / "shipped_stacks_test.py")], 1500,
+                 note="the layer stacks that ship with the weapon materials open in the game's studio as shipped, re-bake to the shipped maps' pixels (one weapon of each "
+                      "game material), an edit makes the user's copy and leaves the shipped files as they were, and revert removes the copy",
+                 sources=[TESTS / "shipped_stacks_test.py", ROOT / "pc/src/studio_layers.cpp", ROOT / "pc/src/material_stack_io.cpp", ROOT / "pc/tools/weapon_materials.py"]),
+              Suite("material_detail_smoke", [PY, str(TESTS / "material_detail_smoke.py")], 900,
+                 note="material detail (a TextureCan tile's normal and roughness on a weapon layer's binding, a synthetic tile in a temp cache): "
+                      "material_detail 0, strength 0 and a cache without the tile give the off frame; on changes the picture only inside the bound "
+                      "layer's mask (ID-colour view), not the other layer's",
+                 sources=[TESTS / "material_detail_smoke.py", ROOT / "pc/src/material_detail.cpp", ROOT / "pc/src/emissive.cpp",
+                          ROOT / "pc/src/studio_layers.cpp", ROOT / "pc/src/material_stack.cpp", ROOT / "pc/shaders/vulkan/material_detail.glsl",
+                          ROOT / "pc/shaders/vulkan/native_frag.glsl", ROOT / "pc/assets/materials/material-detail.json",
+                          ROOT / "pc/assets/materials/paint-presets.json"]),
+              Suite("actor_detail_smoke", [PY, str(TESTS / "actor_detail_smoke.py")], 900,
+                 note="material detail on skinned actors, on an original stand-in figure (no game model in a picture): detail off equals no "
+                      "binding, strength 0 and a cache without the tile; on changes the picture only inside the bound masks, across bone seams "
+                      "(the bind-pose frame); the Mimic and Dark Eye regression picks stay inside their masks",
+                 sources=[TESTS / "actor_detail_smoke.py", TESTS / "actor_standin.py", ROOT / "pc/src/actor_native.c",
+                          ROOT / "pc/src/material_detail.cpp", ROOT / "pc/shaders/vulkan/native_frag.glsl",
+                          ROOT / "pc/assets/materials/actor-materials.json", ROOT / "pc/assets/materials/material-detail.json"])]
           if (ROOT / "disks/SLUS-01040.bin").exists() or os.environ.get("ROOD_DISC") else []),
         *([Suite("studio_window_smoke", [PY, str(TESTS / "studio_window_smoke.py"), "--card", str(args.save)], 600,
                  note="the model studio as used in the editor: the game running live (not RPC-paused), Window > Studio docked "
@@ -731,6 +1105,13 @@ def suites(args, mode="egl"):
                  sources=[TESTS / "studio_locate_smoke.py", ROOT / "pc/src/studio.cpp", ROOT / "pc/src/studio_locate.cpp",
                           ROOT / "pc/src/studio_locate.h", ROOT / "pc/assets/studio/studio.json"])]
           if args.save.exists() else []),
+        *([Suite("open_in_studio_smoke", [PY, str(TESTS / "open_in_studio_smoke.py"), "--card", str(args.save)], 900,
+                 note="Open in Studio: every model the save room draws is picked (RPC editor_inspect pick), selected and opened with the registered "
+                      "command; the studio holds exactly that model (its content key the picked one, the dummy is catalog character 94), "
+                      "framed and drawn; summon by key and its refusals; rood-studio started as a detached child and by --model KEY",
+                 sources=[TESTS / "open_in_studio_smoke.py", ROOT / "pc/src/studio.cpp", ROOT / "pc/src/editor_inspect.cpp", ROOT / "pc/src/rood_studio.c",
+                          ROOT / "pc/assets/studio/catalog.json"])]
+          if args.save.exists() else []),
         Suite("cutscene_sequencer_smoke", [PY, str(TESTS / "cutscene_sequencer_smoke.py")], 600,
               note="sampled event tracks, exact key seek, scene lighting timing and save/reload; "
                    "synthetic SDL camera input with F1 closed/open (private Xvfb for keyboard focus)"),
@@ -746,6 +1127,31 @@ def suites(args, mode="egl"):
                    "load (from the title, then each from the one before) run their event (frames, script places, "
                    "dialogue going on by itself), seeking back and forth exact (per-vsync digests, state, picture), "
                    "Back to the game gives the game's state back"),
+        Suite("event_roundtrip", [PY, str(TESTS / "event_roundtrip_test.py")], 600, gpu=False,
+              sources=[ROOT / "pc/src/event_import.cpp", ROOT / "pc/src/event_codec.cpp", ROOT / "pc/src/event_text.cpp",
+                       ROOT / "pc/src/data_names.cpp", ROOT / "pc/assets/events/opcodes.json",
+                       ROOT / "pc/assets/schemas/events/event-script.schema.json"],
+              note="every event script of the disc imported into a temp content tree (--events-import): each compiles "
+                   "back to the disc's bytes, the documents are the disc's (EVTs, room entry and door scripts, the "
+                   "subroutine), each validates against the schema; a stale manifest entry is imported again at startup"),
+        Suite("event_seam_smoke", [PY, str(TESTS / "event_seam_smoke.py")], 1200,
+              sources=[ROOT / "pc/src/event_scripts.cpp", ROOT / "game/battle/vs_event_updateEventPlayback.zig",
+                       ROOT / "game/battle/load_mpd_cleared_script_door_sections.zig"],
+              note="every event script runs from its compiled document: two room entry scenes with every frame's "
+                   "state hashes those main's binary recorded (pc/build/event_seam, --record --binary), a door scene's "
+                   "script places as main's, a chained EVT run, a user layer's edit is what runs; a broken base, a "
+                   "door's place past its section and an oversized script refused (the event ends, the camera back, "
+                   "the player moves), never the disc's bytes"),
+        Suite("status_catalog_smoke", [PY, str(TESTS / "status_catalog_smoke.py")], 300,
+              sources=[ROOT / "pc/src/status_catalog.cpp", ROOT / "pc/src/data_layers.cpp", ROOT / "pc/src/content_root.cpp"],
+              note="the catalogs generated into a temp content tree with manifest entries, read through the data "
+                   "layers (a user file and a plugin's data/catalogs/ patch them), validation naming the layers, "
+                   "refused layer files skipped and named"),
+        Suite("data_layer_smoke", [PY, str(TESTS / "data_layer_smoke.py")], 180,
+              sources=[ROOT / "pc/src/data_layers.cpp", ROOT / "pc/src/content_root.cpp",
+                       ROOT / "pc/src/lua/lua_api_data.cpp"],
+              note="the data layer engine in the game: RPC data get/base/layers/list on a temp content root and user "
+                   "layer, rood.data get/patch/layers from a plugin, its dynamic patch dropped when the plugins reload"),
         Suite("cutscene_player_smoke", [PY, str(TESTS / "cutscene_player_smoke.py")]
               + (["--card", str(args.save)] if args.save.exists() else []), 600,
               note="the cutscene player on the opening: a take from New Game, back to an earlier mark and replayed "
@@ -757,9 +1163,170 @@ def suites(args, mode="egl"):
                  note="per-frame cost (ROOD_PERF counters): no read-backs (sphere, Status rows: GPU copies), "
                       "emissive not re-hashed")]
           if args.save.exists() else []),
+        *([Suite("display_rate_smoke", [PY, str(TESTS / "display_rate_smoke.py"), "--card", str(args.save)], 900,
+                 note="T2 baseline (simulated 144 Hz display, present_steps.py): which regions step at the game's rate (classic menus, "
+                      "HUD, pop-up digits, the sphere, talk bubbles), the host's field (modern menu glides) or the display's (3D); "
+                      "a landed attack's number, badge and sparks")]
+          if args.save.exists() else []),
+        *([Suite("gauge_present_smoke", [PY, str(TESTS / "gauge_present_smoke.py"), "--card", str(args.save)], 900,
+                 note="T2 slice 1 gauges (simulated 144 Hz display): the HP, MP and risk bars are drawn from the record at each image's moment "
+                      ": drain, appear and empty between the game's frames, more pictures than the game frames'; the game's memory is the "
+                      "same vsync by vsync at the game's rate")]
+          if args.save.exists() else []),
+        *([Suite("options_slider_present_smoke", [PY, str(TESTS / "options_slider_present_smoke.py"), "--card", str(args.save)], 1200,
+                 note="the classic Option pages' slider gauges (Controls' ZOOM SPEED, Interface's, Audio's) are the same on every image while a page "
+                      "holds still and the cursor moves between its rows, at 60 and 144 Hz with the owner's look (16:9): with the information band on "
+                      "the screen, the UI's records are drawn at their places among the game's draws, so a row's band never covers an option's gauge")]
+          if args.save.exists() else []),
+        *([Suite("menu_present_smoke", [PY, str(TESTS / "menu_present_smoke.py"), "--card", str(args.save)], 1500,
+                 note="T2 slice 2 classic menus (simulated 144 Hz display): the pointing hand glides between cells (the command list, Battle "
+                      "Abilities, Items, Status, Options, the quick list, Container) at the display's rate; on a 119.88 Hz display every game-frame "
+                      "picture (pinned to its tick) is among its images and the settled image is the game frame's; rows slide in and out and a list's "
+                      "rows slide a place when it scrolls; only the hand's path changes; the game's memory is the same vsync by vsync with and without "
+                      "drawing at the display's rate")]
+          if args.save.exists() else []),
+        *([Suite("title_present_smoke", [PY, str(TESTS / "title_present_smoke.py"), "--card", str(args.save)], 900,
+                 note="T2 title menu (simulated 144 Hz display), 4:3 and 16:9: the cursor's outlines and strips move at the display's rate "
+                      "and on a 119.88 Hz display every game-frame picture (pinned to its tick) is among its images; only the menu's box changes; "
+                      "the game's memory is the same vsync by vsync with and without drawing at the display's rate")]
+            if args.save.exists() else []),
+        *([Suite("title_panel_fade_smoke", [PY, str(TESTS / "title_panel_fade_smoke.py"), "--card", str(args.save)], 600,
+                 note="The title menu's dim panel is crossfaded in from the backdrop over the menu's fade-in (simulated 144 Hz display), "
+                      "not laid in one image as the labels begin to come in")]
+            if args.save.exists() else []),
+        *([Suite("modern_present_smoke", [PY, str(TESTS / "modern_present_smoke.py"), "--card", str(args.save)], 900,
+                 note="Modern menus at the display's rate (issue #33, simulated 144 Hz display): the focus glide changes the picture on most "
+                      "image pairs, the game-frame pictures (pinned to their ticks) at the game's rate; the game's memory is the same vsync by vsync")]
+          if args.save.exists() else []),
+        *([Suite("text_native_smoke", [PY, str(TESTS / "text_native_smoke.py"), "--card", str(args.save)], 900,
+                 note="the classic menus' text at rest is a native presenter's (the text census, pc/tools/text_census.py): on each screen of the tour "
+                      "and the targeting sphere no glyph of the game's printers is drawn as the game's own quad")]
+          if args.save.exists() else []),
+        *([Suite("text_present_smoke", [PY, str(TESTS / "text_present_smoke.py"), "--card", str(args.save)], 900,
+                 note="T2 slice 3 text boxes (simulated 144 Hz display): a talk bubble zooms at the display's rate; only the bubble's "
+                      "rectangle changes; the game's memory is the same vsync by vsync at the game's rate (interpolation off)")]
+          if args.save.exists() else []),
+        # Four suites of 14 scenes each (each scene runs at 144 and 119.88 Hz), each well within its time: the first quarter (the title
+        # and its run at the game's rate, the door, the Items screens, the dialogue boxes) is the heaviest, about 1000 s.
+        *([Suite(f"fade_present_smoke_{k}", [PY, str(TESTS / "fade_present_smoke.py"), "--card", str(args.save), "--part", f"{k}/4"], 1500,
+                 note=f"T2 slice 4 fades, scenes {14 * k - 13}-{14 * k} (four suites) (simulated 144 Hz display): the title's fade-out, a door's screen fade and the Items screen's background fade change the "
+                      "picture on every image and the game-frame pictures (pinned to their ticks) step at the game's rate; the first and settled pictures are the "
+                      "game frames' and the game's memory the same; on a 60 Hz display the image between two game frames is between their levels")
+           for k in range(1, 5)]
+          if args.save.exists() else []),
+        *([Suite("damage_present_smoke", [PY, str(TESTS / "damage_present_smoke.py"), "--card", str(args.save)], 1200,
+                 note="Native battle damage numbers at 144 Hz, at 4:3 and 16:9, with render_thread 0 and 2: the number moves on nearly "
+                      "every image; the game's memory is the same vsync by vsync at the game's rate (interpolation off).")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("door_black_smoke", [PY, str(TESTS / "door_black_smoke.py"), "--card", str(args.save)], 900,
+                 note="A door's black (simulated 144 and 90 Hz displays, every presented image of the warp): once the picture is black the room left behind "
+                      "does not come back for single images (the fade of a picture the target keeps is a level of it, not a step), and the new room is lit at the end")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("cutscene_entry_black_smoke", [PY, str(TESTS / "cutscene_entry_black_smoke.py"), "--card", str(args.save)], 990,
+                 note="Rooms whose cutscene starts on entry (the Wine Cellar's 9/4, the Sanctum's 15/0 and 17/0, the Town Center's 32/3, 32/17 and "
+                      "34/0; simulated 144 and 60 Hz displays, every presented image): the load's black holds until the cutscene reveals its picture; "
+                      "the picture before the camera cut is never shown under a lower fade, nor any picture where the black turns to white")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("actor_word_present_smoke", [PY, str(TESTS / "actor_word_present_smoke.py"), "--card", str(args.save)], 1200,
+                 note="Native MISS squash and combat-word slide at 144 Hz: the word moves on nearly every image; the game's memory is "
+                      "the same vsync by vsync at the game's rate.")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("status_labels_smoke", [PY, str(TESTS / "status_labels_smoke.py"), "--card", str(args.save)], 600,
+                 note="The battle's floating words at 16:9 and 144 Hz: every combat label of the game's table, a lowered stat's, MISS, "
+                      "timing words, chain counts, stat changes and the battle-mode word drawn as text where the game draws them, in "
+                      "every presented image, none of their glyphs the game's quads (item census); ui_text original keeps the game's "
+                      "glyphs and pictures.")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("hud_marker_present_smoke", [PY, str(TESTS / "hud_marker_present_smoke.py"), "--card", str(args.save), "--thread", "2"], 2400,
+                 note="Battle HUD records at 144 Hz (status carousel, chain ability icons, emote balloons, area target marker, target row "
+                      "leader): each moves on nearly every image; the game's memory is the same vsync by vsync at the game's rate.")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("emote_edge_smoke", [PY, str(TESTS / "emote_edge_smoke.py")], 600,
+                 note="The enemies' emote balloons draw no bar beside them while they move (simulated 144 Hz display, 16:9): a balloon facing "
+                      "left takes the PS1's texels from its record's cells as from the game's polygons, not the next image's edge column")]
+          if args.arch == "64" else []),
+        *([Suite("window_present_smoke", [PY, str(TESTS / "window_present_smoke.py"), "--card", str(args.save), "--thread", "2"], 2400,
+                 note="The classic menus' windows as records at 144 Hz (the Items screen's category icons and STATUS button, the file "
+                      "menu's panels sliding and their colour ramp): each moves on nearly every image; the game's memory is the same "
+                      "vsync by vsync at the game's rate.")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("status_present_smoke", [PY, str(TESTS / "status_present_smoke.py"), "--card", str(args.save), "--thread", "2"], 1200,
+                 note="The Status menu at 144 Hz, at rest and turning Ashley with L2+Right: his model, and while he turns the chosen limb's leader line, "
+                      "each move on nearly every image; the game's memory is the same vsync by vsync at the game's rate.")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("gauge_native_present_smoke", [PY, str(TESTS / "gauge_native_present_smoke.py"), "--card", str(args.save)], 1200,
+                 note="Native battle HUD fills and slide at 144 Hz: they move on nearly every image; the game's memory is the same "
+                      "vsync by vsync at the game's rate.")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("fade_hud_smoke", [PY, str(TESTS / "fade_hud_smoke.py"), "--card", str(args.save)], 1500,
+                 note="Every screen fade takes the HUD with the picture (simulated 144 Hz display, 16:9, font text, the model figure): a room exit and "
+                      "entry, the death into Game Over, the soft reset, a cutscene's load, the file menu's load and the title; the HUD is never "
+                      "brighter than the fade leaves the picture")]
+          if args.save.exists() and args.arch == "64" else []),
+        *([Suite("screen_fade_smoke", [PY, str(TESTS / "screen_fade_smoke.py"), "--card", str(args.save)], 900,
+                 note="T2 native UI slice 1 ( the screen fade layer, simulated 144 Hz display): a fade the game draws as a full-screen quad over a screen of 2D alone "
+                      "(the credits' skip) changes the picture on every image; on a 119.88 Hz display every game-frame picture (pinned to its tick) is "
+                      "among its images and the settled one is the game frame's; the game's memory is the same once the fade is done")]
+          if args.save.exists() else []),
+        *([Suite("sphere_present_smoke", [PY, str(TESTS / "sphere_present_smoke.py"), "--card", str(args.save)], 900,
+                 note="T2 slice 3 targeting sphere (simulated 144 Hz display): the wire is drawn from the shape's records between the game's frames "
+                      "(native_sphere 1: the lines change on every image, 144 a second, against the game's 35) and at a game frame is the game's picture; "
+                      "the game's memory is the same")]
+          if args.save.exists() else []),
+        *([Suite("map_present_smoke", [PY, str(TESTS / "map_present_smoke.py"), "--card", str(args.save)], 1500,
+                 note="T2 map screen (simulated 144 Hz display): the rooms' shapes are drawn at each image's moment between two game frames': "
+                      "scrolling, turning and zooming the map change the picture on the display's images, the game-frame pictures (pinned to their "
+                      "ticks) at the game's frames; on a 119.88 Hz display every game-frame picture is among the images and the settled one is the "
+                      "game frame's; the game's memory is the same vsync by vsync")]
+          if args.save.exists() else []),
+        *([Suite("minimap_present_smoke", [PY, str(TESTS / "minimap_present_smoke.py"), "--card", str(args.save)], 900,
+                 note="T2 the field's area map (the minimap in the corner; simulated 144 Hz display): its frame (the box) is drawn in every image, its rooms' shapes are "
+                      "drawn at each image's moment between two game frames' while the camera turns, the game-frame pictures (pinned to their ticks) change "
+                      "at the game's frames and on a 119.88 Hz display are all among the images; the game's memory is the same vsync by vsync")]
+          if args.save.exists() else []),
+        *([Suite("map_label_state_smoke", [PY, str(TESTS / "map_label_state_smoke.py"), "--card", str(args.save)], 600,
+                 note="a save state made on the open Map loads with its labels as they were: the printers' characters go with the state, "
+                      "keyed by what their packets draw (not where the packets lie, which differs in the process that loads it); "
+                      "the images after the load are the saved run's, vsync by vsync")]
+          if args.save.exists() else []),
+        *([Suite("picture_state_smoke", [PY, str(TESTS / "picture_state_smoke.py"), "--card", str(args.save)], 900,
+                 note="a save state and a rewind mark hold no picture of the target: after a load the window keeps the image it presented last "
+                      "for three game frames (RESTORE_HOLD_FRAMES), then the Map and Status are the saved run's (the Map's afterimage within a level after "
+                      "eight game frames)")]
+          if args.save.exists() else []),
+        *([Suite("render_list_memory_smoke", [PY, str(TESTS / "render_list_memory_smoke.py"), "--card", str(args.save)], 600,
+                 note="the draw lists' arrays follow the lists drawn: after rooms of several sizes (29/0 twice) the small room's figure "
+                      "(render_stats list_bytes) comes back within 15% of its first, where it used to keep the largest lists the ring had held")]
+          if args.save.exists() else []),
+        *([Suite("gauge_rewind_smoke", [PY, str(TESTS / "gauge_rewind_smoke.py"), "--card", str(args.save)], 600,
+                 note="the native gauge presenter while HP drains: a claim whose draw raises falls back to the game's gauge; a plugin reload "
+                      "and a rewind mid-drain leave one picture of the bar once HP is held, and the presenter resumes")]
+          if args.save.exists() else []),
         *([Suite("button_roles_smoke", [PY, str(TESTS / "button_roles_smoke.py"), "--card", str(args.save)], 300,
                  note="QoL button roles: Cross confirms (settings file, title and loading, menus, the modern "
                       "menus' tabs), Cross attacks in the field; each alone, both, neither; the ability lists")]
+          if args.save.exists() else []),
+        *([Suite("targeting_smoke", [PY, str(TESTS / "targeting_smoke.py"), "--card", str(args.save)], 600,
+                 note="battle targeting (rood.battle, rood.targeting): targets() = the screen's list, facing + best "
+                      "part preselect and follow a turn, action mode's tap attacks the faced enemy's best part with no "
+                      "screen and a hold opens it, plugin off unchanged; the L2 shortcut menu held and tapped "
+                      "(Wine Cellar 9/18, two enemies placed by RPC)")]
+          if args.save.exists() else []),
+        *([Suite("shortcut_menu_smoke", [PY, str(TESTS / "shortcut_menu_smoke.py"), "--card", str(args.save)], 600,
+                 note="the shortcut menu's opening (shortcut_menu hold | tap) by RPC input, classic and modern UI: hold's "
+                      "vsync trace unchanged (as 0 and in the modern UI too), tap opens, stays and closes on L2, Cross "
+                      "on an empty slot or a chosen shortcut; R2 with the menu tapped open shows the weapon slots")]
+          if args.save.exists() else []),
+        *([Suite("actor_rim_smoke", [PY, str(TESTS / "actor_rim_smoke.py"), "--card", str(args.save)], 600,
+                 note="the game's rim light drawn on the body (actor_rim.h), never as a second copy: a Ghast's status "
+                      "figure (the game's white rim), the Ghast in the field given a rim as event opcode 0x3E does, and "
+                      "the cutscene evt-0001 (Ashley's warm rim): each body drawn once, the rim lighting its edge")]
+          if args.save.exists() else []),
+        *([Suite("enemy_spawn_smoke", [PY, str(TESTS / "enemy_spawn_smoke.py"), "--card", str(args.save)], 900,
+                 note="training spawns (RPC spawn_enemy): the bestiary table resolves 78 of 78; a Goblin, a Bat, a "
+                      "Minotaur, a Ghost and a Wraith from five zones spawned in the Wine Cellar (9/18, enemies benched "
+                      "and untargetable) with their records' stats, aggressive ones attack Ashley with their own sounds "
+                      "heard, passive ones stand, targeted and killed with no kill, kill flag, weapon kill or loot counted")]
           if args.save.exists() else []),
         *([Suite("button_roles_symbols_smoke", [PY, str(TESTS / "button_roles_symbols_smoke.py"), "--card",
                        str(args.save)], 300,
@@ -797,6 +1364,10 @@ def suites(args, mode="egl"):
                       "(grimoires too) and the equipped weapon's Break Arts: wind-ups <= 32 vsyncs, none "
                       "presented, a 2000-vsync watchdog, clean afterwards")]
           if args.save.exists() else []),
+        *([Suite("break_art_particles_smoke", [PY, str(TESTS / "break_art_particles_smoke.py"),
+                                                "--card", str(args.save)], 300,
+                 note="Break Arts 202 and 210 cast through the live menu and finish their particle effects")]
+          if args.save.exists() else []),
         *([Suite("gim_text_loading_smoke", [PY, str(TESTS / "gim_text_loading_smoke.py"), "--card", str(args.save)], 900,
                  note="the loading screen's NOW LOADING as real text with a glow: the pack measured from the executable's picture; original text "
                       "(with or without a pack) and modern text with no pack are the picture byte for byte; the words and halo are drawn at the picture's "
@@ -808,6 +1379,11 @@ def suites(args, mode="egl"):
                       "ui_text_overlay auto and off and at 16:9; original text with or without a pack, and modern text with no pack, are the picture "
                       "byte for byte")]
           if (ROOT / "data/GIM/STAFF004.GIM").exists() else []),
+        *([Suite("gim_text_generated_smoke", [PY, str(TESTS / "gim_text_generated_smoke.py")], 900,
+                 note="the opening quote as real text with no pack of the player's and no manual step: the build's pack (pc/build/gim_text, from the "
+                      "disc, its words checked by hash) is read, the quote's lines are drawn as text (pc_gim_text_drawn, one band of changed rows per "
+                      "line), a player's pack of the file wins over it and one without the file leaves it in use")]
+          if (ROOT / "data/GIM/JO.GIM").exists() else []),
         *([Suite("battle_message_label_smoke", [PY, str(TESTS / "battle_message_label_smoke.py"), "--card", str(args.save)], 300,
                  note="battle message box (\"No target in range!\"): its header label (CAUTION) sits at the view's left edge in 16:9 "
                       "and the 4:3 screen's in 4:3, not inside the widened box")]
@@ -817,24 +1393,86 @@ def suites(args, mode="egl"):
                       "differs from 1 only in those rows, and at 1 the row fades out smoothly toward the list's edge, stronger "
                       "than at 0.5")]
           if args.save.exists() else []),
+        *([Suite("info_box_smoke", [PY, str(TESTS / "info_box_smoke.py"), "--card", str(args.save)], 600,
+                 note="the battle text boxes' band (\"No target in range!\", the CAUTION header's box) at 1440x1080, 1920x1080, "
+                      "2520x1080 and 1760x1216 (render thread 2): the viewport the box lays out in, one steady ramp from the picture "
+                      "to black (monotonic, no step over 0.15 of the picture, no flat runs), black across the whole view past it with "
+                      "no seam, the header at the viewport's left edge plus its inset in every shape, the text centred on the view")]
+          if args.save.exists() else []),
+        *([Suite("menu_edges_smoke", [PY, str(TESTS / "menu_edges_smoke.py"), "--card", str(args.save)], 300,
+                 note="16:9 classic menus hold the 4:3 screen edge: the COMMAND rows' labels keep their 4:3 distance to the "
+                      "right edge, the information label and the tab arrow to the left, in the plugin's drawing and the game's own")]
+          if args.save.exists() else []),
+        *([Suite("menu_edges_screens_smoke", [PY, str(TESTS / "menu_edges_screens_smoke.py"), "--card", str(args.save)], 900,
+                 note="Edges held on four more screens, 16:9: Data's SAVE (MENU7's file menu: the card bar at the right edge, the message and the "
+                      "Overwrite prompt's YES bar at the left), the title's LOAD (its copy), the rename grid (table right, commands left) and the "
+                      "time attack's results (rating left, stored times right) keep their 4:3 distance to their edge, in the plugin's drawing "
+                      "and the game's own")]
+          if args.save.exists() else []),
+        *([Suite("menu_edges_tour_smoke", [PY, str(TESTS / "menu_edges_tour_smoke.py"), "--card", str(args.save)], 2400,
+                 note="a tour of the classic menus (COMMAND, Items misc / weapons / status view, Equip's list and compare, Status, Abilities, "
+                      "Data, the container, the loot menu, the workshop's Setup, the quick list, the Option pages, the title's Continue) at "
+                      "16:9 and 21:9 against 4:3: every left- or right-held piece of text, counts, hand and icons keeps its 4:3 distance to its edge")]
+          if args.save.exists() else []),
+        *([Suite("text_banner_steady_smoke", [PY, str(TESTS / "text_banner_steady_smoke.py"), "--card", str(args.save)], 300,
+                 note="the battle's spell banner (Spell: \"Lightning Bolt\"): laid out centred in its box on every vsync, and in one place, "
+                      "centred where the game's own glyphs are, in every presented image (at the game's rate and three images to a frame)")]
+          if args.save.exists() else []),
+        *([Suite("text_banner_stutter_smoke", [PY, str(TESTS / "text_banner_steady_smoke.py"), "--card", str(args.save), "--stride", "3"], 300,
+                 note="the spell banner again with the layout's clock running three counts to a frame (a slow game's): still centred in its box, "
+                      "in one place and centred where the game's glyphs are in every image")]
+          if args.save.exists() else []),
         *([Suite("cast_speed_smoke", [PY, str(TESTS / "cast_speed_smoke.py"), "--card", str(args.save)], 300,
                  note="battle charging skip at fractional holds (0.75 s, 0.4 s, 1.3 s, mine and enemy, issue 25): "
                       "Ashley's Solid Shock and the casters' room (Information on and off) never hang (a 2400-vsync "
                       "watchdog on BATTLE's action state), the wind-ups run, no crash")]
+          if args.save.exists() else []),
+        *([Suite("eureka_smoke", [PY, str(TESTS / "eureka_smoke.py"), "--card", str(args.save)], 600,
+                 note="Eureka cast in Dream of the Holy Land (53/1, no section 9: a null trap list, count 0; issue 73): "
+                      "the action runs and ends, no panic")]
           if args.save.exists() else []),
         *([Suite("item357_smoke", [PY, str(TESTS / "charge_skip_soak.py"), "--card", str(args.save),
                                    "--first", "357", "--items", "1", "--only", "items", "--mode", "off"], 600,
                  note="misc item 357 (unnamed, action 0) used in battle, charging skip off: BATTLE frames the empty "
                       "actor slot 1 (read from PS1 address 0, as the PS1); no crash, back in the field, clean")]
           if args.save.exists() else []),
+        Suite("wav_flush_smoke", [PY, str(TESTS / "wav_flush_smoke.py")], 120, gpu=False,
+              sources=[ROOT / "pc/src/audio_output.c"],
+              note="a ROOD_AUDIO=wav: recording holds every frame reported as recorded when the game is killed (tests read it after close)"),
+        *([Suite("xa_clock_smoke", [PY, str(TESTS / "xa_clock_smoke.py"), "--card", str(args.save)], 90,
+                 gpu=False, sources=[ROOT / "pc/src" / name for name in
+                                     ("xa_audio.c", "audio_libspu.c", "audio_output.c", "audio_spu.cpp")],
+                 note="SDL dummy device clock: the ending's XA continues through a 300 ms game-thread stall, decoded as the SPU needs it (no backlog)")]
+          if args.save.exists() else []),
+        *([Suite("xa_replace_smoke", [PY, str(TESTS / "xa_replace_smoke.py"), "--card", str(args.save)], 120,
+                 gpu=False, sources=[ROOT / "pc/src" / name for name in
+                                     ("xa_audio.c", "movie.c", "project_settings.cpp", "lua/lua_plugins.cpp")],
+                 note="plugin WAV PCM positions, CD gain, EOF silence, rewind and process resume for ending and intro XA")]
+          if args.save.exists() else []),
+        Suite("audio_golden_smoke", [PY, str(TESTS / "audio_golden_smoke.py"), "--card", str(args.save)], 600,
+              note="field-clocked PCM digests for the title, New Game, a fight, field menus, a Cure Root stream, the intro and the ending"),
+        *([Suite("sound_bank_smoke", [PY, str(TESTS / "sound_bank_smoke.py"), "--card", str(args.save)], 90,
+                 gpu=False, sources=[ROOT / "pc/src" / name for name in
+                                     ("sound_bank.c", "sound_bank.h", "audio_spu.cpp", "game/SLUS_010.40/25AC.c")],
+                 note="whole-SPU-RAM and instrument digests at title, New Game, a fight and ending XA")]
+          if args.save.exists() else []),
+        *([Suite("sample_replace_smoke", [PY, str(TESTS / "sample_replace_smoke.py"), "--card", str(args.save)], 120,
+                 gpu=False, sources=[ROOT / "pc/src" / name for name in
+                                     ("sound_bank.c", "audio_spu.cpp", "project_settings.cpp", "lua/lua_plugins.cpp")],
+                 note="bank WAV round-trip, one-shot timing, smpl loops and mid-sample process resume")]
+          if args.save.exists() else []),
         *([Suite("heal_audio_smoke", [PY, str(TESTS / "heal_audio_smoke.py"), "--card", str(args.save)], 300,
-                 note="Cure Root in the field (audio recorded): its streamed sound fed by the SPU interrupt and "
+                 note="Cure Root in the field (audio recorded): its streamed sound refilled by the host feeder and "
                       "keyed off at its end; afterwards the room's level and no repeating phrase (no endless echo)")]
           if args.save.exists() else []),
-        *([Suite("heal_audio_noirq_smoke",
-                 [PY, str(TESTS / "heal_audio_smoke.py"), "--card", str(args.save), "--no-irq"], 300,
-                 note="the same without the SPU interrupt (ROOD_SPU_IRQ=0): the driver's stop command, sent "
-                      "between two driver ticks, still keys the looping stream off (key on/off writes not lost)")]
+        *([Suite("field_heal_smoke", [PY, str(TESTS / "field_heal_smoke.py"), "--card", str(args.save)], 600,
+                 note="Heal and two more spells cast from the field menu with the camera's turn left within 0x78 of its "
+                      "line (a tap on L1 from the right stick's yaw): the cast ends, HP and MP change, the effect "
+                      "runs and Ashley walks again")]
+          if args.save.exists() else []),
+        *([Suite("sound_stream_smoke", [PY, str(TESTS / "sound_stream_smoke.py"), "--card", str(args.save)], 120,
+                 gpu=False,
+                 note="Cure Root stream: midstream snapshot and rewind PCM, plus the driver's explicit stop command")]
           if args.save.exists() else []),
         *([Suite("ui_equip_smoke", [PY, str(TESTS / "ui_equip_smoke.py"), "--card", str(args.save)], 900,
                  note="Equipment screen: same RAM as the original equip page (MENU3) for weapon/shield/armor/"
@@ -871,6 +1509,10 @@ def suites(args, mode="egl"):
                  note="Items tab: same inventory bytes as the original MENU3 for discard (refused, gems, quantity, "
                       "all), sort, move/merge; Use's hand-off, completed and cancelled; keys; quick slot; mouse")]
           if args.save.exists() else []),
+        *([Suite("quick_sort_smoke", [PY, str(TESTS / "quick_sort_smoke.py"), "--card", str(args.save)], 300,
+                 note="Classic quick misc list (L2 + Up): Square opens the Items menu's Sort flyout; by id, quantity and "
+                      "name reorder the list only (records byte for byte), the order stays reopened; Cross / Triangle")]
+          if args.save.exists() else []),
         *([Suite("ui_items_pickup_smoke", [PY, str(TESTS / "ui_items_pickup_smoke.py"), "--card", str(args.save)],
                  600, note="Items tab after pickups (loot lists, the save room's chest, a full misc bag organized): "
                            "no row on Loading..., MAINMENU resident, the CD queue clean; a menu load whose CD slot "
@@ -881,6 +1523,12 @@ def suites(args, mode="egl"):
                       "and Items memories as the original MENUB for take, take all, keys, leave, the save room's "
                       "real chest, chests, disassemble (weapon, shield), consolidate, organize (discard, quantity, "
                       "merge, sort), difficulty filter, two lists, No paths; mouse; soft reset")]
+          if args.save.exists() else []),
+        *([Suite("list_paging_smoke", [PY, str(TESTS / "list_paging_smoke.py"), "--card", str(args.save)], 300,
+                 note="L1 / R1 paging (list_page_step): the classic quick misc list and loot list and the modern Loot "
+                      "screen and the workshop gem picker move the step a press, stop at both ends (no wrap), step 0 (the default) moves nothing; "
+                      "classic Items and Storage and the modern Container: L1 / R1 their category with paging off (L2 / R2 nothing), "
+                      "with it on L1 / R1 page and L2 / R2 change the category (the Container's prompt L2 / R2)")]
           if args.save.exists() else []),
         *([Suite("ui_map_smoke", [PY, str(TESTS / "ui_map_smoke.py"), "--card", str(args.save)], 300,
                  note="Map frame (MENU5 with the shell's chrome): same map status, mapPaling, cursor memories, "
@@ -900,9 +1548,42 @@ def suites(args, mode="egl"):
                       "of the rules; Square idempotent; text = MENU9's statics; MON.BIN = _monBinData; pointer at "
                       "4:3 and 16:9 (one SDL click); theme reload and RPC override; card copy unchanged")]
           if args.save.exists() else []),
+        *([Suite("ui_scale_smoke", [PY, str(TESTS / "ui_scale_smoke.py"), "--card", str(args.save)], 2400,
+                 note="Interface size (ui_scale): 100 % the layout as designed; at 175 % at 4:3 and 16:9 and with "
+                      "ui_text_min 2.2 and 3.0, every tab (an unreachable one fails), the System pages and Score's sections with no text past the "
+                      "edges, none cut at the side, none on another (the RPC ui_menu layout audit, paragraphs too); the classic "
+                      "screens at the defaults the same pixels as with the keys absent; the ui_text scale round trip at 150 %")]
+          if args.save.exists() else []),
+        *([Suite("ui_hits_display_rate_smoke", [PY, str(TESTS / "ui_hits_display_rate_smoke.py"), "--card", str(args.save)], 300,
+                 note="The Score list's hit rectangles at the display's rate (144 Hz sim) are the builds' alone (interpolation off), "
+                      "step by step through a focus glide: the display-rate passes publish none")]
+          if args.save.exists() else []),
+        *([Suite("ui_bestiary_viewer_smoke", [PY, str(TESTS / "ui_bestiary_viewer_smoke.py"), "--card", str(args.save)],
+                 600,
+                 note="Bestiary viewer: MENU9's own Encyclopaedia viewer runs (ui_menus off); native: a foe's model "
+                      "through MENU9's ZUD loader on the shared model host (shown, stick / drag turn, R1 next foe, "
+                      "Cross: heap and slot 1 back), a close during the load drains it; the wait for a HUD-free backdrop is its own; "
+                      "an abandoned session finishes the load at once; the Ashley tab on the host")]
+          if args.save.exists() else []),
         *([Suite("ui_workshop_smoke", [PY, str(TESTS / "ui_workshop_smoke.py"), "--card", str(args.save)], 300,
                  note="Items > Workshop: same bag, indices and MENUC cursor memories as the original Setup screen "
                       "(MENUC / MENU8) for repair, gems, disassemble (equipped too), assemble, rename, combine x3")]
+          if args.save.exists() else []),
+        *([Suite("crafting_smoke", [PY, str(TESTS / "crafting_smoke.py"), "--card", str(args.save)], CRAFTING_SMOKE_S,
+                 note="rood.game.effect workshop.combine / container.fetch / workshop.assemble / equip.weapon: the bag, "
+                      "indices and Ashley's record as the original Assemble / Equip / Combine screens leave them (blades, armour, "
+                      "shields, a fetched blade with the worn weapon), the reload's busy; container.fetch against MENUD's "
+                      "take-out (bag, containerEmpty, counts); the menu.workshop_screen hook, classic and modern: open, "
+                      "buttons, back, classic, close mid-route, plugin off is the original, a reload settles; the rood.crafting "
+                      "route runner: its Lua tests, and routes run by the plugin (a stored input, through the worn weapon "
+                      "with Reassemble, two stored copies) equal to the same by hand in the original screens"),
+          Suite("crafting_screens_smoke", [PY, str(TESTS / "crafting_smoke.py"), "--card", str(args.save), "--only",
+                                           "craft_screens"], CRAFTING_SCREENS_S,
+                 note="the rood.crafting screens (Make, Any weapon, Confirm, one press runs a route): the rows drawn, "
+                      "the classic look's window / font / prompts the game's with the hand on the focused row, the pieces "
+                      "holding their edges (classic 16:9), the modern look's rows, margins, theme colours, sections, "
+                      "sort card and Details (4:3 and 16:9), the route's bag equal to the runner's; "
+                      "its own suite: run it when the plugin's screens or the classic draw change")]
           if args.save.exists() else []),
         *([Suite("player_state_smoke", [PY, str(TESTS / "player_state_smoke.py"), "--card", str(args.save)], 300,
                  note="rood.game inventory / weapons / armour / equipment / workshop / combine / craftable and RPC "
@@ -918,6 +1599,19 @@ def suites(args, mode="egl"):
                       "(pinned keystream), one write, overwrite No / Yes, load = the original's blocks, errors "
                       "(no card, corrupt, full, blank, refused, unformatted), exits; player cards hashed unchanged")]
           if args.save.exists() else []),
+        *([Suite("container_import_check", [PY, str(TESTS / "container_import_check.py"), "--card", str(args.save)], 120,
+                 binary=None,
+                 note="the card's own container and one built from its bag import into the resident store and write back "
+                      "as a card image gets it: byte for byte")]
+          if args.save.exists() else []),
+        *([Suite("container_resident_check", [PY, str(TESTS / "container_resident_check.py"), "--card", str(args.save)], 600,
+                 note="a loaded save's container becomes the resident one: the card's imported, a matching sidecar's whole "
+                      "(past the card's limits, references past a byte), a stale / unknown-version / damaged sidecar ignored")]
+          if args.save.exists() else []),
+        *([Suite("container_journey_check", [PY, str(TESTS / "container_journey_check.py"), "--card", str(args.save)], 600,
+                 note="items sent to storage, an ordinary save writes the file's sidecar (the container's items, sound), "
+                      "and a new process's Continue holds the same container")]
+          if args.save.exists() else []),
         *([Suite("ui_container_smoke", [PY, str(TESTS / "ui_container_smoke.py"), "--card", str(args.save)], 2400,
                  note="Container (MENU7 framed, MENUD native): at MENUD's exit the bag, the storage, containerEmpty, "
                       "the menu state and pointers = the original's by pad (sorts, discard, merge / swap, staging, "
@@ -929,6 +1623,9 @@ def suites(args, mode="egl"):
                  note="System screen through the shell: a row per settings page live + saved (debounce, Cross), "
                       "greyed rows, slider drag, binding capture (blocks navigation, Esc, pad, reset), Data, relaunch")]
           if args.save.exists() else []),
+        Suite("cursor_autohide_smoke", [PY, str(TESTS / "cursor_autohide_smoke.py")], 180,
+              note="the mouse cursor hides after a gamepad event and returns on the mouse or a key; the F1 overlay "
+                   "keeps it; off never hides; saved (injected SDL events, RPC system cursor)"),
         Suite("system_settings_smoke", [PY, str(TESTS / "system_settings_smoke.py"),
                                         *(["--card", str(args.save)] if args.save.exists() else [])], 360,
               note="System settings: brightness, master volume (WAV), window mode, binding capture (SDL events; "
@@ -938,6 +1635,16 @@ def suites(args, mode="egl"):
                       "page model's, values live + saved on leaving, the flyout, a sub-page, a plugin's page (header "
                       "skipped, action, hot reload), cursor memory past nine, Triangle; vs_main_settings and the "
                       "card unchanged; goldens of the Display page (original, font) when present")]
+          if args.save.exists() else []),
+        *([Suite("options_preview_all_smoke", [PY, str(TESTS / "options_preview_all_smoke.py"), "--card", str(args.save)], 900,
+                 note="Every Option page (classic): each choice, toggle and slider offers the preview but the catalog's "
+                      "opt-outs; a sample of each kind on each page: Square held hides the menu's pixels (the field in "
+                      "play shows), the readout in a TrueType font, Left / Right while held apply at once; a binding "
+                      "offers none")]
+          if args.save.exists() else []),
+        *([Suite("plugins_page_smoke", [PY, str(TESTS / "plugins_page_smoke.py"), "--card", str(args.save)], 400,
+                 note="Options > Plugins (classic): the optional plugins listed with a switch each and no core one, a switch "
+                      "turns rood.storage on and off at once (settings.cfg plugin_enabled) and the Items action menu follows")]
           if args.save.exists() else []),
         *([Suite("options_confirm_smoke", [PY, str(TESTS / "options_confirm_smoke.py"), "--card", str(args.save)], 400,
                  note="Keep these settings? (classic and modern): applied at once, the old value saved until kept, "
@@ -953,6 +1660,9 @@ def suites(args, mode="egl"):
                                     *(["--card", str(args.save)] if args.save.exists() else [])], 300,
               note="window mode cycled both ways twice (save room): no device loss, presents go on, windowed "
                    "image = window size; real window (Vulkan swapchain) only with ROOD_TEST_DESKTOP=1, else headless"),
+        Suite("frame_space_smoke", [PY, str(TESTS / "frame_space_smoke.py")], 600,
+              note="writes outside the frames in use reach the target before it is read: copies out of and into a buffer after "
+                   "many texture-space uploads, a screen copy ended by a texture-space copy (widescreen), an upload after an engine reload"),
         Suite("flipped_sprite_smoke", [PY, str(TESTS / "flipped_sprite_smoke.py")], 180,
               note="textured quads (flipped sprites too) sample only their own texels: CPU, hardware 1x and 4x"),
         Suite("ui_lines_smoke", [PY, str(TESTS / "ui_lines_smoke.py")], 420,
@@ -966,12 +1676,16 @@ def suites(args, mode="egl"):
               note="build_compare lanes do not follow their worktree: shader_reload 0 and frozen plugins: an edited shader stage and plugin reload nothing; without them both reload"),
         Suite("rood_rpc_launch_test", [PY, str(TESTS / "rood_rpc_launch_test.py")], 300,
               note="games launched by rood_rpc: one from a short-lived thread survives it (PDEATHSIG follows the thread); one whose script ends on an exception does not outlive it"),
-        Suite("text_fade_smoke", [PY, str(TESTS / "text_fade_smoke.py")], 300,
+        Suite("text_fade_smoke", [PY, str(TESTS / "text_fade_smoke.py"), *(["--card", str(args.save)] if args.save.exists() else ["--skip-caution"])], 900,
               note="text without a box fading out (type 0 closing, type 6): glyphs at the opacity, no "
-                   "PS1-resolution rectangle (font, original, overlay); the game's upload is seen with it off"),
+                   "PS1-resolution rectangle (font, original, overlay); the game's upload is seen with it off; a CAUTION box "
+                   "closing at 144 Hz (render thread 2): its text and band change on at least 0.9 of the image pairs"),
         Suite("ui_text_msdf_smoke", [PY, str(TESTS / "ui_text_msdf_smoke.py")], 300,
               note="ui_text_field msdf | sdf: the setting, the label drawn from the three-channel field, its glyphs where "
                    "the one-channel field puts them"),
+        Suite("ui_text_darken_smoke", [PY, str(TESTS / "ui_text_darken_smoke.py"), "--card", str(args.save)], 400,
+              note="ui_text_stem_darkening: small lettering's ink rises with the amount (the Items status view in a 640 x 480 "
+                   "window), large lettering (2880 x 2160) is unchanged by the default"),
         Suite("menu_fade_smoke", [PY, str(TESTS / "menu_fade_smoke.py")], 400,
               note="menu_fade plain: Items opening dims the frame to black in its own colour and the picture comes in "
                    "from black; the original's fade does not; the HUD's text is smooth in every closing frame"),
@@ -982,16 +1696,32 @@ def suites(args, mode="egl"):
               note="the settings file keeps the keys that differ from the defaults (a default the user never chose is "
                    "not frozen into it); a file with every key still loads"),
         Suite("ui_text_smoke", [PY, str(TESTS / "ui_text_smoke.py"),
-                                *(["--card", str(args.save)] if args.save.exists() else [])], 300,
+                                *(["--card", str(args.save)] if args.save.exists() else [])], 600,
               note="ui_text fonts: off = original path; bubble, HUD, menu change only inside glyph boxes, "
                    "text extents kept, settings"),
+        *([Suite("menu_list_end_fade_smoke", [PY, str(TESTS / "menu_list_end_fade_smoke.py"), "--card", str(args.save)], 300,
+                 note="a menu list's faded end rows keep their whole text with the text overlay (the Teleportation list "
+                      "scrolled: the top row's text equals the overlay off's, not its first letter)")]
+          if args.save.exists() else []),
+        *([Suite("menu_row_align_smoke", [PY, str(TESTS / "menu_row_align_smoke.py"), "--card", str(args.save)], 600,
+                 note="every menu row's label keeps its place in its band, and agrees with the other rows', on every image at "
+                      "60 Hz (the field menu, Magic's classes and the Teleportation list coming in and at rest: no row set centred)")]
+          if args.save.exists() else []),
         *([Suite("ui_text_columns_smoke", [PY, str(TESTS / "ui_text_columns_smoke.py"), "--card", str(args.save)], 300,
                  note="ui_text line layout keeps the columns the game pads a list into (the magic class list's \"(ATT)\" "
                       "starts every row at one x)")]
           if args.save.exists() else []),
+        *([Suite("ui_text_info_align_smoke", [PY, str(TESTS / "ui_text_info_align_smoke.py"), "--card", str(args.save)], 600,
+                 note="a left-aligned line of the information box stays left at any width (the Equip screen's help as a two-line "
+                      "message, the first line 200-260 pixels wide): both lines start at the margin, the printer's word (left) kept")]
+          if args.save.exists() else []),
         *([Suite("damage_numbers_smoke", [PY, str(TESTS / "damage_numbers_smoke.py"), "--card", str(args.save)], 300,
                  note="battle number popups (poison damage, regen heal; a stat change): original = PS1 digits; "
                       "font draws them in place, legible, the game's value; UI text scale 2 about their middle")]
+          if args.save.exists() else []),
+        *([Suite("miss_stroke_smoke", [PY, str(TESTS / "miss_stroke_smoke.py"), "--card", str(args.save)], 300,
+                 note="the MISS pop-up at ui_text font: its outline is solid (the CLUT's STP bit on the outline is the "
+                      "lettering's to decide, not the stroke's), over a backdrop shown the stroke is near black")]
           if args.save.exists() else []),
         *([Suite("button_prompts_smoke", [PY, str(TESTS / "button_prompts_smoke.py"), "--card", str(args.save)], 400,
                  note="button prompts: original = PS1 glyphs; xbox/playstation/nintendo/keyboard icons only inside "
@@ -1004,6 +1734,19 @@ def suites(args, mode="egl"):
               + (["--card", str(args.save)] if args.save.exists() else []), 300,
               note="the title's fade after Continue = the original frame by frame (4:3: no black box over the "
                    "menu, the backdrop fades; 16:9 brightness)"),
+        Suite("out_unwritable_smoke", [PY, str(TESTS / "out_unwritable_smoke.py")], 300,
+              note="a debug picture the game cannot write (ROOD_OUT missing) is skipped: no exit, no crash on the way out"),
+        Suite("new_game_hud_smoke", [PY, str(TESTS / "new_game_hud_smoke.py")], 400,
+              note="New Game from the title (the window's resolution as the internal one): no field HUD on the black between the "
+                   "title's fade and the opening's picture"),
+        Suite("load_screen_smoke", [PY, str(TESTS / "load_screen_smoke.py")], 400,
+              note="NOW LOADING: auto loads straight through (no fixed waits, no picture; the restart fades out), always is the "
+                   "original's picture and waits, a passed load_screen_delay shows the picture"),
+        *([Suite("room_load_smoke", [PY, str(TESTS / "room_load_smoke.py"), "--card", str(args.save)], 900,
+                 note="room-to-room loads are not waited out: warps through several rooms and zones take at most 4 vblanks "
+                      "and 150 ms from the unloaded room to the first frame (auto), always is the original's 15 to 30 vblanks, "
+                      "a passed load_screen_delay keeps presenting, no picture, the state and the recorded mix equal always's")]
+          if args.save.exists() else []),
         Suite("post_smoke", [PY, str(TESTS / "post_smoke.py"), "--card", str(args.save)], 600,
               note="post stack: each effect changes only the 3D, defaults neutral, presets, profiles save/load and "
                    "blend, lens blur only in field play (not title, attract, cutscene, menu)"),
@@ -1020,14 +1763,50 @@ def suites(args, mode="egl"):
               note="depth of field on the camera subject (the default): Ashley in the field (as On Ashley), an "
                    "enemy's caster from its wind-up (eased, sharper than on Ashley), Ashley after; a rule as data; "
                    "the targeted actor"),
+        Suite("dof_face_smoke", [PY, str(TESTS / "dof_face_smoke.py"), "--card", str(args.save)], 300,
+              note="depth of field on a character's face: a close high view of Ashley focuses on his head (his "
+                   "skeleton's, not his centre), the in-focus zone holds his whole body, Focus on / Body in focus "
+                   "are data"),
+        Suite("dof_range_smoke", [PY, str(TESTS / "dof_range_smoke.py"), "--card", str(args.save)], 300,
+              note="depth of field on actor and target (the default): an enemy's cast reports both actors and a depth "
+                   "range holding both, both sharp in the picture (the target soft on the actor alone), near = far "
+                   "equals today's single plane, margin and cap as data"),
+        Suite("dof_handover_smoke", [PY, str(TESTS / "dof_handover_smoke.py"), "--card", str(args.save)], 600,
+              note="depth of field handovers keep Ashley sharp: on every image of his attack and of the camera's "
+                   "return after an enemy's action his chest depth is inside the in-focus zone; the hold is a setting"),
         Suite("dof_loading_smoke", [PY, str(TESTS / "dof_loading_smoke.py"), "--card", str(args.save)], 300,
               note="depth of field on, a save loaded from the title: the loading screen (no 3D) keeps the lens "
                    "blur off (no_3d), the room after it has it again"),
         Suite("occlusion_smoke", [PY, str(TESTS / "occlusion_smoke.py"), "--card", str(args.save)], 300,
-              note="occlusion in play: a beam hiding Ashley fades around her (eased, a stable dither, the rest "
-                   "solid), silhouettes tint her hidden pixels; in battle a wall hiding an enemy near her fades"),
+              note="occlusion in play: a beam hiding Ashley fades around his (eased, a stable dither, the rest "
+                   "solid), silhouettes tint his hidden pixels; in battle a wall hiding an enemy near his fades"),
+        Suite("see_through_walls_smoke", [PY, str(TESTS / "see_through_walls_smoke.py"), "--card", str(args.save)], 300,
+              note="see-through cut walls (Vulkan): on, the walls in the way solid but for a soft window around "
+                   "Ashley, one layer, no black outside; the window follows him; the cutaway angle shows no black slab"),
+        Suite("see_player_smoke", [PY, str(TESTS / "see_player_smoke.py"), "--card", str(args.save)], 300,
+              note="seeing Ashley through walls (see_player, Vulkan): auto with the game's camera cuts nothing, a "
+                   "camera's request holds a frame; on, a wall in front of him opens (soft and dither) to show him, "
+                   "the floor at his feet stays, a beam over his legs opens and the wall behind him is never cut"),
+        Suite("wall_pieces_smoke", [PY, str(TESTS / "wall_pieces_smoke.py"), "--card", str(args.save)], 300,
+              note="wall pieces (zone 48 room 4): smart migrates to angle 20; pieces whole at 4 yaws, cut only in "
+                   "the way, still, no more black than the game's mask; a fine stick sweep never flickers; zoomed "
+                   "in, the wall over the middle near the camera is cut"),
+        Suite("walls_classic_smoke", [PY, str(TESTS / "walls_classic_smoke.py"), "--card", str(args.save)], 300,
+              note="Walls Classic, the default (zone 43 room 0, zoomed out at yaw 512): the drawn groups and the "
+                   "picture over the back of the room are the game's own mask's, the workshop's roof left out"),
+        Suite("occlusion_soft_smoke", [PY, str(TESTS / "occlusion_soft_smoke.py"), "--card", str(args.save)], 300,
+              note="occlusion's looks: the dither a screen door its cell, density and animation change; the soft look "
+                   "a smooth wash that dims to the ellipse's rim, his colours through the beam (Vulkan)"),
         Suite("aa_smoke", [PY, str(TESTS / "aa_smoke.py")], 300,
               note="anti-aliasing: each method renders, smooths edges, keeps texels and 2D; interpolation"),
+        *([Suite("resolution_switch_smoke", [PY, str(TESTS / "resolution_switch_smoke.py"), "--card", str(args.save)], 300,
+                 note="a change of internal resolution leaves the texture store's versions alone (no refill burst: a save point's "
+                      "column blinked out), and a lower need of auto/supersampling waits (internal_resolution_hold) (Vulkan)")]
+          if args.save.exists() else []),
+        *([Suite("aa_flip_smoke", [PY, str(TESTS / "aa_flip_smoke.py"), "--card", str(args.save)], 900,
+                 note="flipping the aa setting (MSAA/SSAA/SMAA, photo mode, presets, menus) at real pace under the validation layer "
+                      "with attachment checks: no device loss; a lost device is said, saved and restarted once (Vulkan)")]
+          if args.save.exists() else []),
         Suite("coplanar_order_smoke", [PY, str(TESTS / "coplanar_order_smoke.py"),
                                        *(["--card", str(args.save)] if args.save.exists() else [])], 420,
               note="coplanar room surfaces (attract cutscene papers; decals in rooms) paint in PS1 order, stable"),
@@ -1095,24 +1874,24 @@ def stale_binaries(selected):
 # while snapshot_equivalence makes the save states, so it runs first beside
 # a suite that does not.
 CHECKPOINT_SUITES = {
-    "hw_calls_smoke", "probe_gi_smoke", "animation_smoke", "editor_cutaway_smoke", "editor_undo_smoke", "editor_selection_smoke", "editor_schema_smoke", "editor_transform_smoke", "barn_doors_smoke", "editor_handles_smoke", "facing_cutaway_smoke",
-    "camera_stick_smoke", "camera_stick_menus_smoke", "editor_snap_smoke", "editor_roomload_smoke", "room_browser_smoke", "room_entry_sound_smoke", "determinism_smoke", "route_continuation_smoke", "ending_smoke",
-    "light_actors_smoke", "fixture_lighting_smoke", "sky_smoke", "game_sky_smoke", "glow_stability_smoke", "lighting_presets_smoke",
-    "gi_lag_smoke", "texture_animation_smoke", "save_menu_smoke", "screen_owner_smoke", "scanline_sides_smoke", "ui_text_snap_smoke", "menu_open_scale_smoke", "menu_open_slide_smoke", "camera_stick_close_smoke", "file_flash_smoke", "effect_opcode_smoke", "narrowed_2d_smoke", "weapon_slots_smoke", "ui_menus_smoke",
-    "ui_lines_smoke", "wire_sphere_smoke", "menu_tint_classic_smoke", "ui_text_smoke", "ui_text_columns_smoke", "button_prompts_smoke", "button_roles_symbols_smoke", "coplanar_order_smoke", "actor_room_order_smoke", "atmosphere_smoke",
-    "void_fog_smoke",
-    "fog_sim_smoke", "fog_volume_smoke", "particles_smoke", "save_point_glow_smoke", "emissive_smoke", "ui_ashley_smoke", "ui_ashley_stability_smoke",
+    "frame_space_smoke", "hw_calls_smoke", "probe_gi_smoke", "animation_smoke", "editor_cutaway_smoke", "editor_undo_smoke", "editor_selection_smoke", "editor_schema_smoke", "editor_transform_smoke", "barn_doors_smoke", "editor_handles_smoke", "facing_cutaway_smoke",
+    "camera_stick_smoke", "camera_stick_menus_smoke", "field_heal_smoke", "editor_snap_smoke", "editor_roomload_smoke", "editor_roomload_auto_smoke", "room_browser_smoke", "room_entry_sound_smoke", "room_load_smoke", "determinism_smoke", "route_continuation_smoke", "ending_smoke", "stream_smoke",
+    "light_actors_smoke", "fixture_lighting_smoke", "sky_smoke", "game_sky_smoke", "sky_native_smoke", "weather_native_smoke", "prims_native_smoke", "effects_world_smoke", "effects_world_attached_smoke", "effects_stage_native_smoke", "effects_particles_native_smoke", "actor_action_smoke", "effects_native_census_smoke", "weather_box_smoke", "bubbles_native_smoke", "glow_stability_smoke", "lighting_presets_smoke",
+    "gi_lag_smoke", "texture_animation_smoke", "save_menu_smoke", "screen_owner_smoke", "scanline_sides_smoke", "ui_text_snap_smoke", "menu_open_scale_smoke", "menu_open_slide_smoke", "camera_stick_close_smoke", "camera_stick_sphere_smoke", "camera_stick_action_smoke", "camera_return_smoke", "fps_camera_smoke", "file_flash_smoke", "effect_opcode_smoke", "narrowed_2d_smoke", "range_disk_smoke", "weapon_slots_smoke", "ui_menus_smoke",
+    "ui_lines_smoke", "wire_sphere_smoke", "menu_tint_classic_smoke", "ui_text_smoke", "ui_text_columns_smoke", "ui_text_info_align_smoke", "menu_list_end_fade_smoke", "menu_row_align_smoke", "info_box_smoke", "menu_edges_smoke", "menu_edges_screens_smoke", "menu_edges_tour_smoke", "button_prompts_smoke", "button_roles_symbols_smoke", "coplanar_order_smoke", "actor_room_order_smoke", "atmosphere_smoke",
+    "void_fog_smoke", "snapshot_census_smoke", "snapshot_route_census_smoke",
+    "fog_sim_smoke", "fog_volume_smoke", "particles_smoke", "save_point_glow_smoke", "emissive_smoke", "emissive_colour_map_smoke", "ui_ashley_smoke", "ui_ashley_stability_smoke",
     "ui_equip_smoke",
-    "ui_system_smoke", "ui_abilities_smoke", "ui_items_smoke", "ui_items_pickup_smoke", "menu0_levelled_smoke", "fast_travel_smoke", "fast_travel_shell_smoke", "post_smoke", "dof_smoke", "dof_subject_smoke", "occlusion_smoke",
-    "transition_fade_smoke", "title_fade_smoke", "ui_loot_smoke", "ui_workshop_smoke", "player_state_smoke", "window_mode_smoke",
-    "options_classic_smoke", "options_confirm_smoke", "quit_smoke",
-    "ui_map_smoke", "ui_manual_smoke", "hud_label_solid_smoke", "damage_numbers_smoke", "platform_shadow_smoke",
+    "ui_system_smoke", "ui_abilities_smoke", "ui_items_smoke", "quick_sort_smoke", "ui_items_pickup_smoke", "menu0_levelled_smoke", "fast_travel_smoke", "fast_travel_shell_smoke", "post_smoke", "dof_smoke", "dof_subject_smoke", "dof_face_smoke", "dof_range_smoke", "dof_handover_smoke", "occlusion_smoke", "occlusion_soft_smoke", "see_through_walls_smoke", "see_player_smoke", "wall_pieces_smoke", "walls_classic_smoke",
+    "transition_fade_smoke", "title_fade_smoke", "new_game_hud_smoke", "ui_loot_smoke", "list_paging_smoke", "ui_workshop_smoke", "player_state_smoke", "crafting_smoke", "crafting_screens_smoke", "window_mode_smoke",
+    "options_classic_smoke", "options_preview_all_smoke", "plugins_page_smoke", "options_confirm_smoke", "quit_smoke",
+    "ui_map_smoke", "ui_manual_smoke", "hud_label_solid_smoke", "damage_numbers_smoke", "damage_present_smoke", "actor_word_present_smoke", "status_labels_smoke", "hud_marker_present_smoke", "emote_edge_smoke", "fade_hud_smoke", "window_present_smoke", "status_present_smoke", "gauge_native_present_smoke", "miss_stroke_smoke", "platform_shadow_smoke",
     "ui_ashley_backdrop_smoke", "ui_data_smoke", "data_menu_gutter_smoke", "ui_container_smoke", "interp_menu_2d_smoke",
-    "ui_ashley_detail_smoke", "ui_score_smoke", "snapshot_resume_smoke", "engine_reload_smoke", "engine_reload_render_smoke", "frame_cost_smoke",
-    "hud_bench_smoke", "classic_hud_smoke", "classic_panels_smoke",
-    "repl_smoke", "lua_imgui_smoke", "photo_foundation_smoke", "photo_engine_reload_smoke", "photo_mode_smoke", "photo_pose_smoke", "photo_firstmove_smoke", "photo_savepoint_smoke", "photo_pace_smoke", "photo_full_room_smoke", "studio_smoke", "studio_window_smoke", "studio_locate_smoke",
+    "ui_ashley_detail_smoke", "ui_score_smoke", "ui_bestiary_viewer_smoke", "ui_hits_display_rate_smoke", "ui_scale_smoke", "snapshot_resume_smoke", "engine_reload_smoke", "engine_reload_render_smoke", "frame_cost_smoke", "display_rate_smoke", "gauge_present_smoke", "menu_present_smoke", "text_native_smoke", "options_slider_present_smoke", "modern_present_smoke", "title_present_smoke", "title_panel_fade_smoke", "text_present_smoke", "sphere_present_smoke", "map_present_smoke", "minimap_present_smoke", "map_label_state_smoke", "picture_state_smoke", "gauge_rewind_smoke", "render_list_memory_smoke",
+    "hud_bench_smoke", "classic_hud_smoke", "classic_panels_smoke", "hud_figure_smoke",
+    "repl_smoke", "lua_imgui_smoke", "photo_foundation_smoke", "photo_engine_reload_smoke", "photo_mode_smoke", "photo_pose_smoke", "photo_firstmove_smoke", "photo_savepoint_smoke", "photo_pace_smoke", "photo_full_room_smoke", "photo_equipment_smoke", "studio_smoke", "studio_window_smoke", "studio_locate_smoke",
     "cutscene_player_smoke", "cutscene_viewer_smoke", "cutscene_sequencer_smoke", "cutscene_freecam_smoke",
-    "text_fade_smoke", "menu_fade_smoke", "ui_text_msdf_smoke",
+    "text_fade_smoke", "menu_fade_smoke", "ui_text_msdf_smoke", "ui_text_darken_smoke",
 }
 
 
@@ -1122,9 +1901,9 @@ CHECKPOINT_SUITES = {
 # those: in a full run the capped ones form a queue of their own (their
 # summed time / --heavy-jobs is a floor for the run's wall time).
 HEAVY_SUITES = {
-    "rood_studio_smoke",
-    "glow_stability_smoke", "save_point_glow_smoke", "probe_gi_smoke", "gi_smoke", "gi_repeat_smoke", "gi_lag_smoke", "nrd_smoke",
-    "rt_camera_smoke", "studio_smoke", "studio_locate_smoke", "sky_smoke", "game_sky_smoke", "lighting_presets_smoke", "emissive_smoke", "ui_ashley_stability_smoke",
+    "rood_studio_smoke", "mesh_race_stress_test", "studio_lights_smoke", "studio_ghost_smoke", "studio_orient_smoke", "material_agent_hints_smoke",
+    "glow_stability_smoke", "save_point_glow_smoke", "probe_gi_smoke", "gi_smoke", "gi_repeat_smoke", "gi_lag_smoke", "nrd_smoke", "window_light_shadow_smoke",
+    "rt_camera_smoke", "vk_validation_menu_smoke", "aa_flip_smoke", "studio_smoke", "studio_locate_smoke", "open_in_studio_smoke", "sky_smoke", "game_sky_smoke", "lighting_presets_smoke", "emissive_smoke", "ui_ashley_stability_smoke",
 }
 
 
@@ -1335,6 +2114,25 @@ def raw_packet_lines(out):
     return found
 
 
+# The process groups of the suites running now (each starts its own session, so a signal to run.py does not reach
+# it): stopping run.py kills them too (stop_suites).
+RUNNING = set()
+RUNNING_LOCK = threading.Lock()
+
+
+def stop_suites(signum, _frame):
+    """SIGTERM, SIGINT, SIGHUP: kill the running suites' process groups (their games, Xvfb, helpers), then end."""
+    with RUNNING_LOCK:
+        groups = list(RUNNING)
+    for group in groups:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    print(f"\nrun.py: stopped by signal {signum}; killed {len(groups)} running suite(s)", flush=True)
+    os._exit(128 + signum)
+
+
 def run_suite(suite, index, args, mode, results, lock):
     out = OUT / suite.name.replace(":", "-")
     if suite.name.startswith("soak"):
@@ -1349,9 +2147,11 @@ def run_suite(suite, index, args, mode, results, lock):
     out.mkdir(parents=True)
     log = out / "output.log"
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith("ROOD_") and k not in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEO_DRIVER")}
+           if (not k.startswith("ROOD_") or k in ("ROOD_ASSETS", "ROOD_DISC", "ROOD_SAVE_BASE_PROBE"))  # where file loads read from, and the image's path (asset_catalog.c): a lane's choice
+           and k not in ("DISPLAY", "WAYLAND_DISPLAY", "SDL_VIDEO_DRIVER")}
     env.update(
         ROOD_OUT=str(out),
+        ROOD_SAVE_DIR=str(out / "direct-saves"),
         ROOD_RPC=f"/tmp/rood-run-{os.getpid()}-{index}.sock",  # sun_path is 108 bytes
         ROOD_CARD1=str(out / "test-card1.mcd"),
         ROOD_CARD2=str(out / "test-card2-absent.mcd"),
@@ -1359,6 +2159,8 @@ def run_suite(suite, index, args, mode, results, lock):
         ROOD_PREFABS=str(out / "prefabs"),
         ROOD_PLUGINS=str(out / "plugins"),  # none of the user's plugins (pc/user/plugins)
         ROOD_PLUGIN_DATA=str(out / "plugin_data"),
+        ROOD_CONTENT=str(OUT / "content"),  # the suites' shared content tree, never the per-user folder (content_root.h)
+        ROOD_USER_DATA=str(out / "user-data"),  # none of the player's data layer (pc/user/data)
         ROOD_MATERIALS_BAKED=str(out / "baked"),  # not the maps baked on this machine (material_bake.py)
         ROOD_IMGUI_INI=str(out / "imgui.ini"),  # not the player's window layout
         ROOD_HEADLESS=mode,
@@ -1393,8 +2195,17 @@ def run_suite(suite, index, args, mode, results, lock):
         command = [IONICE, "-c", "3", *command]
     start = time.monotonic()
     with log.open("w") as output:
+        idle = args.play_idle and not suite.idle_exempt
+
+        def child():
+            if args.nice:
+                os.nice(args.nice)
+            if idle:
+                play_mode.idle_here()
         p = subprocess.Popen(command, cwd=ROOT, env=env, stdout=output, stderr=subprocess.STDOUT,
-                             start_new_session=True, preexec_fn=(lambda: os.nice(args.nice)) if args.nice else None)
+                             start_new_session=True, preexec_fn=child if args.nice or idle else None)
+        with RUNNING_LOCK:
+            RUNNING.add(p.pid)
         try:
             status = p.wait(timeout=suite.timeout)
             result = {0: "PASS", 77: "SKIP"}.get(status, f"FAIL ({status})")
@@ -1407,6 +2218,8 @@ def run_suite(suite, index, args, mode, results, lock):
             except ProcessLookupError:
                 pass
             p.wait()
+            with RUNNING_LOCK:
+                RUNNING.discard(p.pid)
     elapsed = time.monotonic() - start
     if result == "PASS":  # the tripwire: a raw packet linked in an ordering table (boot_runtime.c raw_tripwire), in any log the suite's games wrote
         raw = raw_packet_lines(out)
@@ -1522,9 +2335,18 @@ def default_args():
 
 def main():
     args = make_parser().parse_args()
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, stop_suites)
+    args.play_idle = False
     if args.play and not args.list:
-        import play_mode
-        print(play_mode.apply(), flush=True)
+        # The CPUs here; the idle class for each child but TIMING_SUITES and SELF_LOADED_SUITES, which a
+        # process already in it could not give them back (play_mode.py -- run.py: they run idle then).
+        args.play_idle = play_mode.idle_wanted()
+        print(play_mode.apply(idle=False), flush=True)
+        if play_mode.is_idle():
+            print("play mode: already in the idle class; the timing suites run in it too", flush=True)
+        elif args.play_idle:
+            print("play mode: idle scheduling for every suite but " + ", ".join(sorted(TIMING_SUITES | SELF_LOADED_SUITES)), flush=True)
         os.environ["ROOD_PLAY"] = "1"
         args.jobs = args.gpu_jobs = args.heavy_jobs = args.cpu_jobs = 1
         args.timeout_scale *= 2
@@ -1600,10 +2422,18 @@ def main():
     print(f"headless: {mode}" + (f" ({renderer})" if renderer else " (software GL on Xvfb)"))
     for warning in stale_binaries(selected):
         print(f"warning: {warning}; rebuild with pc/tools/build_boot.py")
-    if any(s.name.startswith("ctest") for s in selected) and (ROOT / "pc/build/build.ninja").exists():
-        built = subprocess.run(["ninja", "-C", str(ROOT / "pc/build")], capture_output=True, text=True)
-        if built.returncode:
-            print(built.stdout[-2000:])
+    if any(s.name.startswith("ctest") for s in selected):
+        # a fresh worktree has no probe build: configure it, or ctest finds no test and fails for that alone
+        if not (ROOT / "pc/build/build.ninja").exists():
+            made = subprocess.run(["cmake", "-S", str(ROOT / "pc"), "-B", str(ROOT / "pc/build"), "-G", "Ninja"],
+                                  capture_output=True, text=True, preexec_fn=play_mode.idle_here if args.play_idle else None)
+            if made.returncode:
+                print(made.stdout[-2000:] + made.stderr[-2000:])
+        if (ROOT / "pc/build/build.ninja").exists():
+            built = subprocess.run(["ninja", "-C", str(ROOT / "pc/build")], capture_output=True, text=True,
+                                   preexec_fn=play_mode.idle_here if args.play_idle else None)
+            if built.returncode:
+                print(built.stdout[-2000:])
     args.gpu_jobs = args.gpu_jobs or args.jobs
     print(f"{len(selected)} suites, {args.gpu_jobs} game ({args.heavy_jobs} heavy) and {args.cpu_jobs} other at a time"
           + (f", nice {args.nice}" if args.nice else "") + f"; logs in {OUT}/<suite>/output.log", flush=True)

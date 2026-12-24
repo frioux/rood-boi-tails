@@ -295,12 +295,12 @@ extern char vs_mainMenu_itemsListRow;
 extern char vs_mainMenu_freezeTabArrows;
 
 extern char _rangeRiskData[8];
-extern short D_80102488[4];
+extern short vs_menu_equipmentComparisonValues[4];
 
 /**
  * memzero'd but otherwise seems to be unused.
  */
-extern char D_80102490[8];
+extern char vs_menu_equipmentComparisonBaseline[8];
 
 extern short vs_menu_frameworkComparisonAccessoryStats[4];
 extern char _menuActionsPageOffset;
@@ -313,8 +313,7 @@ extern char vs_mainMenu_currentStatusViewItem;
 extern char bss_7[2];
 
 /**
- * For whatever reason the text for MENUC is loaded with ITEMNAME and
- * ITEMHELP and is available to all modules.
+ * Workshop menu labels loaded from MENU12.BIN.
  */
 extern u_short* vs_mainMenu_menu12Text;
 
@@ -371,11 +370,6 @@ extern char bss_3[6];
 extern short vs_mainMenu_equipmentStats[64];
 
 /**
- * Exposes the text table imported from ITEMHELP.BIN
- */
-extern u_short* vs_mainMenu_itemHelp;
-
-/**
  * Controls which of the class / affinity / type pages are accessible.
  */
 extern char vs_mainMenu_enabledStatPages;
@@ -394,3 +388,26 @@ extern struct textHeader_t _textHeaders[];
  * Purpose unclear, seems to be related to an unused game setting.
  */
 extern char vs_mainMenu_containerEmptyBackup;
+
+#ifdef ROOD_PC
+/* The row lists for more than 255 rows (the Container's lists run to 999; the original packs a list's row and page into
+ * bytes of the cursor memory and into 16 bits of the storeCursor result). */
+/* vs_mainMenu_storeCursor: the row (the page and the cursor's) is returned whole and the cursor's screen row apart */
+int pc_mainMenu_storeCursor(int* screenRow);
+/* a list's remembered row and page (vs_menu_frameworkMenuMemory.cursorMemories, bytes; the page also kept whole here) */
+void pc_mainMenu_setCursorMemory(int subMenu, int row, int page);
+/* the page a list reopens at: the cursor memory's byte, or the whole page kept beside it while the byte is its low half */
+int pc_mainMenu_rememberedPage(int subMenu, int bytePage);
+#endif
+
+#ifdef ROOD_PC
+extern char vs_mainMenu_itemsListSquare;
+extern char vs_mainMenu_itemsListSquared;
+extern char vs_mainMenu_itemsListShoulders;
+/* vs_mainMenu_itemsListShoulders: the list's menu reads L1 / R1 for something of its own (never pages), or for an item
+ * list's category (pages while list paging is on: the menu switches the category with PC_LIST_SWITCH_*) */
+enum { PC_LIST_SHOULDERS_OWN = 1, PC_LIST_SHOULDERS_CATEGORY = 2 };
+/* L1 / R1 paging (pc/src/list_paging.h) on a list of the game's: the row the cursor goes to from `row` of `count`
+ * this frame (`row` when neither or both are down); a press that meets the list's end gets the invalid sound */
+int pc_mainMenu_pageTarget(int row, int count);
+#endif

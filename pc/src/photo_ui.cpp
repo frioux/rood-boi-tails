@@ -26,7 +26,8 @@ int pc_photo_hide_savepoints;
 int pc_photo_hud_words = 1;
 int pc_photo_hud_timer = 1;
 int pc_photo_actors_held = 1;
-int pc_photo_game2d_slots = 35; /* the field's ordering table: entries 0..34, vs_scratch.unk4 (entry 18) +- 16 */
+int pc_photo_game2d_slots = 35; /* the field's ordering table: entries 0..34, vs_scratch.depthOt (entry 18) +- 16 */
+int pc_photo_hide_menu;
 extern int pc_gl_view[4] __attribute__((weak));
 }
 
@@ -45,6 +46,7 @@ void hidden_update()
         pc_photo_redraw();
     }
     pc_photo_hide_game2d = (flags & PC_PHOTO_HIDE_GAME2D) != 0;
+    pc_photo_hide_menu = (flags & PC_PHOTO_HIDE_MENU) != 0;
     pc_photo_hide_actors = (flags & PC_PHOTO_HIDE_ASHLEY ? 1 : 0) | (flags & PC_PHOTO_HIDE_OTHERS ? 2 : 0);
     pc_photo_hide_savepoints = (flags & PC_PHOTO_HIDE_SAVEPOINTS) != 0;
 }
@@ -56,8 +58,12 @@ std::vector<std::pair<std::string, unsigned>> format_colours; /* the bars' colou
 /* The picture's rectangle in the window cropped to the format: x, y, w, h (top-left origin). */
 void photo::format_rect(const int view[4], int out[4])
 {
+    format_rect(view, out, pc_photo_format());
+}
+
+void photo::format_rect(const int view[4], int out[4], float a)
+{
     memcpy(out, view, 4 * sizeof(int));
-    float a = pc_photo_format();
     if (a <= 0 || view[2] <= 0 || view[3] <= 0)
         return;
     float va = (float)view[2] / view[3];
@@ -157,6 +163,7 @@ void reset()
     pc_photo_hide_actors = 0;
     pc_photo_hide_savepoints = 0;
     pc_photo_hide_game2d = 0; /* (crosses an engine reload: a host-owned block) */
+    pc_photo_hide_menu = 0;
 }
 void json(std::string& out)
 {

@@ -1,7 +1,11 @@
+#include "pc/src/item_catalog.h"
 #include "pc/src/game/SLUS_010.40/main.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/func_8006B57C_t.h"
 #include "pc/src/game/MENU/MAINMENU.PRG/C48.h"
 #include "pc/src/game/MENU/MAINMENU.PRG/2D10.h"
+#ifdef ROOD_PC
+#include "pc/src/ui/menu_ext.h"
+#endif
 
 /**
  * Finds the weapon from the specified blade, grip, or gem.
@@ -218,9 +222,15 @@ static int _itemNavigation(int initialize)
         discardItem,
         discardAllItems,
         sortItems,
+#ifdef ROOD_PC
+        extItem, /* a plugin's rows (menu_ext.h): extItem + k, k < PC_EXT_MAX */
+#endif
     };
 
     static char availableActions[8];
+#ifdef ROOD_PC
+    static char extIds[PC_EXT_MAX][64]; /* the plugins' rows of the open action list */
+#endif
     static char state;
     static char noItems;
     static char _ignoreCursorMemory;
@@ -263,7 +273,7 @@ loop_1:
 
         if (_ignoreCursorMemory) {
             if (vs_main_settings.cursorMemory == 0) {
-                memset(&vs_menu_frameworkMenuMemory.unk3A, 0, sizeof vs_menu_frameworkMenuMemory.unk3A);
+                memset(&vs_menu_frameworkMenuMemory.inventoryCursors, 0, sizeof vs_menu_frameworkMenuMemory.inventoryCursors);
             }
         }
 
@@ -271,7 +281,7 @@ loop_1:
         return 0;
     }
 
-    itemCategory = (vs_menu_frameworkMenuMemory.unk3A.currentItemCategory - 1) & 7;
+    itemCategory = (vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory - 1) & 7;
     indices = vs_mainMenu_inventoryIndices[itemCategory];
 
     switch (state) {
@@ -298,7 +308,7 @@ loop_1:
                 rowTypes[i] = vs_main_stateFlags.introState < 3;
             }
 
-            if (vs_battle_characterState->unk3C->statuses & 0x80000) {
+            if (vs_battle_actorStats(vs_battle_characterState)->statuses & 0x80000) {
                 for (i = 0; i < 2; ++i) {
                     menuText[i * 2 + 1] =
                         (char*)&_menuText[VS_menuText_OFFSET_equipmentTarnished];
@@ -328,7 +338,7 @@ loop_1:
 
         if (noItems) {
             vs_mainmenu_setInformationMessage(
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_noItemsInCategory]);
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_noItemsInCategory));
         } else {
 
             i = vs_main_settings.cursorMemory;
@@ -347,6 +357,9 @@ loop_1:
                 var_a1_2 |= 0x19200;
             }
 
+#ifdef ROOD_PC
+            vs_mainMenu_itemsListShoulders = PC_LIST_SHOULDERS_CATEGORY; /* L1 / R1 (L2 / R2 while paging) change the category (case 3) */
+#endif
             vs_mainmenu_setMenuRows(rowCount, var_a1_2, menuText, rowTypes);
 
             if (state == none) {
@@ -470,9 +483,15 @@ loop_1:
 
     case 3: {
         int moveBack;
+#ifdef ROOD_PC
+        /* L2 / R2 while list paging is on (list_paging.h): L1 / R1 page the list then */
+        const int switchPrev = PC_LIST_SWITCH_PREV, switchNext = PC_LIST_SWITCH_NEXT;
+#else
+        const int switchPrev = PADL1, switchNext = PADR1;
+#endif
 
-        i = vs_main_buttonsState & (PADL1 | PADLleft);
-        rowCount = vs_main_buttonsState & (PADR1 | PADLright);
+        i = vs_main_buttonsState & (switchPrev | PADLleft);
+        rowCount = vs_main_buttonsState & (switchNext | PADLright);
         moveBack = i != 0;
 
         if (rowCount != 0) {
@@ -483,9 +502,9 @@ loop_1:
 
         if (row != 0) {
 
-            var_a1_2 = PADL1 | PADLleft;
+            var_a1_2 = switchPrev | PADLleft;
 
-            if (i == (PADL1 | PADLleft)) {
+            if (i == (switchPrev | PADLleft)) {
                 var_a1_2 = PADLleft;
             }
 
@@ -493,9 +512,9 @@ loop_1:
                 itemCategory = (itemCategory - 1) & 7;
             }
 
-            var_a1_2 = (PADR1 | PADLright);
+            var_a1_2 = (switchNext | PADLright);
 
-            if (rowCount == (PADR1 | PADLright)) {
+            if (rowCount == (switchNext | PADLright)) {
                 var_a1_2 = PADLright;
             }
 
@@ -503,11 +522,11 @@ loop_1:
                 itemCategory = (itemCategory + 1) & 7;
             }
 
-            if (itemCategory != ((vs_menu_frameworkMenuMemory.unk3A.currentItemCategory - 1) & 7)) {
+            if (itemCategory != ((vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory - 1) & 7)) {
 
                 vs_battle_playMenuChangeSfx();
 
-                vs_menu_frameworkMenuMemory.unk3A.currentItemCategory = (itemCategory + 1) & 7;
+                vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory = (itemCategory + 1) & 7;
 
                 if (state == 2) {
                     if (noItems == 0) {
@@ -520,7 +539,7 @@ loop_1:
         }
 
         if ((state == 3) && vs_mainmenu_ready()) {
-            if ((vs_main_buttonsState & (PADL1 | PADR1 | PADLleft | PADLright)) && row) {
+            if ((vs_main_buttonsState & (switchPrev | switchNext | PADLleft | PADLright)) && row) {
                 break;
             }
 
@@ -659,12 +678,12 @@ loop_1:
 
         if (itemCategory == itemCategoryMisc) {
 
-            sp310[0] = (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_useItem];
-            sp310[1] = (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_useItemDesc];
+            sp310[0] = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_useItem);
+            sp310[1] = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_useItemDesc);
 
             if (vs_main_inventory.misc[index].id > 457) {
                 *vs_battle_rowTypeBuf = 1;
-                sp310[1] = (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_cannotUse];
+                sp310[1] = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_cannotUse);
             } else if (vs_battle_getActionFlags(0, _miscActions[selectedRow - 1]) & 2) {
                 *vs_battle_rowTypeBuf = 1;
                 sp310[1] = (char*)&_menuText[VS_menuText_OFFSET_insufficientMp];
@@ -678,14 +697,14 @@ loop_1:
 
             int var_s2 = itemCategory & 0xFF;
             sp310[rowCount * 2] =
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_searchItem];
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_searchItem);
             sp310[rowCount * 2 + 1] =
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_searchItemDesc];
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_searchItemDesc);
 
             if ((_getParentWeaponIndex(var_s2, index) == 0)
                 && (_getParentShieldIndex(var_s2, index) == 0)) {
                 sp310[rowCount * 2 + 1] =
-                    (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_invalidSearch];
+                    pc_item_help_text(VS_ITEMHELP_BIN_INDEX_invalidSearch);
                 vs_battle_rowTypeBuf[rowCount] = 1;
             }
 
@@ -697,7 +716,7 @@ loop_1:
 
         if (itemCategory == itemCategoryMisc) {
 
-            sp310[0] = (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_useItem];
+            sp310[0] = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_useItem);
             sp310[1] = (char*)&_menuText[VS_menuText_OFFSET_itemUseProhibited];
             *vs_battle_rowTypeBuf = 1;
             rowCount = 1;
@@ -707,13 +726,13 @@ loop_1:
         if (((char)(itemCategory - 1) < (itemCategoryShield - 1))
             || (itemCategory == itemCategoryGem)) {
             sp310[rowCount * 2] =
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_searchItem];
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_searchItem);
             sp310[rowCount * 2 + 1] =
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_searchItemDesc];
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_searchItemDesc);
             if ((_getParentWeaponIndex(itemCategory, index) == 0)
                 && (_getParentShieldIndex(itemCategory, index) == 0)) {
                 sp310[rowCount * 2 + 1] =
-                    (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_invalidSearch];
+                    pc_item_help_text(VS_ITEMHELP_BIN_INDEX_invalidSearch);
                 vs_battle_rowTypeBuf[rowCount] = 1;
             }
             ++rowCount;
@@ -723,9 +742,9 @@ loop_1:
 
         rowType = 0;
         sp310[rowCount * 2] =
-            (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_discardItem];
+            pc_item_help_text(VS_ITEMHELP_BIN_INDEX_discardItem);
         sp310[rowCount * 2 + 1] =
-            (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_discardItemDesc];
+            pc_item_help_text(VS_ITEMHELP_BIN_INDEX_discardItemDesc);
 
         switch (itemCategory) {
         case itemCategoryWeapon:
@@ -763,8 +782,7 @@ loop_1:
         }
 
         if (rowType != 0) {
-            sp310[rowCount * 2 + 1] = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                    [rowType + VS_ITEMHELP_BIN_INDEX_cannotDiscardEquipped - 1]];
+            sp310[rowCount * 2 + 1] = pc_item_help_text(rowType + VS_ITEMHELP_BIN_INDEX_cannotDiscardEquipped - 1);
             rowType = 1;
         }
 
@@ -775,13 +793,13 @@ loop_1:
         if (itemCategory == itemCategoryMisc) {
 
             sp310[rowCount * 2] =
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_discardAll];
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_discardAll);
             sp310[rowCount * 2 + 1] =
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_discardAllDesc];
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_discardAllDesc);
 
             if (vs_main_inventory.misc[index].id > 457) {
                 sp310[rowCount * 2 + 1] =
-                    (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_cannotDiscard];
+                    pc_item_help_text(VS_ITEMHELP_BIN_INDEX_cannotDiscard);
                 vs_battle_rowTypeBuf[rowCount] = 1;
             }
 
@@ -790,12 +808,58 @@ loop_1:
         }
 
         sp310[rowCount * 2] =
-            (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_sortItem];
+            pc_item_help_text(VS_ITEMHELP_BIN_INDEX_sortItem);
         sp310[rowCount * 2 + 1] =
-            (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_sortItemDesc];
+            pc_item_help_text(VS_ITEMHELP_BIN_INDEX_sortItemDesc);
 
         ++rowCount;
         availableActions[rowCount] = sortItems;
+
+#ifdef ROOD_PC
+        {
+            /* the plugins' rows (menu_ext.h), each after the core row it names (else last): the original's rows keep their
+             * places, and the cursor memory of a row is its place. Greyed, with why, when the plugin's query says no. */
+            pc_ext_def defs[PC_EXT_MAX];
+            int count = pc_ext_defs(PC_EXT_ITEM, defs, PC_EXT_MAX);
+            int placed = 0;
+            int k;
+
+            for (k = 0; k < count && rowCount < 5; ++k) { /* (the list holds five rows) */
+                static const char* const coreNames[] = { "", "core/use", "core/search", "core/discard", "core/discard_all",
+                    "core/sort" };
+                const char* ids[5];
+                pc_ext_status st;
+                int at, r;
+
+                if (!pc_ext_state(PC_EXT_ITEM, defs[k].id, NULL, itemCategory, index, &st)) {
+                    continue;
+                }
+
+                for (r = 0; r < rowCount; ++r) {
+                    ids[r] = availableActions[r + 1] < extItem ? coreNames[(int)availableActions[r + 1]] : "";
+                }
+
+                at = pc_ext_place(defs[k].after, ids, rowCount);
+
+                for (r = rowCount; r > at; --r) {
+                    sp310[r * 2] = sp310[(r - 1) * 2];
+                    sp310[r * 2 + 1] = sp310[(r - 1) * 2 + 1];
+                    vs_battle_rowTypeBuf[r] = vs_battle_rowTypeBuf[r - 1];
+                    availableActions[r + 1] = availableActions[r];
+                }
+
+                sp310[at * 2] = pc_ext_classic_label(placed, defs[k].label, 1);
+                sp310[at * 2 + 1] = pc_ext_classic_help(placed, st.enabled ? defs[k].help : st.reason);
+                vs_battle_rowTypeBuf[at] = !st.enabled;
+                availableActions[at + 1] = extItem + placed;
+                for (r = 0; r < (int)sizeof extIds[placed]; ++r) {
+                    extIds[placed][r] = defs[k].id[r];
+                }
+                ++placed;
+                ++rowCount;
+            }
+        }
+#endif
 
         vs_mainMenu_addMenuActions(
             rowCount, itemCategory + 38, sp310, vs_battle_rowTypeBuf);
@@ -879,6 +943,18 @@ loop_1:
 
                     state = sort;
                     break;
+
+#ifdef ROOD_PC
+                case extItem:
+                case extItem + 1:
+                    pc_ext_run(PC_EXT_ITEM, extIds[availableActions[index] - extItem], NULL, itemCategory,
+                        indices[selectedRow - 1] - 1);
+                    vs_mainMenu_initInformationBox();
+                    vs_mainMenu_clearMenuExcept(3);
+
+                    state = waitInit;
+                    break;
+#endif
                 }
             } else {
 
@@ -918,8 +994,8 @@ loop_1:
             itemCategory = 0;
         }
 
-        vs_menu_frameworkMenuMemory.unk3A.currentItemCategory = (itemCategory + 1) & 7;
-        (&vs_menu_frameworkMenuMemory.unk3A)->unk2[itemCategory].value =
+        vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory = (itemCategory + 1) & 7;
+        (&vs_menu_frameworkMenuMemory.inventoryCursors)->byCategory[itemCategory].value =
             vs_mainMenu_findItem(itemCategory, i - 1) - 1;
 
         state = init;

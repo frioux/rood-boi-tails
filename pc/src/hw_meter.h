@@ -22,6 +22,7 @@ extern "C" {
     X(set_flipped_uv, 'A') \
     X(set_bounds, 'A') \
     X(set_attr, 'A') \
+    X(set_sphere, 'A') \
     X(drain, 'S') \
     X(casters, 'N') \
     X(caster_surfaces, 'N') \
@@ -30,15 +31,12 @@ extern "C" {
     X(end_ot, 'A') \
     X(begin_ot, 'A') \
     X(set_precise, 'A') \
-    X(renderer_vram, 'T') \
     X(init, 'T') \
     X(mark, 'V') \
     X(mark_drawn, 'V') \
     X(set_depth, 'A') \
     X(triangle, 'A') \
     X(rect, 'A') \
-    X(set_exact, 'A') \
-    X(clear_exact, 'A') \
     X(native_per_output, 'N') \
     X(line, 'A') \
     X(fill, 'V') \
@@ -60,6 +58,7 @@ extern "C" {
     X(present_menu_model, 'P') \
     X(present_menu_studio, 'P') \
     X(present_fade, 'P') \
+    X(present_fade_now, 'P') \
     X(before_write, 'V') \
     X(replay_camera, 'S') \
     X(replay_projection, 'S') \
@@ -71,6 +70,7 @@ extern "C" {
     X(text_overlay_held, 'P') \
     X(text_overlay_stats, 'P') \
     X(display_rect, 'P') \
+    X(recorded_frames, 'P') \
     X(present_origin, 'P') \
     X(target, 'P') \
     X(frame_serial, 'P') \

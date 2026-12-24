@@ -1,39 +1,93 @@
 # Extensions: plugins and Lua
 
-rood-boi runs plugins written in Lua 5.4 (vendored in `pc/third_party/lua`).
-Milestone 0 is the runtime, its safety nets and the core API; the HUD layer
-adds drawing the game's HUD elements, their events and read-only game
-queries; M1 adds the Option screens' pages (`rood.menu`). Input comes in a
-later milestone. Vanilla stays vanilla: the shipped example is off; the
-shipped `rood.hud` (on) draws the HUD's words with the modern look, and
-off, the game draws them; the shipped `rood.classic` (on) draws the classic
-look's timing words, chain counts and HP / MP / RISK gauges with the game's own pieces, packet for
-packet as the game does (the parity gate), its typography and 16:9
-placement a hot-reloaded table, and off, the game draws them; the shipped
-`rood.options` (on) defines the core Option pages, which the C++ fallback
-builds identically without it; the shipped `rood.photo` (on) is the photo
-mode, opened by its own button (F12), doing nothing until then; the shipped
-`rood.dev_example` (off) is a developer tool window in Lua ("Developer tool
-windows"), and the shipped `rood.material_review` (off) the Material review
-window in Lua, replacing the C++ one while on; the shipped `rood.materials`
-(off) is Window > Materials in Lua, replacing the C++ one while on.
+rood-boi runs plugins written in Lua 5.4 (vendored in `pc/third_party/lua`). The runtime has safety nets
+(budgets, a sandbox, grants) and a core API; on top of it are the HUD layer (drawing the game's HUD elements, their
+events and read-only game queries), the Option screens' pages (`rood.menu`) and the photo mode foundation. Vanilla
+stays vanilla. The shipped plugins in `pc/plugins`:
+
+- `rood.hud` (on) draws the HUD's words with the modern look; off, the game draws them.
+- `rood.classic` (on) draws the classic look's timing words, chain counts and HP / MP / RISK gauges with the game's own
+  pieces, packet for packet as the game does (the parity gate); its typography and 16:9 placement are a hot-reloaded
+  table; off, the game draws them.
+- `rood.options` (on) defines the core Option pages, which the C++ fallback builds identically without it.
+- `rood.photo` (on) is the photo mode, opened by its own button (F12), doing nothing until then.
+- `rood.material_review` (on) is the Material review window in Lua, replacing the C++ one while on; `rood.materials`
+  (off) is Window > Materials in Lua, replacing the C++ one while on; `rood.material_graph` (on) is Window > Material
+  graph.
+- `rood.crafting`, `rood.storage` and `rood.targeting` (optional, off) change gameplay, so the player turns them on in
+  Options > Plugins.
+- `rood.dev_example` and `rood.example` (off) are a developer tool window in Lua ("Developer tool windows") and the
+  layout of a plugin.
+
+Editor setup: `pc/docs/lua/` is a type stub for `rood` (and the sandbox's base library) and the `.luarc.json` at the
+repository root points a LuaLS language server at it, so a plugin opened from the repo (Neovim, VS Code, any LuaLS editor) has no
+undefined `rood`, completes the API and flags what the sandbox lacks (`io`, `os`, `debug`, `package`, `dofile`, `loadfile`,
+`warn`); `pc/tests/lua_stub_test.py` holds the stub against the running game's own `rood`, so a new binding needs its stub line.
 
 ## Where Lua runs
 
-Single-threaded, on the game thread (`rl::run` refuses any other):
+On the game thread, but for the plugins' ticks, which run on the plugin thread
+`rood-plugin` (below); `rl::run` refuses any other thread, and lets one thread
+at a time into a plugin's state:
 
 | Entry | From | When |
 |---|---|---|
 | `pc_lua_init` | `main()` (`boot_runtime.c`), after `settings.cfg` loads | once |
-| `pc_lua_tick` | `pc_tick()`, after the RPC | every game vsync while the game runs (not while the RPC has it paused) |
+| `pc_lua_tick` | `pc_tick()`, after the RPC | every game vsync while the game runs (not while the RPC has it paused): the cut. It waits for the last cut's tick, applies its writes, publishes the views and hands this cut's tick to the plugin thread |
 | `pc_lua_frame` | `pc_overlay_frame()`, the ImGui frame open | every presented image (interpolated in-betweens, paused redraws) |
 | `pc_lua_rpc` | RPC method `lua` (`dev_rpc.c`) | between frames |
 | `pc_hud_classic_draw` | the game's HUD hooks (`PC_CLASSIC`, `hud_bridge.c`), inside its frame | a claim in the classic flavour, per element drawn (in the parity mode `pc_hud_classic_parity_draw`, into a shadow slot) |
 | `pc_lua_shutdown` | `atexit` | writes stores and plugin settings; runs no Lua |
 
-Never on the audio callback thread or helper threads. Save states
+Never on the audio callback thread or other helper threads. Save states
 (`snapshot.c`) do not include Lua: plugins keep their state across a resume
 (a restart, RPC `restart` or `rood.dev.bench.load`, loads them again).
+
+Ticks run on the plugin thread. The `tick` event's handlers and game-time
+timers of a cut run on `rood-plugin` while the game runs its next field (T1 W4,
+`pc/docs/plans/2026-12-20-t1-host-off-the-game-thread.md`;
+`lua_pipeline.cpp`). The pipeline is fixed: the next cut waits for the tick if
+it has not finished, so where a tick's writes land never depends on how long it
+took. Up to a field of plugin work a field costs the game nothing; a tick longer
+than that makes the game wait, and the plugin is named for it: RPC
+`lua {action "plugins"}` `tick` (`ms`, `max_ms`, `total_ms`, `ticks`; `waits`,
+`wait_ms`, `wait_max_ms`, `wait_total_ms`: the cuts at which the game waited for
+it; `game_calls`; `held`, `held_ms`: the game thread's calls into it that waited
+for its tick), the console's plugin list (Tick) and a log warning (a wait of
+`plugin_wait_warn_ms` or more, once in 10 s). A call of the game thread's into a
+plugin (an event, a frame, a menu action, an eval) waits for that plugin's tick
+of the last cut, so it never sees half a tick; other plugins' calls go on. On
+the plugin thread a tick runs its own Lua, reads from its view, queues its
+writes, logs and reads the clocks; anything else (a `game` function, a read not
+in its view, another `immediate` function such as `rood.on`, a timer or
+storage, a call into another plugin) is a game call: the tick waits for the next
+cut, where the game thread runs it in the plugin's state (its queue applied
+first), and goes on with the results. The budget clock in a tick is the plugin
+thread's CPU time. Each rood function
+has a class (`lua_api_table.cpp`; RPC `lua {action "api"}` lists them):
+`immediate` (the plugin's own state, the Lua host's own lists, nothing),
+`read` (what the game thread writes), `write` (what the game thread reads,
+the result only its arguments checked) or `game` (the game thread only: draws,
+the game's work now, other plugins' code, registrations the game reads during
+its field). A `read` in a tick is served from the plugin's view
+(`lua_view.cpp`): each read a tick made is run again at every cut, before the
+tick's handlers, and the tick gets its results; a read first made in a tick
+is a game call (it runs at the next cut) and is in the view from then; one no tick asked for in
+`plugin_view_keep` cuts (60) is let go. A `write` in a tick is queued (with a
+copy of its arguments) and returns `true`; the queue is applied at the next
+cut, before that cut's view, in the order the plugin made it, so a tick's write
+changes the game a field later than it did. A refusal (a value out of range, an
+owner's lock) is the plugin's fault at that cut, logged as `rood.x (queued in a
+tick)`. Read-your-writes: a read that a pending write changes (each write names
+them: `settings.set` every read, `follow_camera.eye` `follow_camera.*`,
+`camera.*`, `post.*`, `ui.*`, `input.*`, `game.pause` `game.paused`,
+`data.patch` `data.*`; `effects.*` none) or a `game` function first applies the
+plugin's queue so far, and it and the rest of that tick read at once (game
+calls, at the next cut); so does a
+change or such a read made outside a tick before the cut (a frame handler, an
+event). Another plugin's change in the same tick is seen at the next cut.
+Everything else (handlers of other events, draws, menu actions, evals) reads
+and writes at once, as before.
 
 ## Plugins
 
@@ -56,6 +110,7 @@ pc/user/plugin_data/<id>/     its storage, its settings.json; ROOD_PLUGIN_DATA o
 | `tests` | `tests` | the folder of its Lua tests |
 | `default_enabled` | `true` | on until the player turns it off |
 | `depends` | | ids, or `{ id = "a.b", version = ">=1.2.0" }`; they load first |
+| `optional` | shipped: `false`; yours: `true` | the player may switch it on and off on Options > Plugins (below); `false` keeps a core plugin (rood.classic, rood.options, rood.hud, ...) off that page |
 | `capabilities` | | what it asks for beyond the sandbox (below) |
 
 A main chunk may `return` a table: the plugin's module. The host keeps it
@@ -105,21 +160,26 @@ Windows device (`CON`, `COM1`, ...) and only regular files are read.
 | `plugin_load_budget_ms` | `load_budget_ms` | 250 | a main chunk, an eval, a test step |
 | `plugin_load_budget_instructions` | `load_budget_instructions` | 50000000 | |
 | `plugin_memory_mb` | `memory_mb` | 32 | each plugin's allocator refuses past it |
+| `plugin_gc_budget_ms`, `plugin_gc_pause`, `plugin_gc_full_fraction` | `gc_budget_ms`, `gc_pause`, `gc_full_fraction` | 1, 2, 0.75 | the collector never runs inside a handler; the host collects each plugin's heap once a frame (up to that many ms, when the heap has grown by that factor, or has reached 0.8 of the full collection's threshold), and in full at once past that fraction of the memory cap |
 | `plugin_fault_limit`, `plugin_fault_window` | `fault_limit`, `fault_window_s` | 5, 10 | that many faults in that many seconds disable a plugin |
 | `plugin_fault_cooldown`, `plugin_fault_revivals` | `fault_cooldown_s`, `fault_revivals` | 20, 3 | a shipped plugin disabled by faults loads again after that many seconds; at most that many revivals (cool-down or button) in 10 minutes |
+| `plugin_view_keep` | `view_keep` | 60 | a read no tick asked for in this many cuts leaves the tick's view ("Where Lua runs") |
+| `plugin_wait_warn_ms` | `wait_warn_ms` | 2 | a tick that made the game wait this long at a cut is logged, once in 10 s a plugin ("Where Lua runs") |
 | `plugin_watch_vsyncs` | `watch_vsyncs` | 30 | hot reload checks |
 
-What counts is the plugin's own time: the budget clock is the game
-thread's CPU time (Linux; Windows' thread times are too coarse, there it is
-the monotonic clock), so time the thread did not run (the OS gave the core
-to another process, a throttled CPU, a wait on the GPU) is never a plugin's,
-and the host's work inside every `rood` function (drawing, queries, a font
+What counts is the plugin's own time: the budget clock is the calling
+thread's CPU time on Linux (the game thread's; a tick's, the plugin thread's). Waiting for a core or for the GPU doesn't count.
+Windows uses the monotonic clock because its thread times are too coarse.
+The host's work inside every `rood` function (drawing, queries, a font
 baked, the renderer asked) is excluded, up to `plugin_host_budget_ms` a call
 (past that it counts, so a loop of costly calls still stops). RPC `budget
 {slow_call = {name, ms, plugin}}` makes a `rood` function that slow on the
 host's side (tests); `ROOD_LUA_SLOW_MS=N` logs every `rood` call slower than
 N ms (wall clock), with its name. The over-budget message gives the plugin's
 time and the host work excluded.
+On platforms using the monotonic clock, a time-only cutoff interrupts and
+logs the call. Only instruction overruns and script errors count toward
+disabling a plugin there.
 
 Once a call is over budget, every following instruction fails until the
 call returns, so `pcall` cannot keep a runaway alive. The C loops a
@@ -156,20 +216,23 @@ it reads (its storage, `rood.storage.read`) can change what it does
 without a new hash, which a reviewer of its code can see. Revoking takes the functions away at once (the plugin
 reloads). Every elevated call is logged (`<plugin_data>/audit.log`).
 
-| Capability | M0 | Functions |
+| Capability | Available | Functions |
 |---|---|---|
 | `fs.read`, `fs.read:<folder>` | yes | `rood.fs.read`, `exists`, `list`: the plugin's folder and the granted folders |
 | `fs.write`, `fs.write:<folder>` | yes | `rood.fs.write`, `remove` |
 | `net:<host>`, `exec`, `memory.read`, `memory.write`, `flags.write`, `native` | declared only | exist when granted and refuse: "not available in this version" |
-| `game.pause`, `camera`, `post`, `ui.hide`, `capture`, `input.capture` | the photo mode foundation | below ("Photo mode foundation"); not elevated |
-| `dev.tools` | yes | `rood.imgui`, `rood.dev.window`, `rood.dev.rpc` (below, "Developer tool windows"); not elevated; in dev mode declared is granted |
+| `game.pause`, `camera`, `post`, `ui.hide`, `capture`, `input.capture` | yes | below ("Photo mode foundation"); not elevated |
+| `dev.tools` | yes | `rood.plugins.list()`, `rood.plugins.set_enabled(id, on)` | every plugin found (`id name description optional enabled state`), and the switch (shipped plugins only; the target must be `optional`): settings.cfg's `plugin_enabled`, applied at the next safe point without a restart |
+| `rood.game.effect.check/run(name, args)` | the core's named effects a menu action may request ("Menu extensions") |
+| `rood.game.workshop_screen.*` | the game's own pieces a workshop screen drives ("Menu extensions", `menu.workshop_screen`): `open`, `stats(kind, raw)`, `category(kind)`, `panels(on)`, `sort_open`, `sort_poll`, `sorting`, `sort_value`, `sort_criteria`, `frame`, `prompts` |
+| `rood.imgui`, `rood.dev.window`, `rood.dev.rpc` (below, "Developer tool windows"); not elevated; in dev mode declared is granted |
 
 The photo mode's capabilities are not elevated: they need their grant (tied
 to the code's hash, as every grant) but not `plugins_elevated`, and a shipped
 plugin (`pc/plugins`) has the ones it declares. `rood.plugin.elevated` is
 true only for an elevated grant.
 
-The grant dialog comes with the menus; in M0 grants are made with RPC
+There is no grant dialog; grants are made with RPC
 `lua {action "grant"}` (dev mode) or by editing `settings.cfg`.
 Write grants refuse folders containing the active settings file (or the default
 `pc/user/settings.cfg`), shipped/user plugin roots, or the plugin-data root,
@@ -189,7 +252,7 @@ checks are not a defense against another process racing filesystem changes.
 | `rood.log/warn/error(...)` | to the log and the console |
 | `rood.version`, `rood.api_version` | |
 | `rood.plugin` | `id, name, version, dir, data_dir, shipped, capabilities, granted, missing, elevated` |
-| `rood.on(event, fn) -> handle`, `rood.off(handle)`, `rood.emit(event, payload) -> count` | `fn(payload, sender)`: sender is the emitting plugin's id (nil for the core's events), since a plugin may emit in another's namespace (a request); plugins emit namespaced events (`my.plugin/changed`); core events: `tick {vsync, game_time}`, `frame {dt, real_time}`, `plugin.loaded/unloaded {id}`, `registry.changed {kind, id, action}`, `unload` (to the plugin itself), `input.action {name, device}` (a port action's button pressed, whatever captures the input: `photo`, bind_key_photo F12 / bind_pad_photo back+dpup; device `keyboard` or `pad`), `plugin.recovered {reason, by}` (to a plugin loaded again after a fault disable), `photo.released {what, reason}` (to its owner: below) |
+| `rood.on(event, fn) -> handle`, `rood.off(handle)`, `rood.emit(event, payload) -> count` | `fn(payload, sender)`: sender is the emitting plugin's id (nil for the core's events), since a plugin may emit in another's namespace (a request); plugins emit namespaced events (`my.plugin/changed`); core events: `tick {vsync, game_time}`, `frame {dt, real_time}`, `plugin.loaded/unloaded {id}`, `registry.changed {kind, id, action}`, `unload` (to the plugin itself), `battle.targets {count, action, hidden, direct}` (the battle's target list is ready: "Battle targeting"), `input.action {name, device}` (a port action's button pressed, whatever captures the input: `photo`, bind_key_photo F12 / bind_pad_photo back+dpup; `fps_camera`, bind_key_fps_camera / bind_pad_fps_camera, none by default; device `keyboard` or `pad`), `plugin.recovered {reason, by}` (to a plugin loaded again after a fault disable), `photo.released {what, reason}` (to its owner: below) |
 | `rood.timer.after/every(seconds, fn[, {clock = "real"}]) -> id`, `rood.timer.cancel(id)` | game time by default (stops while paused) |
 | `rood.clock.game()`, `rood.clock.real()` | seconds |
 | `rood.registry.register(kind, id, data[, {after, before, group}])`, `get`, `list(kind[, {group}])`, `remove`, `kinds()` | ids in the plugin's namespace (`<plugin id>/<name>`); `after`/`before`: ids or `group:<name>` |
@@ -199,6 +262,7 @@ checks are not a defense against another process racing filesystem changes.
 | `rood.menu.page{...}`, `action`, `remove`, `pages`, `rows`, `actions`, `generation` | the Option screens' pages (below) |
 | `rood.game.pause/resume/paused`, `rood.camera`, `rood.post`, `rood.ui`, `rood.capture`, `rood.input` | the photo mode foundation (below), each with its grant |
 | `rood.imgui`, `rood.dev.window/window_open/remove_window/rpc` | developer tool windows (below), the dev.tools grant |
+| `rood.battle.targets/state/select/attack/begin_attack/action_mode` | the battle's target list ("Battle targeting", below) |
 
 ## HUD: claims and drawing
 
@@ -217,27 +281,29 @@ decides how it looks. The kinds:
 | `notice` | a line of the port's own news: the save state slots' ("Saved to slot 3", `pc/src/savestate_notice.cpp`; never the classic flavour) | `slot` (the save state slot, 0 none), `corner` (which of its corners goes on `x, y`: 1, its top middle), `unit` (game pixels per layout unit of the menus, 720 high) |
 | `name_window` | the action's name in text box 7 (vs_battle_displaySceneMessage: a band across the bottom); an event, never claimed: the game draws it | `index` (the action, `vs_main_actions`), `message` (the scene message: 11 a technique's name, 12 a spell mastered, ...) |
 | `gauges` | the classic look's only (claimed with `{flavour = "classic"}`; the modern look hides the status display): the status display's HP / MP / RISK gauges, their digits and labels, or RISK ZERO (5BF94.c vs_battle_drawBattleHud's `_renderStatBar` calls); up whenever the field is (no show) | `hp`, `max_hp`, `mp`, `max_mp`, `risk` (Ashley's HUD record), `slide` (vs_battle_hudSlideOffset: the display sliding up, 0x80000 a step of 8 pixels in its high half) |
-| `actor_word` | the classic look's only (the modern look: the game's own): a word over an actor in the label loop (2842C.c): MISS (func_8009506C) or a combat label, the ailments' and buffs' words (func_80095258, with a lowered stat's arrow); the game decides which and when (no show) | `word` (`miss`, `label`), `label` (the combat label: vs_battle_statusLabelLayouts's index), `lowered` (a lowered stat's word: no slide, the arrow), `age`, `call_x`, `call_y` (where the loop placed it) |
+| `actor_word` | the classic look's only (the modern look: the game's own): a word over an actor in the label loop (2842C.c): MISS (vs_battle_drawLockedFloatingLabel) or a combat label, the ailments' and buffs' words (vs_battle_drawActorStatusLabel, with a lowered stat's arrow); the game decides which and when (no show) | `word` (`miss`, `label`), `label` (the combat label: vs_battle_statusLabelLayouts's index), `lowered` (a lowered stat's word: no slide, the arrow), `age`, `call_x`, `call_y` (where the loop placed it) |
 | `timer` | the classic look's only: the time attack's timer (5BF94.c `_renderTimer`, while `vs_battle_lowerScreenUiState` is 1: the game decides; no show) | `text` (the game's string, mm:ss:hh: 59:59:99 at most), `minutes`, `seconds`, `hundredths` (as it shows them), `call_x`, `call_y` (128, 200) |
-| `emote` | the classic look's only: an emote over an actor (2842C.c func_80095C18: the balloon with one to three dots, the shout's '!', the heart, the surprise strokes, '?' alone; an off-screen actor's arrow, func_8009651C); the game decides which, where and when (no show; a far actor's sprite stays the game's) | `draw` (`balloon`, `arrow`), `emote` (the kind, 1..7), `side` (0..5: the balloon and the way it faces), `z` (its depth: the slot `unk4 + z` words, the kind's own layer), `direction` (the arrow: 1 left, 2 right, 4 up, 8 down and pairs), `actor`, `call_x`, `call_y` (the actor's place on the screen; the arrow's clamped) |
-| `text_frame` | the classic look's only: a text box's frame, the talk bubbles' and the information box's shapes (5BF94.c vs_menu_drawTextBoxFrame, in func_800CB83C), the box's entries of the text boxes' own ordering table; the game opens, sizes and closes it (no show) | `box` (0..7), `box_x`, `box_y`, `box_w`, `box_h` (its place and size this frame, the zoom included), `shape` (the frames' table), `flip`, `tail` (the speaker's part) |
-| `text_band` | the classic look's only: a text box's band across the screen, the name window's (5BF94.c func_800CD158: the picture behind darkened row by row, black past it, the action's icon once settled); the game opens and closes it (`rood.dev.show("name_window")` shows one) | `box`, `top` (grown from the top), `edge` (the rows grown), `lines`, `settled`, `icon` (the box's icon field) |
-| `box_text` | the classic look's only: a text box's text as the game's printer sets it this frame (5BF94.c `_printVariableWidthFont`: its glyphs, recorded as it sets them; the typewriter, pages, the continuation arrow, sounds and button reads stay the game's) | `box`, `glyphs` (6 integers a glyph, in the order set: code, font table, colour style, x, y, brightness; one table, reused), `value` (the glyphs' count) |
+| `emote` | the classic look's only: an emote over an actor (2842C.c vs_battle_drawActorMarker: the balloon with one to three dots, the shout's '!', the heart, the surprise strokes, '?' alone; an off-screen actor's arrow, vs_battle_drawDirectionalGroundMarker); the game decides which, where and when (no show; a far actor's sprite stays the game's) | `draw` (`balloon`, `arrow`), `emote` (the kind, 1..7), `side` (0..5: the balloon and the way it faces), `z` (its depth: the slot `unk4 + z` words, the kind's own layer), `direction` (the arrow: 1 left, 2 right, 4 up, 8 down and pairs), `actor`, `call_x`, `call_y` (the actor's place on the screen; the arrow's clamped) |
+| `text_frame` | the classic look's only: a text box's frame, the talk bubbles' and the information box's shapes (5BF94.c vs_menu_drawTextBoxFrame, in vs_menu_updateTextBoxes), the box's entries of the text boxes' own ordering table; the game opens, sizes and closes it (no show) | `box` (0..7), `box_x`, `box_y`, `box_w`, `box_h` (its place and size this frame, the zoom included), `shape` (the frames' table), `flip`, `tail` (the speaker's part) |
+| `text_band` | the classic look's only: a text box's band across the screen, the name window's (5BF94.c vs_menu_drawInformationBoxBackdrop, laid out by the renderer's one box record pc_info_box_emit from the real viewport: a feather of opacity to black from the picture, black past it across the whole view, the action's header once settled; the look's numbers are the `info_box_*` settings); the game opens and closes it (`rood.dev.show("name_window")` shows one) | `box`, `top` (grown from the top), `edge` (the rows grown), `lines`, `settled`, `icon` (the box's icon field) |
+| `box_text` | the classic look's only: a text box's text as the game's printer sets it this frame (5BF94.c `_printVariableWidthFont`: its glyphs, recorded as it sets them; the typewriter, pages, the continuation arrow, sounds and button reads stay the game's) | `box`, `glyphs` (7 integers a glyph, in the order set: code, font table, colour style, x, y, brightness, align: how the printer set its line; one table, reused), `value` (the glyphs' count) |
 | `image` | the classic look's only: a portrait or still (5BF94.c vs_render_drawGimLayer: New Game's opening cards; its tiled drawer, vs_render_gimLayerDrawRoutines[0]: the other drawers, the credits' wipes and such, stay the game's until a scene the gate plays shows them); the game decides (no show) | `image` (0..2), `drawer`, `clut` (its CLUT word) |
-| `target_row` | the classic look's only: a row of the targeting list (58578.c func_800C1DC4: a part's name by the raw printer on its plate, a gradient with a black shadow), in the slot the game linked it into (`vs_scratch.unk8 + 8`, the selected `+ 4`); the targeting decides which rows, their slide and the plate's fade (no show) | `text` (the name as the game's string: `#` right-aligns), `call_x`, `call_y` (the row's place, the list's offset in y), `selected`, `fade` (the plate's step 0..8, before the game steps it), `bank` (its colours: 0, 1) |
-| `target_line` | the classic look's only: the selected row's leader lines (58578.c func_800C1DC4's func_800C16FC, on the left half func_800C1A40: from the part's point to the row, swept in by their age; from age 18 a second behind), in `vs_scratch.unk8`; the targeting decides (no show) | `call_x`, `call_y` (the line's start: the part's point projected), `row_x`, `row_y` (the row's place), `age` (the sweep: the row's unk3) |
-| `target_marker` | the classic look's only: the area target's marker (58578.c func_800C28AC: three sprites of the field UI page, one pulsing; with the pitch free, the brackets' two quads), slot -4; the targeting decides (no show) | `call_x`, `call_y` (the point projected), `lock` (the call's arg1: the pitch locked, no brackets, the other sprites), `step` (the pulse's brightness step, 0..15) |
-| `menu_row` | the classic look's only, and only in the screens the gate tours (Items, MENU3, and the Option screen, MENU8; every other menu screen keeps the game's drawing, no element, until its tour is green; the same for `menu_cursor`, `menu_command`, `menu_tabs`, `menu_background`): a row of MAINMENU's shared frame (58EC.c `_renderMenuItems`' emit, every menu screen's: its window, label, counts, icons, scroll arrow; its slide stepped by the game first), in `vs_scratch.unk8 - 4 .. + 12` (the row icon at `+ 4`); one element per row (0..39) | `row` (a copy of the record before the emit: `id, state, x, y, w, background, gradient, scrollable, selected, unselectable, button, icon, color, invert, material, outset, page, count, max`), `call_x`, `call_y` (its place) |
-| `menu_cursor` | the classic look's only: the menus' pointing hand (`vs_mainMenu_renderCursor`), in `vs_scratch.unk8`; also BATTLE's hand (5BF94.c `vs_battle_drawCursor`: the same packets, colour 0, at x 180) on Setup's and Loot's Yes / No and row menus (MENUC, MENUB; hud_bridge.c `BATTLE_CURSOR_SCREENS`: not Battle Abilities, Data, the rename grid or the battle command list yet) | `call_x`, `call_y`, `step` (its pulse, 0..15), `color` (0, 1: its CLUT) |
-| `menu_command` | the classic look's only: the command title's sprite (`_renderMenuCommand`: OPTIONS and the others), in `vs_scratch.unk8` | `action` (1..6), `call_y` (its slide) |
-| `option_value` | the classic look's only: a row's value in our Option pages (`pc/src/ui/classic_options.c` draw_values, the game's menu font and gauge: ON / OFF, a choice between arrows, a slider, a binding's or an info's text, a link's arrow, a note), in `vs_scratch.unk8 - 4` and `+ 8`; one element per visible row; `classic_options.c` stays its fallback | `option` (`row, kind, enabled, focused, index, right, lit, other, gap, bar_colour, bar_width, fill, link, upper, window_x, value, on, off, label`: what the page draws it from, its numbers rood.options' `M.style`), `call_x` (the value column), `call_y` |
+| `target_row` | the classic look's only: a row of the targeting list (58578.c vs_battle_drawSphereTargetLabel: a part's name by the raw printer on its plate, a gradient with a black shadow), in the slot the game linked it into (`vs_scratch.frontOt + 8`, the selected `+ 4`); the targeting decides which rows, their slide and the plate's fade (no show) | `text` (the name as the game's string: `#` right-aligns), `call_x`, `call_y` (the row's place, the list's offset in y), `selected`, `fade` (the plate's step 0..8, before the game steps it), `bank` (its colours: 0, 1) |
+| `target_line` | the classic look's only: the selected row's leader lines (58578.c vs_battle_drawSphereTargetLabel's vs_battle_drawRightTargetLabelLink, on the left half vs_battle_drawLeftTargetLabelLink: from the part's point to the row, swept in by their age; from age 18 a second behind), in `vs_scratch.frontOt`; the targeting decides (no show) | `call_x`, `call_y` (the line's start: the part's point projected), `row_x`, `row_y` (the row's place), `age` (the sweep: the row's unk3) |
+| `target_marker` | the classic look's only: the area target's marker (58578.c vs_battle_drawSpherePositionCursor: three sprites of the field UI page, one pulsing; with the pitch free, the brackets' two quads), slot -4; the targeting decides (no show) | `call_x`, `call_y` (the point projected), `lock` (the call's arg1: the pitch locked, no brackets, the other sprites), `step` (the pulse's brightness step, 0..15) |
+| `menu_row` | the classic look's only, and only in the screens the gate tours (Items, MENU3, and the Option screen, MENU8; every other menu screen keeps the game's drawing, no element, until its tour is green; the same for `menu_cursor`, `menu_command`, `menu_tabs`, `menu_background`): a row of MAINMENU's shared frame (58EC.c `_renderMenuItems`' emit, every menu screen's: its window, label, counts, icons, scroll arrow; its slide stepped by the game first), in `vs_scratch.frontOt - 4 .. + 12` (the row icon at `+ 4`); one element per row (0..39) | `row` (a copy of the record before the emit: `id, state, x, y, w, background, gradient, scrollable, selected, unselectable, button, icon, color, invert, material, outset, page, count, max`), `call_x`, `call_y` (its place) |
+| `menu_cursor` | the classic look's only: the menus' pointing hand (`vs_mainMenu_renderCursor`), in `vs_scratch.frontOt`; also BATTLE's hand (5BF94.c `vs_battle_drawCursor`: the same packets, colour 0, at x 180) on Setup's and Loot's Yes / No and row menus (MENUC, MENUB; hud_bridge.c `BATTLE_CURSOR_SCREENS`: not Battle Abilities, Data, the rename grid or the battle command list yet) | `call_x`, `call_y`, `step` (its pulse, 0..15), `color` (0, 1: its CLUT) |
+| `menu_command` | the classic look's only: the command title's sprite (`_renderMenuCommand`: OPTIONS and the others), in `vs_scratch.frontOt` | `action` (1..6), `call_y` (its slide) |
+| `option_value` | the classic look's only: a row's value in our Option pages (`pc/src/ui/classic_options.c` draw_values, the game's menu font and gauge: ON / OFF, a choice between arrows, a slider, a binding's or an info's text, a link's arrow, a note), in `vs_scratch.frontOt - 4` and `+ 8`; one element per visible row; `classic_options.c` stays its fallback | `option` (`row, kind, enabled, focused, index, right, lit, other, gap, bar_colour, bar_width, fill, link, upper, window_x, value, on, off, label`: what the page draws it from, its numbers rood.options' `M.style`), `call_x` (the value column), `call_y` |
 | `menu_tabs`, `menu_background` | the classic look's only (toured in Items): the tab arrows and L1 / R1 (`vs_mainMenu_renderTabNavigation`); the menu background (`_renderBackground`), its own slot | tabs: `mode`, `step`, `lit`; background: `fade` (0..16), `brightness`, `ot_slot`, `buffer` |
-| `items_category`, `items_status_button` | the classic look's only, on the Items screen (MENU3, currentMenu 4) and Loot's Organize inventory (MENUB, 12: items0.h, and its own copy of the strip, 260.c, hooked the same); the icons on Storage too (MENUD, 14: its own copy, 234.c `func_80103E24`, the dim icons in `unk4 - 12`): its eight category icons (items0.h `_renderItemCategory`'s loop: the others in `vs_scratch.unk4`, the selected one raised in `unk8` while highlighted, or handed to row 31 to draw; the tab arrows it calls are `menu_tabs`) and the STATUS strip (16C.c: the button's window, `vs_mainmenu_renderButtonBackground`, in `unk4 - 12`; the Square button and the word in `unk8`) | `items`: icons `step` (the loop's y: `animationStep * 8 - 16`), `slot` (the dim icons' layer: 0, MENUD's -12), `highlight`, `selected` (0..7, 7 the Manage page), `on_row` (the icon row 31 draws instead, -1 none); strip `row` (its slide), `state` (1 lit) |
-| `equip_stats`, `dp_pp_bars`, `gem_slots` | the classic look's only, on the screens whose tours cover them (hud_bridge.c `PANEL_SCREENS`): the stats panel and the bars on Items (its status views and Equip menus), Status (MENU4: a piece's detail, a part's stats), Setup (MENUC), Storage (MENUD's status views) and Loot (MENUB's Organize inventory); the gem slots on Items, Loot and Storage (MENUD's own copy, 234.c `_gripNavigation`, hooked the same): MAINMENU's stats panel (C48.c `vs_mainMenu_renderEquipStats` after its slide is stepped: ORG/EQP, RANGE and RISK, STR / INT / AGI or their ATTACK / DEFENSE names, each value and its equipped total, coloured by its threshold; `vs_scratch.unk4 - 24`) and DP / PP bars (`vs_mainMenu_renderDpPpBars` after its step: the words, maximum, slash and current value, the gauges; `unk4 - 12`); a grip's gem slots (items1.h `_gripStatusView`: the gem icon in `unk8 + 4`, `X     n` in `unk8`) | `equip` (`x, y` the panel's place, `known`, `range_risk` (shown), `range, risk, range_delta, subtype`, and per stat (1..3) `stat, threshold, base, total, accessory`: the values as the panel reads them), `bars` (`step, target` (1 DP, 2 PP), `dp, max_dp` (hundreds), `pp, max_pp`), `gems` (`count`) |
-| `stat_page` | the classic look's only, where the stats panel is (above): the class / affinity / type table of a status view, an Equip menu, Status's details, Setup's lists (C48.c `_renderStatPage` as `vs_mainMenu_drawClassAffinityType` calls it, sliding in: each row's name, value (comparing: the difference and `+` / `*`), its gauge of four shaded lines, frame and shading, the draw modes and shaded lines between, in `vs_scratch.unk4 - 12`; the Square button and the header CLASS / AFFINITY / TYPE in the text boxes' font, `unk4 - 16`) | `page` (`x_offset` (its slide, 0 or less), `page` (0 class, 1 affinity, 2 type), `enabled` (the pages' bits), `subtype`, `stats` (a copy of `vs_mainMenu_equipmentStats`, 0..63, as the game indexes it)) |
-| `ok_mark`, `storage_buttons`, `storage_counts`, `loot_capacities`, `discard_count` | the classic look's only, each on its screen (hud_bridge.c `PANEL_SCREENS`): the pulsing OK beside a menu's last choice (MENUC 168.c `_drawOk`: Setup's Assemble, Gems, Combine; MENUD 234.c `func_801089BC`: Storage's top menu; `vs_scratch.unk4 - 12`); Storage's button strip (MENUD `vs_menuD_exec`: two button windows in `unk4 - 12`, Square / Triangle / Cross and STATUS / CANCEL / END in `unk8`) and its counts (`func_80106464`'s `capacity / count` per category, in `unk8`: the strip's, below the bag's or the container's name, the last row the transfer list's; or the top menu's, `func_80106504`: GADGET BAG and CONTAINER side by side); Loot's capacities strip (MENUB 260.c `_displayInventoryCapacities`: GADGET BAG, each category's name, `/`, capacity and count, coloured by the row looked at; the GET / ALL / END windows, buttons and words); a misc item's discard amount (items1.h `_discardMenu`'s picker on Items, MENUD's copy on Storage: three digits in the text boxes' font, style 5, `unk8`) | `ok` (`x, y`, `level`: the pulse's grey, `(rsin(step * 8) >> 5) + 64`); `storage` (buttons: `x` the slide, `state` (bits 0..1 light STATUS, bit 2 dims END); counts: `layout` 0 the strip, 1 the top menu, `x` the strip's slide, `container` (0 the bag, 1 the container), `capacity[col][i]`, `count[col][i]` (col 1, 2: the bag's, the container's; i 1..7)); `loot` (`x` the slide, `controls`, `looking` (0 none, 1 the leave row, 2 an item), `all` (ALL lit), per category (1..7) `capacity`, `count`, `incoming` (what the item looked at adds)); `discard` (`count`, `x, y` the units' place) |
-| `file_menu`, `file_element` | the classic look's only, on the file menu: MENU7's (260.c `_drawFileMenu`, currentMenu 7: Data's SAVE / LOAD, the save list after Storage, the game over's LOAD) and the title's copy (TITLE 22C.c: the title's LOAD, the clear-data save after the ending), which draws **at once** (`DrawPrim` and `LoadImage`, no ordering table: `PC_CLASSIC_IMMEDIATE`, below): its frame in parts (`part` 0: the bottom band's two sprites, under the panels; 1: the band's three shaded rows, the caution sprite, the message's tile, the hand, the message, the screen's fade; 2: the background's two sprites, before the frame, on the title's screens and the game over's: `_drawFileMenuBg`) and each panel (`_drawFileMenuElement`: a card's or a file's: its shaded gradient and shadow tile, its words, and for a file the location picture with its CLUT swapped in and back, No. and the slot, the slot's words or the location's name, MAP %, SAVE, CLEAR, the clear badge, TIME, the HP / MP gauges and digits, the progress animations of a save or load). `d.anchor` and `d.layer` do nothing here: the packets are drawn where the game's would have been, in the game's order | `file_menu` (`part`, `x` (the frame buffer's, 0 or 320: the band's rows read it), `cursor_xy` (packed, 0 none), `cursor_color` (its saturation step, before the game steps it), `fade`, `arrow` (the printer's blink step before), `message` (its codes to 0xE7, nil none)); `file` (`id` 0..9, `x, y, w, h`, `selected`, `unavailable`, `outer`, `inner` (the blend steps as the draw uses them), `slot` (0..4 a file, 255 a card), `location`, `saving`, `arrow`; a file's `slot_state` (0 in use, 1 empty, 2 temporary, 3 saved), `map`, `saves`, `clears`, `hours, minutes, seconds`, `hp, hp_max, mp, mp_max`; `progress` (0 none, 1 processing at `progress_x`, 2 complete in `progress_colour`); the game's words as codes: `text` (the panel's, its 0xFA pairs, to 0xFF), `place`, `in_use`, `empty`, `fresh`; `cluts[1..2]` the two location CLUTs as `d.image_load` takes them) |
-| `menuf`, `menuf_load` | the classic look's only, on MENUF's screens (3B8.c, currentMenu 15: the congratulations, the time attack's start and end, the cube puzzle's start, end and quit; reached after a fight, or by RPC `menuf`) and, `menuf` only, the ending's MISSION COMPLETE screen (ENDING D4.c: the same leaves; its words, score, map completion and rank; not the picture under them): `menuf` a frame's sprites as the screen's drawing leaves make them (`_renderTextureFadeIn` and its CLUT, tint, pop-in and wipe kin from `src/renderTextures.h`, the stat wheel's lines and its two draw areas, the PRESS BUTTON prompt: its words by the raw printer in `unk8`, the rest in `vs_scratch.unk4 - 28`); `menuf_load` the screen's VRAM uploads, done **at once** (`PC_CLASSIC_IMMEDIATE`, below: the TIMs and CLUTs `_initMenu` loads, once, and the CLUT row the time attack's end and the cube puzzle's end and quit pulse every frame) | `menuf` (`screen` (the submenu: 0 congratulations, 1 / 2 the time attack's start / end, 4 / 5 / 6 the cube puzzle's start / end / quit; 16 the ending's MISSION COMPLETE), `prompt[1..2]` (the prompt's words: the game's codes), `calls[i]`: the frame's calls in order, each `op` (1 fade, 2 fade with its CLUT, 3 tint, 4 pop-in, 5 wipe, 6 a stat wheel's lines, 7 a draw area, 8 the prompt), `tex` (the picture's index, 255 none) and its `u, v, w, h`, `tpage`, `clut` as the game reads them, `x, y`, `a, b` (fade: the step, the CLUT; wipe: the wipe's edge; a draw area: its `w, h`; the prompt: its slide step, the blink timer), `colour1`, `colour2` (tint, pop-in, wipe: the two colour words, `r \| g << 8 \| b << 16 \| step << 24`)); `load` (`screen`, `phase` (0 `_initMenu`, 1 a frame), `uploads[i]`: `x, y, w, h` and `pixels`, the game's own pixels' handle for `d.image_load`) |
+| `items_category`, `items_status_button` | the classic look's only, on the Items screen (MENU3, currentMenu 4) and Loot's Organize inventory (MENUB, 12: items0.h, and its own copy of the strip, 260.c, hooked the same); the icons on Storage too (MENUD, 14: its own copy, 234.c `vs_menu_containerDrawCategoryIcons`, the dim icons in `unk4 - 12`): its eight category icons (items0.h `_renderItemCategory`'s loop: the others in `vs_scratch.depthOt`, the selected one raised in `unk8` while highlighted, or handed to row 31 to draw; the tab arrows it calls are `menu_tabs`) and the STATUS strip (16C.c: the button's window, `vs_mainmenu_renderButtonBackground`, in `unk4 - 12`; the Square button and the word in `unk8`) | `items`: icons `step` (the loop's y: `animationStep * 8 - 16`), `slot` (the dim icons' layer: 0, MENUD's -12), `highlight`, `selected` (0..7, 7 the Manage page), `on_row` (the icon row 31 draws instead, -1 none); strip `row` (its slide), `state` (1 lit) |
+| `equip_stats`, `dp_pp_bars`, `gem_slots` | the classic look's only, on the screens whose tours cover them (hud_bridge.c `PANEL_SCREENS`): the stats panel and the bars on Items (its status views and Equip menus), Status (MENU4: a piece's detail, a part's stats), Setup (MENUC), Storage (MENUD's status views) and Loot (MENUB's Organize inventory); the gem slots on Items, Loot and Storage (MENUD's own copy, 234.c `_gripNavigation`, hooked the same): MAINMENU's stats panel (C48.c `vs_mainMenu_renderEquipStats` after its slide is stepped: ORG/EQP, RANGE and RISK, STR / INT / AGI or their ATTACK / DEFENSE names, each value and its equipped total, coloured by its threshold; `vs_scratch.depthOt - 24`) and DP / PP bars (`vs_mainMenu_renderDpPpBars` after its step: the words, maximum, slash and current value, the gauges; `unk4 - 12`); a grip's gem slots (items1.h `_gripStatusView`: the gem icon in `unk8 + 4`, `X     n` in `unk8`) | `equip` (`x, y` the panel's place, `known`, `range_risk` (shown), `range, risk, range_delta, subtype`, and per stat (1..3) `stat, threshold, base, total, accessory`: the values as the panel reads them), `bars` (`step, target` (1 DP, 2 PP), `dp, max_dp` (hundreds), `pp, max_pp`), `gems` (`count`) |
+| `stat_page` | the classic look's only, where the stats panel is (above): the class / affinity / type table of a status view, an Equip menu, Status's details, Setup's lists (C48.c `_renderStatPage` as `vs_mainMenu_drawClassAffinityType` calls it, sliding in: each row's name, value (comparing: the difference and `+` / `*`), its gauge of four shaded lines, frame and shading, the draw modes and shaded lines between, in `vs_scratch.depthOt - 12`; the Square button and the header CLASS / AFFINITY / TYPE in the text boxes' font, `unk4 - 16`) | `page` (`x_offset` (its slide, 0 or less), `page` (0 class, 1 affinity, 2 type), `enabled` (the pages' bits), `subtype`, `stats` (a copy of `vs_mainMenu_equipmentStats`, 0..63, as the game indexes it)) |
+| `ok_mark`, `storage_buttons`, `storage_counts`, `loot_capacities`, `discard_count` | the classic look's only, each on its screen (hud_bridge.c `PANEL_SCREENS`): the pulsing OK beside a menu's last choice (MENUC 168.c `_drawOk`: Setup's Assemble, Gems, Combine; MENUD 234.c `vs_menu_containerUpdateTransferDirection`: Storage's top menu; `vs_scratch.depthOt - 12`); Storage's button strip (MENUD `vs_menuD_exec`: two button windows in `unk4 - 12`, Square / Triangle / Cross and STATUS / CANCEL / END in `unk8`) and its counts (`vs_menu_containerDrawCapacityCount`'s `capacity / count` per category, in `unk8`: the strip's, below the bag's or the container's name, the last row the transfer list's; or the top menu's, `vs_menu_containerDrawStorageCapacities`: GADGET BAG and CONTAINER side by side); Loot's capacities strip (MENUB 260.c `_displayInventoryCapacities`: GADGET BAG, each category's name, `/`, capacity and count, coloured by the row looked at; the GET / ALL / END windows, buttons and words); a misc item's discard amount (items1.h `_discardMenu`'s picker on Items, MENUD's copy on Storage: three digits in the text boxes' font, style 5, `unk8`) | `ok` (`x, y`, `level`: the pulse's grey, `(rsin(step * 8) >> 5) + 64`); `storage` (buttons: `x` the slide, `state` (bits 0..1 light STATUS, bit 2 dims END); counts: `layout` 0 the strip, 1 the top menu, `x` the strip's slide, `container` (0 the bag, 1 the container), `capacity[col][i]`, `count[col][i]` (col 1, 2: the bag's, the container's; i 1..7)); `loot` (`x` the slide, `controls`, `looking` (0 none, 1 the leave row, 2 an item), `all` (ALL lit), per category (1..7) `capacity`, `count`, `incoming` (what the item looked at adds)); `discard` (`count`, `x, y` the units' place) |
+| `file_menu`, `file_element` | the classic look's only, on the file menu: MENU7's (260.c `_drawFileMenu`, currentMenu 7: Data's SAVE / LOAD, the save list after Storage, the game over's LOAD) and the title's copy (TITLE 22C.c: the title's LOAD, the clear-data save after the ending), which draws **at once** (`DrawPrim` and `LoadImage`, no ordering table: `PC_CLASSIC_IMMEDIATE`, below): its frame in parts (`part` 0: the bottom band's two sprites, under the panels; 1: the band's three shaded rows, the caution sprite, the message's tile, the hand, the message, the screen's fade; 2: the background's two sprites, before the frame, on the title's screens and the game over's: `_drawFileMenuBg`) and each panel (`_drawFileMenuElement`: a card's or a file's: its shaded gradient and shadow tile, its words, and for a file the location picture with its CLUT swapped in and back, No. and the slot, the slot's words or the location's name, MAP %, SAVE, CLEAR, the clear badge, TIME, the HP / MP gauges and digits, the progress animations of a save or load). `d.anchor` and `d.layer` do nothing here (`d.edge` does: the piece is drawn held to that screen edge): the packets are drawn where the game's would have been, in the game's order | `file_menu` (`part`, `x` (the frame buffer's, 0 or 320: the band's rows read it), `cursor_xy` (packed, 0 none), `cursor_color` (its saturation step, before the game steps it), `fade`, `arrow` (the printer's blink step before), `hand_edge` (`"game"`, `"left"`, `"right"`: the edge the hand holds), `message` (its codes to 0xE7, nil none)); `file` (`id` 0..9, `x, y, w, h`, `selected`, `unavailable`, `outer`, `inner` (the blend steps as the draw uses them), `slot` (0..4 a file, 255 a card), `location`, `saving`, `arrow`; a file's `slot_state` (0 in use, 1 empty, 2 temporary, 3 saved), `map`, `saves`, `clears`, `hours, minutes, seconds`, `hp, hp_max, mp, mp_max`; `progress` (0 none, 1 processing at `progress_x`, 2 complete in `progress_colour`); `edge` (the edge the panel holds, a card or command bar's, a file's `"game"`); the game's words as codes: `text` (the panel's, its 0xFA pairs, to 0xFF), `place`, `in_use`, `empty`, `fresh`; `cluts[1..2]` the two location CLUTs as `d.image_load` takes them) |
+| `map_rooms` | the classic look's only, on the map screen (MENU5's `_renderMap`): the visited rooms' polygons, lines, markers and icons, drawn by the game's own room draw (`pc_menu5_map_rooms`) from the camera in the record; the present pass draws what it drew at the display's rate (`pc/src/ui_shapes.c`); the map's labels and the compass stay the game's. `d.map_rooms(yaw, pitch, distance, gx, gy)` runs it | `map` (`yaw`, `pitch` (game angles, 4096 a turn), `distance`, `gx`, `gy` (the screen pan), `epoch` (counts the jumps: a snap to a room, the scale)) |
+| `minimap` | the classic look's only, in the field (146C.c `vs_field_drawRoomScene`): the area map in the corner, its rooms, shapes and markers drawn by the game's own `vs_field_drawMinimapScene` (`pc_field_minimap_draw`) from the yaw in the record (`e.minimap.yaw`, `e.minimap.slide`: how far the map has slid in, 1 to 8; `d.minimap(yaw, slide)`); the present pass draws what it drew at the display's rate (`pc/src/ui_shapes.c`); its frame and drawing areas are the game's |
+| `menuf`, `menuf_load` | the classic look's only, on MENUF's screens (3B8.c, currentMenu 15: the congratulations, the time attack's start and end, the cube puzzle's start, end and quit; reached after a fight, or by RPC `menuf`) and, `menuf` only, the ending's MISSION COMPLETE screen (ENDING D4.c: the same leaves; its words, score, map completion and rank; not the picture under them): `menuf` a frame's sprites as the screen's drawing leaves make them (`_renderTextureFadeIn` and its CLUT, tint, pop-in and wipe kin from `src/renderTextures.h`, the stat wheel's lines and its two draw areas, the PRESS BUTTON prompt: its words by the raw printer in `unk8`, the rest in `vs_scratch.depthOt - 28`); `menuf_load` the screen's VRAM uploads, done **at once** (`PC_CLASSIC_IMMEDIATE`, below: the TIMs and CLUTs `_initMenu` loads, once, and the CLUT row the time attack's end and the cube puzzle's end and quit pulse every frame) | `menuf` (`screen` (the submenu: 0 congratulations, 1 / 2 the time attack's start / end, 4 / 5 / 6 the cube puzzle's start / end / quit; 16 the ending's MISSION COMPLETE), `prompt[1..2]` (the prompt's words: the game's codes), `calls[i]`: the frame's calls in order, each `edge` (`"game"`, `"left"`, `"right"`: the edge the piece it draws holds: the PRESS BUTTON prompt, the time attack's results' two blocks), `op` (1 fade, 2 fade with its CLUT, 3 tint, 4 pop-in, 5 wipe, 6 a stat wheel's lines, 7 a draw area, 8 the prompt), `tex` (the picture's index, 255 none) and its `u, v, w, h`, `tpage`, `clut` as the game reads them, `x, y`, `a, b` (fade: the step, the CLUT; wipe: the wipe's edge; a draw area: its `w, h`; the prompt: its slide step, the blink timer), `colour1`, `colour2` (tint, pop-in, wipe: the two colour words, `r \| g << 8 \| b << 16 \| step << 24`)); `load` (`screen`, `phase` (0 `_initMenu`, 1 a frame), `uploads[i]`: `x, y, w, h` and `pixels`, the game's own pixels' handle for `d.image_load`) |
 | `rename_grid`, `rename_box` | the classic look's only, on the rename grid (MENU8 21A0.c, currentMenu 8: Setup's Rename after Yes; a new weapon's name after Assemble): the grid (`_renderRenameMenu`, sliding in from the right: the Cross / Square / Triangle buttons and the pad's sprite in `unk8`; each command's bar of 12 shaded lines fading by its counter in `unk4 - 4`; the commands' words in the text boxes' font in `unk4 - 8`; the name typed and the character table in `unk8 + 4`; at rest the L1 / R1 arrows (their digits and letters by the raw printer, their sprites) and the name's window in `unk8`; the four shaded polygons of the background in `unk4 - 4`) and a highlight box on it (`_highlightSelection`: the character under the hand, the name's pen; a semi-transparent shaded polygon in `unk8`) | `rename` (`x_offset` the slide, 0 at rest; `fade[1..4]` the bars' counters, Insert first, 8 the command just chosen; `lit`, `step` the arrows' light and step; `name` its 20 codes, `commands[1..4]` (Insert, Delete, Back, OK) and `table[1..9]` (14 codes a row): the menu charset's codes, for `d.font_text`); `highlight` (`x, y, w, h`) |
 
 Every element: `kind, id, text, x, y, w, h` (the game's drawing's box in its
@@ -254,41 +320,48 @@ drawing is the claims'.
 
 | | |
 |---|---|
-| `rood.hud.claim(kind, fn[, {flavour}]) -> owner?` | the kinds of `rood.hud.kinds()` (not `name_window`); `fn(e, d)` draws each element of the kind on every presented frame; while the claim is honoured the game's packets for it are no-ops (the Travel prompt: its C++ drawing skipped). `flavour`: `"both"` (default), `"modern"` or `"classic"`, the looks it draws in. One owner per kind and look: a claim made for that look's flavour alone first, then the last in load order (a console sandbox after every plugin), with a warning |
+| `rood.hud.claim(kind, fn[, {flavour, at}]) -> owner?` | the kinds of `rood.hud.kinds()` (not `name_window`); `fn(e, d)` draws each element of the kind on every presented frame; while the claim is honoured the game's packets for it are no-ops (the Travel prompt: its C++ drawing skipped). `flavour`: `"both"` (default), `"modern"` or `"classic"`, the looks it draws in. `at`: accepted and not used (an older plugin's time function for the classic element's in-betweens). Per flavour: a classic draw runs once a game frame and has no in-betweens, so a third-party classic claim's drawing steps at the game's rate (the native presenters of `actor_word`, `gauges`, `menu_cursor`, `menu_command` and `menu_row`, which move between game frames, are granted to the shipped `rood.classic` alone); a modern draw runs in every presented frame's pass. One owner per kind and look: a claim made for that look's flavour alone first, then the last in load order (a console sandbox after every plugin), with a warning |
 | `rood.hud.release(kind)`, `rood.hud.kinds([flavour])`, `rood.hud.honoured(kind)`, `rood.hud.look()` | `kinds()`: the modern look's kinds (`kinds("classic")`: the classic look's, with `gauges`, without `travel` and `notice`, the port's own); `look()`: `"classic"` (ui_menus 0) or `"modern"` |
 | `rood.hud.typography(style, {...} \| nil)` | a ui_text style's fields (`font`, `size`, `stroke`, `tracking`, `stretch`, `slant`, `embolden`, ...: the `ui_text_<style>_<field>` settings) and ui_text's tunables (`word_space`, `edge_margin`, `popup_scale`, `descender_lift`: the `ui_text_<tunable>` settings, held through the style named) for this run, over the settings, never saved; nil gives the settings' back; dropped when the plugin unloads. What the classic look may change (with ui_text font) |
-| `rood.draw.style{...} -> style` (also `d.style`) | an immutable handle, parsed once (make styles at load): `font` (a ui_text style's font: `dialogue`, `menu`, `info`, `digits`, `status`, `labels`), `size` (em, game pixels), `cap` (instead of size: a capital H this tall), `color` (`0xRRGGBB` or `"#rrggbb"`), `alpha`, `stroke` (game pixels), `stroke_color`, `stroke_alpha`, `tracking` (em), `stretch`, `align` (`left`, `center`, `right`), `anchor` (`top`, `middle`: the capitals' middle, `baseline`, `bottom`); unknown fields and bad values raise; at most 256 at once (a collected handle lets its slot go) |
+| `rood.draw.style{...} -> style` (also `d.style`) | an immutable handle, parsed once (make styles at load): `font` (a ui_text style's font: `dialogue`, `menu`, `info`, `digits`, `status`, `labels`; or the modern menus' own, the modern pass's only: `theme_name`, `theme_label`, `theme_data`, their theme.json font files, which `d.text`, `d.fit` and `d.measure` raise on in the classic flavour), `size` (em, game pixels), `cap` (instead of size: a capital H this tall), `color` (`0xRRGGBB` or `"#rrggbb"`), `alpha`, `stroke` (game pixels), `stroke_color`, `stroke_alpha`, `tracking` (em), `stretch`, `align` (`left`, `center`, `right`), `anchor` (`top`, `middle`: the capitals' middle, `baseline`, `bottom`); unknown fields and bad values raise; at most 256 at once (a collected handle lets its slot go) |
 | `d.text(style, s, x, y[, color[, alpha]]) -> queued` | inside a draw function only; game coordinates (widescreen narrows them about the element's anchored edge, as the game's 2D) |
 | `d.fit(style, s, x, y, w, h[, color[, alpha]]) -> queued` | inside the box (its top-left at `x, y`): no larger than the style, smaller to fit its height and condensed to fit its width (`w` 0: any) with the outline kept in; across by the style's align, the capitals' middle on the box's |
 | `d.glyph(button, x, y, h[, style[, color[, alpha]]]) -> w`, `d.glyph_width(button, h)` | the button's prompt icon for the device used last (`l2` .. `left`, `travel`), `h` high, its left at `x`, its middle at `y`; the style's stroke outlines it; 0 when that device has none |
 | `d.rect(x, y, w, h, color[, alpha])`, `d.measure(style, s) -> w, h` | |
 | `d.gradient(x, y, w, h, color, color2[, vertical[, alpha]])` | `color` at the left (the top) to `color2` at the right (the bottom) |
+| `d.circle(cx, cy, r, color[, alpha[, width]])` | the modern pass only (raises in the classic flavour): a circle, `r` in panel pixels; `width` nil or 0 fills it, else an outline that wide. RPC `hud {stats}` lists it as `{"type":"circle", x, y, w}` (`w` the radius) |
+| `d.item_icon(kind, cx, cy, size, color[, alpha[, sub]])` | the modern pass only: the Items list's own icon (`kind` `weapon`, `blade`, `grip`, `shield`, `armor`, `gem`), centred, `size` pixels square; `sub` the part's category word (`"Helm"`: an armour row picks its limb icon by it). RPC lists `{"type":"icon", "kind", "sub", x, y, h}` |
+| `rood.draw.theme()` | the modern menus' live theme (tinted, at their opacity), read only, a new table each call: `colors` (`ground`, `panel`, `rule`, `rule2`, `bone`, `ash`, `dim`, `accent`, `accent_soft`, `gold`, `hp`, `mp`, `risk`, `up`, `down`: `0xRRGGBB`), `alpha` (the same names, 0..1), `sizes` (`tab_size`, `label_size`, `name_size`, `body_size`, `hint_size`, `margin_x`, `top`, `tab_height`, `row_height`, `rail_width`, `layout_min_w`: layout units of 1280 x 720 or 960 x 720; `focus_grow`: seconds), `fonts` (`name`, `label`, `data`: the style `font` values `theme_name`, `theme_label`, `theme_data`); nil where the menus are not linked |
 | `d.sprite(x, y, {page_x, page_y, bits, u, v, w, h, clut_x, clut_y, bgr?, set_page?, abr?}[, color[, alpha]])` | classic only: a VRAM rectangle allocated/linked by `vs_battle_setSprite` (page_x a multiple of 64, page_y 0 or 256, bits 4, 8 or 15; dimensions 0..256). `color` modulates it, white: as it is. Optional descriptor `bgr` overrides color with an exact GPU modulation word (0xBBGGRR, 0x80 full), preserving the game's colours without RGB conversion. `set_page=false` leaves the game's NOP before the sprite instead of setting a texture page, inheriting the preceding draw mode (default true). `abr` (0..3) the page's blending (the game's setTPage), for a semi-transparent sprite (`alpha` below 1). |
 | `d.option_text(text, x, y, colour[, {room, upper}])`, `d.option_width(text[, {room, upper}])`, `d.option_bar(x, y, fill, colour)` | classic only (option_value's): our Option pages' value text by their own draw (encoded as the page encodes it, capitals unless `upper` is false, cut to `room` pixels with `..`; colour 0 white, 1 lit, 3 grey; returns the pen), its width (nothing drawn), and a slider's gauge (`vs_battle_renderStatBar`, `fill` 0..64) |
 | `d.menu_int(value, x, y, word) -> x, y` | classic only: a number by MAINMENU's printer (`vs_mainMenu_renderIntColor`: its digits right to left from `x`, 8 pixels each, a `-` before a negative; `word` the PS1 colour word `0xBBGGRR`, 0x80 full); returns the pen the game's call returns (left of its last digit) |
 | `d.stat_bar(x, y, fill, colour)` | classic only: the game's gauge (`vs_battle_renderStatBar`, the HP / MP / RISK and DP / PP bars: `colour` 0..3 its table's, `fill` its width in pixels, 0..64 within its frame) at `x, y`, in the layer's slot |
-| `d.button_background(x, y, w, h)` | classic only: a button's window as MAINMENU draws it behind a button and its word (`vs_mainmenu_renderButtonBackground`: `h` shaded lines, the i-th from `x` to `x + w - i`, dark gold to near black, semi-transparent; the STATUS strip's), in the layer's slot (the game's: `vs_scratch.unk4 - 12`) |
-| `d.packet(w1[, w2 .. w15])` | classic only: one primitive of the game's own words (1..15 after its tag, which links it into the layer's slot as `vs_battle_addTile` and `vs_battle_insertTpage` link theirs): a line or tile (code and colour, place, place or size), a draw mode word (`0xE1...`), a shaded line (colour, place, colour, place), several in one tag as the game writes them (the rename grid's: a draw mode, a shaded line, a draw mode; a draw mode and a shaded four-point polygon; the file menu's panel: a draw mode, a tile and a shaded polygon, 12). In an immediate draw (`file_menu`, `file_element`) each is drawn at once, in the order made, as `DrawPrim` draws one |
+| `d.button_background(x, y, w, h)` | classic only: a button's window as MAINMENU draws it behind a button and its word (`vs_mainmenu_renderButtonBackground`: `h` shaded lines, the i-th from `x` to `x + w - i`, dark gold to near black, semi-transparent; the STATUS strip's), in the layer's slot (the game's: `vs_scratch.depthOt - 12`) |
+| `d.draw_run(mode, after[, primitive[, primitive]])` | Classic only. Submit up to two primitives together at the current layer. Pass a draw mode value or `nil` for `mode` and `after`. Each primitive has a `kind` (`tile`, `sprite`, `line`, `quad` or `area`) and a `vertices` list of `{x, y, bgr, u, v}` arrays. Rectangles take `w` and `h`, textured shapes take `page` and `clut` (sprites use the run's mode as their page), and boolean options are `shaded`, `textured`, `semi` and `raw`. MENU7 draws runs immediately in call order. |
 | `d.image_store(x, y, w, h)`, `d.image_load(x, y, w, h, pixels)`, `d.image_restore()` | classic only: VRAM transfers (a rectangle of 1..1024 pixels): read into the draw's own buffer (`StoreImage`), uploaded from `pixels` (a string of `w * h` 16-bit pixels, little-endian: a record's CLUT, `e.file.cluts[i]`; or a record's upload handle, `e.load.uploads[i].pixels`: the game's own pixels as its range recorded them, any size, `w, h` the upload's; `LoadImage`), the last read put back. In an immediate draw each is done in its place among the packets (the file menu's CLUT swap for a location picture: read the CLUT row, upload the picture's, the sprite, put it back) and compared as the game's are (an upload by its rectangle and a hash of its pixels, a read by its rectangle); elsewhere done at once, as the draw is made |
 | `d.text_glyph(code, x, y, advance)` | classic only, immediate draws: the next packet is a printer's glyph `code` (the menu charset's) set at `x, y` with the printer's `advance`, reported to ui_text as the game's printer reports its own (`pc_text_glyph`: its line layout with the upgraded font, the button roles' glyph); `code` -1 a space (the pen moved, nothing drawn) |
 | `d.font_text(s, x, y, style[, step]) -> x`, `d.font_width(s, x) -> x` | classic only: `s` (the menu charset, `vs_encode`; or a table of the charset's codes as a record gives them, 0..0xE6, at most 64) in the text boxes' font by the game's printer (`vs_battle_printVariableWidthFontChar` after `vs_battle_setFontStyle(style)`: the header of the class / affinity / type table), from `x` along `y`; `step` (1..64) moves the pen that far a glyph whatever its width (the rename grid's table and words); returns the pen after it. `d.font_width`: that pen, nothing drawn |
 | `d.menu_row([{x, y, w}])` | classic only (menu_row's): the row the element recorded drawn by the game's own emit (58EC.c, through `pc_mainmenu_render_row`) on a copy of its record; `x, y` (its place) and `w` (its window's width, 0..255) replace the record's when given |
-| `d.quad(x, y, w, h, {page_x, page_y, bits, u, v, w, h, clut_x, clut_y, bgr?, raw?, abr?, corners?, uvs?}[, alpha])` | classic only: a textured four-point polygon (POLY_FT4) as the label loop builds its numbers and buffs (2842C.c func_80094B0C, func_8009695C: setPolyFT4, setXY4, setUV4, setTPage, setClut, AddPrim): `x, y` its top-left, `w x h` on the screen; the descriptor's `u, v, w, h` its texels (their own size: a quad may squash them); `bgr` the colour word (`0xBBGGRR`, `0x80` full; default `0x808080`), `raw = true` the texture unmodulated (setShadeTex 1), `abr` the page's blending (0..3), `alpha` below 1 semi-transparent. `corners = {x0, y0, .. x3, y3}` (from `x, y`, in the packet's vertex order) with `uvs = {u0, v0, .. u3, v3}`: each corner and its texel given (a mirrored balloon, a turned arrow); `w, h` and the texel rectangle are then unused |
+| `d.menu_item{x, y, w, text, icon, material, selected, gradient, color, invert, background, count, max, scroll, outset, unselectable}` | classic only (a plugin's own screen's, `rood.draw.panel`): a menu row by the game's own emit (58EC.c, through `pc_mainmenu_render_row`, as `d.menu_row`) on a row built from the fields (the game's `vs_battle_menuItem_t`'s, idle at `x, y`) instead of a recorded one: the row's window, its words (UTF-8 in the menu charset, at most 31 glyphs; the game's row printer, so ui_text upgrades it as the game's), the item icon (`icon`: the row icon number: a blade's category, a shield 15, armour's limb + 14; the combine title's 24) and material mark (`material` 1 Wood .. 7 Damascus), the counts. `selected` 1 with `gradient` 7 is the lit row (the teal title bar: `w` 164, `background` 8, the title icon; the blue list rows: `w` 151 at x 169; the list's heading: `w` 165 at x 155, `color` 1 yellow). `w` 0..255; text, icon and the rest left out are 0. `unselectable` 1 draws the row unavailable, its words in the game's dim blue-grey as Setup shows outside a workshop (with `color` 0); `scroll` 1 / 2 the game's scroll-up / scroll-down arrows; `count` the number at the row's right end; a field not listed raises |
+| `d.information(text)` | classic only: the information box's words (the band under INFORMATION, where every menu screen describes itself) by the game's own routine (`vs_mainmenu_setInformationMessage`: 96 glyph bytes, two lines of about 44), set when `text` changes (the box types them out again for each set; it is not set in the images between two game frames); `\n` splits the lines. The plugin draws no text of its own there |
+| `d.quad(x, y, w, h, {page_x, page_y, bits, u, v, w, h, clut_x, clut_y, bgr?, raw?, abr?, corners?, uvs?}[, alpha])` | classic only: a textured four-point polygon (POLY_FT4) as the label loop builds its numbers and buffs (2842C.c vs_battle_drawActorValueLabel, vs_battle_drawEquipmentStatChange: setPolyFT4, setXY4, setUV4, setTPage, setClut, AddPrim): `x, y` its top-left, `w x h` on the screen; the descriptor's `u, v, w, h` its texels (their own size: a quad may squash them); `bgr` the colour word (`0xBBGGRR`, `0x80` full; default `0x808080`), `raw = true` the texture unmodulated (setShadeTex 1), `abr` the page's blending (0..3), `alpha` below 1 semi-transparent. `corners = {x0, y0, .. x3, y3}` (from `x, y`, in the packet's vertex order) with `uvs = {u0, v0, .. u3, v3}`: each corner and its texel given (a mirrored balloon, a turned arrow); `w, h` and the texel rectangle are then unused |
 | `d.frame(x, y, w, h, {box, shape, flip?, tail?})` | classic only: a text box's frame by the game's own routine (vs_menu_drawTextBoxFrame) on a copy of box `box` (0..7: it links into that box's entries of the text boxes' ordering table): its place, size, shape, flip and tail as given, the rest the box's. The vector talk bubbles (`ui_bubbles vector`, an option) redraw it as they redraw the game's |
-| `d.band(box, {top, edge, lines, settled?, icon?})` | classic only: a text box's band across the screen by the game's own routine (func_800CD158, the name window's) on a copy of box `box`: from the top or the bottom, `edge` rows grown, its lines, its icon when settled |
-| `d.char(code, x, y, font, style, brightness)` | classic only (box_text's): one glyph of the text boxes' font by the game's printer (vs_battle_printVariableWidthFontChar) in the element's box, its font table, colour style and brightness set for it; ui_text sets it as the game's (the dialogue and menu styles, `ui_text_layout`, `ui_text_bubble_align`: the settings stay the source) |
-| `d.plate(x, y, w, h, left, right, shadow_x, shadow_y, shadow_w, shadow_h)` | classic only (target_row's): a target row's plate as func_800C1DC4 builds it, one packet: a black tile (the shadow), then a dithered gradient across `x, y, w x h` from the colour word `left` to `right` (`0xBBGGRR`, `0x80` full) |
-| `d.leader(x0, y0, x1, y1, count, left)` | classic only (target_line's): a leader line by the game's own routine (func_800C16FC; `left` true: func_800C1A40) as func_800C1DC4 calls it: from `x0, y0` to `x1, y1`, `count` its sweep; in the kind's slot |
+| `d.band(box, {top, edge, lines, settled?, icon?})` | classic only: a text box's band across the screen by the game's box record (vs_menu_drawInformationBoxBackdrop -> pc_info_box_emit, the name window's) on a copy of box `box`: from the top or the bottom, `edge` rows grown (a fraction of a row moves the feather's edge by it), its lines, its icon when settled |
+| `d.char(code, x, y, font, style, brightness[, align])` | classic only (box_text's): one glyph of the text boxes' font by the game's printer (vs_battle_printVariableWidthFontChar) in the element's box, its font table, colour style and brightness set for it, `align` how the printer set its line (`box_text`'s seventh integer a glyph: 0 nothing said, 1 left, 2 centre, 3 right; a text box's justify code is centre, any other line left) so ui_text keeps a left line left however wide it is; ui_text sets it as the game's (the dialogue and menu styles, `ui_text_layout`, `ui_text_bubble_align`: the settings stay the source) |
+| `d.plate(x, y, w, h, left, right, shadow_x, shadow_y, shadow_w, shadow_h)` | classic only (target_row's): a target row's plate as vs_battle_drawSphereTargetLabel builds it, one packet: a black tile (the shadow), then a dithered gradient across `x, y, w x h` from the colour word `left` to `right` (`0xBBGGRR`, `0x80` full) |
+| `d.leader(x0, y0, x1, y1, count, left)` | classic only (target_line's): a leader line by the game's own routine (vs_battle_drawRightTargetLabelLink; `left` true: vs_battle_drawLeftTargetLabelLink) as vs_battle_drawSphereTargetLabel calls it: from `x0, y0` to `x1, y1`, `count` its sweep; in the kind's slot |
 | `d.image(image, drawer, clut)` | classic only (image's): a portrait or still by the game's own drawer (vs_render_gimLayerDrawRoutines[drawer], as vs_render_drawGimLayer calls it), in the kind's slot; the drawer's own widescreen placement (a full-screen still fills 16:9) applies as to the game's |
-| `d.window(x, y, w, h[, brightness])` | classic only: the game's text box window (its stone body, frame and shadow); brightness 1 a selected box, 0.5 the others |
+| `d.window(x, y, w, h[, brightness])` | classic only: the game's text box window (its stone body, frame and shadow); brightness 1 a selected box, 0.5 the others. It is the dialogue's box (speech, pick-up messages), not a menu piece: a screen that sits among the menus uses `d.menu_item` and `d.information` |
 | `d.cursor(x, y[, step])` | classic only: the menus' pointing hand, its brightness animation at `step` (0..15; default: the game's) |
 | `d.bar(x, y, value, max[, pool])` | classic only: the status display's bar (`hp`, `mp`, `risk`) filled value / max |
 | `d.text_raw(s, x, y, word[, typeset])` | classic only: the game's raw printer (`vs_battle_renderTextRawColor`: the status words, RISK ZERO) called as the game calls it: `s` as given (`$` centres it on `x`, `#` right-aligns, the game's narrow blanks), `word` the PS1 colour word (`0xBBGGRR`, `0x80` full); `typeset` how ui_text sets it: `{style = "status", blanks = "one" \| "each", keep_on_screen, screen_w, margin, word_space}` (fields left out: ui_text's defaults, its settings) |
-| `d.layer(slot \| nil)`, `d.layer("unk8", bytes)` | classic only: the ordering-table slot the commands that follow link into, as the game names its slots: bytes from `vs_scratch.unk4` (-64..64, a multiple of 4: the status words' -16, the gauges' bars and labels -12, their digits -16); `"unk8", bytes` `vs_scratch.unk8` plus bytes (-64..64, a multiple of 4: a menu row icon's + 4); nil the kind's own (an emote's: its actor's depth slot, `unk4 + z` words, resolved per element). `"unk8"` resolves `vs_scratch.unk8` at the draw, also for shadow-slot identity and OT sorting (not a guessed offset). A slot draws its packets in the order of the commands (the game's: the reverse of its calls) |
+| `d.edge(where)` | classic only: the screen edge the commands that follow hold in 16:9: `"left"`, `"right"`, `"game"` (the game's own placing) or `"element"` (the draw's, `d.anchor`'s, the default). A piece of a draw that holds its own edge: in a draw made through the ordering table its packets and items are anchored as a range of their own inside the draw's, in a draw made at once (the file menu) they are drawn held to it. rood.classic's file menu, rename grid and MENUF use it |
+| `d.layer(slot \| nil)`, `d.layer("unk8", bytes)` | classic only: the ordering-table slot the commands that follow link into, as the game names its slots: bytes from `vs_scratch.depthOt` (-64..64, a multiple of 4: the status words' -16, the gauges' bars and labels -12, their digits -16); `"unk8", bytes` `vs_scratch.frontOt` plus bytes (-64..64, a multiple of 4: a menu row icon's + 4); nil the kind's own (an emote's: its actor's depth slot, `unk4 + z` words, resolved per element). `"unk8"` resolves `vs_scratch.frontOt` at the draw, also for shadow-slot identity and OT sorting (not a guessed offset). A slot draws its packets in the order of the commands (the game's: the reverse of its calls) |
 | `d.value(font, x, y, value) -> x, y`, `d.digit(font, x, y, digit)` | classic only: the HUD's digits (`vs_battle_renderValue`: the rightmost at `x, y`; font 0 small, 1 large, 2 the separator (value 0: the DP / PP slash); returns the pen the game's call leaves) and one digit (`_renderDigit`; font 2 the separator) |
 | `d.xy(x, y, delta) -> x, y` | the game's packed position arithmetic: `x, y` packed as the game packs them plus `delta` written as the game writes its steps (`56 \| (-8 << 16)`), so x's carry or borrow reaches y as in the game |
 | `d.anchor(where)` | where the draw's commands sit in 16:9: `"left"`, `"right"`, `"centre"`, `"element"` (its own, the default), `"game"` (classic only: placed as the game's own 2D is, no anchor of its own: widescreen's edge extension and cover guesses as for the game's packets; the text boxes' frames and band use it so 16:9 looks as today), `"screen"` (a panel's: the picture's square pixels, 240 high; not in the classic flavour); in the classic flavour the range is placed exactly (`PC_ANCHOR_EXACT`: no edge extension, cover or side-paint guesses) |
 | `d.opacity(v \| nil)` (classic flavour) | the commands that follow are drawn at opacity `v` (0..1) over what is behind them (a fade: the field dimmed by a black `d.rect`, a picture coming in), not the PS1's half blend (`d.sprite`'s alpha); nil or 1: as they are. Drawn on the hardware renderers (2D at an opacity, setting `opacity_2d`); rood.classic's `menu_background` uses it for menu_fade plain |
+| `d.fade(y0, a0, y1, a1 \| nil)` (classic flavour) | the commands that follow draw at an opacity (0..1) that runs from `a0` at screen line `y0` to `a1` at line `y1` (clamped beyond them): the edge of a window a row slides across (the game's own list-end fade is this); nil: whole. Hardware renderers only |
 | `rood.draw.panel(fn \| nil[, {classic = true}])` | the plugin's own layer over the picture (one a plugin; nil removes it): `fn(d, view)` every presented frame, in the modern pass whatever the look, after the HUD and the menus, whatever `rood.ui.hide` hides; `view`: `width` (240 times the picture's aspect), `height` 240, `aspect`, `look` (`classic`, `modern`), `flavour` (`modern`, or `classic`: below), `dt`. Coordinates are the picture's square pixels from its top-left (`d.anchor("screen")`, its default); the classic-only primitives raise. Never in a photo (captured before the overlay). A draw over its budget is drawn again next frame; one that raises an error stops it until the plugin sets it again or reloads (a shipped plugin's: for `plugin_fault_cooldown` seconds). While one is set its commands replace the HUD's in RPC `hud {stats}`'s last frame. **`{classic = true}`: the panel in the classic look is drawn by the game's own frame, with the classic primitives** (`view.flavour == "classic"`: `d.window`, `d.sprite`, `d.cursor`, `d.text_raw`, `d.glyph`'s button sprites, the game's fonts; below), and not in the modern pass; with the modern look on it is the modern pass's as before. Not a claim (nothing of the game's is suppressed; no packet parity); the game's 320 x 240 pixels (`view.width` 240 times the aspect: more in 16:9), placed from the left edge exactly (`d.anchor("left" \| "right" \| "centre")`, `"screen"` raises; the commands link where the menus' windows do, over the HUD, under nothing). It is drawn with the game's frame (30 Hz, `dt` the last presented frame's) and only where the game draws the field's ordering table (the field, battle, the original menus; not the title or a movie), never in a photo (its packets lie in the hidden game 2D layer). RPC `hud {stats}`: `panel_last` (its first 16 commands), `panel_packets` (`start`, `end`: the guest range of its packets in the last frame, for RPC `packets {start, end}`) |
 | `rood.dev.show(kind, {...})` | dev mode only (`ROOD_RPC` set or `ROOD_DEV=1`): in the field the game's own spawner (status: `timing`, `variant`; chain: `count`; buff: `slot`, `stat`, `value`, `sign`; damage on Ashley: `value`, `heal` or `sign`, `pool`, `stat`; travel: the prompt without a Circle of Magic; name_window: `index` (184), `message` (11), the game's own `vs_battle_displaySceneMessage`), held at `age` (10) until `rood.dev.clear([kind])` (`hold = false`: it plays out; a name window closes after 120 vsyncs); elsewhere a synthetic element (the name window's `text`) only modern claims draw. `rood.dev.list()` (with `drawn`, `suppressed`) |
 | `rood.dev.bench.save(name)`, `list()`, `load(name)`, `current()` | the gallery (below) |
@@ -354,9 +427,7 @@ the hard ceiling of each draw. No allocation per frame on the host's side
 256 classic commands and 4 KB), and the element tables, their parts and the
 query tables are reused, so a draw function that makes no strings makes no
 garbage. RPC `hud {stats}` reports it; hud_bench_smoke asserts it with
-rood.hud's five kinds held (measured 2026-10-19: 0.010 ms mean, 0.017 ms
-p99 a presented frame; classic 0.009 ms a game frame; 0 allocations a
-frame; the hot reload loop 0.3 s mean, under 0.5 s).
+rood.hud's five kinds held.
 
 ### Queries
 
@@ -368,13 +439,20 @@ read-only table per query per vsync (the same table until the next one, so
 
 | | |
 |---|---|
-| `rood.game.ashley()` | nil, or `{hp, max_hp, mp, max_mp, risk, str, int, agl, position = {x, y, z}, facing, battle, statuses = {{name, buff, seconds}, ...}}` (her HUD record and actor; `battle`: the weapon drawn; statuses as the Status screen lists them, in the game's words) |
+| `rood.game.ashley()` | nil, or `{hp, max_hp, mp, max_mp, risk, str, int, agl, position = {x, y, z}, facing, battle, statuses = {{name, buff, seconds}, ...}}` (his HUD record and actor; `battle`: the weapon drawn; statuses as the Status screen lists them, in the game's words) |
+| `rood.game.status_timings()` | Read-only map from timing ID to update count, after startup import. See [battle status timings](ContentCatalogs.md#battle-status-timings). |
+| `rood.game.status_rules()` | Read-only map of applicability masks and limb rules after startup. See [battle status rules](ContentCatalogs.md#battle-status-rules). |
+| `rood.game.break_art_learning()` | Read-only kill thresholds by weapon category and art index. See [Break Art learning](ContentCatalogs.md#break-art-learning). |
+| `rood.game.battle_ability_learning()` | Read-only total-kill thresholds by ability progression index. See [battle ability learning](ContentCatalogs.md#battle-ability-learning). |
+- `rood.game.item_catalog(group)` reads effective item names, help, or category boundaries by zero-based ID.
+- `rood.game.material_catalog()` reads effective combine stat modifiers and workshop material masks.
+- `rood.game.workshop_catalog()` reads effective workshop matrices and result fields by field ID.
 | `rood.game.mode()` | `title`, `attract`, `cutscene` (an event script), `menu` (the field menu or the modern menus), `battle`, `field`, or `none` (no room: loading) |
 | `rood.game.room()` | nil, or `{zone, room, area, name}` (the game's names) |
 | `rood.game.first_person()` | the first-person view |
 | `rood.game.menu()` | nil (no menu frame), or the classic menus' model (`pc/src/classic/menu_model.h`; battle builds): `{menu, screen, loaded, submenu, hidden, rows, cursor, command, command_next, fade, fade_in, info}`. `rows` are `vs_battle_menuItems`' live rows (`{id, state, x, y, w, background, target_x, target_y, selected, unselectable, invert, scrollable, gradient, anim, button, icon, outset, material, color, count, max, page, text, glyphs, sub}`: `text` decoded, `glyphs` the codes the game set); `cursor` MAINMENU's list (`{row, page, sub_menu, row_info, rows, list_open, list_row, row_offset, memory_row, memory_page}`); `info` text box 7 while it is up. A skin for the classic menus reads it; actions stay the game's |
 | `rood.game.paused()` | the photo mode's pause holds the game (or was asked for); `pause()` / `resume()` with the `game.pause` grant (below) |
-| `rood.game.inventory()`, `weapons()`, `shields()`, `armour()`, `accessories()`, `equipment()`, `workshop()`, `labels()`, `combine(a, b)`, `craftable()` | the player state: below |
+| `rood.game.inventory()`, `weapons()`, `shields()`, `armour()`, `accessories()`, `equipment()`, `workshop()`, `labels()`, `combine(a, b)`, `combine_key(a, b)`, `craftable()`, `storage()`, `storage_counts()` | the player state: below |
 
 ### Player state
 
@@ -398,9 +476,8 @@ record back afterwards. A weapon or shield not equipped is computed with
 `vs_battle_applyWeapon` / `Shield` as the Items screen computes it; their
 scratch block in the game's heap is put back too. A query leaves the game's
 memory and save state byte for byte as they were (`player_state_smoke`: the
-RPC `snapshot {action "hash"}` before and after). The container's records
-are not in it: they live in MENUD's storage, filled only while the Container
-screen runs.
+RPC `snapshot {action "hash"}` before and after). The bag queries do not
+list the container's records; `storage()` does, from the resident store.
 
 | | |
 |---|---|
@@ -411,8 +488,13 @@ screen runs.
 | `equipment()` | nil, or what each slot holds: `weapon` (a weapon as `weapons()`), `shield`, `right_arm`, `left_arm`, `head`, `body`, `legs` (armor), `accessory`; an empty slot is absent |
 | `workshop()` | nil (not in a workshop), or `{number, name, materials}`: the game's workshop number (`vs_battle_inWorkshop`, 1..6), the room's name, the materials it works (MENUC `_workshopMaterials`), as names |
 | `labels()` | the game's words for the keys below, in its order: `{classes, affinities, types}` (its sort menu's names: HUMAN .. EVIL, PHYSICAL .. DARK, BLUNT .. PIERCING) |
-| `combine(a, b)` | the result the game would produce, or nil and why: `a`, `b` two blades, two shields or two armor records (tables from these queries, or `{kind = "blade", record = 3}`; a weapon stands for its blade). Gives `{kind, first, second, allowed, why, result}`: `first` / `second` `{record, name}` (the result goes into the first's record, so the order matters), `allowed` whether the current workshop would do it (not in a workshop, or a material it does not work: `why`, the game's own line), `result` a part as the game would store it |
+| `combine(a, b)` | the result the game would produce, or nil and why: `a`, `b` two blades, two shields or two armor records (tables from these queries, or `{kind = "blade", record = 3}`; a weapon stands for its blade). Gives `{kind, first, second, allowed, why, result}`: `first` / `second` `{record, name}` (the result goes into the first's record, so the order matters), `allowed` whether the current workshop would do it (not in a workshop, or a material it does not work: `why`, the game's own line), `result` a part as the game would store it, `raw` that record as the game stores it (hex). `a` or `b` may also be a result table of an earlier `combine` (recognised by its `raw`; its record is the first's `first.record`), so a route of several combines is predicted step by step on copies: `combine(combine(b1, b2), b3)` is what the game would make by combining b1 and b2 for real and then that result with b3. Each call predicts against the live bag, and the caller tracks what its route has consumed: a result stands for its `first` and `second` records, and a call refuses (nil and why) an operand pair that shares a record (the same record twice, or a record the result's own combine used), but a record consumed two steps back is not remembered. `a` or `b` may also be a part of `storage()` (`storage = true`) or `template()` (`template = true`): the game's code runs on its `raw`, and its identity for the same-record guard is the negative of its store position (a stand-in: of 1000000 and its `record`), so it never equals a bag record; a result made with a stored part first has that identity in `first.record`, and its own index is the stand-in 1 until the part is fetched A forged `raw` cannot crash the game: the game's own recipe lookup bounds-checks every index a record's ids and materials form and refuses what it does not know |
+| `combine_key(a, b)` | what `combine(a, b)` makes, without the table: `name, material, allowed, raw, first, second, category` (the result's name, its material or nil, whether the current workshop would do it, the record as the game would store it in hex, the first's and the second's records as `first.record` / `second.record`, the result's class word or nil), or nil and why as `combine`. The same operands and rules; for a search that asks thousands of pairs (rood.crafting's planner) |
+| `storage_counts()` | the resident container's records and room per category, by the bag's names: `{weapons, blades, grips, shields, armor, gems, misc}` each `{count, capacity}` (capacity: the `container_capacity` setting), or nil and `"no_store"` |
+| `template(kind, id, material)` | a stand-in for an item the player does not own: the workshop's template row `id` (a blade's item id; a shield's or armour's subId) in `material` 1..7, every stat zero, as a part with `raw` and `template = true` (nil for no such template). Give a copy a `record` of your own, its identity in `combine`: the game's recipes read only a record's id, category and material, so a stand-in combined with real parts gives the real result's type and material (the planner's "Any weapon") |
+| `grip_fits(grip, blade)` | whether a grip (a bag part or its record, or a stored weapon's `grip`) fits a blade given by its `raw` (a `combine`'s, or a stored part's): the assemble check's rule, nil when it cannot say; a plan asks it before the new blade exists |
 | `craftable()` | every combination the Combine screen allows here (an empty list outside a workshop): every ordered pair of two blades, two shields, two armor records (not accessories) whose materials the workshop works, each as `combine` gives it |
+| `storage()` | the resident container's blades, shields and armour (accessories are armor records of kind `accessory`), in the store's order, or nil and `"no_store"` when the game holds no container for the journey. Read anywhere (not only on the Container screen), and without `rood.storage`. Each is a part with `storage = true`, `equipped = false`, `where = "storage"`, `record` its store position (1-based, in its category), `category` the container's category (0..6: 1 blades, 3 shields, 4 armour; the game's word for the part's class is `category_name`), and for a blade of a stored weapon `weapon`, that weapon's store position (loose blades have none): a plan that takes such a blade must fetch the whole weapon. for a shield or a weapon's blade, `stored_gems` the gems fetching it brings, and for a weapon's blade `grip` `{raw, gem_slots}` (its weapon's grip, a part `grip_fits` takes); `raw` its record as the game stores it (hex), what `combine` reads, so a route over stored parts is predicted exactly before the fetch. RPC `game_state` parts `storage` |
 
 A part (a record) has the fields its kind has:
 
@@ -436,6 +518,7 @@ A part (a record) has the fields its kind has:
 | `gem_slots` | weapon, grip, shield | (a weapon: its grip's) |
 | `weapon` | blade, grip, gem | the weapon record it is part of (absent: none) |
 | `shield` | gem | the shield record it is set in |
+| `raw` | blades, shields, armor, accessories | the record as the game stores it (hex): what the classic look's rows take their icon from; a bag part's is read by `combine` through its `record`, not its `raw` |
 | `equipped`, `where` | all but misc | worn, equipped, or part of the equipped weapon or shield; `where` `equipped` or `bag` |
 | `slot` | weapon, shield, armor, accessory | the slot it is equipped on (`equipment()`'s names) |
 | `quick` | weapon | its quick-swap slot (the port's weapon slots), absent: none |
@@ -453,9 +536,14 @@ preview, checks the state hash is unchanged, then the same combine on the
 original Combine screen: the record it stores is the preview's `raw`, byte
 for byte (blades and armor).
 
-`pc/plugins/rood.craftbook` (off by default) is the example: at a workshop
-it lists `craftable()` in a panel (`rood.draw.panel`, both looks), as a
-template with a setting, a timer, a module and tests.
+`pc/plugins/rood.crafting` (optional, off by default; turned on in Options >
+Plugins) is the shipped example: at a workshop it plans routes of several
+combines from `craftable()`, the bag and storage, and draws its screens with
+`rood.draw.panel` in both looks (`README.md` in its folder). It has a section per kind the game's Combine makes
+(Blades, Shields, Armor; L1 / R1 between them, Select the game's sort list, R2 "Any weapon" in each; Start hands over to the original Combine). The classic look is
+the menus' own pieces: the heading and the list's blue rows (`d.menu_item`), the hand, the words under INFORMATION
+(`d.information`), and, by `rood.game.workshop_screen`, the Items screens' category strip, the Equip screen's DP / PP gauges,
+class / affinity / type page and ORG / EQP numbers for the focused result, and the bag's own sort list.
 
 ### The gallery
 
@@ -523,24 +611,23 @@ rect, the metrics: the menus' font is 12 pixels high, the game's 320 wide).
 rood.draw.panel(function(d, view)
   if view.flavour == "classic" then
     d.window(8, 42, 200, 40, 0.5)                      -- the game's own window
-    d.fit(menu, "Craftbook", 16, 50, 184, 12)           -- the game's font
+    d.fit(menu, "Crafting", 16, 50, 184, 12)           -- the game's font
     local w = d.glyph("triangle", 16, 70, 14, menu)     -- the game's button sprite
     d.fit(menu, "Combine", 16 + w + 2, 64, 160, 12)
   else
     d.rect(8, 42, 168, 40, 0x0E1014, 0.8)               -- the modern panel
-    d.fit(label, "Craftbook", 12, 46, 160, 9)
+    d.fit(label, "Crafting", 12, 46, 160, 9)
   end
 end, { classic = true })
 ```
 
 Panels are new drawing, not claims: no kind is suppressed, nothing is compared
 by the parity gate, `rood.classic`'s claims are unaffected. See
-`pc/plugins/rood.craftbook`. The game side is one hook under `ROOD_PC` in
+`pc/plugins/rood.crafting` (`screens.lua`). The game side is one hook under `ROOD_PC` in
 `BATTLE.PRG/146C.c` vs_render_presentFieldFrame (before `DrawOTag`), `hud_bridge.c`
-`pc_hud_panels_classic`; the test is player_state_smoke's craftbook checks (the
-window's body is the game's textured quad with the window's CLUT, the text the
-menu font's glyph sprites, the prompt the button sprite, nothing of it in the
-modern pass or the modern look).
+`pc_hud_panels_classic`; the test is `crafting_screens_smoke` (`crafting_smoke.py --only craft_screens`:
+the screens' rows drawn in the classic and the modern look, nothing of the
+classic panel in the modern pass).
 
 ### The classic look in Lua: rood.classic (shipped, on)
 
@@ -581,12 +668,12 @@ game's raw printer), and what it may change is a table:
   share this kind but have separate stable keys. `pc_weapon_slots_label` is invoked
   exactly once in its original order; its weapon-mode names/markers and button-prompt
   side effects remain C, outside these ranges. No `rood.dev.show("ability_icons")`;
-- `look.buff`: WEAPON HUMAN +1 (2842C.c func_8009695C) as `d.quad`s of the field UI page: the
+- `look.buff`: WEAPON HUMAN +1 (2842C.c vs_battle_drawEquipmentStatChange) as `d.quad`s of the field UI page: the
   equipment's and the class or affinity's words (`slots`, `stats`: by word, the game's
-  `D_80069144` / `D_8006917C` texels), the colour words of a gain and a loss, the gaps, the sign's
+  `vs_battle_statChangeFirstWordRects` / `vs_battle_statChangeSecondWordRects` texels), the colour words of a gain and a loss, the gaps, the sign's
   and the small digits' cells, its layer (+8) and left-edge `place`. Its fields are `slot`, `stat`,
   `sign`, `value` and the read-only `rise` (the record's unk12: 10 for each buff shown after it);
-- `look.damage`: a number over an actor (func_80094B0C): the large digits' cells, the colour
+- `look.damage`: a number over an actor (vs_battle_drawActorValueLabel): the large digits' cells, the colour
   words by pool (`hp`, `mp`: a loss, a gain), the bounce by frame (the game's table; each digit to
   the left half the one before), and a stat's change (vs_battle_drawValueLabelCaption): its icon (the combat labels'
   texels by stat), its sign, the drift by half the age. Fields `value`, `sign`, `pool`, `stat`,
@@ -596,8 +683,8 @@ game's raw printer), and what it may change is a table:
   combat labels (`labels`: each its colour and pieces, the game's vs_battle_statusLabelLayouts; `pieces`, vs_battle_labelCaptionRects's
   texels; `colours`, vs_battle_statusLabelColors), their slide in and out, fade, held brightness, and a lowered
   stat's arrow (its cell stepping from age 15); layer -20, centred like the numbers;
-- `look.emote`: the emote balloons: the balloon's corners and texels by side (D_80068F04,
-  D_80068F64), the marks' offsets by side (D_80068F94, packed as the game adds them), the dots,
+- `look.emote`: the emote balloons: the balloon's corners and texels by side (vs_battle_markerFrameScreenCorners,
+  vs_battle_markerFrameTexCoords), the marks' offsets by side (vs_battle_markerIconOffsets, packed as the game adds them), the dots,
   '!', heart and '?' sprites, the off-screen arrow's eight points and its direction table; drawn in
   the actor's depth slot (the kind's own layer, `d.layer(nil)`), the arrow in -16;
 - `look.text_frame`: a text box's frame drawn with `d.frame` from the box's own fields (its
@@ -632,7 +719,7 @@ game's raw printer), and what it may change is a table:
 - `look.stat_page`: the class / affinity / type table: `rows` (per page the stats' offsets of its values, the
   compared and the equipped ones, its rows' extent), the columns (`name_x`, `value_x`, `diff_x`, `gauge_x`),
   the colours (`white`, `grey`, `up`, `down`), the gauge's `positive` / `negative` lines, `frame`,
-  `frame_light`, `shade`, `shade_dark`, the shaded `line` and the draw `modes` (`d.packet`), the `window`,
+  `frame_light`, `shade`, `shade_dark`, the shaded `line` and the draw `modes` (`d.draw_run`), the `window`,
   `button`, the `header` (its parts and which page each names, in `styles` + `font_style`: `d.font_text`). Its
   calls are recorded in the game's order and made last to first;
 - `look.ok_mark`: the OK mark (`word`, `grey` times the game's level, `layer`); `look.buttons`: the buttons'
@@ -654,21 +741,21 @@ game's raw printer), and what it may change is a table:
   and `far` at the bar's fade, the line `code` and the draw `modes` around each; `words`, `name`, `table`: places and
   steps in the text boxes' font, `style`, the name's `blank` skipped; `arrows`: the digits' and letters' places,
   `lit` / `dim`, the sprites' places, texels and CLUTs `clut_lit` / `clut_dim`; `window`: the name window's words;
-  `background`: its draw mode, colour words and `corners`), by `d.sprite`, `d.packet`, `d.font_text` (the record's
+  `background`: its draw mode, colour words and `corners`), by `d.sprite`, `d.draw_run`, `d.font_text` (the record's
   codes, a fixed step), `d.text_raw`; recorded in the game's order and made last to first. `look.rename_box`: the
-  highlight box (`mode`, `code`, `colour`), by `d.packet`;
+  highlight box (`mode`, `colour`), by `d.draw_run`;
 - `look.file_menu`: MENU7's file menu (`font`: its printer's page, CLUT row, cell, colour and draw mode, `widths` its
   advances as runs, the blank, the blinking arrow, the line step; `info`, `digits`, `hp_digits`: the save info's
   sprites and figures; `panel`: the gradient's colours by its blend steps; `gauge`; `picture`: the location
   pictures and the CLUT row they swap; `clear_badge`; `frame`: the band, its rows, the caution, the message tile, the
-  hand and its saturation steps, the fade; `progress`), by `d.packet`, `d.image_store` / `d.image_load` /
+  hand and its saturation steps, the fade; `progress`), by `d.draw_run`, `d.image_store` / `d.image_load` /
   `d.image_restore` and `d.text_glyph`; made in the game's order (an immediate draw: no table to reverse);
 - `look.menuf`: MENUF's screens' leaves (`layer` the sprites' slot; `semi`, `subtract` the pages' blending bits;
   `fade`: its steps, their grey unit, the grey after; `pop`: the flash greys by step, the settling steps toward
   `toward`, the dim CLUT below `dim`; `wipe`: the strips' width, the lit `edge`; `wheel`: the lines faded outside
   `top` .. `bottom` by `step` a line, drawn twice there (added, subtracted) by `faded_clut`, else by `clut`;
   `prompt`: its slide (`dx`, `steps` of `step`), its words' place and `colour`, the bobbing button (`look.buttons`'
-  sprite); `place`: the pictures and the prompt moved from the game's places), by `d.packet` (four-point textured
+  sprite); `place`: the pictures and the prompt moved from the game's places), by `d.draw_run` (four-point textured
   polygons, flat and shaded, the draw areas' two words) and `d.text_raw`, made last to first; `menuf_load` by
   `d.image_load` with the record's handles, in the game's order;
 - `look.menu_row`, `look.menu_cursor`, `look.menu_command` (and `menu_tabs`, `menu_background`):
@@ -690,8 +777,7 @@ game's raw printer), and what it may change is a table:
   numbers; a non-zero `dx` would be `place`). The parity
   gate's waivers (`pc/tests/classic/waivers.toml`) must list the same.
 
-Edit and save: the running game reloads it (measured: 0.19 s mean from the
-save to the first frame set with it at 60 Hz, 0.20 s max). From the REPL
+Edit and save: the running game reloads it. From the REPL
 (`pc/tools/rood_repl.py --plugin rood.classic`) `M.look.typeset.margin = 4`
 shows on a held word at the next frame; `M.draw.status` replaced draws from
 the next frame; saving the file brings its own back.
@@ -706,7 +792,7 @@ game draws until the plugin reloads), a kind's `hud_classic_<kind>` off,
 or Lua off: the game's own drawing (its typography ui_text's defaults,
 which keep the same fixes). Settings: `hud_classic_status`,
 `hud_classic_chain`, `hud_classic_gauges`, `hud_classic_figure`, `hud_classic_status_icons`, `hud_classic_battle_mode`, `hud_classic_ability_icons`, `hud_classic_buff`,
-`hud_classic_damage`, `hud_classic_actor_word`, `hud_classic_timer`, `hud_classic_emote`, `hud_classic_text_frame`, `hud_classic_text_band`, `hud_classic_box_text`, `hud_classic_image`, `hud_classic_target_row`, `hud_classic_target_line`, `hud_classic_target_marker`, `hud_classic_menu_row`, `hud_classic_menu_cursor`, `hud_classic_menu_command`, `hud_classic_option_value`, `hud_classic_menu_tabs`, `hud_classic_menu_background`, `hud_classic_items_category`, `hud_classic_items_status_button`, `hud_classic_equip_stats`, `hud_classic_dp_pp_bars`, `hud_classic_gem_slots`, `hud_classic_stat_page`, `hud_classic_ok_mark`, `hud_classic_storage_buttons`, `hud_classic_storage_counts`, `hud_classic_loot_capacities`, `hud_classic_discard_count`, `hud_classic_rename_grid`, `hud_classic_rename_box`, `hud_classic_file_menu`, `hud_classic_file_element` (all on); the Lua console's Bench toggles those of status, chain, buff, damage and gauges.
+`hud_classic_damage`, `hud_classic_actor_word`, `hud_classic_timer`, `hud_classic_emote`, `hud_classic_text_frame`, `hud_classic_text_band`, `hud_classic_box_text`, `hud_classic_image`, `hud_classic_target_row`, `hud_classic_target_line`, `hud_classic_target_marker`, `hud_classic_menu_row`, `hud_classic_menu_cursor`, `hud_classic_menu_command`, `hud_classic_option_value`, `hud_classic_menu_tabs`, `hud_classic_menu_background`, `hud_classic_items_category`, `hud_classic_items_status_button`, `hud_classic_equip_stats`, `hud_classic_dp_pp_bars`, `hud_classic_gem_slots`, `hud_classic_stat_page`, `hud_classic_ok_mark`, `hud_classic_storage_buttons`, `hud_classic_storage_counts`, `hud_classic_loot_capacities`, `hud_classic_discard_count`, `hud_classic_rename_grid`, `hud_classic_rename_box`, `hud_classic_file_menu`, `hud_classic_file_element`, `hud_classic_map_rooms` (all on); the Lua console's Bench toggles those of status, chain, buff, damage and gauges.
 
 **The parity gate** (`pc/src/classic/classic_parity.c`; plan §3). The
 hooks (`PC_CLASSIC`, `pc/src/classic/classic_hook.h`; `PC_HUD` is one)
@@ -736,7 +822,7 @@ record then gives each upload a handle that `d.image_load` takes in place of a s
 
 | RPC | |
 |---|---|
-| `packets {kind}` | a site's last capture (`status`, `chain`, `buff`, `damage`, `gauges`, `figure`, `status_icons`, `battle_mode`, `ability_icons`, `actor_word`, `timer`, `emote`, `text_frame`, `text_band`, `box_text`, `image`, `target_row`, `target_line`, `target_marker`, `menu_background`, `menu_command`, `menu_row`, `menu_cursor`, `menu_tabs`, `option_value`, `items_category`, `items_status_button`, `equip_stats`, `dp_pp_bars`, `gem_slots`, `stat_page`, `ok_mark`, `storage_buttons`, `storage_counts`, `loot_capacities`, `discard_count`, `rename_grid`, `rename_box`, `file_menu`, `file_element`, `menuf`, `menuf_load`, `status_panel`), normalised: each packet's words, kind, vertices, texels, CLUT, page, colour, the glyph it shows; in the parity mode the Lua draw's beside it. Sites capture from the first call |
+| `packets {kind}` | a site's last capture (`status`, `chain`, `buff`, `damage`, `gauges`, `figure`, `status_icons`, `battle_mode`, `ability_icons`, `actor_word`, `timer`, `emote`, `text_frame`, `text_band`, `box_text`, `image`, `target_row`, `target_line`, `target_marker`, `menu_background`, `menu_command`, `menu_row`, `menu_cursor`, `menu_tabs`, `option_value`, `items_category`, `items_status_button`, `equip_stats`, `dp_pp_bars`, `gem_slots`, `stat_page`, `ok_mark`, `storage_buttons`, `storage_counts`, `loot_capacities`, `discard_count`, `rename_grid`, `rename_box`, `file_menu`, `file_element`, `menuf`, `menuf_load`, `map_rooms`, `status_panel`), normalised: each packet's words, kind, vertices, texels, CLUT, page, colour, the glyph it shows; in the parity mode the Lua draw's beside it. Sites capture from the first call |
 | `packets {start, end}` | the packets of a guest range in allocation order |
 | `classic {parity, reset}` | per kind: frames compared, matched, mismatched (by field), skipped (why), the first difference with both packets |
 | `menuf {submenu, boss}` | tests: MAINMENU's screen 15 (MENUF) opened as BATTLE opens it after a fight, `vs_main_stateFlags.menuFSubmenu` set to `submenu` (0 the congratulations, 1 / 2 the time attack's start / end, 3 the heal bonus: nothing drawn, 4 / 5 / 6 the cube puzzle's start / end / quit) and, given, `timeAttackBoss` to `boss` (the course, 0..6); only in the field with Ashley free to act; `{opened}` |
@@ -774,12 +860,12 @@ sides), then one emoting actor moved through a grid of places beyond the view (i
 written each frame) for the off-screen arrow, all eight directions; state parity there for three
 kinds. The proof masks what a classic draw's later allocation moves: the primitive buffers, the
 ordering tables (the text boxes' private one, vs_menu_textBoxOrderingTables, too) and the packet pointer and its
-copies (D_800F1CC0, D_800F1BB8). The talk bubble's frame plays there too: the duke's
+copies (vs_field_roomPrimitiveRangeStart, vs_field_roomPrimitiveRangeEnd). The talk bubble's frame plays there too: the duke's
 bubble zooming in, every shape of the frames' table at each flip and tail (written into the
 open box), the next two lines' bubbles closing and opening; with `ui_bubbles vector` on, the
 vector bubbles verify rood.classic's frames as the game's. The name window's band: two whole
 lives, then held from the top and the bottom with one to four lines and each icon (its icon
-compared too: it links into `vs_scratch.unk8`); state parity holds it. The bubble's text at the
+compared too: it links into `vs_scratch.frontOt`); state parity holds it. The bubble's text at the
 opening: the duke's line, its box as other kinds (font table, colour style) and selections
 (brightness), the next line typed out glyph by glyph; state parity there; the name window's
 text, in the save room, is compared with its band. The target rows, in the save room with targeting up (no
@@ -799,18 +885,6 @@ default (drawn by rood.classic), the fallback (setting off, a raising
 draw, the plugin off) and state parity (from one mark, rood.classic
 drawing then the game: every vsync's state the same but the packets and
 the host clock: Oracle page digests). Reports `<out>/<kind>.json`.
-Result 2026-10-20: status 576 frames, chain 558, gauges 1192, 0
-mismatches; state parity 120 of 120 vsyncs. 2026-10-28: buff 2,103 frames
-(35 states), damage 1,224 frames (36 states), actor_word 1,920 frames (61
-states), timer 60 frames (14 states), emote 134 frames (44 states), text_frame 917 frames (146 states), text_band 216 frames (43 states), box_text 878 frames (6 states; and the
-name window's text in the save room, 124), image 717 frames, target_row 474 frames (37
-states), target_line 502 frames (36 states), target_marker 150 frames (15 states), 0 mismatches. The
-menus (`run_menus`, the game's Option screen: the list, the nine flyouts, our pages, Keep these
-settings?): menu_row 10,700 frames, menu_cursor 492, menu_command 1,507, option_value 2,791 (18 states), 0 mismatches;
-state parity 120 of 120 vsyncs at the list and as a page's rows come in. 2026-10-30, Items' own panels
-(`tour_items`, `tour_status_views`): items_category 4,672 frames, items_status_button 2,233, equip_stats 2,543,
-dp_pp_bars 1,673, gem_slots 386, stat_page 2,579 (81 states), 0 mismatches; state parity 120 of 120 at the Items
-list, a weapon's and a grip's status view.
 
 ## Photo mode foundation
 
@@ -847,49 +921,33 @@ silence), `"keep"` (the sound driver's ticks and the SPU go on in real time,
 nothing else of the game: the music and the sound loops play on, sounds
 already playing finish, no new one starts since the game's logic is held)
 or `"duck"` (kept, at `duck` 0..1 of the master volume, default 0.35). With
-several holders the quietest wins. Kept, the sound's RAM moves on while the
-rest of the game stays M's: each render first marks the moment again (so
-its rewind keeps the sound where it got to), the vsync and every other part
-of the digest stay, and on resume the game goes on with the music where it
-is (RPC `photo` `audio`, `audio_vsyncs`). The window, the overlay, Lua's frames
+several holders the quietest wins. When audio is kept, the sound state
+advances in real time and resumes from where it got to. Game logic and its
+vsync stay at the held boundary (RPC `photo` `audio`, `audio_vsyncs`). The window, the overlay, Lua's frames
 (`frame` events, `{clock = "real"}` timers), the post stack (the focus and
 auto exposure follow real time while held) and the RPC go on. Refused, with
-the reason, while it is not safe: loading (no room: a door, a movie), a room
-transition, memory card I/O (a card file open, the save screen). The title
-and the attract demo may be held.
+the reason, during loading without a room or memory card I/O (a card file
+open, the save screen). At the start of a room's outgoing fade, the last
+whole displayed room can still be held. Once that boundary has passed,
+entry waits for the transition to finish. The title and the attract demo
+may be held.
 
-What changes the picture while held (the camera, the hidden HUD and 2D) is
-drawn by a **render**: the game runs again, with nothing to see or hear (no
-presents, no audio, no Lua ticks, deterministic scanline timing so every
-render of M is the same, memory card writes refused, RPC requests waiting).
-A hold asked while the game runs is led: the game goes on live for
-`render_frames` game frames (4; RPC `photo {render_frames}`) from the vsync it
-was asked at (L; marked in `state_rewind.c`'s slot 2, the lead), the pad and the sticks it
-reads logged per vsync (boot_window.c, analog_move.c: the history), and then
-M is held (marked in the photo slot, 1; the RPC's `snapshot mark` slot is its
-own): about 67 ms after the ask. A render rewinds to L, replays those frames
-with the logged inputs until it reaches M, so its last picture is M's
-exactly, drawn by the photo camera; then M's mark is put back while the
-picture stays. So the game's state, its digest (RPC `snapshot hash`), its
-vsync and every `rood.game` query stay M's the whole time, and the first
-render shows what was on the screen when the hold began (a first render
-used to be the moment four frames on, so everything that moved shifted
-once). Normal play pays nothing: a mark is taken when a hold is
-asked, and the history is logged only during the lead. A hold the game cannot
-lead (asked while the RPC holds the game at a vsync, or the mark fails) is
-held at once and rendered as before: from M for `render_frames` frames, then
-back to it (RPC `photo` `history` says which). A render costs the CPU time of
-those frames, unpaced: about 5 ms (8 vsyncs). Renders
-need the hardware renderer and save states (x86); without them the camera
-and the hidden layers do not show while held (RPC `photo` says why).
-Resuming continues from M exactly. Each camera session also checkpoints its
-**original renderer presentation**: full-resolution live/replay colour,
-G-buffer and depth targets, the displayed rectangle and interpolation state,
-and deep copies of the native lists, palettes and referenced meshes. Camera
-finish (even if another owner keeps the game paused) and release of that
-session restore these, not a new render of M. The baseline is the picture
-at camera begin, including any earlier non-camera photo renders; it can be
-M-1 or an interpolated frame. The host poll allocates the checkpoint
+The hardware renderer draws camera moves and visibility changes from the
+held scene. It keeps the displayed frame’s room, models, material inputs,
+effect data, and ordering. Camera steps take zero game vsyncs and read zero
+game assets. Resuming continues from the held boundary. The renderer
+checkpoint includes the original colour, G-buffer and depth targets, the
+displayed rectangle and interpolation state. Camera finish restores the held
+view. Visibility choices from any active holder still apply.
+
+An explicit RPC rewind restores the scene saved with the mark. Photo mode
+can open at that boundary. Studio retains its native stage, model textures
+and pose while the game is held. The cutscene camera and capture use the
+same retained presentation as photo mode. When a seek to the first mark
+leaves the renderer without a scene, camera entry holds the first completed
+game draw from a ready room.
+
+The host poll allocates the checkpoint
 before the first borrowed render, outside budgeted Lua callbacks. Allocation
 failure releases the camera, emits `photo.released`, and reports `photo.error`
 without rendering a borrowed view. A renderer reconfiguration that
@@ -897,8 +955,8 @@ makes restoration incompatible is reported in `photo.error`, never silently
 claimed as an exact restoration. Loading or seeking to another game state
 discards the old presentation checkpoint and releases/notifies the camera
 owner (other pause owners remain held). The RPC `renders` counter counts
-completed presentation updates, including restoration; a restored image has
-`last_render_vsyncs: 0` because no game frames were simulated.
+completed presentation updates, including restoration. The hardware meter's
+`frames` counter measures game vsyncs independently of photo redraws.
 
 ### rood.camera
 
@@ -916,7 +974,7 @@ plugin's free camera sees the whole room").
 
 | | |
 |---|---|
-| `begin() -> true \| nil, why` | needs the game paused (or asked to be) and a room; starts at the game's camera (the same picture), the orbit's target on Ashley's middle (else 1500 units ahead) |
+| `begin() -> true \| nil, why` | needs the game paused (or asked to be) and a room; starts with the displayed game camera and its focal length, the orbit's target on Ashley's middle (else 1500 units ahead) |
 | `finish()` | releases the borrowed camera and redraws the held moment with the game's camera; when the last pause owner resumes, the original renderer presentation is restored exactly rather than regenerated from the later pause boundary |
 | `get() -> {position, target, yaw, pitch, roll, fov, collision}` | nil unless begun by this plugin |
 | `set{position, target, yaw, pitch, roll, fov, collision}` | any of them: `position` / `target` as `{x, y, z}` or `{x =, y =, z =}`; a target without yaw / pitch turns the camera to it; a position alone keeps the direction (the target moves along); `pitch` -89..89; `roll` (-180..180) is the game's own view roll (`vs_scratch.camera.angles.vz`); `fov` (5..120, vertical) scales the game's projection distance; `collision` keeps the eye in front of the room's solid surfaces between the target and it |
@@ -962,7 +1020,7 @@ site's packets made no-ops after the game ran them (claims' classic packets
 too), and the modern pass (Lua claims, the Travel prompt, the save state
 notice). `game2d`: the rest of the game's 2D in the field: the packets
 linked at the ordering table's first `game2d_slots` entries (35: the text,
-window and HUD layer, `vs_scratch.unk4` +- 16 entries; RPC `photo
+window and HUD layer, `vs_scratch.depthOt` +- 16 entries; RPC `photo
 {game2d_slots}`): text boxes, the name window, the minimap, targeting
 marks; and anywhere in the ordering table, the 2D anchored in the world:
 packets drawing from the battle page (VRAM (448, 256): the emote bubbles
@@ -1018,15 +1076,12 @@ plugin holds the game, Escape or Start gives every plugin's photo holds back
 
 ### RPC and the engine reload
 
-RPC `photo` (`pc/tools/rood_rpc.py`: `Game.call("photo")`): `phase`
-(`running`, `asked`, `held`, `rendering`), `owners`, `held_vsync`,
-`renders`, `last_render_ms`, `last_render_vsyncs`, `mark`, `error`,
-`camera` (owner and pose), `hidden`, `format`, `input`, `captures`; params
-`render_frames`, `game2d_slots`, `hud_words`, `hud_timer`, `actors_held`
-tune it. An engine reload
-(`build_boot.py --engine-library`) is refused while a render runs
-(`retry`); otherwise every hold is given back first (the state is M's) and
-the plugins, started again by the next library, ask again.
+RPC `photo` (`pc/tools/rood_rpc.py`: `Game.call("photo")`) reports the pause
+phase (`running`, `asked`, `held`), owners, vsync, presentation updates,
+render time, error, camera, visibility, format, input and captures. The
+`game2d_slots`, `hud_words`, `hud_timer` and `actors_held` parameters tune
+visibility. Before an engine reload (`build_boot.py --engine-library`),
+each owner gives back its hold.
 
 ### Example
 
@@ -1055,13 +1110,12 @@ end
 ### What the foundation lacks
 
 For the reference card (`rood.photo` below): no pose (Ashley's poses are the
-game's animations and a held moment is rewound after every render, so a pose
-is not something to set read-only; a pose picker needs an animation query
+game's animations; a pose picker needs an animation query
 and a way to hold a chosen frame), no shaped masks or borders for the format
 (crop and bars only), no LUT files shipped (`lut` takes a `.cube` path, and
 a plugin cannot list `pc/user/post/luts` without an `fs.read` grant). Missing
 as effects: photos above the window's resolution (`scale` > 1: needs an
-offscreen present at a larger size), lens distortion, halation, motion blur,
+offscreen present at a larger size), halation, motion blur,
 a light leak or frame overlay, and the modern HUD in photos (ImGui is not
 captured). The 2D the game draws as screen sprites (some particles, sky
 tiles) follows the camera only as the game draws it from the free camera.
@@ -1227,7 +1281,7 @@ Material editor" is Details > Material on that texture. The Outliner's
 "Surfaces and models" section lists the models drawn now and the surfaces
 inspected. View > View mode and the commands `view.mode.<name>` (lit, unlit,
 lighting, base_colour, vertex_colours, normals, roughness, metal, emissive,
-ao, wireframe; the four material ones are Vulkan only, lit on GL). RPC
+ao, wireframe; the four material ones need the Vulkan renderer). RPC
 `editor_inspect {action "pick" | "state" | "items" | "outliner" |
 "where_used" | "go" | "open_material" | "view_mode" | "view_modes", x, y |
 u, v | world, select, id, key, clut, zone, room, name}`: `pick` selects (unless
@@ -1256,7 +1310,7 @@ instance's texture where it is drawn now, with the planes' per-texel values
 and relief; lit like the room by default (`material_preview_room`: the
 strongest light at Ashley as the key, the game's room light as the ambient,
 times `material_preview_room_key` and `_room_ambient`, taken
-`_room_height` above her feet), else by its own light; the settings keys
+`_room_height` above his feet), else by its own light; the settings keys
 `material_preview_size`, `_light`, `_yaw`, `_pitch`, `_ambient`, `_swatch`,
 `_room`, `_room_key`, `_room_ambient`, `_room_height`, `_relief` (RPC
 `graphics`). RPC `material_instance {action "list" | "masters" | "get" |
@@ -1360,7 +1414,7 @@ re-reads the node and graph files.
   hidden layers, a capture's path rules and its event, input events with the
   held state and sticks, a raising handler, the host's notices, an unload
   giving everything back, a revoked grant; a panel (`rood.draw.panel`).
-- `pc/tests/run.py photo_foundation_smoke` (`--renderer gl` and `vulkan`):
+- `pc/tests/run.py photo_foundation_smoke`:
   the example plugin granted, then step by step from the REPL and its own
   session to the end (above).
 - `photo_engine_reload_smoke`: the same on the dev64 split build (built
@@ -1444,8 +1498,7 @@ Rows start at the live value (so entering changes nothing); a filter's grade
 writes the rows on its keys (a starting point the rows then change).
 
 Not offered, and why: a Pose row (the game has no pose system, and Ashley's
-animation is game state: a paused moment is rewound after every render, so
-changing it is not read-only); borders inside the photo
+animation is game state, not something a read-only camera changes); borders inside the photo
 (the capture crops to the format; the bars' colour is for the live view);
 naming presets (no text entry on a pad: they are named after their content).
 
@@ -1470,7 +1523,7 @@ Guides row's first value); the page also shows the binding.
 
 Tests: its Lua tests (`tests/photo_test.lua`, in `lua_smoke`: where it
 opens, the tabs' rows, keys and ranges, the choices, the settings and page)
-and `photo_mode_smoke` (`--renderer gl` and `vulkan`): in the save room,
+and `photo_mode_smoke`: in the save room,
 the button refused in the field menu; F12 enters; the tabs by L1 / R1 and
 E and rows of each read back live (a dimmed row, the f-stops, a filter's
 strength, units, Square, R, Select, a preset saved and loaded); the camera
@@ -1498,7 +1551,7 @@ option is a catalog row plus a line of Lua.
 rood.menu.page{ id = "tweaks", title = "Tweaks", help = "Small things.",
   after = "rood.options/gameplay",          -- or before; ids or "group:<name>"; or parent = a page id
   rows = {
-    "widescreen",                           -- a catalog key
+    "view_aspect",                          -- a catalog key
     { setting = "aspect", label = "Fill", help = "How it fills.", where = "classic" },
     { define = "fast", kind = "toggle", default = false, label = "Fast" }, -- rood.settings.define in place
     { setting = "plugin:other.plugin/speed" }, -- another plugin's: greyed while it is not loaded
@@ -1514,7 +1567,7 @@ rood.menu.action("clear", function() rood.storage.set("seen", {}) end, { help = 
 
 | | |
 |---|---|
-| `rood.menu.page(t) -> id` | defines (or, again, redefines in place) a page `"<plugin id>/<id>"`. `id`: a slug (1-32 of a-z 0-9 _ -); `title` 1-24 characters the game's font has (`vs_encode`); `help`; `after` / `before` (ids, local names, `group:<name>`) or `parent` must name pages that exist; `group` defaults to `plugins` (after every core page; `system` is the shipped pages'); `rows` at most 64, 16 pages a plugin. A row is a key or a table with exactly one of `setting`, `define`, `header`, `page`, `action` (or `help` alone: a help line), plus `label`, `help`, `where` (`classic`, `modern`, `all`), `preview` (true / false: the row offers a preview; default the setting's own, every Graphics setting and Brightness). A setting must be in the catalog (the plugin's own defined first; another plugin's is allowed); `define` takes `rood.settings.define`'s spec, with `kind` `toggle` / `choice` / `slider` for `type`. Errors raise in the plugin; text the font lacks in labels and help is a warning (shown as `?` in the classic look) |
+| `rood.menu.page(t) -> id` | defines (or, again, redefines in place) a page `"<plugin id>/<id>"`. `id`: a slug (1-32 of a-z 0-9 _ -); `title` 1-24 characters the game's font has (`vs_encode`); `help`; `after` / `before` (ids, local names, `group:<name>`) or `parent` must name pages that exist; `group` defaults to `plugins` (after every core page; `system` is the shipped pages', except those of an `optional` plugin, which sit with the plugins by default, next to Options > Plugins); `rows` at most 64, 16 pages a plugin. A row is a key or a table with exactly one of `setting`, `define`, `header`, `page`, `action` (or `help` alone: a help line), plus `label`, `help`, `where` (`classic`, `modern`, `all`), `preview` (true / false: the row offers a preview; default the setting's own: every choice, toggle and slider except those that change only the menus or the next start, and a risky display change). A setting must be in the catalog (the plugin's own defined first; another plugin's is allowed); `define` takes `rood.settings.define`'s spec, with `kind` `toggle` / `choice` / `slider` for `type`. Errors raise in the plugin; text the font lacks in labels and help is a warning (shown as `?` in the classic look) |
 | `rood.menu.action(name, fn[, {label, help}]) -> id` | `"<plugin id>/<name>"`, run in the plugin's sandbox under its budget when the player picks its row (an error: the plugin's fault) |
 | `rood.menu.style{ classic = {...}, confirm = {...} } -> values` | the Option screens' look and feel (`pc/src/ui/option_style.h`; fields `<group>_<name>`): the classic page layout (`row_x`, `row_w`, `value_x`, `uppercase`, `toggle_gap`, `bar_colour`, `bar_width`, `lit`, `other`, `help_width`, `help_seconds`, `help_lines`) and `confirm.seconds`. Only `rood.options` sets it (its `M.style` table; the C defaults are the same values); back to the defaults when it unloads; RPC `options {style}` tries values live. No argument: the values |
 | `rood.menu.remove(id) -> bool`, `rood.menu.pages()`, `rood.menu.rows(id[, where])`, `rood.menu.actions()`, `rood.menu.generation()` | own pages only; every listed page (`id, title, help, source, group, parent, depth`); a page's rows a screen shows now (`id, form, kind, label, help, text, enabled, reason, page, where, preview`); the core actions (`plugin_ok`) and plugins' (`owner`); the page model's change counter |
@@ -1527,18 +1580,37 @@ apply and save at once) asks "Keep these settings?" in both screens: it
 applies at once, settings.cfg keeps the old value until it is kept, and it
 reverts by itself after `confirm.seconds` (`pc/src/display_confirm.h`).
 
-**Preview.** A row that offers one (`preview`) says "Hold SQUARE: preview."
+**Preview.** Every choice, toggle and slider offers one by default (`preview`;
+the settings catalog opts out the few whose change shows only in the menus or
+from the next start, and the risky display changes). Such a row says "Hold SQUARE: preview."
 after its help (both screens). While it is focused and Square is held the
 menu steps aside (`pc/src/ui/option_peek.c`): the classic screen's 2D layer
 (its windows, text, information box) and the HUD, or the modern shell, are
-hidden, so the live 3D view shows the value; Left / Right still change it
-and a small readout at the bottom names the row and its value; releasing
+hidden (an Interface row keeps the HUD: its change shows there; the classic
+screen hides only the draws its menu printers tag as the menus', wherever they lie), so the live 3D view shows the value; Left / Right still change it
+and a small readout at the bottom names the row and its value (drawn over the
+picture, `hud_draw.cpp pc_option_peek_draw`, in the typography the page sets
+its row labels in: the classic look's in the ui_text menu style, at the game's
+menu capitals' height, `ui_preview_label_cap`/`_margin`/`_color`; the modern
+look's in the theme's name font at the row-label size; RPC `options` and
+`ui_menu` report `peek_font`); releasing
 Square brings the menu back as it was. The game stays paused under the menu
 (the field does not move) while the 3D view is redrawn every frame (lighting,
-occlusion, post; lens blur is allowed during the preview). The classic menu
-draws no dimming layer: the field looks darker under it because the game
-holds its effects while a menu is open (torch flames and their glow lights),
-and that stays so in the preview. See-through walls only fade when Ashley is
+occlusion, post; lens blur is allowed during the preview). What darkens the
+field under a menu is the game's own dim of the room: opening a command menu
+scales the room's three palettes (CLUT slots 0 to 2) down to three quarters
+less a little (`vs_main_transformClutSlot` mode 13), which roughly halves the
+picture, glow lights included (they are read from the dimmed texels); the
+game's restore puts them back on close. It is not a layer of the menu's, and
+the held lights and flames are drawn as in play. During the preview that dim
+fades out over `ui_preview_fade` seconds (default 0.2; 0 at once; settings
+key, the dev tools slider "Option preview: dim fade", RPC `settings
+{apply: "ui_preview_fade 0.5"}`) and back in on release: the host commits the
+room's palettes `peek_level` of the way back to the base palette the game
+restores to (`main.c vs_main_commitClut`, `option_peek.c pc_option_peek_level`;
+the game's own palettes are not touched, and a room that is not dimmed
+is not changed). RPC `options` (classic) and `ui_menu` (modern, in `system`)
+report `peek_level`. See-through walls only fade when Ashley is
 hidden, so its help says to stand behind something first. RPC `options`
 (classic) and `ui_menu` (modern) report `peek` and each row's `preview`.
 
@@ -1565,6 +1637,200 @@ in the catalog: the classic Option screen has its own rows for them. With it
 off, broken or without Lua, `option_pages.cpp` builds the same pages from each
 catalog row's home page; `lua_menu_probe` checks they are equal row for row
 and its Lua tests check every catalog row is on exactly one page.
+
+## Menu extensions
+
+A plugin adds to the bag's menus and the loot through three registry kinds (`rood.registry.register`: ids `<plugin id>/<name>`,
+ordered by `after` / `before`, gone when the plugin unloads) and asks the core for effects by name. The design: the registry holds
+data (a label, a help line) and the plugin's own functions; vanilla rows stay the core's, named for the relations as `core/<id>`
+(`core/use`, `core/search`, `core/discard`, `core/discard_all`, `core/sort`, `core/move`); the plugin's functions are queries (state,
+read only) and actions; an action changes the game only by requesting a core effect, which the core validates and executes with the
+game's own logic, so a save stays valid whatever a plugin does. Off or without a plugin, every menu is the original's.
+
+| Kind | Data | Where |
+|---|---|---|
+| `menu.item_action` | `label`, `help`, `state(item) -> ok, reason`, `run(item)` | a row of the Items action list: MENU3's Items menu and MENUB's Organize inventory (classic), the Items screen and the Loot screen's bag panel (modern). `item = {category, slot}` (category: `weapon blade grip shield armor gem misc`, slot: the bag record, 0-based). Placed after the core row `after` names (`core/move` by default means after Move where the menu has one, else last); at most two rows (the classic list holds five) |
+| `menu.loot_organize` | the same; `item = {category, record}` (the loot's own record) | the loot's Organize menu (the one with Disassemble, Consolidate and Organize inventory), for a row the bag has no room for; listed only while `state` says ok; one row (the classic menu has one free slot) |
+| `menu.take_all_hook` | `ask(left) -> question or nil`, `apply(row)` | Take all would leave rows behind (`left = {{category, record}, ...}`): `ask` may return a question, which the menu puts in the game's Yes / No frame (`\n` breaks a line); Yes takes what fits and calls `apply(row)` for each row left; No takes only what fits (the original's); backing out takes nothing. The first hook decides |
+| `menu.workshop_screen` | `open(look)`, `button(name)`, `tick() -> "running" \| "back" \| "classic"`, `close()` | a screen that replaces **Setup > Combine** (MENUC, the classic look) and the **Workshop's Combine command** (the modern Items tab), in a workshop where Combine is on offer. Only the first registered is honoured (`tick` is required, the rest optional); a plugin that is off or unloaded leaves the original Combine, byte for byte. While it is open: MENUC's rows are cleared, the SETUP and COMBINE titles with them, as a sub screen's list does (the screen draws its own titles; modern: the tab's frame only) and the plugin draws the rest itself (`rood.draw.panel`, `{classic = true}` for the game's own frame). `open(look)` runs once (`look`: `"classic"` or `"modern"`), then each frame `button(name)` for every pressed edge of the pad, in PS1 names (`cross`, `circle`, `square`, `up`, `down`, `left`, `right`, `l1`, `r1`, `l2`, `r2`, `start`, `select`; never `triangle`, which closes the menu as everywhere) and `tick()`, whose answer says what is next: `"running"` (or nothing), `"back"` (to the Setup list on Combine; modern: the commands), `"classic"` (the original Combine top menu; modern: its category list). `close()` runs once whichever way the screen ends: back, classic, Triangle, the menu closing. `rood.game.effect.run` is allowed in all four, so a plugin can run one effect per `tick` (e.g. a route of combines); a weapon / shield model reload an effect starts is serviced by the menu (MENUC's `_loadObject`, as after the original's own combine), so the next step sees `busy` clear. A `tick` that raises hands the original Combine back. The classic look's screen is a classic panel (`rood.draw.panel` with `{classic = true}`): the game's information band covers the picture from line 186 down, so a screen's pieces end above it and its words are `d.information`'s (the game's own box); with `d.anchor("centre")` for the draw and `d.edge("left" \| "right" \| "element")` per piece each piece holds its 4:3 edge in 16:9. The shipped screen is `pc/plugins/rood.crafting` (off by default, a plugin of its own: `README.md`) |
+
+`rood.game.workshop_screen` (`lua_api_menu_ext.cpp`; MENUC state 12 in `168.c`, `2D10.c`, `items1.h`, `16C.c`) lets a workshop screen use the game's own
+stat panels, category strip and sort list instead of drawing look-alikes. It runs only inside the screen's `open`, `button`, `tick` and
+`close` (the game thread). A part is its hex `raw` as `rood.game.combine` answers it; `kind` is `"blade"`, `"shield"` or `"armor"`.
+
+| Call | Does |
+|---|---|
+| `stats(kind, raw)`, `stats()` | the stat panels (DP / PP gauges, the class / affinity / type page with its Square page flip, the ORG / EQP numbers) show that record, by the fill the bag's parts use (`2D10.c` `pc_mainMenu_setStatsFromRecord`: the same code as `vs_mainMenu_setStatsFromBlade`, `...Shield`, `...Armor`); `stats()` zeroes them. A record shorter than the kind's is refused (the panels stay zero) |
+| `category(kind)`, `category()` | the Items screens' category strip (`_renderItemCategory`: eight icons, L1 / R1 triangles) slides in with that kind's icon lit; `category()` slides it out. It sits where the game's Items screens have it, top left |
+| `panels(on)` | the stat panels slide in or out (they come in when the screen opens, as the Combine title does) |
+| `frame()` | the modern hand-off's layout: `{x, y, unit, w, h, top, prompts}`. `x`, `y` where layout (0, 0) is and `unit` the size of a layout unit, both in panel pixels (`rood.draw.panel`'s 240-high space: from the picture `pc_gl_view`, `unit = k * 240 / view height`); `w`, `h` the layout's size (960 or 1280 by 720 at 100 % `ui_scale`); `top` the body's top in layout units, below the sub-tab strip; `prompts` the number of plugin prompts set by `prompts()` (the footer draws them before Triangle's). nil when the hand-off did not draw in the last two presented frames (classic look, closed). Not guarded: `draw` calls it |
+| `prompts(list, crumb)`, `prompts()` | the modern footer's prompts (before Triangle's "Exit menu") and the breadcrumb's parts after "Combine". `list`: `{button, text}` or `{button, button2, text}` with `d.glyph`'s button names, at most 5 (more raise); `crumb`: at most 3 strings; strings cut at 31 bytes. nil clears. Cleared when the screen closes. A click on a prompt is its button's press: `button(name)` gets it on the next tick, as from the pad (of two buttons the icon clicked, the text the second; Triangle closes the menu; `l3`, `r3` and `travel` press nothing) |
+| `sort_criteria(kind)` | `{{stat, name, help}, ...}`: the game's sort criteria of that kind in its list's order (the stats `sort_open` lists; By name and the screen's own row are not among them). `name` and `help` are the Items screen's wording (ITEMHELP's sort rows) |
+| `open()` | whether the screen is open: opened by the game's tick, closed by the game when the menu is left any way (Triangle, a back, a reset to the title). The calls below raise unless it is, and inside `open`, `button`, `tick` |
+| `sort_open(kind, label, help)` | opens the bag's sort list for that kind (`_sortItems`'s criteria, labels, descriptions in the information box, the action list's rows and pad) with one row more after By name: the screen's own (`label` at most 25 glyphs, `help` UTF-8). The screen gets no button edges while it is open; Triangle, like Cross, leaves it. Returns whether it opened |
+| `sort_poll()` | `nil` while the list is open (or none was asked), then once `false` (left without a choice) or the criterion: the game's sort stat id, 57 By name, 1000 the screen's own row |
+| `sorting()` | whether the list is open (the screen leaves the information box to it) |
+| `sort_value(kind, stat, raw)` | the number the bag's sort orders that record by under that criterion (`_getEquipmentStatValue`, `_getShieldStatValue`); the game sorts highest first, By name a to z |
+
+The same screen draws with two more primitives: `d.menu_item` and `d.information`, above.
+
+`state` returns `ok` (a missing function means enabled) and, when not ok, the reason shown as the row's information line; the menus grey
+the row (classic: the game's grey row; modern: the reason under the list) and refuse it. Queries and actions run in the plugin's sandbox
+under its budget; a query that errors greys its row. A locked Items menu (a disable mask: the game says why) greys every plugin row.
+
+`rood.game.effect.check(name, args) -> ok, code` and `rood.game.effect.run(name, args) -> ok, code` (`run` only inside an action's `run`
+or a hook's `apply`: elsewhere it raises). `args = {category, slot | record | index}` for the storage effects; the workshop's take
+`a`, `b` (two records, 0-based), `blade`, `grip`, `gems` (a gem record + 1 per byte, slot 0 low) and `record`; `category` is a name
+or the container's number (1 blade, 3 shield, 4 armor). The codes: `ok`, `full`, `no_item`, `assembled`
+(a blade, grip or gem that is part of a weapon or shield), `equipped`, `no_store` (the game holds no container for the journey), `key`
+(a key or sigil is a flag of the journey), `busy` (a weapon / shield model reload runs, or the worn piece cannot reload now: retry
+on a later tick), `material` (the workshop does not work a record's material), `no_combine` (no recipe for the pair, an accessory,
+or fewer than two of the kind), `not_workshop`, `no_fit` (the grip does not fit the blade), `refused` (the bag is locked). A refusal
+changes nothing; every workshop effect refuses with `busy` while a reload runs. (Tests: RPC `lua {action: "eval", acting: true}` runs the code as an action's `run` does.) The effects:
+
+| Effect | Does |
+|---|---|
+| `container.store_bag_item {category, slot}` | the bag's item (a weapon with its blade, grip and gems, a shield with its gems, a misc stack whole) into the journey's resident container (`menu_effects.c`, the move API); the bag's records keep their slots and its display order closes up |
+| `workshop.combine {category = 1\|3\|4, a, b}` | two records of blades, shields or armor combined as MENUC's Yes does it (`workshop_bridge.c` `pc_workshop_commit_combine`, shared with the modern Workshop tab): the first record becomes the result, the second is cleared, a worn weapon or shield is unequipped and its models reload |
+| `container.fetch {category, index}` | a stored item into the bag (`pc_move_to_bag`); a stored weapon comes whole, its blade, grip and gems with it, so a stored weapon's blade is fetched through the weapon (`rood.game.storage()` lists its `weapon`); the last item out sets the saved `containerEmpty` flag, as MENUD's exit does |
+| `workshop.assemble {blade, grip, gems}` | a weapon assembled from an unassembled blade and grip in the first free weapon slot, the name blank (the blade's) |
+| `equip.weapon {record}` | the weapon equipped as the Equipment screen does (`equip_hands`), models reloading |
+| `container.store_loot_row {category, record}` | a loot row into the container (a copy of the loot's inventory is what is emptied, the loot's records stay as Take leaves them); the menu then claims the row as a Take claims it |
+
+The C side is `pc/src/ui/menu_ext.h` (the menus' view: defs, state, run, the Take all hook, placement among the core rows), the
+effects `menu_effects.h`, the provider `lua_api_menu_ext.cpp`. The classic menus (`items2.h`, MENUB `260.c`) keep the game's sprites and
+layout, with the label in the game's capitals and the plugin's text encoded (`menu_ext_text.c`).
+
+### Options > Plugins
+
+`rood.options` adds a page, Plugins, to the Option screens (the game's own, classic, and the modern System tab): a switch row for each plugin
+whose manifest says `optional = true` (unsaid: true for the player's own plugins, false for the shipped ones, so rood.classic, rood.options
+and the other core plugins are neither listed nor switchable there; `rood.plugins.set_enabled` refuses them). The row's label is the
+manifest's `name`, its help the `description`. Circle flips it: `plugin_enabled <id> 0|1` is written through the normal settings save and the
+plugin loads or unloads at once, no restart. The rows are made when rood.options loads and again when a plugin appears or goes. Without
+rood.options (the C++ fallback) there is no page: the Lua console's table and RPC `lua enable` still switch plugins.
+
+### rood.storage (shipped, off)
+
+`pc/plugins/rood.storage/main.lua`: Send to storage (an item action after Move, the loot's Organize row, and Take all's overflow
+question), the three registrations above with the words in a table (`M.words`, hot-reloaded). Gameplay-changing, so off until the
+player turns it on, in Options > Plugins (below) or `lua enable`, the Lua console's table, `plugin_enabled rood.storage 1` in `settings.cfg`; the large
+container itself (999 per category) is stock. The old setting `qol_storage_anywhere` is gone: a settings file that has it on enables
+the plugin on load (unless it also says `plugin_enabled rood.storage` itself), and the key is dropped when the file is next saved.
+
+### rood.targeting (shipped, off)
+
+`pc/plugins/rood.targeting`: three switches on its Option page (Targeting), each on its own, on `rood.battle` below.
+**Facing target**: the target screen opens on the enemy nearest Ashley's facing (the smallest turn inside the cone,
+the nearer on a tie; nothing in the cone: the nearest of all; hostile actors first), for actions aimed at the other
+side; an action whose list has Ashley himself (`rood.battle.state().sides.self`: the heals and buffs, which may also
+reach an enemy) opens where the game opens it, on its default target. **Best body part**: on that enemy
+(or, facing off, on the enemy the game's cursor is on) the part with the highest hit chance, list order on a tie.
+**Action mode** (off by default): with the weapon drawn a tap of Circle attacks the faced enemy at its best part with no
+target screen; held for the hold time it opens the usual screen (preselected by the other two switches); sheathed,
+Circle draws as before. The attack is the game's normal attack: chains, defence, range and hit chance are the game's.
+The cone (60 degrees either side) and the hold time (0.33 s) are settings on the same page, the rules plain Lua
+(`rules.lua`, tested in `tests/`). Gameplay-changing, so off until the player turns it on (Options > Plugins).
+
+### rood.fps_camera (shipped, off)
+
+`pc/plugins/rood.fps_camera` (design `pc/docs/plans/2026-12-17-fps-camera-design.md`): a first-person view from
+Ashley's eyes, his body visible. Off by default (Options > Plugins). On, its button (System > Bindings > First-person
+camera, `bind_key_fps_camera` / `bind_pad_fps_camera`, the port's action `fps_camera`: no key by default) or its
+Always setting puts the view at his eyes, in the field and in battle mode; the button again eases back to the player's
+own camera exactly. The eye sits at the middle of his head's bones (hair, head, neck: the bones whose vertices stand
+within Head depth of his highest; `actor_native.c` hands their place each game frame) plus Eye height and Eye forward
+along the view, followed through a stabiliser (Smoothing; Head bob the share of the head's motion kept about its long
+average; the view has no roll). His head's bones are collapsed out of his body's draw while the view is at his eyes
+(Hide his head); everything else of him draws. The ray-traced scene skins the same palette, so there his head's
+shadow and reflection are left out too while the view is at his eyes (his drop shadow is whole). The right stick turns the view (Turn speed, Look up / Look down limits;
+R3 levels it), the left stick walks where it looks (the follow camera's yaw is the view's, so the game's own movement
+follows it), and standing in the field his body turns to the view over Body turn lag (the game's own turn). Battle mode
+is the game's: the target screen and action mode (`rood.targeting`, when on) start on the enemy nearest the view's centre
+(`rood.follow_camera.eye_state().view_from_facing`); during an attack, spell or item the eye stays at his head and the
+game's action camera and zoom are not applied. The lens is fixed (Field of view); the room's near plane is the plugin's
+(Near plane, as an ordering-table bucket: `room_render.c`); the cutaway is off (the view is from inside the room).
+Depth of field is the first-person one (`dof_fp`, Post_Processing.md "First-person view": focus on the depth at the
+view's centre), not the third-person one, whose subject is Ashley himself.
+Camera collision is a sphere cast from his body's middle to the eye (Collision radius). Menus, the
+shown targeting sphere, the loot, events, the game's own first-person look and photo mode suspend it (eased out over
+Ease) and hand back; drawing or sheathing the weapon does not. Its Option page holds every number; the dev tools'
+Details show them (`plugin:rood.fps_camera`), RPC `lua` sets them (`rood.settings.set`) and RPC `camera_eye` sets and
+reports the host's. The rules are plain Lua (`rules.lua`, tested in `tests/`); test `fps_camera_smoke`.
+
+### rood.follow_camera
+
+The host's follow camera (`pc/src/camera_stick.c`, "the eye view"; `pc/src/lua/lua_api_follow_camera.cpp`), for a
+plugin that shapes it. No grant.
+
+A camera that draws its own view and wants Ashley seen through what stands in front of him (the hole,
+`pc/docs/Native_Rendering.md` "Seeing Ashley through walls") asks the host each time it builds the view:
+`pc_see_player_camera(weight)` in C (`camera_stick.h`); with `see_player auto` (the default) the hole is there only
+while it asks. The hole's look is System rows: `rood.settings.get/set("see_player_radius", 120)`, likewise
+`see_player`, `see_player_taper`, `_behind`, `_softness`, `_opacity`, `_style`, `_height`, `_floor`, `_stop`, `_dither_scale`,
+`_dither_noise`.
+
+| | |
+|---|---|
+| `eye(t)` | the eye view, first person from Ashley's head: `t` = `{engaged, up, forward, fov, bob, smoothing, body_lag, pitch_up, pitch_down, turn_speed, radius, near, ease_in, ease_out, hide_head, head_depth}` (world units, degrees, seconds; `fov` fixed: an action's zoom is not applied; `near` the room's near plane in this view, world units; `bob` 0..1). One plugin owns it; it is released (eased back) when that plugin unloads |
+| `eye(false)` | released (its owner only): eases back to the player's camera |
+| `eye_state()` | `{owner, engaged, weight, suspended, held, yaw, pitch, head_bone, head_bones, head, feet, eye, target, reach, wanted, checks, blocked, inside, hidden_draws, cutaway, near_bucket, facing, view_from_facing, ...}` (`view_from_facing`: the turn from Ashley's facing to the view's yaw, degrees, in `rood.battle`'s `angle` sense; `lens`: the projection distance the game set and the one drawn) (RPC `camera_eye` the same, and sets its fields) |
+
+## Battle targeting
+
+`rood.battle` (`pc/src/lua/lua_api_battle.cpp`; the game's side `pc/src/battle_targeting.c`; design
+`pc/docs/plans/2026-12-14-targeting-plugin-design.md`): the battle's target list for any plugin. The game builds the
+list (the collectors, `vs_battle_setSphereTargets`) and judges range, hit chance and the attack; a plugin reads the list
+and highlights or confirms an entry through the menu's own steps (`vs_battle_updateTargetSelectionMenu`), so what it
+can do is what the d-pad and Circle can. Valid while a list is open (the target screen, or the hidden selection).
+
+| | |
+|---|---|
+| `rood.battle.targets()` | nil while no list is open, else the game's entries in list order: `{index, actor, limb, hit, angle, distance, enemy}`; `index` 1-based; `actor` the actor slot (nil: not an actor, a chest); `limb` the body part (nil: the body); `hit` the percentage the screen shows; `angle` the signed turn from Ashley's facing to the entry's actor (a chest: its tile), degrees; `distance` from Ashley to that point on the floor, world units; `enemy` a hostile actor (allegiance 4) |
+| `rood.battle.state()` | nil, or `{count, action, hidden, selected, direct, sides}`: the action's index (1 the weapon's attack), whether the screen is hidden, the highlighted entry (as the list opens: the game's default target), whether this is the action's first (direct) list; `sides` `{self, ally, enemy, neutral}`: who the action may aim at, the game's own rule for who is listed (its category's actor mask against each actor's allegiance; `self`, Ashley, only when the category includes the caster: the heals and buffs, whose default is him) |
+| `rood.battle.select(i)` | highlights entry `i` as the d-pad would (no sound); asked during the event it is where the cursor starts -> bool |
+| `rood.battle.attack(i)` | confirms with entry `i` as Circle would, through the game's commit -> bool |
+| `rood.battle.begin_attack()` | starts the weapon attack's selection with its screen hidden at the field's next free frame (the attack's own conditions: weapon drawn, Ashley ready; else nothing) -> bool, asked. The event follows with `hidden = true`; given no `attack` during it the selection is cancelled as Cross would |
+| `rood.battle.action_mode{hold = s}` / `(false)` / `()` | action mode on: in the field, weapon drawn, Circle is held back; let go before `hold` seconds (the game's own held count) it starts the hidden selection, held to `hold` it opens the usual screen. One plugin owns it (another's call raises); off when that plugin unloads. No argument: `{on, hold, owner}` |
+| event `battle.targets {count, action, hidden, direct}` | a list is ready: the screen's first step (before its rows are made, so a `select` is the cursor's start), or the hidden selection's. Raised inside the battle's frame |
+
+The hidden selection is the game's own with three things left out: the room's dim, the sphere and the menu's rows and
+box. It closes at its first step with the plugin's entry (the game's commit, the normal attack) or none (the game's
+cancel). RPC `battle_targets` reports the list and the counts (tests: `pc/tests/targeting_smoke.py`).
+
+## Data layers
+
+`rood.data` (`pc/src/lua/lua_api_data.cpp`; the engine `pc/src/data_layers.cpp`, the content root
+`pc/src/content_root.cpp`): every JSON document the game reads from data is one base document seen through layers,
+lowest first:
+
+| Layer | Folder | |
+|---|---|---|
+| `base` | the content tree: `$ROOD_CONTENT`, else `$XDG_DATA_HOME/rood-boi/content` (Linux; default `~/.local/share`), `%LOCALAPPDATA%\rood-boi\content` (Windows), `~/Library/Application Support/rood-boi/content` (macOS); then `<disc id>/v1/` | generated from the player's disc, never committed; `manifest.json` records each document's source and sha256 |
+| `shipped` | `pc/assets/data` | defaults that ship with the port |
+| `plugin:<id>` | `<plugin folder>/data` | each plugin with a `data/` folder, in load order; only while it is on |
+| `user` | `$ROOD_USER_DATA`, else `pc/user/data` | what the player's editors save |
+
+A layer patches the document at the same relative path: `rood.myplugin/data/catalogs/items.json` patches
+`catalogs/items.json`. The merge: objects merge by key and `null` removes a key; an array whose elements are all
+objects with an `id` merges as records (a known id merges into its record, `"$remove": true` deletes it,
+`"$before"` / `"$after": "<id>"` place a new one, otherwise it appends); `{"$append": [...]}` and
+`{"$remove": [...]}` change a value array; any other array or value replaces. Keys starting with `$` never reach the
+result. Kinds with their own patch vocabulary (event scripts) register a patcher for their folder instead. A layer
+file that does not parse or apply is skipped and named in the log (`rood: data: <path>: skipped <layer>: <why>`); the
+other layers still apply.
+
+| | |
+|---|---|
+| `rood.data.get(path)` | the effective document as a read-only table, or `nil, reason` (no base) |
+| `rood.data.base(path)` | the base document alone, or `nil, reason` |
+| `rood.data.patch(path, tbl)` | a patch from code, owned by the calling plugin: it applies right after that plugin's `data/` layer, and goes when the plugin unloads (or reloads) -> true |
+| `rood.data.layers(path)` | `{{layer, state, reason}, ...}` lowest first: `state` is `applied` (reason: the file), `skipped` (reason: why) or `absent` (`disabled` for a plugin that is off); a plugin's code patches are `dynamic:<id>` |
+
+RPC `data {action, path, context}` (`context` `play`, the default, or `preview`: an editor's view, where the plugin
+being edited applies even when off): `get` -> `{path, doc, applied, skipped}`; `base` -> `{path, doc}`; `layers` ->
+`{path, layers: [{layer, dir, state, reason}]}`; `list` -> `{prefix, paths}`, the base documents under a prefix.
+Tests: `pc/tests/data_layer_smoke.py`, CTest `content_root` and `data_layers`.
 
 ## The REPL
 
@@ -1648,10 +1914,16 @@ rood_repl.py --json -s hud -e 'repl.reload()'                     # or save main
   moment, the entries with their room and held kinds, Load).
 - RPC `lua` (`pc/src/lua/lua_rpc.cpp`): `eval`, `console`, `repl` (above), `plugins`,
   `reload`, `rescan`, `enable`, `grant`, `budget`, `test`, `test_status`,
-  `log`, `audit`, `emit`, `registry`.
+  `log`, `audit`, `emit`, `registry`, `api` (every rood function's class, the
+  unclassified ones, and each plugin's view: entries, hits, misses).
 - `pc/tools/rood_rpc.py lua 'return rood.version'` and
   `rood_rpc.py lua-test --plugin my.plugin` against a running game;
   `Game.lua`, `Game.lua_test`, `Game.lua_plugins` in tests.
+- The characters' rim light (`pc/src/actor_rim.h`, Native_Rendering.md "Rim light"): settings.cfg keys
+  `actor_rim_strength`, `actor_rim_width`, `actor_rim_softness` (read by `rood.settings.get`);
+  RPC `actor_rim` sets any of them and lists the last game frame's character bodies (`slot`, `draws`, `rim`,
+  `color`, `offset`) and the renderer's rim slots (`tag`, `color`, `offset`, `view`); the dev overlay's Graphics
+  tab, "Rim light (characters)".
 
 ## Testing
 
@@ -1679,7 +1951,7 @@ rood_repl.py --json -s hud -e 'repl.reload()'                     # or save main
   lists, Lua's tables once per vsync and read-only, the state hash unchanged
   by queries and previews, `workshop()` and `craftable()` at a workshop, the
   combine preview against the original Combine screen's stored record
-  (blades, armor), and `rood.craftbook`'s panel and Lua tests.
+  (blades, armor).
 - `pc/tests/run.py hud_bench_smoke`: one game in the save room:
   `rood.game` against RPC state; the name window (the game's own call,
   held, its event, closed; a damage number's event); SLOW! summoned and

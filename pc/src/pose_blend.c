@@ -1,6 +1,6 @@
 /* Pose blending (setting anim_blend): Ashley's slowed stride drawn between its poses, at draw time only.
  *
- * Under analog movement her stride plays at the pace of her speed (analog_move.c pc_analog_anim_steps): the animation
+ * Under analog movement his stride plays at the pace of his speed (analog_move.c pc_analog_anim_steps): the animation
  * advances one whole tick when its carried fraction overflows, so at a light push the pose changes every few vsyncs. The
  * sim keeps stepping whole ticks (game state, collision, events and determinism are the same with this on or off); this
  * draws the actor at the fraction between the pose it has and the one the next tick brings:
@@ -47,7 +47,7 @@ static struct {
 } maps[MAPS] HOST;
 static int map_count HOST;
 
-static unsigned* flags_of(void* actor) { return (unsigned*)((char*)&((D_800F4538_t*)actor)->unk0 + 8); }
+static unsigned* flags_of(void* actor) { return (unsigned*)((char*)&((D_800F4538_t*)actor)->instance + 8); }
 
 static void map_add(const void* real, const void* blend)
 {
@@ -88,8 +88,8 @@ static int blend_scale(int from, int to, int s) { return from + (((to - from) * 
 void pc_pose_blend_actor(D_800F4538_t* actor, MATRIX* camera)
 {
     int s = &pc_analog_pose_progress ? pc_analog_pose_progress() : 0;
-    if (s <= 0 || actor->companionSlot != 0 || (*flags_of(actor) & FLAG_ATTACHED) || !actor->unk0.nBones
-        || actor->unk0.nBones > 41)
+    unsigned boneCount = vs_actors_recordAppearance(actor)->instance.nBones;
+    if (s <= 0 || actor->companionSlot != 0 || (*flags_of(actor) & FLAG_ATTACHED) || !boneCount || boneCount > 41)
         return;
     /* One tick on: the game's own step (the decode and, at the start of a walk, the blend from the pose before) run on a
      * copy: no events, no queued animation, no eased scale or position; the transform block it writes is put back. */
@@ -99,15 +99,15 @@ void pc_pose_blend_actor(D_800F4538_t* actor, MATRIX* camera)
     ahead.framesPerStep = 1;
     ahead.queuedAnimation = 0;
     ahead.scaleFrames = 0;
-    ahead.unk0.turnFrames = 0;
-    ahead.unk0.translationFrames = 0;
+    ahead.instance.turnFrames = 0;
+    ahead.instance.translationFrames = 0;
     *flags_of(&ahead) &= ~FLAG_STEPS;
     vs_actors_updateActorAnimationBlend(&ahead);
     memcpy(vs_xform, block, sizeof block);
     if (ahead.pose.holdingLastFrame || ahead.pose.reachedEnd || ahead.pose.frame != (u_short)(actor->pose.frame + 1))
         return;
     memcpy(&blended, actor, sizeof blended);
-    for (int i = 0; i < actor->unk0.nBones; i++) {
+    for (unsigned i = 0; i < boneCount; i++) {
         SVECTOR* r = &blended.blendPose.turns[i];
         const SVECTOR* to = &ahead.blendPose.turns[i];
         r->vx = blend_angle(r->vx, to->vx, s);
@@ -125,7 +125,7 @@ void pc_pose_blend_actor(D_800F4538_t* actor, MATRIX* camera)
     map_add(actor->bones, blended.bones);
 }
 
-/* One of her weapons (or shield) before the game builds its chain on her bone `weapon->unkD`: the chain built the same
+/* One of his weapons (or shield) before the game builds its chain on his bone `weapon->attachmentBone`: the chain built the same
  * way on the blended bones. */
 void pc_pose_blend_weapon(vs_battle_wepModels_t* weapon, D_800F4538_t* actor)
 {
@@ -136,7 +136,7 @@ void pc_pose_blend_weapon(vs_battle_wepModels_t* weapon, D_800F4538_t* actor)
     unsigned* flags = flags_of(actor);
     unsigned saved = *flags;
     *flags &= ~FLAG_VISIBLE; /* the chain's build, not its draw (it reads its actor's flag, not the copy's) */
-    vs_actors_buildWeaponBoneChain(copy, &blended.bones[weapon->unkD]);
+    vs_actors_buildWeaponBoneChain(copy, &blended.bones[weapon->attachmentBone]);
     *flags = saved;
     map_add((const char*)weapon + 0x20, (const char*)copy + 0x20);
 }

@@ -1,6 +1,6 @@
 // The safety nets every plugin state has (pc/docs/Extensions.md, "Budgets"):
 // an allocator that counts a plugin's memory and refuses past its cap; an
-// instruction and wall-clock budget per call (a count hook every
+// instruction and CPU-time budget per call (a count hook every
 // RL_HOOK_STEP instructions; once exceeded, every following instruction
 // fails, so pcall cannot swallow it); the same clock inside the C loops a
 // plugin can make long: the string pattern matcher, plain find,
@@ -16,7 +16,13 @@
 namespace rl {
 
 Config config;
-unsigned long long pattern_steps;
+thread_local unsigned long long pattern_steps; /* (each thread's: the plugin thread runs ticks) */
+
+#if defined(_WIN32) || !defined(CLOCK_THREAD_CPUTIME_ID)
+static constexpr bool budget_uses_wall_time = true;
+#else
+static constexpr bool budget_uses_wall_time = false;
+#endif
 
 double now_seconds()
 {
@@ -25,8 +31,8 @@ double now_seconds()
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
-/* The budgets' clock: the game thread's own CPU time, so that time the thread did not run (the OS gave the
- * core to another process, the machine throttled, the thread waited on the GPU) is never a plugin's: a
+/* The budgets' clock: the calling thread's own CPU time (the game's, or the plugin thread's for a tick), so that time the thread did not run (the OS gave the
+ * core to another process or the thread waited on the GPU) is never a plugin's: a
  * runaway loop burns CPU and still stops at the same budget. Windows' thread times tick in 15.6 ms steps,
  * too coarse for a 4 ms budget: there it is the monotonic clock. */
 double budget_now()
@@ -67,8 +73,13 @@ void* alloc(void* ud, void* ptr, size_t osize, size_t nsize)
 lua_State* new_state(Plugin* p)
 {
     lua_State* L = lua_newstate(alloc, &p->mem);
-    if (L)
+    if (L) {
         *(Plugin**)lua_getextraspace(L) = p; /* threads created later copy it */
+        /* The collector never runs by itself: its steps inside a handler would be the handler's time. The
+         * host collects between calls (collect_garbage); an allocation the cap refuses still collects
+         * in full before it fails (lua's emergency collection ignores this stop). */
+        lua_gc(L, LUA_GCSTOP);
+    }
     return L;
 }
 
@@ -94,16 +105,24 @@ void host_time(Plugin* p, double seconds)
     b.deadline += excluded;
 }
 
+static bool stop_budget(Budget& b)
+{
+    if (!b.killed) {
+        const bool out_of_instructions = b.instructions > b.max_instructions;
+        b.killed = out_of_instructions || budget_now() > b.deadline;
+        b.wall_timeout = budget_uses_wall_time && b.killed && !out_of_instructions;
+    }
+    return b.killed;
+}
+
 void check_budget(lua_State* L)
 {
     Plugin* p = plugin_of(L);
     if (!p || !p->budget.active)
         return;
     Budget& b = p->budget;
-    if (b.killed || budget_now() > b.deadline) {
-        b.killed = true;
+    if (stop_budget(b))
         budget_error(L, b, "");
-    }
 }
 
 /* Every RL_HOOK_STEP instructions (every instruction once a call is over
@@ -118,9 +137,7 @@ static void hook(lua_State* L, lua_Debug*)
     b.instructions += count;
     if (!b.active)
         return;
-    if (!b.killed && (b.instructions > b.max_instructions || budget_now() > b.deadline))
-        b.killed = true;
-    if (b.killed) {
+    if (stop_budget(b)) {
         if (count != 1)
             lua_sethook(L, hook, LUA_MASKCOUNT, 1);
         if (p->L && p->L != L) /* killed in a coroutine: its resumer stops at once too */
@@ -134,9 +151,10 @@ static void hook(lua_State* L, lua_Debug*)
 void begin_budget(Plugin* p, BudgetKind kind)
 {
     Budget& b = p->budget;
-    bool load = kind != BUDGET_CALL;
+    bool load = kind == BUDGET_LOAD || kind == BUDGET_TEST; /* a view's publish is call-sized */
     b.active = true;
     b.killed = false;
+    b.wall_timeout = false;
     b.instructions = 0;
     b.limit_ms = load ? config.load_budget_ms : config.budget_ms;
     b.max_instructions = load ? config.load_budget_instructions : config.budget_instructions;
@@ -149,11 +167,66 @@ void begin_budget(Plugin* p, BudgetKind kind)
     lua_sethook(p->L, hook, LUA_MASKCOUNT, RL_HOOK_STEP);
 }
 
+void resume_budget(Plugin* p, const Budget& parked)
+{
+    p->budget = parked;
+    if (p->L)
+        lua_sethook(p->L, hook, LUA_MASKCOUNT, parked.killed ? 1 : RL_HOOK_STEP);
+}
+
 double end_budget(Plugin* p)
 {
     p->budget.active = false;
     p->mem.grace = 0;
     return (now_seconds() - p->budget.wall_start) * 1000.0; /* (the stats: the wall clock's) */
+}
+
+/* The host's collection, once per frame per plugin, outside every handler: steps of the incremental collector
+ * while the heap is past its pause and the frame's gc_budget_ms lasts (the next frame goes on), a full
+ * collection at once when the heap nears its cap. */
+void collect_garbage()
+{
+    for (auto& up : all()) {
+        Plugin* p = up.get();
+        if (!p->L || p->depth > 0 || p->budget.active || !on_game_thread())
+            continue;
+        size_t used = p->mem.used;
+        bool full = p->mem.cap && (double)used > config.gc_full_fraction * (double)p->mem.cap;
+        if (!full && !p->gc_cycle && used < p->gc_next)
+            continue;
+        double start = budget_now();
+        begin_budget(p, BUDGET_CALL); /* a finalizer is plugin code: it is budgeted like a handler */
+        ++p->depth;
+        count_call(1);
+        bool done = full;
+        if (full) {
+            lua_gc(p->L, LUA_GCCOLLECT);
+        } else {
+            p->gc_cycle = true;
+            double limit = start + config.gc_budget_ms / 1000.0;
+            do
+                done = lua_gc(p->L, LUA_GCSTEP, 0) != 0;
+            while (!done && budget_now() < limit);
+        }
+        count_call(-1);
+        --p->depth;
+        end_budget(p);
+        if (done) {
+            p->gc_cycle = false;
+            p->gc_next = (size_t)((double)p->mem.used * std::max(config.gc_pause, 1.1));
+            /* (a big heap's next cycle starts while the frame's steps can still finish it: its pause past the full
+             * collection's threshold would make every collection a full one, a frame's hitch) */
+            if (p->mem.cap) {
+                size_t early = (size_t)(config.gc_full_fraction * 0.8 * (double)p->mem.cap);
+                if (p->gc_next > early)
+                    p->gc_next = std::max(early, p->mem.used + 1);
+            }
+            ++p->stats.gc_cycles;
+        }
+        double ms = (budget_now() - start) * 1000.0;
+        p->stats.gc_total_ms += ms;
+        p->stats.gc_max_ms = std::max(p->stats.gc_max_ms, ms);
+    }
 }
 
 } // namespace rl
@@ -164,7 +237,7 @@ double end_budget(Plugin* p)
  * the clock is read every 1024 units of work. */
 void rood_lua_work(lua_State* L, size_t units)
 {
-    static unsigned long long next_check = 1024;
+    static thread_local unsigned long long next_check = 1024;
     rl::pattern_steps += units;
     if (rl::pattern_steps < next_check)
         return;
@@ -173,8 +246,6 @@ void rood_lua_work(lua_State* L, size_t units)
     if (!p || !p->budget.active)
         return;
     rl::Budget& b = p->budget;
-    if (b.killed || b.instructions > b.max_instructions || rl::budget_now() > b.deadline) {
-        b.killed = true;
+    if (rl::stop_budget(b))
         rl::budget_error(L, b, " in a C loop (a string pattern, find, or table.insert/remove/move/sort)");
-    }
 }

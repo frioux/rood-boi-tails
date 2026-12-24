@@ -6,7 +6,7 @@
 #include "../../BATTLE/BATTLE.PRG/44F14.h"
 #include "../../BATTLE/BATTLE.PRG/5BF94.h"
 
-int func_80109320(int);
+int vs_menu_inventoryIsTwoHandedWeapon(int);
 void _populateDataSlot(int wepId, int material);
 
 int _loadObjectData(int category, int wepId, int material)
@@ -21,18 +21,18 @@ int _loadObjectData(int category, int wepId, int material)
 
             vs_content_releaseWeaponModel(1);
 
-            if ((i = wepId) && func_80109320(temp_s1->unk5B1)) {
+            if ((i = wepId) && vs_menu_inventoryIsTwoHandedWeapon(temp_s1->sequenceModelId)) {
                 vs_content_releaseWeaponModel(0);
                 vs_menu_frameworkQueueAshleyWeaponAnimations(10);
             }
         } else {
-            if (category != temp_s1->unk5B1) {
+            if (category != temp_s1->sequenceModelId) {
                 vs_menu_frameworkQueueAshleyWeaponAnimations(category);
             }
 
             vs_content_releaseWeaponModel(0);
 
-            if (vs_battle_unusedGlobal2 && func_80109320(category)) {
+            if (vs_battle_unusedGlobal2 && vs_menu_inventoryIsTwoHandedWeapon(category)) {
                 vs_content_releaseWeaponModel(1);
             }
         }
@@ -56,10 +56,10 @@ int _loadObjectData(int category, int wepId, int material)
         vs_menu_frameworkCloneActorPreview(0);
         vs_menu_frameworkResetActorPreviewPose();
 
-        temp_s1->unk0.weaponDrawn = 0;
+        vs_actors_recordAppearance(temp_s1)->instance.weaponDrawn = 0;
 
         vs_actors_playActorAnimation(1, 1, 0, 0);
-        func_800AFA28(temp_s1, &temp_s1->pose, 1);
+        vs_actors_advanceSkeletalAnimation(temp_s1, &temp_s1->pose, 1);
         vs_main_memcpy(&temp_s1->blendPose, &temp_s1->pose, sizeof temp_s1->blendPose);
 
         for (i = 0; i < 2; ++i) {
@@ -84,7 +84,7 @@ int _loadObjectData(int category, int wepId, int material)
     return 1;
 }
 
-int func_80109320(int category)
+int vs_menu_inventoryIsTwoHandedWeapon(int category)
 {
     if (category < 3) {
         return 0;
@@ -119,9 +119,9 @@ void _populateDataSlot(int wepId, int material)
     objData.dataType = 3;
     objData.index = index;
     objData.modelId = wepId;
-    objData.destination = vs_battle_characterState->unk48[index];
+    objData.destination = vs_battle_characterState->equipmentModels[index];
     objData.actorId = 0;
-    objData.unk11 = var_a3;
+    objData.asset.attachmentSlot = var_a3;
     objData.material = material;
 
     vs_battle_populateDataSlot(&objData);

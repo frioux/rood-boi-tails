@@ -1,9 +1,11 @@
 //! The room submission of pc/src/scene_submit.inc (compiled into pc/src/game/BATTLE/BATTLE.PRG/146C.c): the
 //! scene's packets, the area map's frame and its host queries.
+const fixed_angle = @import("common").fixed_angle;
 const psx = @import("common").psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
 const sprite_item = @import("common").sprite_item;
+const frames = @import("common").frames;
 
 /// The scene's view.
 fn view() *v.vs_view_t {
@@ -14,31 +16,79 @@ fn scratch() *v.vs_scratch_t {
     return v.g.vs_scratch();
 }
 
-const Anchor = *const fn (?*const anyopaque, ?*const anyopaque, c_int) callconv(.c) void;
-
-/// orig: anchor_map (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
-/// Anchors the area map's packets (from `start` to the packet cursor) to the right edge of the screen.
-pub fn anchorMap(start: ?*anyopaque) callconv(.c) void {
-    if (psx.weak(Anchor, "pc_hw_anchor_packets")) |hook| hook(start, psx.get(scratch().unk0), 2);
+/// The packet cursor (what the packets made so far end at).
+fn cursor() ?*anyopaque {
+    return psx.get(scratch().nextPrim);
 }
 
-/// `(u_long*)ot + 5`: the ordering table entry five words in.
-fn otPlus5() ?*anyopaque {
-    const base: usize = @intFromPtr(psx.get(scratch().unk4));
-    return @ptrFromInt(base +% 20);
+const ItemCount = *const fn () callconv(.c) c_int;
+const ViewLayer = *const fn (c_int, c_int) callconv(.c) void;
+
+fn itemCount() c_int {
+    return psx.weak(ItemCount, "pc_frame_count").?();
+}
+
+fn placeMinimap(first: c_int) void {
+    psx.weak(ViewLayer, "pc_frame_view_layer").?(first, c.PC_LAYER_MINIMAP);
+}
+
+const minimapSlot = 5;
+
+fn minimapOrderingEntry() *u32 {
+    const entries: [*]u32 = @ptrCast(@alignCast(psx.get(scratch().depthOt).?));
+    return &entries[minimapSlot];
+}
+
+const Site = *const fn (c_int, ?*anyopaque, c_int, c_int, ?*anyopaque, ?*anyopaque) callconv(.c) void;
+const ShapesClip = *const fn (c_int, c_int, c_int, c_int) callconv(.c) void;
+/// pc/src/save_picture.cpp: the camera yaw (game angles) the capture's camera has, 1 while it is in force.
+const PictureYaw = *const fn (*c_int) callconv(.c) c_int;
+const CutawayYaw = *const fn (c_int) callconv(.c) void;
+/// ROOD_PC: the right stick's free view during an action turns the view drawn from the game's (pc/src/camera_stick.c), 4096 to the turn.
+/// ROOD_PC: 0 while a host eye view is drawn (no cutaway: pc/src/camera_stick.c pc_camera_stick_cutaway).
+const StickCutaway = *const fn () callconv(.c) c_int;
+const StickViewYaw = *const fn () callconv(.c) c_int;
+/// classic_hook.h pc_classic_minimap: the camera the area map is drawn from (its yaw) and how far it has slid in.
+const MinimapRecord = extern struct { yaw: c_int, slide: c_int };
+const site_minimap: c_int = 47; // PC_CLASSIC_SITE_MINIMAP
+
+/// The area map's rooms by the game's own draw (the packets of vs_field_drawMinimapScene), from the camera yaw `yaw` (game angles), slid in `slide` steps of 8:
+/// what drawRoomScene draws at a game frame, and what the minimap claim draws again at an image between two (pc_field_minimap_draw).
+fn minimapScene(yaw: c_int, slide: c_int) void {
+    var savedOffset: v.vs_battle_geomOffset = undefined;
+    var mapOffset: v.vs_battle_geomOffset = undefined;
+    var rotation: v.MATRIX = undefined;
+    c.vs_field_buildMinimapRotation(psx.cptr(c.MATRIX, &rotation), 0x800 -% yaw);
+    mapOffset.y = 196;
+    mapOffset.x = 392 -% (slide << 4);
+    c.vs_battle_getGeomOffset(psx.cptr(c.vs_battle_geomOffset, &savedOffset));
+    c.vs_battle_setGeomOffset(psx.cptr(c.vs_battle_geomOffset, &mapOffset));
+    v.g.pc_gte_anchored().* = 1;
+    const mapView = @import("common").gte.viewOf(&rotation, @import("common").gte.screenCurrent());
+    c.vs_field_drawMinimapScene(psx.cptr(c.vs_battle_scene, psx.get(v.g.vs_battle_roomData().sectionF).?), @ptrCast(&mapView));
+    v.g.pc_gte_anchored().* = 0;
+    c.vs_battle_setGeomOffset(psx.cptr(c.vs_battle_geomOffset, &savedOffset));
+}
+
+/// orig: pc_field_minimap_draw (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
+/// The area map's rooms again from the camera yaw `yaw`, slid in `slide`, into the packets being made (the minimap claim's draw at an image between two game
+/// frames: a private arena and table); what the game's draw keeps is put back by the caller.
+pub fn minimapDraw(yaw: c_int, slide: c_int) callconv(.c) void {
+    if (roomState() != 0x101 or psx.get(v.g.vs_battle_roomData().sectionF) == null) return;
+    // The rooms are the area map's: held to the screen's right edge as the game's own draw of them is, whichever image they are drawn for.
+    const first = itemCount();
+    minimapScene(yaw, slide);
+    placeMinimap(first);
 }
 
 /// orig: vs_field_drawRoomScene (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Submits the room: the effects and actors, the room's geometry with the facing bits of the compass, and the area map with its frame.
 pub fn vs_field_drawRoomScene() callconv(.c) void {
-    var savedOffset: v.vs_battle_geomOffset = undefined;
-    var mapOffset: v.vs_battle_geomOffset = undefined;
     var clip: v.RECT = undefined;
-    var rotation: v.MATRIX = undefined;
 
     @import("common").gte.setFrame(&view().viewMatrix);
     c.vs_field_drawRoomTriggerMarkers();
-    c.func_8009627C();
+    c.vs_battle_drawActorMarkers();
     c.vs_field_updateGimmickAnimationQueue();
     if (v.g.vs_field_areRoomUpdatesPaused().* == 0) {
         var i: c_int = 0;
@@ -52,13 +102,27 @@ pub fn vs_field_drawRoomScene() callconv(.c) void {
     const state: u16 = roomState();
     if (state != 0x101) return;
     if (psx.get(v.g.vs_battle_roomData().geometrySection) != null) {
-        const vy = view().camera.angles.vy;
+        var vy: c_int = view().camera.angles.vy;
+        // ROOD_PC: the walls the view drawn cuts away are its own: the right stick's free view during an action turns it.
+        if (psx.weak(StickViewYaw, "pc_camera_stick_view_yaw")) |free| {
+            vy = (vy +% free()) & 0xFFF;
+        }
+        // ROOD_PC: a save's picture is taken from the camera its location is given (pc/src/save_picture.cpp), so the walls the camera cuts away are
+        // that camera's, not the player's.
+        if (psx.weak(PictureYaw, "pc_save_picture_yaw")) |picture| {
+            _ = picture(&vy);
+        }
         // the masked angle is 0..0xFFF, so the shift amounts are 0..7
         const left: c_int = @as(c_int, 1) << @intCast((((0x9C0 -% vy) & 0xFFF) >> 9));
         const right: c_int = @as(c_int, 1) << @intCast((((0x840 -% vy) & 0xFFF) >> 9));
         const front: c_int = @as(c_int, 1) << @intCast((((0x900 -% vy) & 0xFFF) >> 9));
+        // ROOD_PC: a host eye view (pc/src/camera_stick.c "the eye view") is drawn from inside the room: nothing cut away,
+        // as in the game's own first-person view.
+        const cut = if (psx.weak(StickCutaway, "pc_camera_stick_cutaway")) |cutaway| cutaway() != 0 else true;
         view().firstPersonViewFacing = (view().firstPersonViewFacing & 0xFFFF_FF00) |
-            psx.conv(c_uint, left) | psx.conv(c_uint, right) | psx.conv(c_uint, front);
+            (if (cut) psx.conv(c_uint, left) | psx.conv(c_uint, right) | psx.conv(c_uint, front) else 0);
+        // ROOD_PC: the cutaway angle (pc/src/gameplay_walls.c) narrows the mask's cut about the yaw these bits came from.
+        if (psx.weak(CutawayYaw, "pc_gameplay_walls_view_yaw")) |cutaway| cutaway(vy);
         c.vs_field_drawRoomGeometry(psx.get(v.g.vs_battle_roomData().geometrySection));
     }
     if (roomState() != state or (v.g.vs_main_settings().simpleMap & 1) == 0 or
@@ -76,35 +140,32 @@ pub fn vs_field_drawRoomScene() callconv(.c) void {
     }
     if (v.g.vs_field_minimapSlideFrame().* <= 0) return;
 
-    c.vs_field_buildMinimapRotation(psx.cptr(c.MATRIX, &rotation), 0x800 -% view().camera.angles.vy);
     // The map's drawing areas and frame are draw items placed at the table's slot 5 (the packets AddPrim linked there): the
     // first area is the other buffer's whole one, the second the map's window.
-    const mapPackets: ?*anyopaque = psx.get(scratch().unk0);
-    const other = &v.g.vs_main_drawEnv()[@intCast((v.g.vs_main_frameBuf().* +% 1) & 1)].clip;
-    sprite_item.area(otPlus5(), other.x, other.y, other.w, other.h, null);
+    const first = itemCount();
+    const buffer = &v.g.vs_main_frames()[@intCast((v.g.vs_main_frameBuf().* +% 1) & 1)];
+    const other = frames.place(buffer.draw, 0, 0, buffer.w, buffer.h);
+    sprite_item.area(minimapOrderingEntry(), @intCast(other[0]), @intCast(other[1]), @intCast(other[2]), @intCast(other[3]), null);
 
-    if (other.x < 320) {
-        clip.x = 216;
-    } else {
-        clip.x = 536;
-    }
+    clip.x = @intCast(other[0] + 216);
     clip.y = 156;
     clip.w = 96;
     clip.h = 64;
-    mapOffset.y = 196;
-    mapOffset.x = 392 -% (@as(c_int, v.g.vs_field_minimapSlideFrame().*) << 4);
-    c.vs_battle_getGeomOffset(psx.cptr(c.vs_battle_geomOffset, &savedOffset));
-    c.vs_battle_setGeomOffset(psx.cptr(c.vs_battle_geomOffset, &mapOffset));
-    v.g.pc_gte_anchored().* = 1;
-    const mapView = @import("common").gte.viewOf(&rotation, @import("common").gte.screenCurrent());
-    c.vs_field_drawMinimapScene(psx.cptr(c.vs_battle_scene, psx.get(v.g.vs_battle_roomData().sectionF).?), @ptrCast(&mapView));
-    v.g.pc_gte_anchored().* = 0;
-    c.vs_battle_setGeomOffset(psx.cptr(c.vs_battle_geomOffset, &savedOffset));
+    const yaw: c_int = view().camera.angles.vy;
+    const slide: c_int = v.g.vs_field_minimapSlideFrame().*;
+    // The rooms by the game's own draw, from the camera's yaw: through the classic claim (the minimap, classic_hook.h PC_CLASSIC_SITE_MINIMAP); the
+    // display's images between two game frames draw their shapes between the two frames' (pc/src/ui_shapes.c).
+    // ROOD_PC: the rooms' window, for that drawing at the display's rate, as the screen has it.
+    if (psx.weak(ShapesClip, "pc_ui_shapes_clip")) |shapesClip| shapesClip(216, 156, 96, 64);
+    const siteFirst = cursor();
+    minimapScene(yaw, slide);
+    var record = MinimapRecord{ .yaw = yaw, .slide = slide };
+    if (psx.weak(Site, "pc_classic_site")) |site| site(site_minimap, &record, 0, 0, siteFirst, cursor());
 
-    sprite_item.area(otPlus5(), clip.x, clip.y, clip.w, clip.h, null);
+    sprite_item.area(minimapOrderingEntry(), clip.x, clip.y, clip.w, clip.h, null);
 
     if ((v.g.vs_main_settings().simpleMap & 2) == 0) {
-        anchorMap(mapPackets);
+        placeMinimap(first);
         return;
     }
 
@@ -112,7 +173,7 @@ pub fn vs_field_drawRoomScene() callconv(.c) void {
     var frame_rgb: [4]c_int = undefined;
     var edge_rgb: [2]c_int = undefined;
     if (psx.get(v.g.vs_battle_characterState().*).?.weaponDrawn == 1) {
-        const pulse = @divTrunc(c.rsin(v.g.vs_field_minimapBorderPulsePhase().* << 8), 64);
+        const pulse = @divTrunc(fixed_angle.sineQ12(v.g.vs_field_minimapBorderPulsePhase().* << 8), 64);
         v.g.vs_field_minimapBorderPulsePhase().* +%= @divTrunc(v.g.vs_gametime_tickspeed().*, 2);
         const red: c_int = 128 -% pulse;
         frame_rgb = .{ rgb(red, 0, 0), rgb(red +% 32, 0, 0), rgb(red +% 63, 0, 0), rgb(red +% 32, 0, 0) };
@@ -127,11 +188,11 @@ pub fn vs_field_drawRoomScene() callconv(.c) void {
     var seg: usize = 3;
     while (seg > 0) {
         seg -= 1;
-        _ = sprite_item.lineG2(otPlus5(), true, frame_rgb[seg], corners[seg], frame_rgb[seg + 1], corners[seg + 1]);
+        _ = sprite_item.lineG2(minimapOrderingEntry(), true, frame_rgb[seg], corners[seg], frame_rgb[seg + 1], corners[seg + 1]);
     }
-    _ = sprite_item.lineG2(otPlus5(), true, edge_rgb[0], xyOf(215, 220), edge_rgb[1], xyOf(215, 155));
-    c.pc_insert_tpage(5, 96);
-    anchorMap(mapPackets);
+    _ = sprite_item.lineG2(minimapOrderingEntry(), true, edge_rgb[0], xyOf(215, 220), edge_rgb[1], xyOf(215, 155));
+    c.pc_insert_tpage(minimapSlot, 96);
+    placeMinimap(first);
 }
 
 /// A colour word from its parts (the low byte of each).
@@ -150,24 +211,50 @@ fn roomState() u16 {
     return p.*;
 }
 
+/// The action request running now (the action state's queue head), or null outside the action state.
+fn runningAction() ?*v.vs_battle_ActionRequest {
+    if (v.g.vs_battle_execMode().* != 2 or v.g.vs_battle_actionState().* == null) return null;
+    const block = v.g.vs_battle_actionState().*.?;
+    return &block.queue[block.queueIndex & 3];
+}
+
+/// Whether a target entry is an actor (the others are points).
+fn targetsActor(entry: anytype) bool {
+    return entry.kind == 0;
+}
+
 /// orig: pc_battle_action (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Host query for the interactive fog: the battle action running now (performer, action, phase, chain step, kind, aim point and first target actor); 0 when none runs.
 pub fn battleAction(actor: *c_int, action: *c_int, phase: *c_int, chain: *c_int, kind: *c_int, plain: *c_int, aim: *[3]c_int, target: *c_int) callconv(.c) c_int {
-    if (v.g.D_800F196C().* != 2 or v.g.vs_battle_actionState().* == null) return 0;
+    const a = runningAction() orelse return 0;
     const block = v.g.vs_battle_actionState().*.?;
-    const a = &block.queue[block.unk0 & 3];
     actor.* = a.primaryTarget.target.targetActor;
     action.* = a.actionIndex;
     phase.* = psx.conv(c_int, v.g._cameraMode().*);
-    chain.* = psx.conv(c_int, block.unk0);
+    chain.* = psx.conv(c_int, block.queueIndex);
     // the actions table has 256 entries: the index is checked first
     kind.* = if (a.actionIndex < 256) @as(c_int, psx.getBits(&v.g.actions()[a.actionIndex], "type")) else 0;
     plain.* = if (a.actionIndex < 256) @intFromBool(psx.getBits(&v.g.actions()[a.actionIndex], "unk2_0") == 0) else 1;
-    aim[0] = block.unk8.unk844.vx;
-    aim[1] = block.unk8.unk844.vy;
-    aim[2] = block.unk8.unk844.vz;
-    target.* = if (a.targetCount != 0 and a.targets[0].unk40 == 0) @as(c_int, a.targets[0].target.targetActor) else -1;
+    aim[0] = block.selection.focusPosition.vx;
+    aim[1] = block.selection.focusPosition.vy;
+    aim[2] = block.selection.focusPosition.vz;
+    target.* = if (a.targetCount != 0 and targetsActor(a.targets[0])) @as(c_int, a.targets[0].target.targetActor) else -1;
     return 1;
+}
+
+/// orig: pc_battle_action_targets (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
+/// Host query for the depth of field's camera subject: every actor the running action targets (the actor slots, at most `max`; area and point targets are left out); returns their count, 0 when no action runs.
+pub fn battleActionTargets(out: [*]c_int, max: c_int) callconv(.c) c_int {
+    const a = runningAction() orelse return 0;
+    var n: c_int = 0;
+    var i: c_int = 0;
+    while (i < @as(c_int, a.targetCount) and n < max) : (i +%= 1) {
+        const entry = psx.at(&a.targets, i);
+        if (!targetsActor(entry)) continue;
+        out[@intCast(n)] = @as(c_int, entry.target.targetActor);
+        n += 1;
+    }
+    return n;
 }
 
 /// orig: pc_battle_event_running (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
@@ -190,10 +277,10 @@ pub fn battleCameraTarget(position: *[3]c_int) callconv(.c) c_int {
     const character = psx.get(v.g.vs_battle_characterState().*);
     if (character == null or character.?.weaponDrawn != 1 or v.g.vs_battle_actionState().* == null) return 0;
     const block = v.g.vs_battle_actionState().*.?;
-    if (block.unk298D == 0xFF or block.previewCount == 0 or block.unk298D >= 23) return 0;
-    position[0] = block.previews[block.unk298D].unk0.vx;
-    position[1] = block.previews[block.unk298D].unk0.vy;
-    position[2] = block.previews[block.unk298D].unk0.vz;
+    if (block.highlightedTargetPreviewIndex == 0xFF or block.previewCount == 0 or block.highlightedTargetPreviewIndex >= 23) return 0;
+    position[0] = block.previews[block.highlightedTargetPreviewIndex].position.vx;
+    position[1] = block.previews[block.highlightedTargetPreviewIndex].position.vy;
+    position[2] = block.previews[block.highlightedTargetPreviewIndex].position.vz;
     return 1;
 }
 
@@ -203,27 +290,27 @@ fn eventThread(i: usize) ?[*]u8 {
 }
 
 /// orig: pc_battle_camera_focus (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
-/// Host query for the depth of field's camera subject. out: [0] the battle state D_800F196C (-1 without the action block), [1] the camera mode,
+/// Host query for the depth of field's camera subject. out: [0] the battle state vs_battle_execMode (-1 without the action block), [1] the camera mode,
 /// [2] a target candidate is chosen, [3..5] its point, [6] an area point, [7..9] it, [10..12] the camera's look-at in world units, [13] the candidate's actor slot.
 pub fn battleCameraFocus(out: *[14]c_int) callconv(.c) void {
     @memset(out, 0);
     const block = v.g.vs_battle_actionState().*;
-    out[0] = if (block != null) psx.conv(c_int, v.g.D_800F196C().*) else -1;
+    out[0] = if (block != null) psx.conv(c_int, v.g.vs_battle_execMode().*) else -1;
     out[1] = psx.conv(c_int, v.g._cameraMode().*);
-    if (block != null and v.g.D_800F196C().* == 2) {
+    if (block != null and v.g.vs_battle_execMode().* == 2) {
         const b = block.?;
         const mode = v.g._cameraMode().*;
-        if ((mode == 1 or mode == 3) and b.unk298D != 0xFF and b.previewCount != 0 and b.unk298D < 23) {
+        if ((mode == 1 or mode == 3) and b.highlightedTargetPreviewIndex != 0xFF and b.previewCount != 0 and b.highlightedTargetPreviewIndex < 23) {
             out[2] = 1;
-            out[3] = b.previews[b.unk298D].unk0.vx;
-            out[4] = b.previews[b.unk298D].unk0.vy;
-            out[5] = b.previews[b.unk298D].unk0.vz;
-            out[13] = b.previews[b.unk298D].unk9;
+            out[3] = b.previews[b.highlightedTargetPreviewIndex].position.vx;
+            out[4] = b.previews[b.highlightedTargetPreviewIndex].position.vy;
+            out[5] = b.previews[b.highlightedTargetPreviewIndex].position.vz;
+            out[13] = b.previews[b.highlightedTargetPreviewIndex].actorId;
         } else if (mode == 2) {
             out[6] = 1;
-            out[7] = b.unk2998.vx;
-            out[8] = b.unk2998.vy;
-            out[9] = b.unk2998.vz;
+            out[7] = b.pendingAreaTargetCenter.vx;
+            out[8] = b.pendingAreaTargetCenter.vy;
+            out[9] = b.pendingAreaTargetCenter.vz;
         }
     }
     out[10] = v.g.vs_view().camera.lookAt.vx >> 12;

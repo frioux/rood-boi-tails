@@ -1,7 +1,8 @@
+#include "pc/src/item_catalog.h"
 #include "C48.h"
 #ifdef ROOD_PC
 #include "pc/src/widescreen.h"
-static int pcSlideMoving; /* the panel being drawn is sliding (PC_ANCHOR_SLIDE): set by its body */
+static int pcSlideMoving; /* the panel being drawn is sliding: set by its body */
 #endif
 #include "2D10.h"
 #include "58EC.h"
@@ -63,7 +64,7 @@ vs_main_inventoryWeapon* vs_mainMenu_weapons;
 void vs_mainMenu_initInventory(void)
 {
     int i;
-    vs_battle_actor2* actor = vs_battle_characterState->unk3C;
+    vs_battle_actor2* actor = vs_battle_actorStats(vs_battle_characterState);
 
     if (actor->weapon.index != 0) {
         vs_battle_copyUiWeaponStats(
@@ -332,7 +333,7 @@ static int _quitDelay(void)
     return ret == 5;
 }
 
-static int func_800FAA5C(int arg0)
+static int vs_menu_frameworkReturnFromSubmenu(int arg0)
 {
     if (arg0 & menuStateOpenedFromMainMenu) {
         vs_battle_menuState.currentMenu = 0;
@@ -342,7 +343,7 @@ static int func_800FAA5C(int arg0)
         return 0;
     }
 
-    if (D_800F4FDB == 0) {
+    if (vs_menu_frameworkStateOpened_without_main_menu == 0) {
         vs_render_retireTexturePages(26, 3, 6);
     }
 
@@ -476,7 +477,7 @@ void vs_mainMenu_exec(int arg0)
 
                 if (selectedMenu == 5) {
                     menuItem = vs_battle_setMenuItem(4, 320, 18, 140, 8,
-                        vs_battle_characterState->unk3C->name);
+                        vs_battle_actorStats(vs_battle_characterState)->name);
                     menuItem->state = 2;
                     menuItem->targetPosition0 = 0xB4;
                     menuItem->selected = state;
@@ -501,7 +502,7 @@ void vs_mainMenu_exec(int arg0)
 #ifdef ROOD_PC
         /* The modern menus handed a break art to the game and ended the menu
          * as MENU1's cast does (pc/src/ui/menu_bridge.c close_for_cast):
-         * that frame's func_800FAA5C returns 1, nothing is rendered. */
+         * that frame's vs_menu_frameworkReturnFromSubmenu returns 1, nothing is rendered. */
         if (state == 0 && menuState->currentMenu == 0x7F) {
             return;
         }
@@ -519,14 +520,36 @@ void vs_mainMenu_exec(int arg0)
         }
     }
 
-    if ((submenuReturn == 0) || (func_800FAA5C(menuState->currentMenu) == 0)) {
+    if ((submenuReturn == 0) || (vs_menu_frameworkReturnFromSubmenu(menuState->currentMenu) == 0)) {
         vs_mainMenu_renderScreen();
     }
 }
 
+#ifdef ROOD_PC
+extern void pc_sort_name_text(char** label, char** help);
+extern void pc_sort_stat_text(int stat, char** label);
+extern void pc_bag_sort(int category, int row); /* pc/src/ui/items_bridge.c */
+extern int pc_quick_sort_hint; /* settings quick_sort_hint (project_settings.cpp) */
+
+/* The quick list's Square prompt: the Items menu's STATUS strip (MENU3 16C.c), the word SORT, on the information box's
+ * title line, at the right, under the rows. */
+static void _renderSortHint(void)
+{
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, {
+        vs_mainmenu_renderButtonBackground(256, 179, 64, 10);
+        vs_mainmenu_renderButton(buttonIdSquare, 248, 177, NULL);
+        vs_battle_renderTextRawColor("SORT", vs_getXY(268, 179), vs_getRGB888(128, 128, 128), NULL);
+    });
+}
+#endif
+
 void vs_mainMenu_miscItemsShortcutMenu(int initialize)
 {
-    enum state { init, waitTitle, initItemRows, waitForInput, quit };
+    enum state { init, waitTitle, initItemRows, waitForInput, quit
+#ifdef ROOD_PC
+        , sortInit, sortChoose, sortLeave
+#endif
+    };
 
 #pragma vsstring(start)
     static char misc[] = "MISC\00000|0xF8|";
@@ -633,7 +656,7 @@ void vs_mainMenu_miscItemsShortcutMenu(int initialize)
 
         if (noItems != 0) {
             vs_mainmenu_setInformationMessage(
-                (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_noItemsInCategory]);
+                pc_item_help_text(VS_ITEMHELP_BIN_INDEX_noItemsInCategory));
         } else {
 
             i = vs_main_settings.cursorMemory;
@@ -644,6 +667,9 @@ void vs_mainMenu_miscItemsShortcutMenu(int initialize)
                 vs_main_settings.cursorMemory = 1;
             }
 
+#ifdef ROOD_PC
+            vs_mainMenu_itemsListSquare = 1; /* Square on a row: Sort (sortInit) */
+#endif
             vs_mainmenu_setMenuRows(
                 rowCount, (25 << 12) | (2 << 8) | 36, menuText, rowTypes);
 
@@ -673,10 +699,24 @@ void vs_mainMenu_miscItemsShortcutMenu(int initialize)
                 }
             }
         } else {
+#ifdef ROOD_PC
+            if (pc_quick_sort_hint) {
+                _renderSortHint();
+            }
+#endif
             selectedRow = vs_mainmenu_getSelectedRow() + 1;
 
             if (selectedRow != 0) {
 
+#ifdef ROOD_PC
+                if (vs_mainMenu_itemsListSquared) {
+                    /* Square: the Items menu's Sort list, over the rows (pc_bag_sort: the same sorts) */
+                    vs_mainMenu_itemsListSquared = 0;
+                    vs_mainMenu_initInformationBox();
+                    state = sortInit;
+                    break;
+                }
+#endif
                 vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
                 vs_mainMenu_dismissInformationBox();
 
@@ -693,17 +733,83 @@ void vs_mainMenu_miscItemsShortcutMenu(int initialize)
         }
         break;
 
+#ifdef ROOD_PC
+    case sortInit:
+        /* MENU3's _sortItems (items1.h) for the misc category: the same rows (ITEMHELP's sort stats 0 and 56)
+         * and By name, the same flyout and cursor memory */
+        if (vs_mainmenu_ready() != 0) {
+            static const u_char miscSortStats[] = { 0, 56 };
+            char* sortText[2 * 4];
+            int sortRowTypes[4];
+
+            for (i = 0; i < 2; ++i) {
+                sortText[i * 2] = pc_item_help_text(miscSortStats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRange - 4);
+                sortText[i * 2 + 1] = pc_item_help_text(miscSortStats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRangeDesc - 4);
+                sortRowTypes[i] = 0;
+                pc_sort_stat_text(miscSortStats[i], &sortText[i * 2]);
+            }
+
+            pc_sort_name_text(&sortText[i * 2], &sortText[i * 2 + 1]);
+            sortRowTypes[i++] = 0;
+            vs_mainMenu_addMenuActions(i, itemCategoryMisc + actionMenuSort, sortText, sortRowTypes);
+
+            state = sortChoose;
+        }
+        break;
+
+    case sortChoose:
+        vs_mainMenu_renderItemActionMenu();
+
+        i = vs_mainMenu_actionInputProcessed();
+
+        if ((i + 1) != 0) {
+            if (i >= 0) {
+                vs_battle_playMenuSelectSfx();
+                pc_bag_sort(itemCategoryMisc, i);
+            } else {
+                vs_battle_playMenuLeaveSfx();
+            }
+
+            if (i == -3) {
+                /* Triangle (Cross, -2, goes back to the rows, as in the Items menu): out of the list */
+                vs_mainMenu_flyoutLeftExcept(40);
+                vs_mainMenu_clearMenuExcept(vs_mainMenu_menuItemIds_none);
+                vs_mainMenu_dismissInformationBox();
+                selectedRow = -1;
+                state = quit;
+                break;
+            }
+
+            /* the rows leave (the headers stay) and come back in the new order */
+            vs_mainMenu_flyoutLeftExcept(40);
+            for (j = 1; j < 32; ++j) {
+                if (j != 10) {
+                    vs_mainMenu_menuItemFlyoutRight(j);
+                }
+            }
+            vs_mainMenu_initInformationBox();
+            state = sortLeave;
+        }
+        break;
+
+    case sortLeave:
+        if (vs_mainmenu_ready()) {
+            state = initItemRows;
+        }
+        break;
+#endif
+
     case quit:
         if (!vs_mainmenu_ready() || !vs_mainMenu_ensureItemTextUnloaded()) {
             break;
         }
 
         if (selectedRow > 0) {
-            vs_menu_frameworkActionSelection.unk2 = 8;
+            vs_menu_frameworkActionSelection.selectionKind = 8;
         }
 
         vs_battle_menuState.currentMenu = menuStateNoneClosed;
-        vs_menu_frameworkActionSelection.unk0 = 2;
+        vs_menu_frameworkActionSelection.menuStatus = 2;
         return;
     }
 
@@ -733,121 +839,121 @@ static void _renderStatPage(int xOffset)
 #pragma vsstring(end)
 
     int statPage;
-    int sp14;
-    int sp18;
-    int sp1C;
-    short* sp20;
-    short* sp24;
-    int sp28;
-    short* var_s7;
-    int temp_a0;
-    int temp_a0_2;
+    int barX;            // x of the stat bars (was sp14)
+    int pageHeight;      // table height in pixels; the row loop's bound (was sp18)
+    int maxAffinity;     // peak affinity value, highlighted on the affinity page (was sp1C)
+    short* compareStats; // stats compared against for the colour (was sp20)
+    short* thresholdStats; // stats the "+"/"*" mark diffs against (was sp24)
+    int valueX;          // x of the value text (was sp28)
+    short* stats;        // this page's stat base (was var_s7)
+    int gridY;           // was temp_a0
+    int gridYShifted;    // was temp_a0_2
     int i;
-    int i_2;
+    int headerPos;       // was i_2
     int j;
-    int temp_v0_2;
-    int temp_v0_3;
-    int temp_v1_3;
-    int var_s6;
-    int a0;
+    int barY;            // was temp_v0_2
+    int negBarY;         // was temp_v0_3
+    int gridOffset;      // was temp_v1_3
+    int rowY;            // row offset, steps by 16 (was var_s6)
+    int subtype;         // was a0
 
-    u_long* before = vs_scratch.unk4 - 0xC;
+    u_long* before = vs_scratch_menu()->orderingTable - 0xC;
     statPage = vs_mainMenu_itemStatPage;
 
     switch (statPage) {
     case statPageClass:
-        var_s7 = vs_mainMenu_equipmentStats;
-        sp20 = &var_s7[8];
-        sp24 = &var_s7[0x30];
-        sp18 = 0x60;
+        stats = vs_mainMenu_equipmentStats;
+        compareStats = &stats[8];
+        thresholdStats = &stats[0x30];
+        pageHeight = 0x60;
         break;
 
     case statPageAffinity:
-        var_s7 = vs_mainMenu_equipmentStats + 16;
-        sp20 = &var_s7[8];
-        sp24 = &var_s7[0x28];
-        sp18 = 0x70;
-        sp1C = var_s7[0];
+        stats = vs_mainMenu_equipmentStats + 16;
+        compareStats = &stats[8];
+        thresholdStats = &stats[0x28];
+        pageHeight = 0x70;
+        maxAffinity = stats[0];
         for (i = 0; i < 7; ++i) {
-            if (sp1C < var_s7[i]) {
-                sp1C = var_s7[i];
+            if (maxAffinity < stats[i]) {
+                maxAffinity = stats[i];
             }
         }
         break;
 
     case statPageType:
-        var_s7 = vs_mainMenu_equipmentStats + 33;
-        sp20 = var_s7;
-        sp18 = 48;
+        stats = vs_mainMenu_equipmentStats + 33;
+        compareStats = stats;
+        pageHeight = 48;
         break;
     }
 
-    for (var_s6 = 0; var_s6 < sp18; var_s6 += 16) {
+    for (rowY = 0; rowY < pageHeight; rowY += 16) {
 
-        sp14 = (xOffset + 116) & 0xFFFF;
-        sp28 = (xOffset + 88) & 0xFFFF;
+        barX = (xOffset + 116) & 0xFFFF;
+        valueX = (xOffset + 88) & 0xFFFF;
 
-        j = var_s6 >> 4;
+        j = rowY >> 4;
 
         if ((vs_mainMenu_equipmentStats[63] != 0)
             && ((vs_mainMenu_enabledStatPages == 7) && (statPage != 2))) {
 
-            i = vs_mainMenu_renderIntWithThreshold(var_s7[j] - sp24[j],
-                ((xOffset + 0xA4) & 0xFFFF) | (0x400000 + var_s6 * 0x10000), 0, before);
+            i = vs_mainMenu_renderIntWithThreshold(stats[j] - thresholdStats[j],
+                ((xOffset + 0xA4) & 0xFFFF) | (0x400000 + rowY * 0x10000), 0, before);
 
-            if (var_s7[j] > sp24[j]) {
+            if (stats[j] > thresholdStats[j]) {
                 vs_battle_renderTextRawColor("#+", i + 1, 0x804020, before);
             }
 
-            if (var_s7[j] == sp24[j]) {
+            if (stats[j] == thresholdStats[j]) {
                 vs_battle_renderTextRawColor("#*", i + 1, 0x808080, before);
             }
         }
 
         i = 0x808080;
-        a0 = vs_mainMenu_equipmentSubtype;
+        subtype = vs_mainMenu_equipmentSubtype;
 
-        if ((a0 == 1) && ((vs_mainMenu_enabledStatPages == 7) && (statPage != 0))) {
-            if (statPage == a0) {
-                if (sp20[j] != var_s7[j]) {
-                    if (sp20[j] < var_s7[j]) {
+        if ((subtype == 1) && ((vs_mainMenu_enabledStatPages == 7) && (statPage != 0))) {
+            if (statPage == subtype) {
+                if (compareStats[j] != stats[j]) {
+                    if (compareStats[j] < stats[j]) {
                         i = 0x804020;
                     } else {
                         i = 0x204080;
                     }
                 } else {
                     i = 0x808080;
-                    if (sp20[j] != sp1C) {
+                    if (compareStats[j] != maxAffinity) {
                         i = 0x404040;
                     }
                 }
                 vs_mainMenu_renderIntColor(
-                    var_s7[j], sp28 | (0x400000 + var_s6 * 0x10000), i, before);
+                    stats[j], valueX | (0x400000 + rowY * 0x10000), i, before);
                 i = 0x404040;
-                if (var_s7[j] == sp1C) {
+                if (stats[j] == maxAffinity) {
                     i = 0x808080;
-                    sp1C = 0xFFFF;
+                    maxAffinity = 0xFFFF;
                 }
             } else {
                 if (j != (vs_mainMenu_equipmentStats[36] - 1)) {
                     i = 0x404040;
                 }
                 vs_mainMenu_renderIntColor(
-                    var_s7[j], sp28 | (0x400000 + var_s6 * 0x10000), i, before);
+                    stats[j], valueX | (0x400000 + rowY * 0x10000), i, before);
             }
         } else {
             vs_mainMenu_renderIntWithThreshold(
-                var_s7[j], sp28 | (0x400000 + var_s6 * 0x10000), sp20[j], before);
+                stats[j], valueX | (0x400000 + rowY * 0x10000), compareStats[j], before);
         }
 
         vs_battle_renderTextRawColor(statHeaders[j + (statPage * 8)],
-            ((xOffset + 0x40) & 0xFFFF) | (0x400000 + var_s6 * 0x10000), i, before);
-        vs_menu_line(vs_menu_depth(before), 0, 0, 0x40D0E030, sp14 | ((var_s6 + 0x42) << 0x10),
-            sp14 | ((var_s6 + 0x45) << 0x10));
-        vs_menu_line(vs_menu_depth(before), 0, 0, 0x40978918, sp14 | (0x400000 + var_s6 * 0x10000),
-            sp14 | ((var_s6 + 0x47) << 0x10));
+            ((xOffset + 0x40) & 0xFFFF) | (0x400000 + rowY * 0x10000), i, before);
+        vs_menu_line(vs_menu_depth(before), 0, 0, 0x40D0E030, barX | ((rowY + 0x42) << 0x10),
+            barX | ((rowY + 0x45) << 0x10));
+        vs_menu_line(vs_menu_depth(before), 0, 0, 0x40978918, barX | (0x400000 + rowY * 0x10000),
+            barX | ((rowY + 0x47) << 0x10));
 
-        j = (var_s7[j] * 24) / 100;
+        j = (stats[j] * 24) / 100;
 
         if (j > 24) {
             j = 24;
@@ -860,10 +966,10 @@ static void _renderStatPage(int xOffset)
         if (j >= 0) {
             for (i = 0; i < 4; ++i) {
 
-                temp_v0_2 = (var_s6 + i + 66) << 0x10;
+                barY = (rowY + i + 66) << 0x10;
 
-                vs_menu_line(vs_menu_depth(before), 0, 0, positiveStatColors[i], sp14 | temp_v0_2,
-                    ((xOffset + j + 116) & 0xFFFF) | temp_v0_2);
+                vs_menu_line(vs_menu_depth(before), 0, 0, positiveStatColors[i], barX | barY,
+                    ((xOffset + j + 116) & 0xFFFF) | barY);
 
                 if (j == (24 - i)) {
                     --j;
@@ -872,10 +978,10 @@ static void _renderStatPage(int xOffset)
         } else {
             for (i = 0; i < 4; ++i) {
 
-                temp_v0_3 = ((var_s6 - i) + 0x45) << 0x10;
+                negBarY = ((rowY - i) + 0x45) << 0x10;
 
-                vs_menu_line(vs_menu_depth(before), 0, 0, negativeStatColors[i], sp14 | temp_v0_3,
-                    ((xOffset + j + 0x74) & 0xFFFF) | temp_v0_3);
+                vs_menu_line(vs_menu_depth(before), 0, 0, negativeStatColors[i], barX | negBarY,
+                    ((xOffset + j + 0x74) & 0xFFFF) | negBarY);
 
                 if (j == (i - 24)) {
                     j = i - 23;
@@ -884,23 +990,23 @@ static void _renderStatPage(int xOffset)
         }
 
         for (j = 2; j < 6; ++j) {
-            vs_menu_line(vs_menu_depth(before), 0, 0, 0x40330500, _subtract(xOffset, j, 97) | ((var_s6 + j + 64) << 0x10),
-                _subtract(xOffset, j, 142) | ((var_s6 + j + 64) << 0x10));
+            vs_menu_line(vs_menu_depth(before), 0, 0, 0x40330500, _subtract(xOffset, j, 97) | ((rowY + j + 64) << 0x10),
+                _subtract(xOffset, j, 142) | ((rowY + j + 64) << 0x10));
         }
 
         for (j = 0; j < 8; ++j) {
-            vs_menu_line(vs_menu_depth(before), 0, 0, 0x405D3200, _subtract(xOffset, j, 97) | ((var_s6 + j + 64) << 0x10),
-                _subtract(xOffset, j, 145) | ((var_s6 + j + 64) << 0x10));
+            vs_menu_line(vs_menu_depth(before), 0, 0, 0x405D3200, _subtract(xOffset, j, 97) | ((rowY + j + 64) << 0x10),
+                _subtract(xOffset, j, 145) | ((rowY + j + 64) << 0x10));
         }
 
         vs_menu_mode(vs_menu_depth(before), vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOff));
 
         for (j = 0; j < 11; ++j) {
-            temp_a0 = var_s6 + j;
-            temp_v1_3 = j - 0x60;
-            temp_a0_2 = (temp_a0 + 0x40) << 0x10;
-            vs_menu_line_g(vs_menu_depth(before), 0, 0, 0, 0x330500, ((xOffset & 0xFFFF) | temp_a0_2),
-                0x5D3200, (((xOffset - temp_v1_3) & 0xFFFF) | temp_a0_2));
+            gridY = rowY + j;
+            gridOffset = j - 0x60;
+            gridYShifted = (gridY + 0x40) << 0x10;
+            vs_menu_line_g(vs_menu_depth(before), 0, 0, 0, 0x330500, ((xOffset & 0xFFFF) | gridYShifted),
+                0x5D3200, (((xOffset - gridOffset) & 0xFFFF) | gridYShifted));
         }
 
         vs_menu_mode(vs_menu_depth(before), vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOn));
@@ -911,6 +1017,7 @@ static void _renderStatPage(int xOffset)
 
     xOffset = (xOffset & 0xFFFF) + 0x22;
 
+    // 0x180B01 holds the three page-header cells, one byte per page
     for (j = 0; j < 3; ++j) {
         pageHeader[(0x180B01 >> (j * 8)) & 0xFF] =
             ((vs_mainMenu_enabledStatPages >> j) & 1) ? 0 : 3;
@@ -918,11 +1025,11 @@ static void _renderStatPage(int xOffset)
 
     pageHeader[(0x180B01 >> (vs_mainMenu_itemStatPage * 8)) & 0xFF] = 1;
 
-    for (i_2 = 0; i_2 < 29; ++i_2) {
-        i = pageHeader[i_2];
+    for (headerPos = 0; headerPos < 29; ++headerPos) {
+        i = pageHeader[headerPos];
         if (i == 0xFB) {
-            ++i_2;
-            vs_battle_setFontStyle(pageHeader[i_2] + 4);
+            ++headerPos;
+            vs_battle_setFontStyle(pageHeader[headerPos] + 4);
         } else {
             xOffset = vs_battle_printVariableWidthFontChar(i, xOffset, 0x30, before - 4);
         }
@@ -956,7 +1063,7 @@ static void vs_mainMenu_drawClassAffinityTypeBody(int arg0)
 void vs_mainMenu_drawClassAffinityType(int arg0)
 #endif
 {
-    static int D_801020F4 = 0;
+    static int vs_menu_frameworkStatPagePanelDirection = 0;
     static u_char vs_menu_frameworkStatPagePanelSlideStep = 0;
 
     int var_s1;
@@ -971,7 +1078,7 @@ void vs_mainMenu_drawClassAffinityType(int arg0)
             vs_mainMenu_updateStatPage(arg0);
         }
 
-        D_801020F4 = arg0;
+        vs_menu_frameworkStatPagePanelDirection = arg0;
         vs_menu_frameworkStatPagePanelSlideStep = 10;
 
         return;
@@ -979,7 +1086,7 @@ void vs_mainMenu_drawClassAffinityType(int arg0)
 
     statPage = vs_mainMenu_itemStatPage;
 
-    if (D_801020F4 > 0) {
+    if (vs_menu_frameworkStatPagePanelDirection > 0) {
 
         var_s1 = -vs_battle_rowAnimationSteps[vs_menu_frameworkStatPagePanelSlideStep];
 
@@ -1010,7 +1117,7 @@ void vs_mainMenu_drawClassAffinityType(int arg0)
         pc_classic_stat_page pcPage = { var_s1, vs_mainMenu_itemStatPage,
             vs_mainMenu_enabledStatPages, vs_mainMenu_equipmentSubtype };
         vs_battle_memcpy(pcPage.stats, vs_mainMenu_equipmentStats, sizeof pcPage.stats);
-        PC_CLASSIC(PC_CLASSIC_SITE_STAT_PAGE, &pcPage, 0, 0, {
+        PC_CLASSIC_LAYER(PC_CLASSIC_SITE_STAT_PAGE, &pcPage, 0, 0, PC_LAYER_MENU_LEFT, {
 #endif
         _renderStatPage(var_s1);
 #ifdef ROOD_PC
@@ -1021,7 +1128,7 @@ void vs_mainMenu_drawClassAffinityType(int arg0)
     vs_mainMenu_itemStatPage = statPage;
 }
 #ifdef ROOD_PC
-/* PC_ANCHOR_SLIDE (widescreen.h): the panel's draw items are a slide while it is moving, clipped to the whole 16:9 view, not the
+/* the panel's draw items are a slide while it is moving, clipped to the whole 16:9 view, not the
  * 4:3 screen it slides in from (the body notes it in pcSlideMoving where it steps the slide). */
 void vs_mainMenu_drawClassAffinityType(int arg0)
 {
@@ -1029,7 +1136,7 @@ void vs_mainMenu_drawClassAffinityType(int arg0)
     pcSlideMoving = 0;
     vs_mainMenu_drawClassAffinityTypeBody(arg0);
     if (pcSlideMoving)
-        pc_frame_anchor(first, pc_frame_count(), PC_ANCHOR_SLIDE);
+        pc_frame_view_layer(first, PC_LAYER_SLIDING_MENU);
 }
 #endif
 
@@ -1054,29 +1161,29 @@ void vs_mainMenu_setStrIntAgi(
 
 void vs_mainMenu_populateBaseStats(int actorId)
 {
-    vs_battle_actor2* temp_t0 = vs_battle_actors[actorId & 0xF]->unk3C;
-    D_80102488[3] = actorId & 0xF;
+    vs_battle_actor2* temp_t0 = vs_battle_actorStats(vs_battle_actors[actorId & 0xF]);
+    vs_menu_equipmentComparisonValues[3] = actorId & 0xF;
     vs_menu_frameworkComparisonAccessoryStats[0] = temp_t0->accessory.currentStr;
     vs_menu_frameworkComparisonAccessoryStats[1] = temp_t0->accessory.currentInt;
     vs_menu_frameworkComparisonAccessoryStats[2] = temp_t0->accessory.currentAgility;
-    D_80102488[0] = temp_t0->strength;
-    D_80102488[1] = temp_t0->intelligence;
-    D_80102488[2] = temp_t0->agility;
-    D_80102488[4] = temp_t0->totalStrength;
-    D_80102488[5] = temp_t0->totalIntelligence;
+    vs_menu_equipmentComparisonValues[0] = temp_t0->strength;
+    vs_menu_equipmentComparisonValues[1] = temp_t0->intelligence;
+    vs_menu_equipmentComparisonValues[2] = temp_t0->agility;
+    vs_menu_equipmentComparisonValues[4] = temp_t0->totalStrength;
+    vs_menu_equipmentComparisonValues[5] = temp_t0->totalIntelligence;
     vs_mainMenu_equipmentSubtype = 0;
-    D_80102488[6] = temp_t0->totalAgility;
+    vs_menu_equipmentComparisonValues[6] = temp_t0->totalAgility;
 
     if (actorId < 16) {
         int i;
 
         for (i = 0; i < 3; ++i) {
-            D_80102488[i] -= D_80102488[4 + i];
+            vs_menu_equipmentComparisonValues[i] -= vs_menu_equipmentComparisonValues[4 + i];
         }
 
         vs_mainMenu_setStrIntAgi(temp_t0->totalStrength, temp_t0->totalIntelligence,
             temp_t0->totalAgility, temp_t0->isAnalyzed | (actorId == 0));
-        vs_battle_rMemzero(&D_80102490, 8);
+        vs_battle_rMemzero(&vs_menu_equipmentComparisonBaseline, 8);
     }
 }
 
@@ -1108,8 +1215,8 @@ void vs_mainMenu_renderEquipStats(int animate)
     vs_battle_actor2* actor;
 
     position = vs_getXY(248, 126);
-    actor = vs_battle_actors[D_80102488[3]]->unk3C;
-    temp_s4 = vs_scratch.unk4 - 0x18;
+    actor = vs_battle_actorStats(vs_battle_actors[vs_menu_equipmentComparisonValues[3]]);
+    temp_s4 = vs_scratch_menu()->orderingTable - 0x18;
 
     if (animate != 0) {
         if (statsAnimation != animate) {
@@ -1148,11 +1255,11 @@ void vs_mainMenu_renderEquipStats(int animate)
         for (i = 0; i < 3; ++i) {
             pcStats.stat[i] = vs_mainMenu_strIntAgi[i];
             pcStats.threshold[i] = vs_mainMenu_strIntAgi[i + 4];
-            pcStats.base[i] = D_80102488[i];
-            pcStats.total[i] = D_80102488[i + 4];
+            pcStats.base[i] = vs_menu_equipmentComparisonValues[i];
+            pcStats.total[i] = vs_menu_equipmentComparisonValues[i + 4];
             pcStats.accessory[i] = vs_menu_frameworkComparisonAccessoryStats[i];
         }
-        PC_CLASSIC(PC_CLASSIC_SITE_EQUIP_STATS, &pcStats, 0, 0, {
+        PC_CLASSIC_LAYER(PC_CLASSIC_SITE_EQUIP_STATS, &pcStats, 0, 0, PC_LAYER_MENU_RIGHT, {
 #endif
 
     if (_rangeRiskData[3] != 0) {
@@ -1191,8 +1298,8 @@ void vs_mainMenu_renderEquipStats(int animate)
             stat = vs_mainMenu_strIntAgi[i];
             vs_mainMenu_renderIntWithThreshold(
                 stat, position + 28, vs_mainMenu_strIntAgi[i + 4], temp_s4);
-            new_var2 = stat + D_80102488[i + 4];
-            stat += D_80102488[i];
+            new_var2 = stat + vs_menu_equipmentComparisonValues[i + 4];
+            stat += vs_menu_equipmentComparisonValues[i];
             var_a3 = valuesKnown & 1;
             if (var_a3 != 0) {
                 var_a3 = vs_menu_frameworkComparisonAccessoryStats[i];
@@ -1210,7 +1317,7 @@ void vs_mainMenu_renderEquipStats(int animate)
 #endif
 }
 #ifdef ROOD_PC
-/* PC_ANCHOR_SLIDE (widescreen.h): the panel's draw items are a slide while it is moving, clipped to the whole 16:9 view, not the
+/* the panel's draw items are a slide while it is moving, clipped to the whole 16:9 view, not the
  * 4:3 screen it slides in from (the body notes it in pcSlideMoving where it steps the slide). */
 void vs_mainMenu_renderEquipStats(int animate)
 {
@@ -1218,7 +1325,7 @@ void vs_mainMenu_renderEquipStats(int animate)
     pcSlideMoving = 0;
     vs_mainMenu_renderEquipStatsBody(animate);
     if (pcSlideMoving)
-        pc_frame_anchor(first, pc_frame_count(), PC_ANCHOR_SLIDE);
+        pc_frame_view_layer(first, PC_LAYER_SLIDING_MENU);
 }
 #endif
 
@@ -1241,7 +1348,7 @@ void vs_mainMenu_renderDpPpBars(int flags)
     static char state = 1;
     static char target = 0;
 
-    void* before = vs_scratch.unk4 - 0xC;
+    void* before = vs_scratch_menu()->orderingTable - 0xC;
 
     if (flags != 0) {
 
@@ -1279,7 +1386,7 @@ void vs_mainMenu_renderDpPpBars(int flags)
              * values (DP in hundreds, as set). */
             pc_classic_dp_pp_bars pcBars = { dpPpBarAnimState, target, _currentDp, _maxDp,
                 _currentPp, _maxPp };
-            PC_CLASSIC(PC_CLASSIC_SITE_DP_PP_BARS, &pcBars, 0, 0, {
+            PC_CLASSIC_LAYER(PC_CLASSIC_SITE_DP_PP_BARS, &pcBars, 0, 0, PC_LAYER_MENU_LEFT, {
 #endif
 
             if (target & 1) {

@@ -13,6 +13,7 @@
 #define ROOD_UI_CONTAINER_OPS_H
 
 #include "container_frame.h"
+#include "container_caps.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -31,7 +32,13 @@ typedef struct {
 } vs_main_inventory_t;
 #endif
 
-enum { PC_CTR_CATEGORIES = 7, PC_CTR_TRANSFER = 64, PC_CTR_STACK = 100 };
+enum { PC_CTR_CATEGORIES = 7, PC_CTR_TRANSFER = 64, PC_CTR_STACK = 100, PC_CTR_FIRST_KEY = 0x1CA /* misc ids from here: keys and sigils */ };
+
+/* An entry of the transfer list (st->itemsToTransfer, u_short): the category in the top 4 bits and slot + 1 below, 12
+ * bits (the original's was category << 8 | slot + 1 in a byte: 256 slots). 0 ends the list. */
+#define PC_CTR_ENTRY(category, slot) (((category) << 12) | ((slot) + 1))
+#define PC_CTR_ENTRY_CATEGORY(entry) ((entry) >> 12)
+#define PC_CTR_ENTRY_SLOT(entry) (((entry) & 0xFFF) - 1)
 
 /* MENUD's statics and the game globals its operations read, as the bridge
  * has them this call. */
@@ -39,7 +46,7 @@ typedef struct pc_ctr {
     vs_menu_inventoryStorage_t* st; /* vs_menu_inventoryStorage */
     vs_menu_container* src;         /* vs_menuD_containerData (the list's side) */
     vs_menu_container* dst;         /* vs_menu_containerOtherStorage (the other side) */
-    int mode;                       /* D_80109A7A: 0 Remove (container to bag), 1 Store */
+    int mode;                       /* vs_menu_containerBrowsingGadgetBag: 0 Remove (container to bag), 1 Store */
     const u_char* bag_caps;         /* vs_mainMenu_inventoryItemCapacities {8,16,16,8,16,48,64} */
     u_char* const* bag_indices;     /* vs_mainMenu_inventoryIndices[7] (vs_main_inventoryIndices) */
     vs_main_inventory_t* bag;       /* &vs_main_inventory */
@@ -49,10 +56,11 @@ typedef struct pc_ctr {
     int (*weapon_stat)(void* user, vs_menu_containerData* c, int slot, int stat); /* _getWeaponStat 1279 */
     int (*shield_stat)(void* user, vs_menu_containerData* c, int slot, int stat); /* _getShieldStatValue 1361 */
     int (*equip_stat)(void* user, vs_menu_containerData* c, int category, int slot, int stat); /* 1489 */
+    /* the name the list draws for a record (By name, name_sort.h): a weapon its own, UTF-8 */
+    void (*item_name)(void* user, vs_menu_containerData* c, int category, int slot, char* out, int cap);
 } pc_ctr;
 
-/* _containerItemCapacities (83): {32, 64, 64, 32, 64, 192, 256, 2}. */
-extern const u_short pc_ctr_caps[8];
+/* the capacities: container_caps.h (pc_ctr_cap), the one table of what was _containerItemCapacities (83) */
 
 /* 85-120 */
 u_short* pc_ctr_indices(int category, vs_menu_container* container);
@@ -70,7 +78,7 @@ enum { PC_CTR_COPY = 0x10 };
 int pc_ctr_copy_item(int flags, vs_menu_containerData* target, int slot, vs_menu_containerData* source);
 /* 498 */
 void pc_ctr_defragment(int category, vs_menu_container* container);
-/* 555 / 592: the bag widened into st->unk105B0, and back */
+/* 555 / 592: the bag widened into st->gadgetBag, and back */
 void pc_ctr_bag_to_container(const pc_ctr* c);
 void pc_ctr_container_to_bag(const pc_ctr* c);
 /* 625 / 645 */
@@ -78,7 +86,7 @@ int pc_ctr_parent(int category, int index, vs_menu_containerData* container);
 int pc_ctr_set_shield(int category, int index, vs_menu_containerData* container);
 
 /* Staging. 259 / 276: the destination's misc with the staged misc poured in
- * (st->unk4BB0), and its count (D_80109A82, returned). */
+ * (st->transferPreview), and its count (vs_menu_containerTransferredMiscCount, returned). */
 void pc_ctr_misc_sim(const pc_ctr* c);
 int pc_ctr_misc_count(const pc_ctr* c);
 /* 1989, 2001: 1 the transfer list would pass 64 entries, 2 the destination
@@ -96,27 +104,37 @@ int pc_ctr_transfer_find(const pc_ctr* c, int category, int slot);
 void pc_ctr_transfer_add(const pc_ctr* c, int category, int slot);
 void pc_ctr_transfer_clean(const pc_ctr* c);
 int pc_ctr_transfer_count(const pc_ctr* c);
-/* func_80107490 state 15 YES (3010-3026): every staged entry into the
+/* vs_menu_containerUpdateItemList state 15 YES (3010-3026): every staged entry into the
  * destination, then the destination defragmented */
 void pc_ctr_commit(const pc_ctr* c);
+/* The split view (one action, no staging left behind). pc_ctr_enter: what choosing c->mode's direction at the top
+ * menu writes (vs_menu_containerUpdateItemList's init, 2429: the staging cleared, the panel's misc count (returned), then its state 1's
+ * defragment and transfer-list clean); pc_ctr_rebuild: state 1's alone. pc_ctr_move_one: the original's single transfer,
+ * from the top menu: enter, row `row` (1-based, display order) of `category` picked twice, its first action (Remove /
+ * Store) taken, state 1, Cross (the commit asked), Yes. 1 moved; 0 the action is greyed (why: the action menu, its
+ * reason) or there is no such row, and then only the enter's writes happened, as in the original. */
+int pc_ctr_enter(const pc_ctr* c);
+void pc_ctr_rebuild(const pc_ctr* c);
+typedef struct pc_ctr_actions pc_ctr_actions;
+int pc_ctr_move_one(const pc_ctr* c, int category, int row, pc_ctr_actions* why);
 /* state 6 (2740-2766): rows a and b (1-based entries of the source's list of
  * `category`): two misc stacks of one item merge, anything else swaps */
 void pc_ctr_merge_or_swap(const pc_ctr* c, int category, int row_a, int row_b);
 
-/* func_80107490 state 8 (2693): the action menu of row `row` (1-based) of
+/* vs_menu_containerUpdateItemList state 8 (2693): the action menu of row `row` (1-based) of
  * tab `tab` (0..6). Entries in order: kind (PC_CTR_ACT_*), enabled, reason
  * (a MENUD menuText offset when menu_text, else an ITEMHELP index; -1 none). */
 enum { PC_CTR_ACT_TRANSFER = 1, PC_CTR_ACT_SEARCH, PC_CTR_ACT_DISCARD, PC_CTR_ACT_DISCARD_ALL, PC_CTR_ACT_SORT };
-typedef struct {
+struct pc_ctr_actions {
     int count;
     int kind[5];
     int enabled[5];
     int reason[5];     /* -1: none (the action's own description) */
     int reason_menu[5]; /* reason is a menuText offset (MENUD) rather than an ITEMHELP index */
-} pc_ctr_actions;
+};
 void pc_ctr_build_actions(const pc_ctr* c, int tab, int row, pc_ctr_actions* out);
 
-/* Sorts (_displaySortMenu 1607): the category's stat list, then a sort by entry i. */
+/* Sorts (_displaySortMenu 1607): the category's stat list (PC_SORT_NAME last, name_sort.h), then a sort by entry i. */
 int pc_ctr_sort_stats(int category, const char** stats);
 void pc_ctr_sort(const pc_ctr* c, int category, int stat);
 
@@ -124,7 +142,7 @@ void pc_ctr_sort(const pc_ctr* c, int category, int stat);
  * `amount` taken from the stack (cleared when it is the whole stack). */
 void pc_ctr_discard(const pc_ctr* c, int category, int slot, int type, int amount);
 
-/* func_80106C64 (2148): the rows of tab `tab` (0..6 the source's category,
+/* vs_menu_containerBuildItemRows (2148): the rows of tab `tab` (0..6 the source's category,
  * 7 the transfer list): per row the category, slot and its flags
  * (PC_CTR_ROW_*). Returns the row count. */
 /* (PC_CTR_ROW_* in container_frame.h) */

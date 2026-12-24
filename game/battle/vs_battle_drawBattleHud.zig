@@ -1,4 +1,5 @@
 //! Draws the battle HUD (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c).
+const fixed_angle = @import("common").fixed_angle;
 const common = @import("common");
 const psx = common.psx;
 const v = @import("views_5BF94");
@@ -6,11 +7,12 @@ const c = @import("c_5BF94");
 const sprite_item = common.sprite_item;
 
 const Site = *const fn (c_int, ?*anyopaque, c_int, c_int, ?*anyopaque, ?*anyopaque) callconv(.c) void;
-const Anchor = *const fn (?*const anyopaque, ?*const anyopaque, c_int) callconv(.c) void;
+const MarkerCount = *const fn () callconv(.c) c_int;
+const PlaceMarkers = *const fn (c_int, c_int) callconv(.c) void;
 
 /// The packet cursor (PC_CLASSIC's first and end).
 fn cursor() ?*anyopaque {
-    return v.g.vs_scratch().unk0;
+    return v.g.vs_scratch().nextPrim;
 }
 
 /// PC_CLASSIC (classic_hook.h) after a draw: the classic-site record of what it drew.
@@ -18,9 +20,10 @@ fn classic(kind: c_int, record: ?*anyopaque, x: c_int, first: ?*anyopaque) void 
     if (psx.weak(Site, "pc_classic_site")) |site| site(kind, record, x, 0, first, cursor());
 }
 
-/// `vs_scratch.unk4 - bytes`: an OT entry below the front OT's end (void* arithmetic).
-fn frontOt(bytes: usize) [*c]c_uint {
-    return @ptrFromInt(@intFromPtr(psx.get(v.g.vs_scratch().unk4)) -% bytes);
+/// Ordering table entry `words` slots before the front table's end.
+fn frontOt(words: usize) [*c]c_uint {
+    const table: [*c]u32 = @ptrCast(@alignCast(psx.get(v.g.vs_scratch().depthOt)));
+    return table - words;
 }
 
 /// `(flags >> bit) & 1` with a byte as the amount: x86 takes it modulo 32 (the C's shift is undefined past 31;
@@ -35,11 +38,11 @@ fn flagSet(flags: c_uint, bit: c_uint) bool {
 /// anchors).
 pub fn vs_battle_drawBattleHud() callconv(.c) void {
     const actor = psx.get(v.g.vs_battle_characterState().*.?.stats);
-    var ot: [*c]c_uint = frontOt(4);
+    var ot: [*c]c_uint = frontOt(1);
     {
-        const start = psx.get(v.g.vs_scratch().unk0);
+        const first_marker = if (psx.weak(MarkerCount, "pc_frame_marker_count")) |count| count() else -1;
         c.vs_battle_drawShortcutHud();
-        if (psx.weak(Anchor, "pc_hw_anchor_packets")) |anchor| anchor(start, psx.get(v.g.vs_scratch().unk0), 0);
+        if (psx.weak(PlaceMarkers, "pc_frame_view_layer_markers")) |anchor| anchor(first_marker, @as(c_int, c.PC_LAYER_FIXED_CENTER));
     }
     const mode_step = v.g.vs_battle_battleModeIndicatorStep();
     if (v.g.vs_battle_hudBattleMode().* == 1) {
@@ -51,14 +54,14 @@ pub fn vs_battle_drawBattleHud() callconv(.c) void {
         mode_step.* -%= 1;
     }
     if (mode_step.* != 0) {
-        const start = psx.get(v.g.vs_scratch().unk0);
+        const first_marker = if (psx.weak(MarkerCount, "pc_frame_marker_count")) |count| count() else -1;
         var notice = c.pc_classic_battle_mode{ .step = mode_step.*, .slide = v.g.vs_battle_hudSlideOffset().*, .pulse = 0 };
         const first = cursor();
-        const pulse = c.rsin(v.g.vs_battle_battleModeIndicatorWobble().* & 0x7FF);
+        const pulse = fixed_angle.sineQ12(v.g.vs_battle_battleModeIndicatorWobble().* & 0x7FF);
         // The sprite (brightness 0x140: grey 0x40, semi-transparent) in its own draw mode, its colour word raised by the pulse.
-        const item = sprite_item.sprite(frontOt(0xC), 0x140, (((@as(c_int, mode_step.*) * 3 - 4) << 16) -% v.g.vs_battle_hudSlideOffset().*) | 0xEC, 0xA0049, @bitCast(@as(c_uint, 0xE1000017)), 0x373D0040);
+        const item = sprite_item.sprite(frontOt(3), 0x140, (((@as(c_int, mode_step.*) * 3 - 4) << 16) -% v.g.vs_battle_hudSlideOffset().*) | 0xEC, 0xA0049, @bitCast(@as(c_uint, 0xE1000017)), 0x373D0040);
         sprite_item.color(item, @as(c_int, 0x404040) +% (pulse >> 5), true);
-        if (psx.weak(Anchor, "pc_hw_anchor_packets")) |anchor| anchor(start, psx.get(v.g.vs_scratch().unk0), 2);
+        if (psx.weak(PlaceMarkers, "pc_frame_view_layer_markers")) |anchor| anchor(first_marker, @as(c_int, c.PC_LAYER_FIXED_RIGHT));
         notice.pulse = pulse >> 5;
         classic(11, &notice, 0, first); // PC_CLASSIC_SITE_BATTLE_MODE
         v.g.vs_battle_battleModeIndicatorWobble().* = psx.conv(u16, @as(c_int, v.g.vs_battle_battleModeIndicatorWobble().*) +% v.g.vs_gametime_tickspeed().* *% 64);
@@ -72,7 +75,7 @@ pub fn vs_battle_drawBattleHud() callconv(.c) void {
     } else {
         const box7 = &v.g.textBoxes()[7];
         k = box7.state;
-        if ((v.g.vs_battle_lowerScreenUiState().* & 2) == 0 and (k == 0 or k != @as(c_int, box7.unk22) + 1)) {
+        if ((v.g.vs_battle_lowerScreenUiState().* & 2) == 0 and (k == 0 or k != @as(c_int, box7.animationDuration) + 1)) {
             const first = cursor();
             const side: usize = v.g.vs_battle_hudBattleMode().* & 1;
             k = 0xB80008;
@@ -80,7 +83,7 @@ pub fn vs_battle_drawBattleHud() callconv(.c) void {
             while (i < 5) : (i += 1) {
                 const j = i + side * 5;
                 const limb = &psx.get(v.g.vs_battle_characterState().*.?.stats).?.limbs[i];
-                const item = sprite_item.sprite(ot, 0, k +% v.g.D_800EBCEC()[j], v.g.D_800EBD14()[j], sprite_item.page, @bitCast(v.g.D_800EBD3C()[j]));
+                const item = sprite_item.sprite(ot, 0, k +% v.g.vs_battle_limbDisplaySpriteOffsets()[j], v.g.vs_battle_limbDisplaySpriteSizes()[j], sprite_item.page, @bitCast(v.g.vs_battle_limbDisplaySpriteTexCoords()[j]));
                 // (the status colour word: its bit 25, when set, makes the sprite semi-transparent)
                 const word: c_uint = @as(c_uint, @bitCast(psx.at(v.g.vs_battle_limbStatusColors(), c.vs_battle_getLimbStatus(@ptrCast(limb))).*));
                 sprite_item.color(item, @bitCast(word & 0xFFFFFF), word & 0x02000000 != 0);
@@ -101,14 +104,14 @@ pub fn vs_battle_drawBattleHud() callconv(.c) void {
             c._renderStatBar(2, k, 100);
         }
         if (k == 0) {
-            c.vs_battle_renderTextRaw("RISK  ZERO", 0x16000C -% v.g.vs_battle_hudSlideOffset().*, frontOt(0xC));
+            c.vs_battle_renderTextRaw("RISK  ZERO", 0x16000C -% v.g.vs_battle_hudSlideOffset().*, frontOt(3));
         }
         classic(8, actor, 0, first); // PC_CLASSIC_SITE_BARS
     }
-    if (v.g.D_800EB9AE().* != 0) {
+    if (v.g.vs_battle_hudStatusIconsHidden().* != 0) {
         return;
     }
-    const icons_state = &v.g.D_800EB9D0().u8;
+    const icons_state = &v.g.vs_battle_statusIconCarousel().u8;
     const flags: c_uint = @bitCast(c.vs_battle_getStatusFlags(@ptrCast(actor)));
     var count: c_uint = 0;
     var selected: c_int = 0xFF;
@@ -173,7 +176,7 @@ pub fn vs_battle_drawBattleHud() callconv(.c) void {
     const first = cursor();
     draw: {
         c.vs_battle_drawSlidingStatusIcon(icons_state[2], right_x, 1);
-        ot = @ptrFromInt(@intFromPtr(ot) -% 4);
+        ot -= 1;
         c.vs_battle_drawSlidingStatusIcon(icons_state[1], k, 1);
         c.vs_battle_drawSlidingStatusIcon(icons_state[1], right_x, 0);
         c.vs_battle_drawSlidingStatusIcon(icons_state[0], k, 0);

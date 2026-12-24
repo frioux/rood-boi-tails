@@ -62,7 +62,7 @@ pub fn vs_battle_aiMoveForActionCandidate(state: ?*v.vs_battle_aiState, entry: ?
                 }
                 distance = psx.conv(c_uint, vs_gte_rsqrt(distance));
                 if (active != 0) {
-                    v.g.vs_battle_aiRoomAiState().*.?.unk24 +%= 1;
+                    v.g.vs_battle_aiRoomAiState().*.?.approachMoves +%= 1;
                     const target: usize = @intCast(psx.getBits(ent, "targetId"));
                     if (st.tbl.t.distances[@intCast(id)] < limit and (st.tbl.t.targets.word[target].raw & 1) != 0)
                         c.vs_battle_aiTryEngageActor(@ptrCast(st));
@@ -88,7 +88,7 @@ pub fn vs_battle_aiMoveForActionCandidate(state: ?*v.vs_battle_aiState, entry: ?
                     point[1] = psx.conv(i16, c.vs_field_groundHeightAtWorldPosition(@as(c_int, point[0]), @as(c_int, point[2])));
                     const pos: c_int = c.vs_core_mathSquaredDistanceWithHeightOffsets(
                         &point[0],
-                        @ptrCast(&v.g.vs_actors_actorRecords()[@intCast(id)].?.unk0.position),
+                        @ptrCast(&v.g.vs_actors_actorRecords()[@intCast(id)].?.instance.position),
                         @as(c_int, st.height),
                         @as(c_int, @as(*align(1) v.vs_battle_aiState, @ptrCast(v.g.vs_battle_aiActorAiStates()[@intCast(id)].?)).height),
                     );

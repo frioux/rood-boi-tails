@@ -4,10 +4,10 @@ restarted when its file is read, saved with the game's statics.
 
     ROOD_ARCH=64 python3 pc/tests/plugin_images_smoke.py [--binary rood_battle_probe] [--card card.mcd]
 
-In the casts lane's room (zone 9 room 18) Ashley casts her warlock spells through the menus; each read of an effect plug-in file
-into the slot (pc_plugin_slot: the disc read's destination) is looked at, and the sections of all plug-ins are watched:
+In the casts lane's room (zone 9 room 18) Ashley casts his warlock spells through the menus; each read of an effect plug-in file
+(the loader's "[overlay] load" line) is looked at, and the sections of all plug-ins are watched:
 1. The plug-in loaded by a read of the same file again (A, B, A, A) finds its tables as the first read did
-   (restart on disc read), though the cast in between may have changed them.
+   (restart on load), though the cast in between may have changed them.
 2. At a save point with a plug-in loaded: a mark, then 120 vsyncs, then rewind: the sections, the game state hash
    and the picture equal the save point's, and 120 more vsyncs equal the first 120 (the marks hold the regions).
 3. The same save point as a save state resumed by a second process (given the host settings the first was given by RPC: a
@@ -109,8 +109,10 @@ def main():
             g.close()
         r = soak.Soak("plugins", snap0, card, env, work, f"/tmp/rood-plugins-{os.getpid()}.sock", fast=True)
         g = r.g
-        slot_head = lambda: g.data("pc_plugin_slot", SLOT_LOOK)  # (the disc read's destination)
-        loaded_names = lambda: next((n for n, b in files.items() if b == slot_head()), None)
+        def loaded_names():
+            """The plug-in the last "[overlay] load EFFECT/PLGnnn.BIN" line names (a byte-identical copy is its original's name)."""
+            lines = re.findall(r"\[overlay\] load EFFECT/(PLG\d+)\.BIN", pathlib.Path(g.log).read_text(errors="replace"))
+            return next((n for n, b in files.items() if b == files[lines[-1].lower()]), None) if lines else None
         try:
             g.call("ui_menu", modern=True)
             g.call("skip_charging", mode="skip", who="all", name=smoke.NAME_SECONDS)
@@ -120,10 +122,8 @@ def main():
                 for i in g.data(f"vs_battle_{name}SpellIds", size):
                     g.store(f"vs_main_actions[{i}].unlocked", 1)
             g.run(4)
-            slot_host = next(l.split()[0] for l in subprocess.run(["nm", str(binary)], capture_output=True, text=True).stdout.splitlines()
-                             if l.endswith(" pc_plugin_slot"))
             logfile = pathlib.Path(g.log)
-            reads = lambda: logfile.read_text(errors="replace").count(f"-> 0x{slot_host.lstrip('0')}\n")
+            reads = lambda: logfile.read_text(errors="replace").count("[overlay] load EFFECT/")
             order, first, last_end, restarts, mutated = [], {}, {}, 0, 0
             where = {}  # spell id -> the plug-in it loaded
 
@@ -226,19 +226,19 @@ def main():
             g.pause()
             picture(g)  # (a screenshot changes a native static of the state hash: it is taken before the mark, not between it and a leg)
             g.mark()
-            before = (g.call("snapshot", action="hash"), span(g), None)
+            before = (g.call("snapshot", action="hash", encoded=True), span(g), None)
             snap = work / "point.snap"
             g.call("snapshot", action="save", path=str(snap))
             g.run(LEG)
-            first_leg = (g.call("snapshot", action="hash"), span(g), picture(g))
+            first_leg = (g.call("snapshot", action="hash", encoded=True), span(g), picture(g))
             if os.environ.get("PLUGIN_SMOKE_DIFF"):
                 g.call("snapshot", action="save", path=os.environ["PLUGIN_SMOKE_DIFF"] + "/leg1.snap")
             g.rewind()
-            after = (g.call("snapshot", action="hash"), span(g), None)
+            after = (g.call("snapshot", action="hash", encoded=True), span(g), None)
             assert after[0] == before[0], "rewind: the game state hash differs from the save point's"
             assert after[1] == before[1], "rewind: the plug-in sections differ from the save point's"
             g.run(LEG)
-            again = (g.call("snapshot", action="hash"), span(g), picture(g))
+            again = (g.call("snapshot", action="hash", encoded=True), span(g), picture(g))
             if again != first_leg:
                 import json as _j
                 print("rewind legs differ in:", [n for n, x, y in zip(("hash", "sections", "picture"), again, first_leg) if x != y], [k for k in _j.loads(again[0]) if _j.loads(again[0])[k] != _j.loads(first_leg[0])[k]] if isinstance(again[0], str) else [k for k in again[0] if again[0][k] != first_leg[0][k]])
@@ -250,11 +250,11 @@ def main():
         try:
             second.call("ui_menu", modern=True)  # (host settings the first process was given by RPC: not in a save state)
             second.call("skip_charging", mode="skip", who="all", name=smoke.NAME_SECONDS)
-            got = (second.call("snapshot", action="hash"), span(second), None)
+            got = (second.call("snapshot", action="hash", encoded=True), span(second), None)
             assert got[0] == before[0], "resume: the game state hash differs from the save point's"
             assert got[1] == before[1], "resume: the plug-in sections differ from the save point's"
             second.run(LEG)
-            leg = (second.call("snapshot", action="hash"), span(second), picture(second))
+            leg = (second.call("snapshot", action="hash", encoded=True), span(second), picture(second))
             if os.environ.get("PLUGIN_SMOKE_DIFF"):
                 second.call("snapshot", action="save", path=os.environ["PLUGIN_SMOKE_DIFF"] + "/leg2.snap")
             assert leg[:2] == first_leg[:2] and (LEG < 60 or leg[2] == first_leg[2]), \

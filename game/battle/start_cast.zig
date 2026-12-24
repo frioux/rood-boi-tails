@@ -14,11 +14,22 @@ fn state() *v.vs_battle_ActionState {
 // type 0, value 4: actor 4, reserved 5, part 6, or a SVECTOR position), others[16] 0xD0, position 0xE0.
 const source_offset = 4;
 const targets_offset = 0x10;
-const target_size = 12;
 
-/// The byte offset of targets[k] (k < 0: the source); not bounded, as in the C.
-fn target(k: c_int) isize {
-    return if (k < 0) source_offset else targets_offset + @as(isize, k) * target_size;
+/// A request's source or target (12 bytes): `kind` 4 names an actor and a part of it, 5 a position in the world.
+const RequestTarget = extern struct {
+    kind: u16,
+    unused: u16,
+    value: extern union {
+        actor: extern struct { actor: u8, reserved: u8, part: i8, unused: u8, rest: u32 },
+        position: v.SVECTOR,
+    },
+};
+
+/// The request's targets[k] (k < 0: the source); not bounded, as in the C.
+fn target(request: *v.func_800CF0E8_t, k: c_int) *align(1) RequestTarget {
+    const bytes: [*]u8 = @ptrCast(request);
+    const at: isize = if (k < 0) source_offset else targets_offset + @as(isize, k) * @sizeOf(RequestTarget);
+    return @ptrCast(bytes + @as(usize, @intCast(at)));
 }
 
 /// orig: vs_battle_startActionPresentation (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
@@ -43,7 +54,7 @@ pub fn startCast() callconv(.c) void {
         state().battleAbilityInputAttempted = 0;
     }
 
-    const action = &state().queue[state().unk0 & 3];
+    const action = &state().queue[state().queueIndex & 3];
     // the action index is not bounded by the C
     if (psx.getBits(psx.at(v.g.actions(), action.actionIndex), "unk2_0") == 0) {
         c.vs_battle_startActionAnimation();
@@ -58,82 +69,85 @@ pub fn startCast() callconv(.c) void {
     const caster: c_int = action.primaryTarget.target.targetActor;
     var mode: c_int = undefined;
     if (action.actionIndex < 0x8D) {
-        c.func_8009E2E0(caster, psx.cptr(c.SVECTOR, &state().unk8.unk844), 0);
+        c.vs_battle_playSpellCastAnimation(caster, psx.cptr(c.SVECTOR, &state().selection.focusPosition), 0);
         c.vs_main_panSfx(0x7E, 0x34, psx.cptr(c.SVECTOR, &sound_position));
         if (action.primaryTarget.target.targetActor == 0) {
             c.vs_battle_setStateFlag(0xB7, 1);
         }
         mode = 2;
     } else if (action.actionIndex < 0xB8) {
-        c.func_8009F298(caster, psx.cptr(c.SVECTOR, &state().unk8.unk844), 0);
+        c.vs_battle_playBreakArtAnimation(caster, psx.cptr(c.SVECTOR, &state().selection.focusPosition), 0);
         c.vs_main_panSfx(0x7E, 0x36, psx.cptr(c.SVECTOR, &sound_position));
         mode = 3;
     } else if (action.actionIndex < 0xE0) {
-        c.func_8009EFEC(caster, psx.cptr(c.SVECTOR, &state().unk8.unk844), 0);
+        c.vs_battle_playSpecialActionAnimation(caster, psx.cptr(c.SVECTOR, &state().selection.focusPosition), 0);
         c.vs_main_panSfx(0x7E, 0x34, psx.cptr(c.SVECTOR, &sound_position));
         if (action.primaryTarget.target.targetActor == 0) {
             c.vs_battle_setStateFlag(0xB9, 1);
         }
         mode = 3;
     } else {
-        c.func_8009E2E0(caster, psx.cptr(c.SVECTOR, &state().unk8.unk844), 0);
+        c.vs_battle_playSpellCastAnimation(caster, psx.cptr(c.SVECTOR, &state().selection.focusPosition), 0);
         c.vs_main_panSfx(0x7E, 0x35, psx.cptr(c.SVECTOR, &sound_position));
         mode = 1;
     }
 
-    request.effectId = psx.at(v.g.actions(), action.actionIndex).unk1;
-    request.unk3 = 0; // otherCount
-    psx.byteAt(u16, &request, target(-1)).* = 4;
-    psx.byteAt(u8, &request, target(-1) + 4).* = action.primaryTarget.target.targetActor;
-    psx.byteAt(u8, &request, target(-1) + 5).* = 0;
-    psx.byteAt(i8, &request, target(-1) + 6).* = psx.conv(i8, c.func_800A152C(@as(c_int, action.primaryTarget.target.targetActor), 255, 2));
+    request.effectId = psx.at(v.g.actions(), action.actionIndex).effectId;
+    request.otherCount = 0; // otherCount
+    const source = target(&request, -1);
+    source.kind = 4;
+    source.value.actor.actor = action.primaryTarget.target.targetActor;
+    source.value.actor.reserved = 0;
+    source.value.actor.part = psx.conv(i8, c.vs_actors_findBoneIndex(@as(c_int, action.primaryTarget.target.targetActor), 255, 2));
 
     var count: c_int = 0;
     var i: c_int = 0;
     // the hit count is not bounded by the C: unk4C[i] and targets[count] through byte offsets
     while (i < action.targetCount) : (i += 1) {
         const hit = psx.at(&action.targets, i);
-        if (hit.unk40 == 0) {
+        if (hit.kind == 0) {
             var duplicate = false;
             var j: c_int = 0;
             while (j < count) : (j += 1) {
-                if (psx.at(&action.targets, j).unk40 == 0 and
-                    psx.byteAt(u8, &request, target(j) + 4).* == hit.target.targetActor)
+                if (psx.at(&action.targets, j).kind == 0 and
+                    target(&request, j).value.actor.actor == hit.target.targetActor)
                 {
-                    psx.byteAt(i8, &request, target(j) + 6).* = 0;
+                    target(&request, j).value.actor.part = 0;
                     duplicate = true;
                 }
             }
             if (duplicate) continue;
-            psx.byteAt(u16, &request, target(count)).* = 4;
-            psx.byteAt(u8, &request, target(count) + 4).* = hit.target.targetActor;
-            psx.byteAt(u8, &request, target(count) + 5).* = 0;
-            psx.byteAt(i8, &request, target(count) + 6).* = psx.conv(i8, c.func_800A152C(@as(c_int, hit.target.targetActor), @as(c_int, hit.target.targetLimb), 2));
+            const slot = target(&request, count);
+            slot.kind = 4;
+            slot.value.actor.actor = hit.target.targetActor;
+            slot.value.actor.reserved = 0;
+            slot.value.actor.part = psx.conv(i8, c.vs_actors_findBoneIndex(@as(c_int, hit.target.targetActor), @as(c_int, hit.target.targetLimb), 2));
             // Original bug: the limb tested is hit `count`'s, not hit `i`'s (the part is then set again either way).
             if (psx.at(&action.targets, count).target.targetLimb == -1) {
-                const limb = psx.getBits(psx.get(psx.at(v.g.vs_battle_actors(), hit.target.targetActor).*.?.stats).?, "unk36");
-                psx.byteAt(i8, &request, target(count) + 6).* = psx.conv(i8, c.func_800A152C(@as(c_int, hit.target.targetActor), @as(c_int, limb), 2));
+                const limb = psx.getBits(psx.get(psx.at(v.g.vs_battle_actors(), hit.target.targetActor).*.?.stats).?, "defaultTargetLimb");
+                slot.value.actor.part = psx.conv(i8, c.vs_actors_findBoneIndex(@as(c_int, hit.target.targetActor), @as(c_int, limb), 2));
             } else {
-                psx.byteAt(i8, &request, target(count) + 6).* = psx.conv(i8, c.func_800A152C(@as(c_int, hit.target.targetActor), @as(c_int, hit.target.targetLimb), 2));
+                slot.value.actor.part = psx.conv(i8, c.vs_actors_findBoneIndex(@as(c_int, hit.target.targetActor), @as(c_int, hit.target.targetLimb), 2));
             }
             count += 1; // at most unk4A (u16)
         } else {
-            psx.byteAt(u16, &request, target(count)).* = 5;
-            psx.byteAt(v.SVECTOR, &request, target(count) + 4).* = @as(*align(1) const v.SVECTOR, @ptrCast(&hit.target)).*;
+            const slot = target(&request, count);
+            slot.kind = 5;
+            slot.value.position = @as(*align(1) const v.SVECTOR, @ptrCast(&hit.target)).*;
             count += 1; // at most unk4A (u16)
         }
     }
-    request.unk2 = @bitCast(psx.conv(i8, count)); // count (signed char)
+    request.count = @bitCast(psx.conv(i8, count)); // count (signed char)
 
     var other: c_int = 0;
     while (other < 16) : (other += 1) {
         const slot = v.g.vs_battle_actors()[@intCast(other)]; // other < 16
-        if (slot != null and (slot.?.unk40 == 1 or slot.?.unk40 == 2)) {
+        if (slot != null and (slot.?.allocationKind == 1 or slot.?.allocationKind == 2)) {
             var duplicate = false;
             var j: c_int = 0;
             while (j < action.targetCount) : (j += 1) {
                 // Original bug: the C tests hit j's unk40 but hit `other`'s target (unk4C[i], not unk4C[j]).
-                if (psx.at(&action.targets, j).unk40 == 0 and other == psx.at(&action.targets, other).target.targetActor) {
+                if (psx.at(&action.targets, j).kind == 0 and other == psx.at(&action.targets, other).target.targetActor) {
                     duplicate = true;
                     break;
                 }
@@ -142,19 +156,19 @@ pub fn startCast() callconv(.c) void {
                 duplicate = true;
             }
             if (!duplicate) {
-                request.unkD0[request.unk3] = psx.conv(u8, other); // others[otherCount]: at most 16 bystanders
-                request.unk3 += 1;
+                request.others[request.otherCount] = psx.conv(u8, other); // others[otherCount]: at most 16 bystanders
+                request.otherCount += 1;
             }
         }
     }
 
-    request.unkE0.vx = action.unk844.vx;
-    request.unkE0.vy = action.unk844.vy;
-    request.unkE0.vz = action.unk844.vz;
-    if (request.effectId == 0x27 and action.targets[0].unk40 == 4) {
+    request.position.vx = action.focusPosition.vx;
+    request.position.vy = action.focusPosition.vy;
+    request.position.vz = action.focusPosition.vz;
+    if (request.effectId == 0x27 and action.targets[0].kind == 4) {
         request.effectId = 0x24;
     }
-    _ = c.vs_effects_beginActionEffect(psx.cptr(c.func_800CF0E8_t, &request), mode, @as(c_int, action.unk2));
+    _ = c.vs_effects_beginActionEffect(psx.cptr(c.func_800CF0E8_t, &request), mode, @as(c_int, action.affinity));
 
     if (action.actionIndex >= 0x8D and action.actionIndex < 0xE0) {
         // the caster is not bounded by the C
@@ -183,11 +197,11 @@ pub fn startCast() callconv(.c) void {
     v.g._cameraMode().* = 5;
 }
 
-/// The actor's armour model: armor[unkC's low half][unkC's high half].unk2_4 (indices unchecked, as in the C).
+/// The actor's armour model: armor[commandArg0's low half][commandArg0's high half].unk2_4 (indices unchecked, as in the C).
 fn armorModel(actor: *v.vs_battle_actor) i16 {
-    const halves: *align(4) const [2]u16 = @ptrCast(&actor.unkC);
+    const halves: *align(4) const [2]u16 = @ptrCast(&actor.commandArg0);
     const stats = psx.get(actor.stats).?;
     const flat: *[24]v.vs_battle_actor_unk8C0 = @ptrCast(&stats.armor);
     const entry = psx.at(flat, @as(c_int, halves[0]) * 4 + halves[1]);
-    return @as(i16, psx.getBits(entry, "unk2_4"));
+    return @as(i16, psx.getBits(entry, "effectModelId"));
 }

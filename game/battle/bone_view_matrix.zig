@@ -6,7 +6,18 @@ const gte = @import("common").gte;
 const v = @import("views_38C1C");
 const c = @import("c_38C1C");
 
-/// orig: func_800A1DE8 (pc/src/game/BATTLE/BATTLE.PRG/38C1C.c)
+const WeaponBoneTransforms = extern struct {
+    header: [@offsetOf(v.vs_battle_wepModels_t, "unk20")]u8,
+    boneWorldMatrices: [4]v.MATRIX,
+
+    comptime {
+        const Shared = v.vs_battle_wepModels_t;
+        if (@sizeOf(@This()) != @offsetOf(Shared, "unkBoneInfo"))
+            @compileError("shared weapon bone matrix layout changed");
+    }
+};
+
+/// orig: vs_actors_resolveBoneMatrix (pc/src/game/BATTLE/BATTLE.PRG/38C1C.c)
 /// Returns an actor's bone matrix (or its object, weapon or root offset) placed for the camera, in the scratchpad.
 pub fn boneViewMatrix(actorId: c_int, bone: c_int, _: ?*v.MATRIX) callconv(.c) ?*v.MATRIX {
     const scratch: *v.boneMatrixScratch = pad.xform(v.boneMatrixScratch);
@@ -15,13 +26,14 @@ pub fn boneViewMatrix(actorId: c_int, bone: c_int, _: ?*v.MATRIX) callconv(.c) ?
     if (actor) |a| {
         if ((bone & 0xF0) == 0x40) {
             const weapon = psx.at(v.g.vs_battle_wepModels(), actorId *% 2).* orelse return null;
-            scratch.matrix = psx.at(psx.byteAt(v.MATRIX, weapon, 32), bone -% 63).*;
+            const transforms: *align(1) const WeaponBoneTransforms = @ptrCast(weapon);
+            scratch.matrix = psx.at(&transforms.boneWorldMatrices, bone -% 63).*;
         } else if (bone == 255) {
-            // Root offset: three u16 fields at +0x84C.. halved, scaled by unk183C / 4096.
+            // Root offset: three u16 fields at +0x84C.. halved, scaled by scale / 4096.
             scratch.offset.vx = psx.conv(i16, @as(c_int, @as(i16, @bitCast(a.blendPose.turns[41].vx))) >> 1);
             scratch.offset.vy = psx.conv(i16, @as(c_int, @as(i16, @bitCast(a.blendPose.turns[41].vy))) >> 1);
             scratch.offset.vz = psx.conv(i16, @as(c_int, @as(i16, @bitCast(a.blendPose.turns[41].vz))) >> 1);
-            const scale: c_int = a.unk183C;
+            const scale: c_int = a.scale;
             scratch.offset.vx = psx.conv(i16, @divTrunc(@as(c_int, scratch.offset.vx) *% scale, 4096));
             scratch.offset.vy = psx.conv(i16, @divTrunc(@as(c_int, scratch.offset.vy) *% scale, 4096));
             scratch.offset.vz = psx.conv(i16, @divTrunc(@as(c_int, scratch.offset.vz) *% scale, 4096));
@@ -35,10 +47,10 @@ pub fn boneViewMatrix(actorId: c_int, bone: c_int, _: ?*v.MATRIX) callconv(.c) ?
         }
     } else {
         const object = psx.at(v.g.vs_field_gimmickInstances(), actorId).* orelse return null;
-        scratch.matrix = @as(*const v.MATRIX, @ptrCast(psx.at(&object.unk6C, bone))).*;
+        scratch.matrix = @as(*const v.MATRIX, @ptrCast(psx.at(&object.modelData.transform.bones, bone))).*;
     }
 
-    const camera = v.g.D_800F49B8();
+    const camera = v.g.vs_actors_boneMatrixScratch();
     const result = &scratch.matrix;
     c.vs_core_mathMultiplyMatrixIntoRight(psx.cptr(c.MATRIX, camera), psx.cptr(c.MATRIX, result));
     // The camera's rotation, translation zero (the translation matrix was uninitialised in the original).

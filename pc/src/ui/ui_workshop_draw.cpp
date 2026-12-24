@@ -22,12 +22,19 @@
 #include <cstring>
 #include <string>
 
+// The hand-off's store (ui/workshop_screen.c): not linked into every target, as ui_workshop.cpp has it.
+extern "C" {
+void pc_ws_modern_frame(float ox, float oy, float k, float W, float H, float top) __attribute__((weak));
+int pc_ws_prompts_get(int i, int* b0, int* b1, const char** verb) __attribute__((weak));
+const char* pc_ws_crumb_get(int i) __attribute__((weak));
+}
+
 namespace uidraw {
 namespace {
 
 const char* const NEXT = " \xe2\x80\xba "; // " › "
 const char* const ARROW = " \xe2\x86\x92 "; // " → "
-const float BOTTOM = 720 - 64;
+#define BOTTOM (layout_h() - 64.0f)
 const float ROW_H = 48;
 const float CMD_H = 40;
 const float RING_R = 15;
@@ -343,7 +350,7 @@ void name_panel(const Frame& f, const ui::Theme& t, float x0, float x1, float y,
         f.dl->AddLine(f.p(px + 3, fy + 34), f.p(px + place - 3, fy + 34), fade(t.rule2, 0.8f), f.s(1));
         if (i == v.name_cursor) // the caret: blinking
             f.dl->AddRectFilled(f.p(px + 1, fy + 7), f.p(px + 3, fy + 33),
-                fade(t.accent, 0.55f + 0.45f * (float)((int)(ImGui::GetTime() * 2.5) & 1)));
+                fade(t.accent, 0.55f + 0.45f * (float)((int)(uidraw::ui_time() * 2.5) & 1)));
     }
     if (blank && v.assembling)
         text(f, fonts.data, 11, fx, fy + 46, t.dim, "Left blank: the weapon takes its blade's name.");
@@ -597,6 +604,23 @@ void draw_workshop(const Frame& f, const ui::Theme& t, float top, float dt, bool
         text(f, fonts.label, t.label_size, x0 + 38, top + 10, t.ash, "LOADING", 0.26f);
         out.hint(PC_PROMPT_CROSS, -1, "Close", PC_UI_BACK);
         out.crumb = crumb;
+        anim.mode = v.mode, anim.flow = v.flow;
+        return;
+    }
+    if (v.mode == PC_UI_WS_PLUGIN) { // a plugin's screen (workshop_screen.h) draws itself over the tab: the tab's frame only
+        if (pc_ws_modern_frame)
+            pc_ws_modern_frame(f.ox, f.oy, f.k, f.W, f.H, top); // the plugin lays itself out in this frame
+        int b0, b1;
+        const char* verb;
+        for (int i = 0; pc_ws_prompts_get && pc_ws_prompts_get(i, &b0, &b1, &verb); ++i)
+            if (b0 == PC_PROMPT_TRIANGLE) // the menu's, never the plugin's
+                out.hint(b0, b1, verb, PC_UI_EXIT);
+            else
+                out.pad_hint(b0, b1, verb); // a click presses that button for the plugin
+        out.hint(PC_PROMPT_TRIANGLE, -1, "Exit menu", PC_UI_EXIT);
+        out.crumb = crumb + NEXT + LABELS[PC_UI_WSA_COMBINE];
+        for (int i = 0; pc_ws_crumb_get && pc_ws_crumb_get(i); ++i)
+            out.crumb += NEXT + std::string(pc_ws_crumb_get(i));
         anim.mode = v.mode, anim.flow = v.flow;
         return;
     }

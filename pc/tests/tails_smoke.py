@@ -72,10 +72,10 @@ def main():
         return game.call("tails", **params)
 
     def position(slot):
-        return [game.value(f"vs_actors_actorRecords[{slot}]->unk0.position.{axis}") for axis in ("vx", "vy", "vz")]
+        return [game.value(f"vs_actors_actorRecords[{slot}]->instance.position.{axis}") for axis in ("vx", "vy", "vz")]
 
     def place(slot, x, y, z):
-        game.store_data(f"vs_actors_actorRecords[{slot}]->unk0.position", struct.pack("<3h", x, y, z))
+        game.store_data(f"vs_actors_actorRecords[{slot}]->instance.position", struct.pack("<3h", x, y, z))
 
     def beside(slot):
         """The clone 150 units from the enemy in `slot`, on a side with open floor between them (the clone's blows and the enemies' lunges do
@@ -134,7 +134,7 @@ def main():
         """The field again: an action given its time, an event or a tutorial popup dismissed (circle: never while an action runs, it would
         confirm Ashley's own attack), no menu."""
         for _ in range(80):
-            mode = game.value("D_800F196C")
+            mode = game.value("vs_battle_execMode")
             if mode == 1 and game.value("vs_event_playbackPhase") == 0 and game.value("vs_battle_menuState.currentMenu") & 0x3F == 0x3F:
                 return
             if mode == 2:
@@ -144,7 +144,7 @@ def main():
 
     def drawn():
         """Slot 1 is shown (not skipped) and has a model; the picture differs from the frame without it where there is a renderer."""
-        return game.value("vs_actors_actorRecords[1]->unk0.skip") == 0 and game.value("vs_actors_actorRecords[1]->unk0.nBones") > 0
+        return game.value("vs_actors_actorRecords[1]->instance.skip") == 0 and game.value("vs_actors_actorRecords[1]->instance.nBones") > 0
 
     try:
         reach_field()
@@ -163,7 +163,7 @@ def main():
         check(st["spawned"] and st["slot"] == 1 and st["state"] == "active", f"a second pad: the clone is in slot 1 and active ({st['state']})")
         ashley = position(0)
         check(flat(position(1), ashley) < 300, f"it stands beside Ashley ({position(1)} / {ashley})")
-        check(game.value("vs_battle_actors[1]->unk1C") & 0x8000 != 0, "allegiance bit 0x8000: out of every targeting collector")
+        check(game.value("vs_battle_actors[1]->allegiance") & 0x8000 != 0, "allegiance bit 0x8000: out of every targeting collector")
         slot1 = game.value("vs_battle_actors[1]")
         linked = [i for i in range(16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->next") == slot1]
         check(not linked, f"out of the actors' chain (linked from {linked})")
@@ -208,11 +208,11 @@ def main():
         game.run(6)
         game.press("circle", vsyncs=3, settle=40)
         count = game.value("vs_battle_actionState->previewCount")
-        ids = [game.value(f"vs_battle_actionState->previews[{i}].unk9") for i in range(count)]
-        check(game.value("D_800F196C") == 2 and count > 0 and 1 not in ids, f"Ashley's targeting sphere lists {sorted(set(ids))}, never the clone")
+        ids = [game.value(f"vs_battle_actionState->previews[{i}].actorId") for i in range(count)]
+        check(game.value("vs_battle_execMode") == 2 and count > 0 and 1 not in ids, f"Ashley's targeting sphere lists {sorted(set(ids))}, never the clone")
         for _ in range(6):
             game.press("cross", vsyncs=3, settle=60)
-            if game.value("D_800F196C") == 1:
+            if game.value("vs_battle_execMode") == 1:
                 break
         settle()
 
@@ -315,7 +315,7 @@ def main():
         # 2c. in the action mode: the targeting sphere open (player 1's: mode 2, camera 1, an action chosen; an enemy's attack is mode 2
         # as well), then Ashley's action running
         def sphere_open():
-            return game.value("D_800F196C") == 2 and game.value("_cameraMode") == 1 and game.value("vs_battle_actionState->unk8.actionIndex") != 0
+            return game.value("vs_battle_execMode") == 2 and game.value("_cameraMode") == 1 and game.value("vs_battle_actionState->selection.actionIndex") != 0
 
         def open_sphere():
             for _ in range(6):
@@ -329,7 +329,7 @@ def main():
                     return True
             return False
 
-        check(open_sphere() and game.value("vs_battle_actionState->previewCount") > 0, f"the targeting sphere is open (mode {game.value('D_800F196C')}, camera {game.value('_cameraMode')})")
+        check(open_sphere() and game.value("vs_battle_actionState->previewCount") > 0, f"the targeting sphere is open (mode {game.value('vs_battle_execMode')}, camera {game.value('_cameraMode')})")
         a0, c0 = position(0), position(1)
         game.call("input", player=2, left_stick=[0.0, -0.9], vsyncs=20)
         game.run(12)
@@ -341,7 +341,7 @@ def main():
         j = jump_from(0, None, steps=40)
         check(sphere_open() and j["rise"] > 60 and j["state"] == 0 and j["step"] < 150, f"... and jumps in it (rise {j['rise']}, jump state {j['state']}, sphere {sphere_open()})")
         mode2_hit = False
-        cands = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
+        cands = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->allegiance") & 4 and hp(i) > 0]
         for t in cands:
             p = position(t)
             beside(t)
@@ -370,7 +370,7 @@ def main():
         check(owed > 0 and st["attack"]["flinches"] == shot["attack"]["flinches"], f"... the enemies' flinches are held back ({owed} owed, {st['attack']['flinches']} played)")
         flinches_before = st["attack"]["flinches"]
         def action_runs():
-            return game.value("D_800F196C") == 2 and game.value("vs_battle_actionState->unk8.actionIndex") != 0 and game.value("_cameraMode") not in (0, 1)
+            return game.value("vs_battle_execMode") == 2 and game.value("vs_battle_actionState->selection.actionIndex") != 0 and game.value("_cameraMode") not in (0, 1)
 
         for _ in range(8):  # (the action: Ashley's attack goes off; the clone plays on while it runs)
             game.press("cross", vsyncs=3, settle=0)
@@ -381,21 +381,21 @@ def main():
             if action_runs():
                 break
         mid_action = action_runs() and tails()["state"] == "active"
-        check(mid_action, f"Ashley's action runs (mode {game.value('D_800F196C')}, camera {game.value('_cameraMode')})")
+        check(mid_action, f"Ashley's action runs (mode {game.value('vs_battle_execMode')}, camera {game.value('_cameraMode')})")
         if mid_action:
             c0 = position(1)
             game.call("input", player=2, left_stick=[0.9, 0.0], vsyncs=30)
             moved, ran, seen = 0, 0, set()
             for _ in range(16):
                 game.run(4)
-                if game.value("D_800F196C") == 2:
+                if game.value("vs_battle_execMode") == 2:
                     ran += 1
                     moved = max(moved, flat(c0, position(1)))
                     seen.add(tails()["animation"] % 100)
             check(ran >= 4 and moved > 30 and seen & set(STRIDE), f"while Ashley's action runs it still walks ({moved:.0f} units in {ran} samples, animations {sorted(seen)})")
             # ... and its blow lands with its spark while the action's own effects run (the effect camera is shared: the action goes on)
-            targets = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
-            if game.value("D_800F196C") == 2 and targets:
+            targets = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->allegiance") & 4 and hp(i) > 0]
+            if game.value("vs_battle_execMode") == 2 and targets:
                 p = position(targets[0])
                 beside(targets[0])
                 game.run(2)
@@ -405,7 +405,7 @@ def main():
                 for _ in range(25):
                     game.run(2)
                     now = tails()
-                    if now["attack"]["sparks"] > before["sparks"] and game.value("D_800F196C") == 2:
+                    if now["attack"]["sparks"] > before["sparks"] and game.value("vs_battle_execMode") == 2:
                         lit = True
                         still = action_runs()
                         break
@@ -413,7 +413,7 @@ def main():
         flinch_anims = set()
         for _ in range(200):  # (the action ends: the field runs again)
             game.run(2)
-            if game.value("D_800F196C") == 1:
+            if game.value("vs_battle_execMode") == 1:
                 break
         for _ in range(30):
             flinch_anims |= {enemy_animation(i) % 100 for i in range(2, 16) if occupied(i)}
@@ -448,7 +448,7 @@ def main():
                 break
         check(st["state"] == "active" and st["hp"] == 90, f"... then it is up again with its health ({st['state']}, hp {st['hp']})")
         check(st["invulnerable_frames"] > 0, f"... and cannot be hurt for a moment ({st['invulnerable_frames']} frames)")
-        check(game.value("vs_actors_actorRecords[1]->unk0.unk9_0") == 0, "its state is the normal one, not a fade's")
+        check(game.value("vs_actors_actorRecords[1]->instance.actionAnimationState") == 0, "its state is the normal one, not a fade's")
         check(flat(position(1), position(0)) < 300, f"... beside Ashley ({position(1)} / {position(0)})")
         game.screenshot(str(out / "revived.png"))
 
@@ -456,18 +456,21 @@ def main():
         # 3b. the enemies lunge at the clone: a real-time swing from an idle hostile beside it, no battle action, no pause; the AI is held for it
         # (state 0x40, command 0x7F) and let go on every way out
         def hostiles():
-            return [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
+            return [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->allegiance") & 4 and hp(i) > 0]
 
         HOLD = (0x40, 0x7F)  # the AI's hold: state 0x40, the command id nothing finishes
 
         def command(slot):
-            return game.value(f"vs_battle_actors[{slot}]->unk8"), game.value(f"vs_battle_actors[{slot}]->unk9")
+            return game.value(f"vs_battle_actors[{slot}]->commandState"), game.value(f"vs_battle_actors[{slot}]->commandOpcode")
 
         def stand_by(slot):
             """Ashley out of the enemies' way, the clone on its feet in front of `slot`."""
             p = position(slot)
-            place(0, p[0], 0, p[2] - 420)
-            game.run(4)
+            for dx, dz in ((0, -420), (420, 0), (-420, 0), (0, 420)):  # (on the room's floor: off its map she strands the clone with her)
+                place(0, p[0] + dx, 0, p[2] + dz)
+                game.run(4)
+                if abs(tails()["ashley_floor"]) < 3000:
+                    break
             beside(slot)
             game.run(4)
             game.store("vs_battle_actors[0]->stats.currentHP", 250)
@@ -493,7 +496,7 @@ def main():
             slot = tails()["lunge"]["slot"]
             for _ in range(frames):
                 st = tails()
-                modes.add(game.value("D_800F196C"))
+                modes.add(game.value("vs_battle_execMode"))
                 poses.add(st["pose"])
                 if not st["lunge"]["slot"]:
                     break
@@ -563,10 +566,10 @@ def main():
                 game.run(10)
                 game.store("vs_battle_actors[0]->stats.currentHP", 250)
                 c = command(slot)
-                if game.value("D_800F196C") == 2 or (c[0] != 0 and c[1] != 0x7F) or flat(position(slot), home) > 40:
+                if game.value("vs_battle_execMode") == 2 or (c[0] != 0 and c[1] != 0x7F) or flat(position(slot), home) > 40:
                     real = True
                     break
-            check(real, f"... and the enemy goes on acting for itself (mode {game.value('D_800F196C')}, command {command(slot)}, moved {flat(position(slot), home):.0f})")
+            check(real, f"... and the enemy goes on acting for itself (mode {game.value('vs_battle_execMode')}, command {command(slot)}, moved {flat(position(slot), home):.0f})")
             settle()
             tails(lunges=False)
 
@@ -655,11 +658,7 @@ def main():
             game.run(2)
             quiet = quiet and tails()["lunge"]["started"] == started
         check(quiet and tails()["lunge"]["wait"] == 0, "no lunge while it is invulnerable")
-        for _ in range(150):
-            game.run(2)
-            if tails()["lunge"]["started"] > started:
-                break
-        check(tails()["lunge"]["started"] > started, "... and the lunges are back once it can be hurt")
+        check(wait_lunge(900) is not None, "... and the lunges are back once it can be hurt")
         play_out()
         tails(lunges=False)
 
@@ -768,8 +767,11 @@ def main():
 
         tails(hp=90)  # (an enemy's own action reaches the clone now and then: the charge checks start from full health)
         mid = [sum(position(i)[k] for i in foes) // len(foes) for k in range(3)]
-        place(0, mid[0], 0, mid[2] - 700)
-        game.run(4)
+        for back in range(700, 100, -100):  # (Ashley well away from them, but on the room's floor: off its map she strands the clone)
+            place(0, mid[0], 0, mid[2] - back)
+            game.run(4)
+            if abs(tails()["ashley_floor"]) < 3000:
+                break
         place(1, mid[0], mid[1], mid[2])
         game.run(10)
         near = [i for i in foes if flat(position(i), position(1)) < 336]
@@ -813,7 +815,7 @@ def main():
         # 4. the swing
         place(0, foe[0], 0, foe[2] - 420)
         game.run(4)
-        foes = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4]
+        foes = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->allegiance") & 4]
         check(bool(foes), f"the room's enemies: slots {foes}")
         target = foes[0]
         maxhp = game.value(f"vs_battle_actors[{target}]->stats.maxHP")
@@ -871,7 +873,7 @@ def main():
         game.run(200)
 
         # 4b. the action mode's kill: the clone's blows bring the other enemy to 0 with the sphere open; the game defeats it when the field runs
-        rest = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4 and hp(i) > 0]
+        rest = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->allegiance") & 4 and hp(i) > 0]
         if rest and tails()["state"] == "active":
             victim = rest[0]
             game.store("vs_battle_actors[0]->stats.currentHP", 250)
@@ -890,7 +892,7 @@ def main():
             check(killed_open, f"in the action mode its blows bring enemy {victim} to 0 with the sphere open (health {hp(victim)}, sphere {sphere_open()})")
             for _ in range(6):  # (the sphere closes: Ashley's own action, at whatever it targets; the field runs again)
                 game.press("cross", vsyncs=3, settle=60)
-                if game.value("D_800F196C") == 1:
+                if game.value("vs_battle_execMode") == 1:
                     break
             settle()
             for _ in range(30):  # (the field's turn comes when its own scripts and the action's tail are through)
@@ -899,15 +901,15 @@ def main():
                 game.run(20)
             check(not occupied(victim) or game.value(f"vs_battle_actors[{victim}]->defeated") != 0, f"... and the field removes it by the game's own defeat (slot {victim}: {occupied(victim)})")
             for _ in range(60):  # (the room's gimmicks may be moving for a moment: mode 12; the clone may be down: it gets up)
-                if game.value("D_800F196C") == 1 and tails()["state"] == "active":
+                if game.value("vs_battle_execMode") == 1 and tails()["state"] == "active":
                     break
                 game.run(10)
-            check(game.value("D_800F196C") == 1 and game.state()["hp"] > 0 and tails()["state"] == "active", f"... nothing is stuck (mode {game.value('D_800F196C')}, the clone {tails()['state']})")
+            check(game.value("vs_battle_execMode") == 1 and game.state()["hp"] > 0 and tails()["state"] == "active", f"... nothing is stuck (mode {game.value('vs_battle_execMode')}, the clone {tails()['state']})")
             opened = open_sphere()
             check(opened, "... and Ashley acts again: her sphere opens")
             for _ in range(6):
                 game.press("cross", vsyncs=3, settle=60)
-                if game.value("D_800F196C") == 1:
+                if game.value("vs_battle_execMode") == 1:
                     break
             settle()
         else:
@@ -957,11 +959,11 @@ def main():
         tails(connected=True, lunges=False)
         game.run(90)
         for _ in range(30):
-            foes = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->unk1C") & 4]
-            if len(foes) >= 2 and game.value("D_800F196C") == 1:
+            foes = [i for i in range(2, 16) if occupied(i) and game.value(f"vs_battle_actors[{i}]->allegiance") & 4]
+            if len(foes) >= 2 and game.value("vs_battle_execMode") == 1:
                 break
             game.run(20)
-        seen = [(i, hex(game.value(f"vs_battle_actors[{i}]->unk1C"))) for i in range(2, 16) if occupied(i)]
+        seen = [(i, hex(game.value(f"vs_battle_actors[{i}]->allegiance"))) for i in range(2, 16) if occupied(i)]
         check(len(foes) >= 2 and tails()["state"] == "active", f"regression: a room of {len(foes)} enemies and the clone (slots {seen})")
         fallen = []
         for target in reversed(foes[:2]):

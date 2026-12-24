@@ -1,7 +1,9 @@
 //! Steers a stuck movement state out of a blocked spot by probing the four
 //! compass directions around it (pc/src/game/BATTLE/BATTLE.PRG/71618.c).
+const fixed_angle = @import("common").fixed_angle;
 const psx = @import("common").psx;
 const pad = @import("common").pad;
+const orbit = @import("arena_orbit.zig");
 const v = @import("views_71618");
 const c = @import("c_71618");
 
@@ -11,12 +13,12 @@ pub fn detourWhenStuck(state: ?*v.vs_battle_aiState) callconv(.c) c_int {
     // Scratchpad table of direction deltas (D_800F16EC_t, one byte per entry).
     const dirTable: [*]v.D_800F16EC_t = pad.directions(v.D_800F16EC_t);
 
-    if (v.g.D_800F5920().* == null) {
+    if (orbit.state().* == null) {
         const s = state.?;
         if ((s.tile.stuck.raw & 0xFF00FF) == (s.previous.stuckMovementPosition.raw & 0xFF00FF)) {
             s.flags0.b[2] = 1;
             if (s.detourStep == 0) {
-                var angle: c_uint = psx.conv(c_uint, c.ratan2(
+                var angle: c_uint = psx.conv(c_uint, fixed_angle.atan2Angle(
                     @as(c_int, s.position.v.vx) -% @as(c_int, s.destination168.stuckMovementPosition.p.x) *% 128 -% 64,
                     @as(c_int, s.position.v.vz) -% @as(c_int, s.destination168.stuckMovementPosition.p.z) *% 128 -% 64,
                 ));
@@ -64,7 +66,7 @@ pub fn detourWhenStuck(state: ?*v.vs_battle_aiState) callconv(.c) c_int {
             }
             if (s.detourStep >= 5) {
                 c.vs_battle_aiForgetAiActionTarget(@ptrCast(s));
-                s.unk1C = 0;
+                s.holdsStallTile = 0;
                 s.detourStep = 0;
                 return 0;
             }
@@ -76,7 +78,7 @@ pub fn detourWhenStuck(state: ?*v.vs_battle_aiState) callconv(.c) c_int {
                 @as(c_int, psx.getBits(&dirTable[dir], "dx")));
             s.destination168.stuckMovementPosition.p.z = psx.conv(u8, @as(c_int, s.tile.stuck.p.z) +%
                 @as(c_int, psx.getBits(&dirTable[dir], "dz")));
-            s.movementTargetId = s.unkFB;
+            s.movementTargetId = s.detourTarget;
             if (c.vs_battle_aiDestinationOccupancy(@ptrCast(s), s.destination168.stuckMovementPosition.raw) > 0) {
                 c.vs_battle_aiDispatchAiLocomotionMode(s, 0, 0);
             } else {

@@ -15,32 +15,32 @@ pub fn vs_field_checkActorTrapAndFallTriggers(arg0: c_int, arg1: ?*v.vs_actors_A
         @ptrCast(c.vs_field_collisionCellAt(0, 0, psx.conv(c_int, temp_a2 >> 16)))
     else
         @ptrCast(c.vs_field_collisionCellAt(
-            psx.conv(c_uint, psx.getBits(&arg1.?.packedTile.fields, "unk0_0")),
-            psx.conv(c_uint, psx.getBits(&arg1.?.packedTile.fields, "unk0_16")),
-            psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "unk0_8")),
+            psx.conv(c_uint, psx.getBits(&arg1.?.packedTile.fields, "tileX")),
+            psx.conv(c_uint, psx.getBits(&arg1.?.packedTile.fields, "tileZ")),
+            psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "tileLayer")),
         ));
 
     if (v.g.vs_battle_screenTransitionStep().* == 0) {
         if ((temp_v0 & 0x0100_0000) == 0) {
             const temp_s0: *v.vs_battle_actor = psx.at(v.g.vs_battle_actors(), arg0).*.?;
 
-            if ((arg1.?.packedTile.value & 0xFFFFFF) != (temp_s0.unk2C.s32 & 0xFFFFFF) or
-                temp_s3 != @as(c_int, temp_s0.unk2C.u8[3]) or
+            if ((arg1.?.packedTile.value & 0xFFFFFF) != (temp_s0.lastTriggerTile.s32 & 0xFFFFFF) or
+                temp_s3 != @as(c_int, temp_s0.lastTriggerTile.u8[3]) or
                 (temp_v0 & 0x70000) != 0)
             {
-                if (v.g.D_800F196C().* != 3) {
+                if (v.g.vs_battle_execMode().* != 3) {
                     if (psx.getBits(temp_s4.?, "unk0_16") != 0) {
                         if ((temp_v0 & 0x1670_4000) == 0) {
                             const temp_v0_2: ?*v._mpdRoomSection9 = @ptrCast(c.vs_field_findRoomTriggerAtTile(
-                                psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "unk0_0")),
-                                psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "unk0_16")),
-                                psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "unk0_8")),
+                                psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "tileX")),
+                                psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "tileZ")),
+                                psx.conv(c_int, psx.getBits(&arg1.?.packedTile.fields, "tileLayer")),
                             ));
                             if (temp_v0_2) |sec| {
-                                if (sec.unk6 != 0x10) {
+                                if (sec.kind != 0x10) {
                                     c.vs_field_beginTrapInteraction(@ptrCast(sec), @ptrCast(arg1), arg0);
-                                    temp_s0.unk2C.s32 = arg1.?.packedTile.value;
-                                    temp_s0.unk2C.u8[3] = psx.conv(u8, temp_s3);
+                                    temp_s0.lastTriggerTile.s32 = arg1.?.packedTile.value;
+                                    temp_s0.lastTriggerTile.u8[3] = psx.conv(u8, temp_s3);
                                     return 3;
                                 }
                             }
@@ -48,9 +48,9 @@ pub fn vs_field_checkActorTrapAndFallTriggers(arg0: c_int, arg1: ?*v.vs_actors_A
                     }
                 }
                 if ((temp_v0 & 0x504000) == 0) {
-                    temp_s0.unk2C.s32 = arg1.?.packedTile.value;
+                    temp_s0.lastTriggerTile.s32 = arg1.?.packedTile.value;
                 }
-                temp_s0.unk2C.u8[3] = psx.conv(u8, temp_s3);
+                temp_s0.lastTriggerTile.u8[3] = psx.conv(u8, temp_s3);
             }
 
             if (psx.getBits(temp_s4.?, "unk0_17") != 0) {

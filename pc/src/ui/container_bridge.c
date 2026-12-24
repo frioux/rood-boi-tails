@@ -10,24 +10,24 @@
  *    _buttonsState) and from the pointer's requests (a click is the pad
  *    sequence that does the same: the cursor there, then Circle). Every
  *    write to game RAM is the original's expression at the original's point:
- *    the storage (vs_menu_inventoryStorage: unkC430, unk105B0, unk87B0,
- *    itemsToTransfer, unk4BB0), vs_main_inventory and its index lists,
+ *    the storage (vs_menu_inventoryStorage: container, gadgetBag, stagedTransfer,
+ *    itemsToTransfer, transferPreview), vs_main_inventory and its index lists,
  *    vs_main_settings.containerEmpty, vs_battle_menuState, vs_menuD_containerData
  *    and the six vs_mainMenu_* pointers (234.c:3149), the cursor memories
- *    (vs_menu_frameworkMenuMemory: unk9E, unkA0, cursorMemories by the MAINMENU row and
+ *    (vs_menu_frameworkMenuMemory: unk9E, containerCursors, cursorMemories by the MAINMENU row and
  *    action lists' own arithmetic, below) and vs_battle_rowTypeBuf. The
  *    original's presentation (menu items, the information box, the item
  *    texts vs_mainMenu_loadItemText loads, as Loot leaves MENUB's out) is
  *    not run: the shell draws its own.
  *
- *      begin     234.c state 0 (3159): unkFB0 into unkC430.data,
- *                _copyInventoryToContainer; the top menu (func_801089BC(1))
- *      TOP       func_801089BC state 3 (3074)
- *      LIST ...  func_80107490 (2396): mode init (2429), the rebuild (state
+ *      begin     234.c state 0 (3159): storedContainer into container.data,
+ *                _copyInventoryToContainer; the top menu (vs_menu_containerUpdateTransferDirection(1))
+ *      TOP       vs_menu_containerUpdateTransferDirection state 3 (3074)
+ *      LIST ...  vs_menu_containerUpdateItemList (2396): mode init (2429), the rebuild (state
  *                1), input (2, 3), the second pick (6), detail (7, 1241),
  *                actions (8, 9), search (10), discard (11, 1686), sort (12,
  *                1607), the commit (13, 14, 15, 2335)
- *      hand-back 234.c state 6 (3218): _copyContainerToInventory, unkC430
+ *      hand-back 234.c state 6 (3218): _copyContainerToInventory, container
  *                defragmented, containerEmpty, currentMenu = returnState,
  *                returnState = code + 2 (OK 3: 5 save, Cross -1: 1 the
  *                cancel warning, Triangle -2: 0 revert)
@@ -57,9 +57,13 @@
 #include "data_menu7.h"
 #include "data_plan.h"
 #include "item_names.h"
+#include "name_sort.h"
 #include "ui_shell.h"
 #include <libetc.h>
+#include "pc/src/disc_text.h"
+#include "pc/src/list_paging.h"
 
+_Static_assert(PC_UI_CTR_ROWS == VS_MENU_CONTAINER_SLOTS, "a row for every slot");
 extern unsigned pc_vsync_count(void) __attribute__((weak));
 extern int pc_overlay_active(void) __attribute__((weak));
 int pc_ui_text_decode(const unsigned char* text, int max_bytes, char* out, int out_size); /* ui_text.c */
@@ -75,9 +79,11 @@ void pc_ui_data_menu7_publish(const pc_ui_data_menu7* m, int state);
 static u_short menuD_text[] = {
 #include "build/assets/MENU/MENUD.PRG/menuText.vsString"
 };
+PC_DISC_TEXT(menuD_text, "MENU/MENUD.PRG/menuText");
 static u_short m7_text[] = {
 #include "build/assets/MENU/MENU7.PRG/container.vsString"
 };
+PC_DISC_TEXT(m7_text, "MENU/MENU7.PRG/container");
 
 static unsigned now(void) { return pc_vsync_count ? pc_vsync_count() : 0; }
 
@@ -93,6 +99,14 @@ static void decode(const void* text, char* out, int size)
     out[0] = 0;
     if (text)
         pc_ui_text_decode((const unsigned char*)text, 512, out, size);
+}
+
+static void copy(void* d, const void* s, unsigned n)
+{
+    char* o = d;
+    const char* i = s;
+    while (n--)
+        *o++ = *i++;
 }
 
 static void copy_text(char* out, int size, const char* text)
@@ -140,14 +154,14 @@ typedef struct {
 
 static struct {
     int active;
-    int first_top;     /* D_80109A2E: the top menu's first entry this MENUD load */
+    int first_top;     /* vs_menu_containerDirectionCursorResetPending: the top menu's first entry this MENUD load */
     int mode;          /* PC_UI_CTR_* */
-    int dir;           /* D_80109A7A */
+    int dir;           /* vs_menu_containerBrowsingGadgetBag */
     int built;         /* vs_menu_containerItemListFirstEntry: the list's first build (its cursor memory per the option) */
     int empty;         /* vs_menu_containerCategoryEmpty */
-    int picked;        /* D_80109A6C: the row picked (1-based) */
-    int switching;     /* func_80107490 state 3: a tab changed, the rebuild waits for the buttons */
-    int misc_after;    /* D_80109A82 */
+    int picked;        /* vs_menu_containerItemListSelectedRow: the row picked (1-based) */
+    int switching;     /* vs_menu_containerUpdateItemList state 3: a tab changed, the rebuild waits for the buttons */
+    int misc_after;    /* vs_menu_containerTransferredMiscCount */
     row_list list;
     action_list act;
     int act_kind[8];   /* vs_menu_containerItemActionIds */
@@ -156,9 +170,12 @@ static struct {
     int detail_cat, detail_sel;
     int dirty;
     int focus_seen;    /* the card's focus (cursor, tab, mode) when last filled */
+    int split;         /* the split view (setting ui_container_split, latched at the session's start) */
+    int side;          /* its focused side: 0 the bag (Store's rows), 1 the container (Remove's) */
+    int cur[2][8];     /* its cursor per side and category (host only: no cursor memory of the original's) */
 } S;
 
-static int tab_now(void) { return (vs_menu_frameworkMenuMemory.unkA0[0] - 1) & 7; }
+static int tab_now(void) { return (vs_menu_frameworkMenuMemory.containerCursors[0] - 1) & 7; }
 
 /* the sorts' stats (234.c _getWeaponStat 1279, _getShieldStatValue 1361, _getEquipmentStat 1489) */
 static int weapon_stat(void* u, vs_menu_containerData* c, int slot, int type)
@@ -247,6 +264,24 @@ static int equip_stat(void* u, vs_menu_containerData* c, int category, int slot,
     }
 }
 
+/* By name: the name the list draws (row_text): a weapon its own, the rest the item's. */
+static void item_name(void* u, vs_menu_containerData* d, int c, int slot, char* out, int cap)
+{
+    int id = 0;
+    (void)u;
+    out[0] = 0;
+    switch (c) {
+    case itemCategoryWeapon: decode(d->weapons[slot].name, out, cap); return;
+    case itemCategoryBlade: id = d->blades[slot].id; break;
+    case itemCategoryGrip: id = d->grips[slot].id; break;
+    case itemCategoryShield: id = d->shields[slot].base.id; break;
+    case itemCategoryArmor: id = d->armor[slot].id; break;
+    case itemCategoryGem: id = d->gems[slot].id; break;
+    default: id = d->misc[slot].id; break;
+    }
+    copy_text(out, cap, pc_ui_item_name(id));
+}
+
 /* This call's pc_ctr: the storage and the pointers read fresh (nothing cached across frames). */
 static pc_ctr ctx(void)
 {
@@ -255,7 +290,7 @@ static pc_ctr ctx(void)
     zero(&c, sizeof c);
     c.st = st;
     c.src = vs_menuD_containerData;
-    c.dst = S.dir ? &st->unkC430 : &st->unk105B0; /* vs_menu_containerOtherStorage (func_80107490's init) */
+    c.dst = S.dir ? &st->container : &st->gadgetBag; /* vs_menu_containerOtherStorage (vs_menu_containerUpdateItemList's init) */
     c.mode = S.dir;
     c.bag_caps = vs_mainMenu_inventoryItemCapacities;
     c.bag_indices = vs_mainMenu_inventoryIndices;
@@ -263,7 +298,16 @@ static pc_ctr ctx(void)
     c.weapon_stat = weapon_stat;
     c.shield_stat = shield_stat;
     c.equip_stat = equip_stat;
+    c.item_name = item_name;
     return c;
+}
+
+/* The classic Container's sort list (MENUD 234.c _displaySortMenu): the pick, entry i of the category's stats (ui/container_ops.c
+ * pc_ctr_sort, By name the last entry). The classic menu's context: its own storage side and mode. */
+void pc_ctr_classic_sort(int category, int entry)
+{
+    pc_ctr c = ctx();
+    pc_ctr_sort(&c, category, entry);
 }
 
 /* ---- the MAINMENU row list (58EC.c), its cursor memory ---- */
@@ -273,7 +317,7 @@ static void list_set(int count, int id, int memory) /* vs_mainmenu_setMenuRows(c
     int i = 0, page = 0, t, v;
     if (memory) {
         i = (u_char)cm()[id * 2];
-        page = (u_char)cm()[id * 2 + 1];
+        page = pc_mainMenu_rememberedPage(id, (u_char)cm()[id * 2 + 1]); /* (past 255 the byte does not hold it) */
     }
     t = count - 10 + 2;
     if (t < 0) {
@@ -303,7 +347,7 @@ static void list_set(int count, int id, int memory) /* vs_mainmenu_setMenuRows(c
         }
     }
     S.list.sel = i;
-    S.list.page = (u_char)page;
+    S.list.page = page;
     S.list.count = count;
     S.list.id = id;
     S.list.active = 1;
@@ -312,8 +356,7 @@ static void list_set(int count, int id, int memory) /* vs_mainmenu_setMenuRows(c
 static void list_store(void) /* vs_mainMenu_storeCursor */
 {
     S.list.active = 0;
-    cm()[S.list.id * 2] = S.list.sel;
-    cm()[S.list.id * 2 + 1] = S.list.page;
+    pc_mainMenu_setCursorMemory(S.list.id, S.list.sel, S.list.page);
 }
 
 /* The lock is decided from the storage itself (pc_ctr_rows), not the host model: the model is not
@@ -330,11 +373,78 @@ static int row_selectable(int abs)
     return abs < n && !(flags[abs] & PC_CTR_ROW_LOCKED);
 }
 
+/* The list's cursor a row up (58EC.c _listRowUp, info 2): `wrap` (a fresh press) takes it from the first row to the last. */
+static void list_row_up(int wrap)
+{
+    int n = S.list.count, info = 2;
+    if (n <= (10 - info)) {
+        if (S.list.sel == 0)
+            S.list.sel = n - 1;
+        else
+            --S.list.sel;
+    } else if (S.list.page == 0) {
+        if (S.list.sel == 0) {
+            if (wrap) {
+                S.list.sel = 9 - info;
+                S.list.page = info + (n - 10);
+            }
+        } else {
+            --S.list.sel;
+        }
+    } else if (S.list.sel == 1) {
+        --S.list.page;
+    } else {
+        --S.list.sel;
+    }
+}
+
+/* The list's cursor a row down (58EC.c _listRowDown): `wrap` takes it from the last row to the first. */
+static void list_row_down(int wrap)
+{
+    int n = S.list.count, info = 2;
+    if (n <= (10 - info)) {
+        if (S.list.sel == (n - 1))
+            S.list.sel = 0;
+        else
+            ++S.list.sel;
+    } else if (S.list.page == (n + (info - 10))) {
+        if (S.list.sel == (9 - info)) {
+            if (wrap) {
+                S.list.sel = 0;
+                S.list.page = 0;
+            }
+        } else {
+            ++S.list.sel;
+        }
+    } else if (S.list.sel == (8 - info)) {
+        ++S.list.page;
+    } else {
+        ++S.list.sel;
+    }
+}
+
+/* L1 / R1 page the list (list_paging.h; 58EC.c pc_mainMenu_pageTarget): by one-row steps, stopping at its ends; both
+ * down, nothing. A press at an end: the invalid sound. With paging off the target is the row: nothing. */
+static void list_page(const pad* in)
+{
+    int row = S.list.sel + S.list.page, dir = 0, to;
+    if ((in->held & (PADL1 | PADR1)) == (PADL1 | PADR1))
+        return;
+    dir = !!(in->repeat & PADR1) - !!(in->repeat & PADL1);
+    to = pc_list_page_target(row, S.list.count, dir);
+    if (to == row && dir != 0 && pc_list_page_step > 0 && (in->pressed & (PADL1 | PADR1)))
+        INVALID_SFX();
+    while (S.list.sel + S.list.page < to)
+        list_row_down(0);
+    while (S.list.sel + S.list.page > to)
+        list_row_up(0);
+}
+
 /* vs_mainMenu_renderItemsList case 17: -1 still open, else getSelectedRow's: the row (Circle), -2
  * (Cross), -3 (Triangle) */
 static int list_input(const pad* in)
 {
-    int absRow = S.list.sel + S.list.page, n = S.list.count, info = 2;
+    int absRow = S.list.sel + S.list.page;
     if (in->pressed & PADRup) {
         LEAVE_SFX();
         list_store();
@@ -353,48 +463,11 @@ static int list_input(const pad* in)
         list_store();
         return -2;
     }
-    if (in->repeat & PADLup) {
-        if (n <= (10 - info)) {
-            if (S.list.sel == 0)
-                S.list.sel = n - 1;
-            else
-                --S.list.sel;
-        } else if (S.list.page == 0) {
-            if (S.list.sel == 0) {
-                if (in->pressed & PADLup) {
-                    S.list.sel = 9 - info;
-                    S.list.page = (u_char)(info + (n + 246));
-                }
-            } else {
-                --S.list.sel;
-            }
-        } else if (S.list.sel == 1) {
-            --S.list.page;
-        } else {
-            --S.list.sel;
-        }
-    }
-    if (in->repeat & PADLdown) {
-        if (n <= (10 - info)) {
-            if (S.list.sel == (n - 1))
-                S.list.sel = 0;
-            else
-                ++S.list.sel;
-        } else if (S.list.page == (n + (info - 10))) {
-            if (S.list.sel == (9 - info)) {
-                if (in->pressed & PADLdown) {
-                    S.list.sel = 0;
-                    S.list.page = 0;
-                }
-            } else {
-                ++S.list.sel;
-            }
-        } else if (S.list.sel == (8 - info)) {
-            ++S.list.page;
-        } else {
-            ++S.list.sel;
-        }
-    }
+    if (in->repeat & PADLup)
+        list_row_up(in->pressed & PADLup);
+    if (in->repeat & PADLdown)
+        list_row_down(in->pressed & PADLdown);
+    list_page(in);
     if (absRow != (S.list.sel + S.list.page))
         CHANGE_SFX();
     return -1;
@@ -527,12 +600,12 @@ static void mirror_pointers(void) /* 234.c:3149 (each tick, before the state's w
     vs_mainMenu_gems = vs_menuD_containerData->data.gems;
 }
 
-static void top_enter(void) /* func_801089BC(1) */
+static void top_enter(void) /* vs_menu_containerUpdateTransferDirection(1) */
 {
     if (S.first_top != 0) {
         S.first_top = 0;
         if (vs_main_settings.cursorMemory == 0)
-            vs_menu_frameworkMenuMemory.unk9E = 0;
+            vs_menu_frameworkMenuMemory.directionSelection = 0;
     }
     S.mode = PC_UI_CTR_TOP;
     S.dirty = 1;
@@ -546,9 +619,9 @@ static void hand_back(int code) /* 234.c state 6 (3218) */
     int i;
     pc_ctr_container_to_bag(&c);
     for (i = 0; i < 7; ++i)
-        pc_ctr_defragment(i, &c.st->unkC430);
+        pc_ctr_defragment(i, &c.st->container);
     for (i = 0; i < 7; ++i) {
-        if (pc_ctr_count(i, &c.st->unkC430.data) != 0)
+        if (pc_ctr_count(i, &c.st->container.data) != 0)
             break;
     }
     vs_main_settings.containerEmpty = i == 7;
@@ -559,8 +632,9 @@ static void hand_back(int code) /* 234.c state 6 (3218) */
     handed = 1;
 }
 
-/* func_80107490 state 1: the rebuild (state 0's initInformationBox is the shell's) */
+/* vs_menu_containerUpdateItemList state 1: the rebuild (state 0's initInformationBox is the shell's) */
 static void fill_rows(void);
+static void split_list(void);
 static void rebuild(void)
 {
     pc_ctr c = ctx();
@@ -568,6 +642,10 @@ static void rebuild(void)
     for (i = 0; i < 7; ++i)
         pc_ctr_defragment(i, c.src);
     pc_ctr_transfer_clean(&c);
+    if (S.split) { /* the item menu's way back: the split view, not the original's list */
+        split_list();
+        return;
+    }
     fill_rows();
     rows = pc_ui_ctr_state()->rows;
     S.empty = rows == 0;
@@ -583,27 +661,27 @@ static void rebuild(void)
     S.dirty = 1;
 }
 
-static void mode_init(int arg0) /* func_80107490(arg0 != 0) (2429) */
+static void mode_init(int arg0) /* vs_menu_containerUpdateItemList(arg0 != 0) (2429) */
 {
     vs_menu_inventoryStorage_t* st = vs_menu_inventoryStorage;
     pc_ctr c;
     S.built = 1;
     if (vs_main_settings.cursorMemory == 0)
-        vs_main_bzero(vs_menu_frameworkMenuMemory.unkA0, sizeof vs_menu_frameworkMenuMemory.unkA0);
-    vs_battle_rMemzero(&st->unk87B0, sizeof st->unk87B0);
+        vs_main_bzero(vs_menu_frameworkMenuMemory.containerCursors, sizeof vs_menu_frameworkMenuMemory.containerCursors);
+    vs_battle_rMemzero(&st->stagedTransfer, sizeof st->stagedTransfer);
     vs_battle_rMemzero(st->itemsToTransfer, sizeof st->itemsToTransfer);
     S.dir = arg0 - 1;
     if (S.dir)
-        vs_menuD_containerData = &st->unk105B0;
+        vs_menuD_containerData = &st->gadgetBag;
     else
-        vs_menuD_containerData = &st->unkC430;
-    /* the right panel slides in (D_80109A7D 1, vs_menu_containerControlsPanelSlideStep 0): func_80103270 */
+        vs_menuD_containerData = &st->container;
+    /* the right panel slides in (vs_menu_containerControlsPanelMode 1, vs_menu_containerControlsPanelSlideStep 0): vs_items_refreshMiscTransferCount */
     c = ctx();
     S.misc_after = pc_ctr_misc_count(&c);
     rebuild();
 }
 
-/* the commit's Yes / No (func_801072B0(1)) */
+/* the commit's Yes / No (vs_menu_containerUpdateTransferConfirmation(1)) */
 static void commit_open(void)
 {
     S.act.enabled[0] = S.act.enabled[1] = 1;
@@ -612,11 +690,11 @@ static void commit_open(void)
     S.dirty = 1;
 }
 
-/* Cross with something staged on another tab: unkA0 0 (tab 7), states 13 / 14 */
+/* Cross with something staged on another tab: containerCursors 0 (tab 7), states 13 / 14 */
 static void commit_from_tab(void)
 {
     int rows;
-    vs_menu_frameworkMenuMemory.unkA0[0] = 0;
+    vs_menu_frameworkMenuMemory.containerCursors[0] = 0;
     fill_rows();
     rows = pc_ui_ctr_state()->rows;
     S.empty = rows == 0;
@@ -690,9 +768,10 @@ static void search(void) /* state 10 (2894) */
             temp_s3 = 1;
         }
     }
-    vs_menu_frameworkMenuMemory.unkA0[0] = (var_s4 + 1) & 7;
-    cm()[(var_s4 + 0x51) * 2] = temp_s3;
-    cm()[(var_s4 + 0x51) * 2 + 1] = temp_s2;
+    vs_menu_frameworkMenuMemory.containerCursors[0] = (var_s4 + 1) & 7;
+    pc_mainMenu_setCursorMemory(var_s4 + 0x51, temp_s3, temp_s2);
+    if (S.split)
+        S.cur[S.side][var_s4 & 7] = temp_v0_17 - 1;
     rebuild();
 }
 
@@ -700,7 +779,7 @@ static void discard_open(int arg0) /* _discardMenu(arg0 != 0) (1724) */
 {
     S.disc_type = arg0 >> 0x10;
     S.disc_cat = (arg0 >> 0xC) & 0xF;
-    S.disc_slot = (u_char)(arg0 - 1);
+    S.disc_slot = (arg0 & 0xFFF) - 1;
     if (S.disc_type & 1) { /* discardMultipleInit */
         S.disc_max = (u_char)vs_menuD_containerData->data.misc[S.disc_slot].count;
         S.disc_step = 0;
@@ -729,10 +808,10 @@ static void sort_open(int arg0) /* _displaySortMenu(arg0 != 0) */
     S.dirty = 1;
 }
 
-static void detail_open(int tab, int index) /* func_80105008(tab | (storeCursor + 1) << 4) */
+static void detail_open(int tab, int index) /* vs_menu_containerUpdateItemDetails(tab | (storeCursor + 1) << 4) */
 {
     S.detail_cat = tab;
-    S.detail_sel = (u_char)index;
+    S.detail_sel = index;
     S.mode = PC_UI_CTR_DETAIL;
     S.dirty = 1;
 }
@@ -740,23 +819,25 @@ static void detail_open(int tab, int index) /* func_80105008(tab | (storeCursor 
 /* The tab change (state 3, 2575); in_list: from state 2 (the list's cursor stored). */
 static void tabs(const pad* in, int in_list)
 {
+    /* Left / L1 and Right / R1; L2 / R2 for L1 / R1 while list paging is on (list_paging.h): L1 / R1 page the list */
+    const unsigned prev = PADLleft | PC_LIST_SWITCH_PREV, next = PADLright | PC_LIST_SWITCH_NEXT;
     int tab = tab_now();
-    int s3 = in->held & 0x8004, s2 = in->held & 0x2008, a2;
+    unsigned s3 = in->held & prev, s2 = in->held & next, a2;
     int t0 = s2 != 0 ? (s3 != 0) ^ 1 : (s3 != 0) & 1;
     if (t0 != 0) {
-        a2 = 0x8004;
-        if (s3 == 0x8004)
-            a2 = 0x8000;
+        a2 = prev;
+        if (s3 == prev)
+            a2 = PADLleft;
         if (in->repeat & a2)
             tab = (tab - 1) & 7;
-        a2 = 0x2008;
-        if (s2 == 0x2008)
-            a2 = 0x2000;
+        a2 = next;
+        if (s2 == next)
+            a2 = PADLright;
         if (in->repeat & a2)
             tab = (tab + 1) & 7;
         if (tab != tab_now()) {
             CHANGE_SFX();
-            vs_menu_frameworkMenuMemory.unkA0[0] = (tab + 1) & 7;
+            vs_menu_frameworkMenuMemory.containerCursors[0] = (tab + 1) & 7;
             if (in_list) {
                 if (!S.empty)
                     list_store();
@@ -767,13 +848,13 @@ static void tabs(const pad* in, int in_list)
     }
     if (S.switching) {
         /* the rebuild once the menu is ready and the buttons are let go */
-        if ((in->held & 0xA00C) && t0 != 0)
+        if ((in->held & (prev | next)) && t0 != 0)
             return;
         rebuild();
     }
 }
 
-/* func_80107490's return for the exec (0 stay, 1 back to the top, -1 back (Cross), -2 out) */
+/* vs_menu_containerUpdateItemList's return for the exec (0 stay, 1 back to the top, -1 back (Cross), -2 out) */
 static int list_step(const pad* in)
 {
     int tab = tab_now(), r;
@@ -858,6 +939,7 @@ static int pick2_step(const pad* in) /* state 6 */
     return 0;
 }
 
+static void split_move(int row);
 static int actions_step(const pad* in) /* state 9 */
 {
     int r = act_input(in), v, tab = tab_now();
@@ -872,6 +954,10 @@ static int actions_step(const pad* in) /* state 9 */
         SEL_SFX();
         switch (S.act_kind[v]) {
         case PC_CTR_ACT_TRANSFER:
+            if (S.split) { /* the split view: the whole single transfer (staged and committed), as Circle on the row */
+                split_move(S.picked);
+                break;
+            }
             pc_ctr_stage(&c, tab, list[S.picked - 1] - 1);
             rebuild();
             break;
@@ -1009,7 +1095,7 @@ static int detail_step(const pad* in) /* the navigation's handleInput (_pollItem
 {
     int prev, count, sel;
     if (in->pressed & (PADRup | PADRdown)) {
-        LEAVE_SFX(); /* func_80104170 */
+        LEAVE_SFX(); /* vs_menu_containerExitDetailsView */
         if (in->pressed & PADRup)
             return -2;
         rebuild(); /* state 7 -> 1 */
@@ -1028,18 +1114,16 @@ static int detail_step(const pad* in) /* the navigation's handleInput (_pollItem
         if ((in->pressed & (PADL1 | PADR1)) && (sel == prev))
             INVALID_SFX();
     }
-    sel = (u_char)sel;
     if (sel != S.detail_sel) {
         S.detail_sel = sel;
-        cm()[(S.detail_cat + 0x51) * 2] = 0; /* func_80104114 */
-        cm()[(S.detail_cat + 0x51) * 2 + 1] = sel;
-        CHANGE_SFX(); /* func_80104078 */
+        pc_mainMenu_setCursorMemory(S.detail_cat + 0x51, 0, sel); /* vs_menu_containerSelectDetailsItem */
+        CHANGE_SFX(); /* vs_menu_containerShowSelectedItemRow */
         S.dirty = 1;
     }
     return 0;
 }
 
-static int commit_step(const pad* in) /* func_801072B0 state 1 and func_80107490 state 15 */
+static int commit_step(const pad* in) /* vs_menu_containerUpdateTransferConfirmation state 1 and vs_menu_containerUpdateItemList state 15 */
 {
     int r = act_input(in), v;
     if (r == -1)
@@ -1058,6 +1142,7 @@ static int commit_step(const pad* in) /* func_801072B0 state 1 and func_80107490
     return 0;
 }
 
+static void split_step(const pad* in);
 /* One frame of MENUD's input. */
 static void step(const pad* in)
 {
@@ -1066,7 +1151,7 @@ static void step(const pad* in)
         return;
     switch (S.mode) {
     case PC_UI_CTR_TOP: {
-        int var_s1 = vs_menu_frameworkMenuMemory.unk9E;
+        int var_s1 = vs_menu_frameworkMenuMemory.directionSelection;
         if (in->pressed & PADRup) {
             LEAVE_SFX();
             hand_back(-2);
@@ -1091,9 +1176,9 @@ static void step(const pad* in)
             ++var_s1;
         if (var_s1 >= 3)
             var_s1 -= 3;
-        if (var_s1 != vs_menu_frameworkMenuMemory.unk9E) {
+        if (var_s1 != vs_menu_frameworkMenuMemory.directionSelection) {
             CHANGE_SFX();
-            vs_menu_frameworkMenuMemory.unk9E = var_s1;
+            vs_menu_frameworkMenuMemory.directionSelection = var_s1;
             S.dirty = 1;
         }
         return;
@@ -1106,6 +1191,7 @@ static void step(const pad* in)
     case PC_UI_CTR_SORT: r = sort_step(in); break;
     case PC_UI_CTR_DETAIL: r = detail_step(in); break;
     case PC_UI_CTR_COMMIT_CONFIRM: r = commit_step(in); break;
+    case PC_UI_CTR_SPLIT: split_step(in); break;
     }
     S.dirty |= in->pressed != 0 || in->repeat != 0;
     if (r == -2) {
@@ -1126,7 +1212,7 @@ static void row_text(pc_ui_ctr_row* e, vs_menu_containerData* d, int c, int inde
     switch (c) {
     case itemCategoryWeapon: {
         vs_main_inventoryWeapon* w = &d->weapons[index];
-        vs_main_inventoryBlade* b = &d->blades[w->blade - 1];
+        vs_main_inventoryBlade* b = &d->blades[d->weaponBlade[index] - 1];
         decode(w->name, e->name, sizeof e->name);
         e->id = b->id;
         e->material = b->material;
@@ -1199,14 +1285,14 @@ static void row_text(pc_ui_ctr_row* e, vs_menu_containerData* d, int c, int inde
         copy_text(e->help, sizeof e->help, e->sub);
 }
 
-/* the rows of the current tab (func_80106C64's) into the model, with their texts */
+/* the rows of the current tab (vs_menu_containerBuildItemRows's) into the model, with their texts */
 static void fill_rows(void)
 {
     static int category[PC_UI_CTR_ROWS], slot[PC_UI_CTR_ROWS], flags[PC_UI_CTR_ROWS];
     pc_ui_ctr_model* m = pc_ui_ctr_state();
     pc_ctr c = ctx();
     int tab = tab_now(), i, n;
-    vs_menu_containerData* d = tab == 7 ? &c.st->unk87B0 : &c.src->data;
+    vs_menu_containerData* d = tab == 7 ? &c.st->stagedTransfer : &c.src->data;
     n = pc_ctr_rows(&c, tab, category, slot, flags, PC_UI_CTR_ROWS);
     m->rows = n;
     for (i = 0; i < n; ++i) {
@@ -1220,6 +1306,225 @@ static void fill_rows(void)
     m->empty_text[0] = 0;
     if (n == 0)
         menud(m->empty_text, sizeof m->empty_text, S.dir + 27 + (tab == 7) * 2);
+}
+
+/* ---- the split view (setting ui_container_split; pc/docs/Modern_Menus.md "Container") ----
+ *
+ * The bag on the left, the container on the right, one category at a time (L1 / R1). The focused side is the original's
+ * direction whose list it is (the bag's rows are Store's, the container's Remove's: vs_menuD_containerData points at it,
+ * as vs_menu_containerUpdateItemList's init points it). Circle on a row is the original's single transfer from the top menu, whole
+ * (pc_ctr_move_one: the direction chosen, the row picked twice, Remove / Store, the commit's Yes): every write the
+ * original makes, in its order, and nothing left staged; a greyed transfer is refused with its reason. Square opens
+ * the row's menu (the original's actions: the transfer, Search, Discard, Sort) on the entered direction; Cross is End
+ * (the save list), Triangle leaves as anywhere in MENUD. The cursors are host state: no cursor memory is written but
+ * the tab (containerCursors, which the actions read). */
+extern int pc_ui_container_split __attribute__((weak)); /* project_settings.cpp: 1 the split view, 0 the original's steps */
+
+static void split_window(int abs) /* the original's 8-row window over row abs (a click's focus does the same) */
+{
+    int n = S.list.count, page;
+    if (abs >= n)
+        abs = n - 1;
+    if (abs < 0)
+        abs = 0;
+    if (n <= 8 || abs < 8) {
+        S.list.page = 0;
+        S.list.sel = abs;
+        return;
+    }
+    page = abs - 6;
+    S.list.page = page > n - 8 ? n - 8 : page;
+    S.list.sel = abs - S.list.page;
+}
+
+static void split_store_cursor(void)
+{
+    if (S.list.count > 0)
+        S.cur[S.side][tab_now()] = S.list.sel + S.list.page;
+}
+
+static void split_point(int side) /* the focused side's direction: the pointer vs_menu_containerUpdateItemList's init sets */
+{
+    vs_menu_inventoryStorage_t* st = vs_menu_inventoryStorage;
+    S.side = side;
+    S.dir = side == 0;
+    vs_menuD_containerData = S.dir ? &st->gadgetBag : &st->container;
+}
+
+static void split_other(void) /* the other side's rows (no writes) */
+{
+    static int category[PC_UI_CTR_ROWS], slot[PC_UI_CTR_ROWS], flags[PC_UI_CTR_ROWS];
+    pc_ui_ctr_model* m = pc_ui_ctr_state();
+    vs_menu_inventoryStorage_t* st = vs_menu_inventoryStorage;
+    pc_ctr c = ctx();
+    int i, n, tab = tab_now(), cur;
+    c.src = S.dir ? &st->container : &st->gadgetBag;
+    c.dst = S.dir ? &st->gadgetBag : &st->container;
+    c.mode = !S.dir;
+    n = pc_ctr_rows(&c, tab, category, slot, flags, PC_UI_CTR_ROWS);
+    m->other_rows = n;
+    for (i = 0; i < n; ++i) {
+        pc_ui_ctr_row* e = &m->other_row[i];
+        zero(e, sizeof *e);
+        e->category = category[i];
+        e->slot = slot[i];
+        e->flags = flags[i];
+        row_text(e, &c.src->data, category[i], slot[i]);
+    }
+    cur = S.cur[!S.side][tab];
+    m->other_cursor = n == 0 ? 0 : cur >= n ? n - 1 : cur < 0 ? 0 : cur;
+}
+
+static void split_list(void) /* the focused side's rows, its cursor, the other side's rows (no writes) */
+{
+    pc_ui_ctr_model* m = pc_ui_ctr_state();
+    int tab = tab_now();
+    fill_rows();
+    S.list.count = m->rows;
+    S.list.id = tab + 0x51;
+    S.empty = m->rows == 0;
+    S.list.active = !S.empty;
+    S.switching = 0;
+    S.picked = 0;
+    if (!S.empty)
+        split_window(S.cur[S.side][tab]);
+    else
+        S.list.sel = S.list.page = 0;
+    S.mode = PC_UI_CTR_SPLIT;
+    split_other();
+    S.dirty = 1;
+}
+
+static void split_open(void) /* the session's start: the container's side, the weapons */
+{
+    vs_menu_inventoryStorage_t* st = vs_menu_inventoryStorage;
+    int i;
+    /* Both lists show from the start: the card's container comes without its display lists, which the original builds
+     * (state 1's defragment) when a direction is first chosen. Built here for both sides: no outcome changes, as every
+     * move enters its direction (the same defragment), the hand-back defragments the container anyway and the bag's
+     * lists are already whole (_copyInventoryToContainer). */
+    for (i = 0; i < 7; ++i) {
+        pc_ctr_defragment(i, &st->container);
+        pc_ctr_defragment(i, &st->gadgetBag);
+    }
+    if (tab_now() == 7)
+        vs_menu_frameworkMenuMemory.containerCursors[0] = 1;
+    split_point(S.side);
+    split_list();
+}
+
+static void split_reason(char* out, int size, const pc_ctr_actions* x)
+{
+    out[0] = 0;
+    if (x->count < 1 || x->reason[0] < 0)
+        return;
+    if (x->reason_menu[0] == 1)
+        menud_at(out, size, x->reason[0]);
+    else if (x->reason_menu[0] == 2)
+        menud(out, size, x->reason[0]);
+    else
+        copy_text(out, size, pc_ui_item_help(x->reason[0]));
+}
+
+static void split_move(int row)
+{
+    pc_ctr c = ctx();
+    pc_ctr_actions why;
+    pc_ui_ctr_model* m = pc_ui_ctr_state();
+    zero(&why, sizeof why);
+    m->refusal[0] = 0;
+    if (pc_ctr_move_one(&c, tab_now(), row, &why)) {
+        SEL_SFX();
+        ++m->moves;
+    } else {
+        INVALID_SFX();
+        ++m->refusals;
+        split_reason(m->refusal, sizeof m->refusal, &why);
+    }
+    split_list();
+}
+
+static void split_side(int side)
+{
+    if (side == S.side)
+        return;
+    CHANGE_SFX();
+    split_store_cursor();
+    split_point(side);
+    split_list();
+    pc_ui_ctr_state()->refusal[0] = 0;
+}
+
+static void split_tab(int tab)
+{
+    if (tab < 0 || tab > 6 || tab == tab_now())
+        return;
+    CHANGE_SFX();
+    split_store_cursor();
+    vs_menu_frameworkMenuMemory.containerCursors[0] = tab + 1;
+    split_list();
+    pc_ui_ctr_state()->refusal[0] = 0;
+}
+
+static void split_step(const pad* in)
+{
+    int tab = tab_now(), abs;
+    if (in->pressed & PADRup) { /* Triangle: out, as anywhere in MENUD (234.c state 5: -2) */
+        LEAVE_SFX();
+        split_store_cursor();
+        hand_back(-2);
+        return;
+    }
+    if (in->pressed & PADRdown) { /* Cross: End, the top menu's third row (code 3: the save) */
+        SEL_SFX();
+        split_store_cursor();
+        hand_back(3);
+        return;
+    }
+    if (in->pressed & (PADLleft | PADLright)) {
+        split_side(in->pressed & PADLleft ? 0 : 1);
+        return;
+    }
+    if (in->repeat & (PC_LIST_SWITCH_PREV | PC_LIST_SWITCH_NEXT)) { /* L1 / R1, or L2 / R2 while L1 / R1 page */
+        split_tab(in->repeat & PC_LIST_SWITCH_NEXT ? (tab + 1) % 7 : (tab + 6) % 7);
+        return;
+    }
+    if (S.empty) {
+        if (in->pressed & (PADRright | PADRleft))
+            INVALID_SFX();
+        return;
+    }
+    abs = S.list.sel + S.list.page;
+    if (in->pressed & PADRright) {
+        split_store_cursor();
+        split_move(abs + 1);
+        return;
+    }
+    if (in->pressed & PADRleft) { /* Square: the row's menu, on the direction entered as the top menu enters it */
+        pc_ctr c = ctx();
+        SEL_SFX();
+        split_store_cursor();
+        pc_ui_ctr_state()->refusal[0] = 0;
+        pc_ctr_enter(&c);
+        fill_rows(); /* (the enter defragments: the same rows, maybe other slots) */
+        split_other();
+        S.picked = abs + 1;
+        actions_open();
+        return;
+    }
+    {
+        pad ud = *in; /* the cursor's buttons: Up / Down, L1 / R1 (paging) */
+        ud.pressed &= PADLup | PADLdown | PADL1 | PADR1;
+        ud.repeat &= PADLup | PADLdown | PADL1 | PADR1;
+        ud.held &= PADLup | PADLdown | PADL1 | PADR1;
+        if (ud.repeat) {
+            list_input(&ud);
+            split_store_cursor();
+            if (S.list.sel + S.list.page != abs)
+                pc_ui_ctr_state()->refusal[0] = 0;
+            S.dirty = 1;
+        }
+    }
 }
 
 static void parent_name(char* out, int size, vs_menu_containerData* d, int c, int index)
@@ -1250,9 +1555,9 @@ static void fill_card(pc_ui_ctr_card* k, vs_menu_containerData* d, int c, int in
         k->dp = w.currentDp, k->dp_max = w.maxDp, k->pp = w.currentPp, k->pp_max = w.maxPp;
         k->has_dp = k->has_pp = 1;
         k->str = w.currentStr, k->intel = w.currentInt, k->agl = w.currentAgility;
-        k->gem_slots = d->grips[d->weapons[index].grip - 1].gemSlots;
+        k->gem_slots = d->grips[d->weaponGrip[index] - 1].gemSlots;
         for (int i = 0; i < 3; ++i)
-            k->gems += d->weapons[index].gems[i] != 0;
+            k->gems += d->weaponGems[index][i] != 0;
         break;
     }
     case itemCategoryShield: {
@@ -1263,7 +1568,7 @@ static void fill_card(pc_ui_ctr_card* k, vs_menu_containerData* d, int c, int in
         k->str = s.currentStr, k->intel = s.currentInt, k->agl = s.currentAgility;
         k->gem_slots = d->shields[index].base.gemSlots;
         for (int i = 0; i < 3; ++i)
-            k->gems += d->shields[index].gems[i] != 0;
+            k->gems += d->shieldGems[index][i] != 0;
         break;
     }
     case itemCategoryBlade: {
@@ -1367,8 +1672,11 @@ static void fill_menu(pc_ui_ctr_model* m)
         const char* stats;
         int n = pc_ctr_sort_stats(S.sort_cat, &stats);
         for (i = 0; i < n && i < PC_UI_CTR_SORTS; ++i)
-            menu_entry(mu, i, pc_ui_item_help(VS_ITEMHELP_BIN_INDEX_sortMenu + stats[i] * 2),
-                pc_ui_item_help(VS_ITEMHELP_BIN_INDEX_sortMenuDesc + stats[i] * 2), 1, stats[i]);
+            if (stats[i] == PC_SORT_NAME)
+                menu_entry(mu, i, pc_sort_name_label(), pc_sort_name_help(), 1, stats[i]);
+            else
+                menu_entry(mu, i, pc_ui_item_help(VS_ITEMHELP_BIN_INDEX_sortMenu + stats[i] * 2),
+                    pc_ui_item_help(VS_ITEMHELP_BIN_INDEX_sortMenuDesc + stats[i] * 2), 1, stats[i]);
     } else { /* the Yes / No's */
         for (i = 0; i < 2; ++i) {
             if (S.mode == PC_UI_CTR_COMMIT_CONFIRM) {
@@ -1396,9 +1704,11 @@ static void fill(void)
     m->session = S.active;
     m->stamp = now();
     m->mode = S.mode;
+    m->split = S.split;
+    m->side = S.side;
     m->dir = S.mode == PC_UI_CTR_TOP && !S.list.id ? -1 : S.dir;
-    m->top = vs_menu_frameworkMenuMemory.unk9E;
-    if (!m->top_label[0][0]) { /* the top menu's texts (func_801089BC's) */
+    m->top = vs_menu_frameworkMenuMemory.directionSelection;
+    if (!m->top_label[0][0]) { /* the top menu's texts (vs_menu_containerUpdateTransferDirection's) */
         for (i = 0; i < 2; ++i) {
             menud(m->top_label[i], sizeof m->top_label[i], i * 2 + 12);
             menud(m->top_desc[i], sizeof m->top_desc[i], i * 2 + 13);
@@ -1418,29 +1728,29 @@ static void fill(void)
     m->staged = pc_ctr_transfer_count(&c);
     for (i = 0; i < 7; ++i) {
         m->bag_cap[i] = vs_mainMenu_inventoryItemCapacities[i];
-        m->box_cap[i] = pc_ctr_caps[i];
-        m->bag_count[i] = pc_ctr_count(i, &st->unk105B0.data);
-        m->box_count[i] = pc_ctr_count(i, &st->unkC430.data);
+        m->box_cap[i] = pc_ctr_cap(i);
+        m->bag_count[i] = pc_ctr_count(i, &st->gadgetBag.data);
+        m->box_count[i] = pc_ctr_count(i, &st->container.data);
         m->tab_count[i] = S.mode == PC_UI_CTR_TOP ? 0 : pc_ctr_count(i, &c.src->data);
-        m->tab_cap[i] = S.dir ? vs_mainMenu_inventoryItemCapacities[i] : pc_ctr_caps[i];
+        m->tab_cap[i] = S.dir ? vs_mainMenu_inventoryItemCapacities[i] : pc_ctr_cap(i);
         m->dest_count[i] = pc_ctr_count(i, &c.dst->data);
-        m->dest_staged[i] = pc_ctr_count(i, &st->unk87B0);
-        m->dest_cap[i] = S.dir ? pc_ctr_caps[i] : vs_mainMenu_inventoryItemCapacities[i];
+        m->dest_staged[i] = pc_ctr_count(i, &st->stagedTransfer);
+        m->dest_cap[i] = S.dir ? pc_ctr_cap(i) : vs_mainMenu_inventoryItemCapacities[i];
     }
     m->tab_count[7] = m->staged;
     m->tab_cap[7] = 64;
     m->misc_after = S.misc_after;
     if (S.dirty) { /* the panel's live count: the destination's misc with the staged misc poured in, on a
-                    * host copy (D_80109A82 / unk4BB0 are recomputed only where the original does) */
+                    * host copy (vs_menu_containerTransferredMiscCount / transferPreview are recomputed only where the original does) */
         static vs_menu_containerData scratch;
         int e;
-        vs_battle_memcpy(scratch.misc, c.dst->data.misc, sizeof scratch.misc);
+        copy(scratch.misc, c.dst->data.misc, sizeof scratch.misc); /* (vs_battle_memcpy copies whole 8-byte words) */
         for (i = 0; i < 64 && (e = st->itemsToTransfer[i]) != 0; ++i)
-            if ((e >> 8) == itemCategoryMisc)
-                pc_ctr_copy_item(PC_CTR_COPY | itemCategoryMisc, &scratch, (e - 1) & 0xFF, &st->unk87B0);
+            if (PC_CTR_ENTRY_CATEGORY(e) == itemCategoryMisc)
+                pc_ctr_copy_item(PC_CTR_COPY | itemCategoryMisc, &scratch, PC_CTR_ENTRY_SLOT(e), &st->stagedTransfer);
         m->misc_live = pc_ctr_count(itemCategoryMisc, &scratch);
     }
-    m->misc_cap = S.dir ? 0x100 : 0x40;
+    m->misc_cap = S.dir ? pc_ctr_cap(itemCategoryMisc) : 0x40;
     m->discard_type = S.disc_multi ? 1 : S.disc_type;
     m->discard_count = S.disc_count;
     m->discard_max = S.disc_max;
@@ -1477,13 +1787,13 @@ static void fill(void)
         copy_text(m->info, sizeof m->info, m->empty_text);
     }
     /* the card: refilled when the focus or the data changed */
-    focus_key = (S.mode << 24) ^ (tab << 20) ^ (m->cursor << 8) ^ S.detail_sel;
+    focus_key = (S.mode << 24) ^ (tab << 20) ^ (m->cursor << 8) ^ S.detail_sel ^ (S.side << 30);
     if (S.dirty || focus_key != S.focus_seen) {
         S.focus_seen = focus_key;
         if (S.mode == PC_UI_CTR_DETAIL && m->detail_slot >= 0)
             fill_card(&m->card, &c.src->data, S.detail_cat, m->detail_slot);
         else if (mode_rows && m->rows > 0 && m->cursor >= 0 && m->cursor < m->rows)
-            fill_card(&m->card, tab == 7 ? &st->unk87B0 : &c.src->data, m->row[m->cursor].category,
+            fill_card(&m->card, tab == 7 ? &st->stagedTransfer : &c.src->data, m->row[m->cursor].category,
                 m->row[m->cursor].slot);
         else
             zero(&m->card, sizeof m->card);
@@ -1507,6 +1817,8 @@ static unsigned bits_to_pad(unsigned b)
     if (b & PC_UI_ALT) p |= PADRleft;
     if (b & PC_UI_TAB_PREV) p |= PADL1;
     if (b & PC_UI_TAB_NEXT) p |= PADR1;
+    if (b & PC_UI_SUB_PREV) p |= PADL2; /* (the category's hint while list paging is on: ui_container_draw.cpp) */
+    if (b & PC_UI_SUB_NEXT) p |= PADR2;
     return p;
 }
 
@@ -1525,9 +1837,24 @@ static void press(unsigned padbits)
 static void focus(int what, int index)
 {
     if (what == PC_UI_CTR_F_TOP && S.mode == PC_UI_CTR_TOP && index >= 0 && index < 3) {
-        if (index != vs_menu_frameworkMenuMemory.unk9E) {
+        if (index != vs_menu_frameworkMenuMemory.directionSelection) {
             CHANGE_SFX();
-            vs_menu_frameworkMenuMemory.unk9E = index;
+            vs_menu_frameworkMenuMemory.directionSelection = index;
+        }
+    } else if (what == PC_UI_CTR_F_SPLIT && S.mode == PC_UI_CTR_SPLIT) {
+        int side = (index >> 16) & 1, row = index & 0xFFFF, abs0;
+        split_side(side);
+        if (S.list.active && row < S.list.count) {
+            abs0 = S.list.sel + S.list.page;
+            if (row < S.list.page || row > S.list.page + 7)
+                split_window(row);
+            else
+                S.list.sel = row - S.list.page;
+            if (S.list.sel + S.list.page != abs0) {
+                CHANGE_SFX();
+                pc_ui_ctr_state()->refusal[0] = 0;
+            }
+            split_store_cursor();
         }
     } else if (what == PC_UI_CTR_F_ROW && S.list.active && index >= 0 && index < S.list.count) {
         int abs0 = S.list.sel + S.list.page;
@@ -1560,12 +1887,16 @@ static void walk_tab(int target)
     int guard;
     if (target < 0 || target > 7)
         return;
+    if (S.mode == PC_UI_CTR_SPLIT) {
+        split_tab(target);
+        return;
+    }
     for (guard = 0; guard < 8 && S.active && tab_now() != target
          && (S.mode == PC_UI_CTR_LIST || S.mode == PC_UI_CTR_PICK2); ++guard) {
         int fwd = (target - tab_now()) & 7;
         if (S.mode != PC_UI_CTR_LIST || S.switching)
             break;
-        press(fwd <= 4 ? PADR1 : PADL1);
+        press(fwd <= 4 ? PC_LIST_SWITCH_NEXT : PC_LIST_SWITCH_PREV);
     }
 }
 
@@ -1611,9 +1942,11 @@ int pc_ui_container_begin(void)
     S.active = 1;
     S.first_top = 1;
     S.dir = 0;
+    S.split = &pc_ui_container_split && pc_ui_container_split;
+    S.side = 1;
     mirror_pointers();
     /* 234.c state 0 */
-    vs_battle_memcpy(&st->unkC430.data, &st->unkFB0, sizeof st->unkC430.data);
+    vs_battle_memcpy(&st->container.data, &st->storedContainer, sizeof st->container.data);
     c = ctx();
     pc_ctr_bag_to_container(&c);
     top_enter();
@@ -1624,7 +1957,12 @@ int pc_ui_container_begin(void)
         m->handed_back = 0;
         m->phase = PC_UI_CTR_PH_TRANSFER;
         m->rows = 0;
+        m->other_rows = 0;
+        m->moves = m->refusals = 0;
+        m->refusal[0] = 0;
     }
+    if (S.split)
+        split_open();
     fill();
     return 1;
 }
@@ -1642,7 +1980,10 @@ int pc_ui_container_frame(int settling)
         m->run = F.run;
         m->hide_saved = F.hide_saved;
         m->handed_back = 0;
-        fill_rows();
+        if (S.mode == PC_UI_CTR_SPLIT)
+            split_list();
+        else
+            fill_rows();
     }
     m->phase = PC_UI_CTR_PH_TRANSFER;
     m->settling = settling;
@@ -1903,7 +2244,7 @@ int pc_ui_container_call_end(int entry, int state, int r)
         m->phase = phase_of(state, m->prompt_ready);
         if (was_prompt && !m->prompt_ready && prompt_state(state) && entry == state && F.call_press)
             m->phase = PC_UI_CTR_PH_BUSY; /* a press went in: its answer settles */
-        m->location = (u_char)D_800F4E6B;
+        m->location = (u_char)vs_menu_saveLocationId;
         m->prompt_text[0] = m->wait_text[0] = 0;
         if (state == 1)
             decode(&m7_text[VS_container_OFFSET_checkContainer], m->prompt_text, sizeof m->prompt_text);
@@ -1926,8 +2267,8 @@ int pc_ui_container_call_end(int entry, int state, int r)
         /* MENU7's information box (text box 7, inited with the CAUTION header for its
          * messages, which the gate keeps empty) would show its header through the
          * backdrop: none while framed (presentation only; its init and dismiss are MENU7's) */
-        if (vs_battle_textBoxes[7].flags.unk0_8 == informationTextBoxHeaderCaution)
-            vs_battle_textBoxes[7].flags.unk0_8 = informationTextBoxHeaderNone;
+        if (vs_battle_textBoxes[7].flags.information.headerIcon == informationTextBoxHeaderCaution)
+            vs_battle_textBoxes[7].flags.information.headerIcon = informationTextBoxHeaderNone;
         if (r != 0) {
             *m7->framed = 0;
             pc_ui_container_end();

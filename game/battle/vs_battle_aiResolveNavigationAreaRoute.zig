@@ -1,6 +1,7 @@
 //! Follows a route edge of the area graph from the actor's tile: a gate,
 //! a jump, a step along the edge, or a new destination
 //! (pc/src/game/BATTLE/BATTLE.PRG/771A8.c).
+const fixed_angle = @import("common").fixed_angle;
 const common = @import("common");
 const pad = @import("common").pad;
 const psx = common.psx;
@@ -53,7 +54,7 @@ fn center(s: *v.vs_battle_aiState, candidate: Position) c_int {
         s.moveX = @as(c_int, psx.getBits(&candidate.p, "x")) *% 128 +% 64;
         s.moveZ = @as(c_int, psx.getBits(&candidate.p, "z")) *% 128 +% 64;
     }
-    s.angle18A = psx.conv(i16, c.ratan2(@as(c_int, s.position.v.vx) -% s.moveX, @as(c_int, s.position.v.vz) -% s.moveZ) & 0xFFF);
+    s.angle18A = psx.conv(i16, fixed_angle.atan2Angle(@as(c_int, s.position.v.vx) -% s.moveX, @as(c_int, s.position.v.vz) -% s.moveZ) & 0xFFF);
     s.timer13A = s.duration;
     return 4;
 }
@@ -136,7 +137,7 @@ pub fn vs_battle_aiResolveNavigationAreaRoute(state: ?*v.vs_battle_aiState, inde
             s.area = psx.conv(u8, routeTile(psx.getBits(&candidate.p, "z"), psx.getBits(&candidate.p, "x")) & 15);
             s.flags4.b[1] = 0;
             const amount: c_int = @as(c_int, @intCast((route >> 13) & 3)) + 1;
-            const stepIndex = psx.at(v.g.D_800F175C(), (route >> 11) & 3);
+            const stepIndex = psx.at(v.g.vs_battle_aiRouteStepDirections(), (route >> 11) & 3);
             addStep(&candidate, amount, stepIndex.*);
             const result = c.vs_battle_aiDestinationOccupancy(@ptrCast(s), candidate.raw);
             if (result < 0) {
@@ -147,7 +148,7 @@ pub fn vs_battle_aiResolveNavigationAreaRoute(state: ?*v.vs_battle_aiState, inde
             }
             return stop(s, &candidate);
         }
-        const direction = psx.at(v.g.D_800F175C(), (route >> 11) & 3);
+        const direction = psx.at(v.g.vs_battle_aiRouteStepDirections(), (route >> 11) & 3);
         addStep(&candidate, 1, direction.*);
         if (c.vs_battle_aiDestinationOccupancy(@ptrCast(s), candidate.raw) <= 0) {
             return center(s, candidate);

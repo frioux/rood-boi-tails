@@ -9,7 +9,7 @@ with the photo mode's pause and draws every picture as one of its renders, so wh
     file is what pc/tools/studio_scan.py writes;
   - the stage and its Look: in `flat` (ambient only) every backdrop pixel is exactly the stage's grey, away from the model;
     the grey changed through RPC is the new pixel value; in `neutral` (a key light and a sky) the backdrop is lit (a
-    gradient, not the grey) and is a function of the Look alone (the same twice, brighter with a brighter grey);
+    gradient, not the grey; the plane's floor is one level that is the background's) and is a function of the Look alone (the same twice, brighter with a brighter grey);
   - summon an enemy, a character and a weapon in both looks: the model is on the stage, its pixels centred in the picture,
     its size a fair share of it; a bad summon is refused;
   - orbit changes the picture, zoom changes the model's size, F-framing returns it;
@@ -100,11 +100,15 @@ def run(out, card):
     shutil.rmtree(work, ignore_errors=True)
     work.mkdir(parents=True)
     settings = work / "settings.cfg"
-    settings.write_text("aspect 4:3\nui_menus 0\nlight_animation 0\ndust 0\naa off\n")
+    # (internal_resolution_hold 0: the internal resolution shrinks at once when the studio's detail view ends. With the default
+    # hold the game keeps the studio's scale for 240 presents, and this test's game is stepped, not running: the shrink would
+    # land in the middle of the comparisons, as a frame the stepped game has not redrawn yet. The hold has its own test:
+    # resolution_switch_smoke.)
+    settings.write_text("aspect 4:3\nui_menus 0\nlight_animation 0\ndust 0\naa off\ndisc_log_reads 1\ninternal_resolution_hold 0\n")
     (work / "lights").mkdir()
     env = {"ROOD_WINDOW": f"{WINDOW[0]}x{WINDOW[1]}", "ROOD_SETTINGS": str(settings), "ROOD_GI": "1", "ROOD_SCALE": "2",
            "ROOD_LIGHTS": str(work / "lights"), "ROOD_STUDIO": str(work / "user" / "studio.json"),
-           "ROOD_PAUSED_REDRAW_HZ": "60"}
+           "ROOD_PAUSED_REDRAW_HZ": "60", "ROOD_HW_METER": "1"}
     g = launch_at("save_room", card=card, fast=True, log=out / "game.log", extra_env=env)
     try:
         def studio(**params):
@@ -158,7 +162,7 @@ def run(out, card):
 
         # ---- the catalog ----
         import studio_scan
-        listed = studio(action="list")
+        listed = studio(action="list", all=True)
         kinds = {k: [i for i in listed["items"] if i["kind"] == k] for k in ("character", "enemy", "weapon")}
         scanned = studio_scan.scan(ROOT / "data")
         check(len(kinds["character"]) == len(scanned["characters"]) and len(kinds["enemy"]) == len(scanned["enemies"])
@@ -174,6 +178,8 @@ def run(out, card):
 
         # ---- enter: the empty stage ----
         studio(action="enter")
+        studio(action="look", set="render.dither", value=0)  # (and with no dither: they are compared pixel for pixel, a flat backdrop to the level)
+        studio(action="look", set="render.progressive", value=False)  # (the pictures below are compared as the fast path draws them; the progressive ones further down)
         s = settled("enter")
         check(s["look"] == "neutral" and s["item"] is None, f"entered, the neutral look, nothing summoned ({s['look']})")
         p = g.call("photo")
@@ -210,8 +216,11 @@ def run(out, card):
         settled("neutral")
         empty_neutral = shot("empty_neutral")
         lit = float((empty_neutral == grey).all(axis=2).mean())
-        check(lit < 0.05 and empty_neutral.std() > 4, f"neutral look: the backdrop is lit, a gradient ({lit * 100:.1f}% at the grey, "
+        plane = studio(action="get", path="stage.shape")["value"] != "cyclorama"
+        check(lit < 0.05 and (plane or empty_neutral.std() > 4), f"neutral look: the backdrop is lit{'' if plane else ', a gradient'} ({lit * 100:.1f}% at the grey, "
               f"spread {empty_neutral.std():.1f})")
+        if plane: # the plane's floor and its horizon are one level (the look's horizon_gain times the grey): no wall, no edge
+            check(float((abs(empty_neutral.astype(int) - int(empty_neutral[:8].mean())) <= 6).all(axis=2).mean()) > 0.97, "neutral look, plane: the floor melts into the background")
         studio(action="look", set="stage.grey", value=grey + 40)
         settled("neutral grey")
         neutral_bright = shot("empty_neutral_grey")
@@ -238,8 +247,8 @@ def run(out, card):
                 pictures[(kind, look)] = img
                 if look == "flat":
                     box = model_box(img, grey)
-                    check(s["message"] == "" and s["slot"] >= 1 and box is not None and "bytes" in s["info"],
-                          f"{kind} {ident} ({s['item']['name']}): summoned into slot {s['slot']} ({s['info']})")
+                    check(s["message"] == "" and s["models"] and box is not None,
+                          f"{kind} {ident} ({s['item']['name']}): retained model {s['models']}")
                     if box:
                         cx, cy = (box[0] + box[2]) / 2 / WINDOW[0], (box[1] + box[3]) / 2 / WINDOW[1]
                         share = (box[3] - box[1]) / WINDOW[1]
@@ -260,12 +269,31 @@ def run(out, card):
         settled("front")
         front_img = shot("front_default")
         fbox = model_box(front_img, grey)
+        meter = g.call("hw_meter")
+        list_id = g.value("pc_render_next_id")
+        log = out / "game.log"
+        times = []
+        for step in range(8):
+            before_render = g.call("photo")["renders"]
+            log_offset = log.stat().st_size
+            studio(action="camera", orbit_yaw=20)
+            settled("orbit")
+            update = g.call("photo")
+            with log.open("rb") as stream:
+                stream.seek(log_offset)
+                reads = sum(line.startswith(b"[disc] ") and b" LBA " in line for line in stream)
+            check(meter["on"] and meter["frames"] > 0 and update["renders"] == before_render + 1
+                  and g.call("hw_meter")["frames"] == meter["frames"]
+                  and g.value("pc_render_next_id") == list_id and reads == 0,
+                  f"Studio orbit {step + 1}: one draw, zero game vsyncs, {reads} asset reads, game list IDs unchanged")
+            times.append(update["last_render_ms"])
+        print(f"Studio orbit CPU draw requests, ms: {times}", flush=True)
         studio(action="camera", yaw=180)
         settled("back")
         back_img = shot("front_from_behind")
         bbox = model_box(back_img, grey)
         f_skin, b_skin = skin_share(front_img, fbox), skin_share(back_img, bbox)
-        check(f_skin > b_skin + 0.15, f"the default view shows the character's face and chest, not her back (skin in the head: {f_skin:.2f} vs {b_skin:.2f} from behind)")
+        check(f_skin > b_skin + 0.15, f"the default view shows the character's face and chest, not his back (skin in the head: {f_skin:.2f} vs {b_skin:.2f} from behind)")
         studio(action="summon", kind="weapon", id=1)
         settled("weapon front")
         wbox = model_box(shot("weapon_default"), grey)
@@ -465,6 +493,38 @@ def run(out, card):
         settled("second visit")
         again = shot("second_visit")
         check(mean_difference(again, base) < 0.3, f"a second visit draws the same picture ({mean_difference(again, base):.3f})")
+
+        # ---- progressive rendering: a view that stays still converges, holds as it is (nothing is traced), and a change starts it again ----
+        studio(action="look", set="render.progressive", value=True)
+        studio(action="look", set="render.samples", value=24)
+        studio(action="look", name="neutral")
+        studio(action="summon", kind="character", id=3)
+        settled("progressive")
+        deadline = Deadline(60)
+        while not (studio().get("progress", {}).get("target") and studio()["progress"]["samples"] >= studio()["progress"]["target"]):
+            if deadline.passed():
+                check(False, f"progressive: no convergence ({studio().get('progress')})")
+                break
+            time.sleep(0.05)
+        pa = studio().get("progress", {})
+        check(pa.get("target") == 24 and pa.get("samples") == 24, f"progressive: the samples reach the target and stop ({pa})")
+        g.wait_presents(3)
+        first = shot("progressive_a")
+        g.wait_presents(10)
+        second = shot("progressive_b")
+        check(mean_difference(first, second) == 0, f"progressive: the converged picture holds exactly ({mean_difference(first, second):.4f})")
+        studio(action="camera", orbit_yaw=30)
+        deadline = Deadline(20)
+        restarted = False
+        while not deadline.passed():
+            st = studio().get("progress", {})
+            if st.get("samples", 99) < 24 or (st.get("samples") == 24 and mean_difference(first, shot("progressive_c")) > 0.4):
+                restarted = True
+                break
+            time.sleep(0.02)
+        check(restarted, "progressive: a change of the camera starts the accumulation again")
+        studio(action="look", set="render.progressive", value=False)
+        settled("progressive off")
         studio(action="leave")
         deadline = Deadline(30)
         while g.call("photo")["phase"] != "running":

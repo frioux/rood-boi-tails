@@ -8,33 +8,33 @@ const v = @import("views_146C");
 pub fn vs_battle_setAllActionTargets() callconv(.c) void {
     const d = v.g.vs_battle_actionState().*.?;
 
-    d.unk8.targetCount = d.previewCount;
+    d.selection.targetCount = d.previewCount;
 
     var i: c_int = 0;
-    while (i < @as(c_int, d.unk8.targetCount)) : (i +%= 1) {
+    while (i < @as(c_int, d.selection.targetCount)) : (i +%= 1) {
         const src = psx.at(&d.previews, i);
-        const dst = psx.at(&d.unk8.targets, i);
-        if (@as(c_int, src.unk9) < 0x10) {
-            dst.unk40 = 0;
-            dst.target.targetActor = src.unk9;
-            dst.target.targetLimb = psx.conv(i8, src.unkA);
+        const dst = psx.at(&d.selection.targets, i);
+        if (@as(c_int, src.actorId) < 0x10) {
+            dst.kind = 0;
+            dst.target.targetActor = src.actorId;
+            dst.target.targetLimb = psx.conv(i8, src.limb);
 
             if (dst.target.targetLimb == -1) {
                 const enemy = v.g.vs_battle_actors()[dst.target.targetActor].?;
                 const stats = psx.get(enemy.stats).?;
-                dst.target.targetLimb = psx.conv(i8, psx.getBits(stats, "unk36"));
+                dst.target.targetLimb = psx.conv(i8, psx.getBits(stats, "defaultTargetLimb"));
             }
         } else {
-            dst.unk40 = 1;
-            @as(*align(1) v.SVECTOR, @ptrCast(&dst.target)).* = src.unk0;
-            dst.target.mp = psx.conv(i16, src.unk9);
+            dst.kind = 1;
+            @as(*align(1) v.SVECTOR, @ptrCast(&dst.target)).* = src.position;
+            dst.target.mp = psx.conv(i16, src.actorId);
         }
     }
 
-    if (d.unk8.primaryTarget.target.targetActor != 0) {
-        const enemy = v.g.vs_battle_actors()[d.unk8.primaryTarget.target.targetActor].?;
-        d.unk8.unk844 = @as(*align(1) v.SVECTOR, @ptrCast(&enemy.unk10)).*;
+    if (d.selection.primaryTarget.target.targetActor != 0) {
+        const enemy = v.g.vs_battle_actors()[d.selection.primaryTarget.target.targetActor].?;
+        d.selection.focusPosition = @as(*align(1) v.SVECTOR, @ptrCast(&enemy.commandArg1)).*;
         return;
     }
-    d.unk8.unk844 = d.unk2990;
+    d.selection.focusPosition = d.savedAreaCenter;
 }

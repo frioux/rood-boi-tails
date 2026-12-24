@@ -8,15 +8,15 @@
 #include "../../SLUS_010.40/main.h"
 #include "pc/src/psx_types.h"
 
-void func_8008EB04(int*, int*);
+void vs_effects_roomWeatherStateOf(int*, int*);
 int vs_field_findTopGimmickAtTile(int, int, int);
 /* Returns the animation record's guest address as an int (40564.c). */
 void* vs_actors_findActorAnimationHeader(D_800F4538_t*, u_char, u_short**);
 void vs_actors_alignPoseRotationBranches(SVECTOR*, SVECTOR*, int);
 void vs_actors_blendActorPose(D_800F4538_unkC54*, D_800F4538_unkC54*, int, int, int);
 
-extern u_char D_800E91A4[];
-extern u_char D_800E9278[];
+extern u_char vs_audio_objectSurfaceSoundIds[];
+extern u_char vs_field_tileSurfaceIds[];
 
 void vs_actors_textureOverlayMove(int index, u_char* arg);
 void vs_field_applyGimmickInteractionCommand(D_800F4538_t* actor, int mode);
@@ -26,21 +26,21 @@ void vs_audio_playActorSurfaceContactSound(int arg0, D_800F4538_t* arg1, int arg
 void vs_actors_initializeActorAnimationPose(void*, void*);
 int vs_effects_startEffectTrack(int);
 int vs_actors_setTextureAnimation(int, int, int, int);
-void func_800AE46C();
-void func_800AE474();
+void vs_actors_animationEvent40Nop();
+void vs_actors_animationEvent41Nop();
 void vs_actors_setActorBonePoseLock(D_800F4538_t* arg0, int arg1, int arg2);
-void func_800CF8BC(void);
+void vs_effects_makeSourceActorEffect(void);
 short vs_event_eventPlaybackState(void);
 extern u_char vs_actors_animationEventLengths[];
-extern u_char D_800E92DC[];
-extern int D_800F1868;
-extern u_short D_800E9A28[][4];
+extern u_char vs_actors_drawnWeaponSoundIds[];
+extern int vs_effects_effectBusyFlags;
+extern u_short vs_actors_animationEventPoints[][4];
 
 int vs_actors_runAnimationEvents(D_800F4538_t* actor, D_800F4538_unkC54* state, int mode);
 
-void func_800AE46C(void);
+void vs_actors_animationEvent40Nop(void);
 
-void func_800AE474(void);
+void vs_actors_animationEvent41Nop(void);
 
 void vs_actors_restartActorAnimationEvents(D_800F4538_t* arg0);
 
@@ -68,15 +68,15 @@ typedef struct {
 extern struct {
     char prefix[0x1FD0];
     int scales[3];
-    int pad1FDC; /* the 4th word of the last bone scale: 0x1FE0 bytes in all, up to D_800F4438 */
-} D_800F2458;
+    int pad1FDC; /* the 4th word of the last bone scale: 0x1FE0 bytes in all, up to vs_actors_roomActorScale */
+} vs_actors_modelRenderContext;
 void vs_actors_transformRootOffset(D_800F4538_t*);
 
 void vs_actors_actorRootOffset(D_800F4538_t* actor);
 
 extern MATRIX vs_render_cameraBasisMatrix;
-extern MATRIX D_800F4910;
-extern MATRIX D_800F49B8;
+extern MATRIX vs_render_actorCameraMatrix;
+extern MATRIX vs_actors_boneMatrixScratch;
 
 /* The block-scope static of the original function: the Zig reaches this storage through the views
  * (battle_statics.py, STATE.tsv). */
@@ -93,8 +93,8 @@ typedef struct {
 
 void vs_render_prepareActorCameraMatrices(MATRIX* source);
 
-void func_800AEEC4(D_800F4538_t* arg0) __attribute__((unused));
-void func_800AEEC4(D_800F4538_t* arg0);
+void vs_actors_stepSoundTransition(D_800F4538_t* arg0) __attribute__((unused));
+void vs_actors_stepSoundTransition(D_800F4538_t* arg0);
 
 void vs_actors_stepTextureAnimations(void*);
 void vs_actors_stepTextureScrolling(void*);
@@ -104,8 +104,8 @@ void vs_actors_updateActorRoute(int, D_800F4538_t*);
 typedef struct objectAnimationState objectAnimationState;
 void vs_field_updateGimmickMotion(objectAnimationState*, int);
 void vs_actors_placeGimmick(D_800F45E0_t*, MATRIX*);
-extern int D_800E9308;
-extern u_char D_800F4B18, D_800F4B19;
+extern int vs_actors_renderPassCounter;
+extern u_char vs_actors_isActorUpdateComplete, vs_actors_pushedGimmickIndex;
 
 struct frameScratch {
     int unused;
@@ -118,10 +118,10 @@ void vs_actors_updateActorAnimationBlend(D_800F4538_t* arg0);
 
 void vs_actors_alignPoseRotationBranches(SVECTOR* dst, SVECTOR* src, int count);
 
-void func_800AF960(D_800F45E0_t* arg0) __attribute__((unused));
-void func_800AF960(D_800F45E0_t* arg0);
+void vs_actors_advanceShadowBlend(D_800F45E0_t* arg0) __attribute__((unused));
+void vs_actors_advanceShadowBlend(D_800F45E0_t* arg0);
 
-/* The frame range and the data of the animation being decoded: func_800AFA28's local, which it hands to each
+/* The frame range and the data of the animation being decoded: vs_actors_advanceSkeletalAnimation's local, which it hands to each
  * vs_actors_decodeAnimationTrack (the PS1 kept it in the pad at 0x3EC). */
 struct animationFrameScratch {
     char prefix[8];
@@ -131,7 +131,7 @@ struct animationFrameScratch {
 };
 PSX_ASSERT_SIZE(struct animationFrameScratch, 0x1c);
 void vs_actors_decodeAnimationTrack(int, SVECTOR*, int, struct animationFrameScratch*);
-void func_800AFA28(D_800F4538_t* actor, D_800F4538_unkC54* state, int mode);
+void vs_actors_advanceSkeletalAnimation(D_800F4538_t* actor, D_800F4538_unkC54* state, int mode);
 
 void vs_actors_decodeAnimationTrack(int offset, SVECTOR* value, int rotation, struct animationFrameScratch* frames);
 
@@ -165,17 +165,15 @@ struct objectAnimationState {
     short drx, dry, drz;
     char pad42[0x1A];
     u_char tileX, pad5D, tileZ, pad5F;
-    /* The record's model pointer (D_800F45E0_t unk68) is among these bytes: a member of its own, so that what follows it is where the record
-     * has it with 8-byte pointers too. One run of padding put `frame` on the object's type (unk6C[8], its first byte): a reaction's frame
-     * counter changed the type, the objects that share a model no longer found each other by it, and the model was freed twice. */
     char pad60[8];
-    void* model;
-    char pad6C[0x100];
-    u_char material, durability, pad16E, parentObject, frame;
+    void* model; /* a pointer, so the object info below sits where D_800F45E0_t has it on a 64-bit build too */
+    char modelData[8 * sizeof(D_800F4538_t2)];
+    u_char material, durability, pad16E, parentObject, frame; /* the object info (D_800F45E0_t modelData.object.info) */
 };
-_Static_assert(__builtin_offsetof(struct objectAnimationState, model) == __builtin_offsetof(D_800F45E0_t, unk68), "objectAnimationState is D_800F45E0_t");
-_Static_assert(__builtin_offsetof(struct objectAnimationState, material) == __builtin_offsetof(D_800F45E0_t, unk6C) + 8 * sizeof(D_800F4538_t2), "objectAnimationState is D_800F45E0_t");
-int vs_field_updateGimmickReactionAnimation();
+_Static_assert(__builtin_offsetof(struct objectAnimationState, model) == __builtin_offsetof(D_800F45E0_t, model)
+        && __builtin_offsetof(struct objectAnimationState, material) == __builtin_offsetof(D_800F45E0_t, modelData.object.info)
+        && __builtin_offsetof(struct objectAnimationState, frame) == __builtin_offsetof(D_800F45E0_t, modelData.object.info.motionFrame),
+    "objectAnimationState views D_800F45E0_t");
 int vs_field_canPlaceGimmickAtPoint(int, int, int);
 int vs_field_sampleActorSupportHeight(SVECTOR*, int, int, int);
 void vs_battle_aiAddAiTileOccupant(void*);
@@ -194,20 +192,23 @@ typedef struct {
     short scaleX, scaleY, scaleZ, padding32, padding34;
     short deltaY, padding38, orientation;
     char padding3C[0x2C];
-    void* model; /* (D_800F45E0_t unk68: see objectAnimationState) */
-    char padding6C[0xC0];
+    void* model; /* a pointer, so the palettes and the object info below sit where D_800F45E0_t has them on a 64-bit build too */
+    char beforePalettes[6 * sizeof(D_800F4538_t2)];
     char savedState[32];
     char state[32];
-    char padding16C[2];
+    char padding16C[2]; /* the object info (D_800F45E0_t modelData.object.info) from here */
     u_char material, padding16F, frame;
 } objectMotionContext;
-_Static_assert(__builtin_offsetof(objectMotionContext, model) == __builtin_offsetof(D_800F45E0_t, unk68), "objectMotionContext is D_800F45E0_t");
-_Static_assert(__builtin_offsetof(objectMotionContext, savedState) == __builtin_offsetof(D_800F45E0_t, unk6C) + 6 * sizeof(D_800F4538_t2), "objectMotionContext is D_800F45E0_t");
-_Static_assert(__builtin_offsetof(objectMotionContext, frame) == __builtin_offsetof(D_800F45E0_t, unk6C) + 8 * sizeof(D_800F4538_t2) + 4, "objectMotionContext is D_800F45E0_t");
-extern u_char D_800E91AC[], D_800E91BC[], D_800E91CC[], D_800E91DC[];
-extern u_char D_800E91EC[], D_800E91F0[], D_800E91FC[], D_800E9208[];
-extern u_char D_800E9218[], D_800E9228[], D_800E9238[], D_800E9248[];
-extern u_char D_800E9258[], D_800E9268[];
+_Static_assert(__builtin_offsetof(objectMotionContext, model) == __builtin_offsetof(D_800F45E0_t, model)
+        && __builtin_offsetof(objectMotionContext, savedState) == __builtin_offsetof(D_800F45E0_t, modelData.palette.reference)
+        && __builtin_offsetof(objectMotionContext, state) == __builtin_offsetof(D_800F45E0_t, modelData.palette.current)
+        && __builtin_offsetof(objectMotionContext, material) == __builtin_offsetof(D_800F45E0_t, modelData.object.info.material)
+        && __builtin_offsetof(objectMotionContext, frame) == __builtin_offsetof(D_800F45E0_t, modelData.object.info.motionFrame),
+    "objectMotionContext views D_800F45E0_t");
+extern u_char vs_field_gimmickSpinHeightSteps[], vs_field_gimmickSpinPitchSteps[], vs_field_gimmickSpinYawSteps[], vs_field_gimmickSpinRollSteps[];
+extern u_char vs_field_gimmickBounceHeightSteps[], vs_field_gimmickTiltDepthSteps[], vs_field_gimmickTiltAngleSteps[], vs_field_gimmickRollHeightSteps[];
+extern u_char vs_field_gimmickRollDisplacementSteps[], vs_field_gimmickRollAngleSteps[], vs_field_gimmickSquashHeightSteps[], vs_field_gimmickSquashScaleX[];
+extern u_char vs_field_gimmickSquashScaleY[], vs_field_gimmickSquashScaleZ[];
 int vs_field_setGimmickOrientation(int, int);
 
 int vs_field_updateGimmickReactionAnimation(objectMotionContext* object);
@@ -219,3 +220,4 @@ extern int sprintf(char*, const char*, ...);
 
 /* Declared for the Zig's c module (the C bodies that declared them are gone). */
 extern void pc_log(const char*);
+extern void pc_actor_sfx_played(int slot, int id, int audible); /* pc/src/dev_rpc.c: RPC sfx's actor sounds */

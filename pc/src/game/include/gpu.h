@@ -2,10 +2,22 @@
 #include <sys/types.h>
 #include <libgte.h>
 #include <libgpu.h>
+#ifdef ROOD_PC
+#include "pc/src/upload_mode.h"
+#include "pc/src/frames.h" /* frames by id: what the game draws into and samples */
+#endif
 
-/* The PC build's two reads of VRAM (boot_sdk.c): a transfer area, exact in the game's array; and the frame the renderer drew, read back first. */
+/* Upload packed texture or palette words, or clear a rectangular drawing surface. `name` says what the upload is (the image table, T5:
+ * "subsystem.what", a string literal). */
+extern void pc_texture_upload(const RECT* rect, const void* pixels, const char* name);
+extern void pc_palette_upload(const RECT* rect, const void* colours, const char* name);
+extern void pc_picture_upload(const RECT* rect, const void* pixels, const char* name); /* into a frame buffer */
+#ifdef ROOD_PC
+extern void pc_surface_upload(const RECT* rect, const void* pixels, pc_upload_role role, pc_image_kind kind, const char* name);
+#endif
+extern void pc_surface_clear(const RECT* rect, unsigned char red, unsigned char green, unsigned char blue);
+/* Read packed texture words (a frame's pixels: pc_frames_capture, frames.h). */
 extern int pc_vram_read(RECT* rect, u_long* p);
-extern int pc_frame_read(RECT* rect, u_long* p);
 
 enum vs_texMode { clut4Bit = 0, clut8Bit = 1, direct16Bit = 2 };
 
@@ -87,6 +99,17 @@ typedef struct {
 #define vs_getWH(w, h) vs_getXY((w), (h))
 /* The draw mode word (GP0 E1) the item makers take for a texture page. */
 #define VS_MODE_E1 ((unsigned)0xE1 << 24)
+/* Texture and palette keys for the packed fields in draw items. */
+static inline unsigned short vs_texturePageKey(unsigned depth, unsigned blend, unsigned x, unsigned y)
+{
+    return ((depth & 3) << 7) | ((blend & 3) << 5) | ((y & 0x100) >> 4)
+        | ((x & 0x3ff) >> 6) | ((y & 0x200) << 2);
+}
+static inline unsigned short vs_texturePaletteKey(unsigned x, unsigned y)
+{
+    return (y << 6) | ((x >> 4) & 0x3f);
+}
+
 #define vs_getTpage(x, y, tp, abr, dtd) (VS_MODE_E1 | (((dtd) & 1) << 9) | getTPage((tp), (abr), (x), (y)))
 #define vs_getTpageRaw(tpageVal) (VS_MODE_E1 | ((tpageVal) & 0xFFFF))
 #define vs_getRGB(r, g, b) vs_getRGB0(0, (r), (g), (b))

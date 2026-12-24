@@ -10,10 +10,10 @@ pub fn canUseBattleAbility(button: c_int) callconv(.c) c_int {
     const block = v.g.vs_battle_actionState().*.?;
     const settings = v.g.vs_main_settings();
     // unk0 & 3: below the 4 queued actions.
-    const current = &block.queue[block.unk0 & 3];
+    const current = &block.queue[block.queueIndex & 3];
     var ret: c_int = 1;
 
-    if (current.primaryTarget.unk40 == 0 and current.targetCount != 0 and current.targets[0].unk40 == 0) {
+    if (current.primaryTarget.kind == 0 and current.targetCount != 0 and current.targets[0].kind == 0) {
         if (current.primaryTarget.target.targetActor == 0) {
             var hasMappedAbility: c_int = 0;
             if (button == 0) {
@@ -45,7 +45,7 @@ pub fn canUseBattleAbility(button: c_int) callconv(.c) c_int {
 
         if (current.targets[0].target.targetActor == 0) {
             _ = c.vs_actors_actorStateFlags(0);
-        } else if (psx.at(v.g.vs_battle_actors(), current.targets[0].target.targetActor).*.?.unk27 == 0x80) {
+        } else if (psx.at(v.g.vs_battle_actors(), current.targets[0].target.targetActor).*.?.roomSpawnIndex == 0x80) {
             ret = 0;
         }
 

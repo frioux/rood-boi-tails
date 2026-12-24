@@ -57,7 +57,6 @@ pub const navigation_floor = @import("navigation_floor.zig");
 pub const actor_conditions = @import("actor_conditions.zig");
 pub const ai_driver = @import("ai_driver.zig");
 pub const actor_disposition = @import("actor_disposition.zig");
-pub const idle_hook = @import("idle_hook.zig");
 
 // pc/src/battle_motion.c
 pub const look_request = @import("look_request.zig");
@@ -138,7 +137,6 @@ pub const alloc_detour_record = @import("alloc_detour_record.zig");
 
 // pc/src/boot_sdk.c
 pub const room_transform = @import("room_transform.zig");
-pub const draw_room_background = @import("draw_room_background.zig");
 pub const room_group_matrices = @import("room_group_matrices.zig");
 pub const actor_rotation_matrix = @import("actor_rotation_matrix.zig");
 pub const squared_component_sum = @import("squared_component_sum.zig");

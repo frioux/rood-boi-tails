@@ -31,11 +31,17 @@
 // styles and element tables belong to the plugin's load: an unload drops them; held
 // moments belong to the host (hud_elements.cpp) and survive a reload.
 #include <time.h>
+#include "view.h"
+#include "draw_items.h"
+#include "menu_edges.h"
 #include "rl_internal.h"
 #include "hud/hud_internal.h"
 #include "classic/classic_parity.h"
 #include "lua_bench.h"
 #include "light_prefabs.h"
+#include "hud/ui_look.h"
+#include "ui/ui_theme_view.h"
+#include "ui_text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -45,11 +51,17 @@
 #include <cstring>
 
 // ui_text.c's typography layer (ui_text.h; absent in lua_probe)
+extern "C" int pc_ui_theme_view_get(pc_ui_theme_view* out) __attribute__((weak)); // ui_theme_view.cpp (absent in lua_probe)
+extern "C" const char* const pc_ui_theme_color_names[PC_UI_THEME_COLORS] __attribute__((weak)); // with it
 extern "C" int pc_ui_text_style_index(const char* name) __attribute__((weak));
 extern "C" int pc_ui_text_override(int style, const char* field, const char* value) __attribute__((weak));
 extern "C" void pc_ui_text_override_clear(int style) __attribute__((weak));
 extern "C" unsigned pc_ui_text_overridden(int style) __attribute__((weak));
 /* (At file scope: a C-linkage variable declared inside rl's anonymous namespace gets a mangled name.) */
+extern "C" pc_view_layer pc_menu_row_edge(int id, const void* item) __attribute__((weak)); // 58EC.c (menu_edges: the edge a row holds)
+extern "C" int pc_menu_info_edge(int id) __attribute__((weak)); // 5BF94.c (menu_edges: the edge a text box holds)
+extern "C" pc_view_layer pc_menu_cursor_edge(int x, int y) __attribute__((weak));
+extern "C" void pc_hud_shape_limits(int kind, const int limits[4]) __attribute__((weak)); // hud_bridge.c (absent in lua_probe)
 extern "C" int vs_encode(const char* utf8, unsigned char* out, int cap, int* bad);
 extern "C" char vs_battle_characterWidths[];
 
@@ -73,6 +85,18 @@ using hud::StyleSlot;
 
 // ui_text's styles (ui_text.h PC_UI_TEXT_*, in order): a style's font is one of theirs.
 const char* const FONTS[] = { "dialogue", "menu", "info", "digits", "status", "labels" };
+// ... and the modern menus' three (uidraw::fonts name, label, data: theme.json's files), the modern pass's only:
+// a Style's font is PC_UI_TEXT_STYLES + their index.
+const char* const THEME_FONTS[] = { "theme_name", "theme_label", "theme_data" };
+const char* const STYLE_FONTS[] = { "dialogue", "menu", "info", "digits", "status", "labels", "theme_name",
+    "theme_label", "theme_data" };
+bool theme_font(int font) { return font >= PC_UI_TEXT_STYLES; }
+const char* font_name(int font)
+{
+    if (theme_font(font))
+        return THEME_FONTS[font - PC_UI_TEXT_STYLES < 3 ? font - PC_UI_TEXT_STYLES : 0];
+    return FONTS[font >= 0 && font < 6 ? font : 5];
+}
 const char* const ALIGNS[] = { "left", "center", "right" };
 const char* const ANCHORS[] = { "top", "middle", "baseline", "bottom" };
 
@@ -86,6 +110,7 @@ struct Claim {
     bool failed = false;   // its draw raised an error: not honoured until the plugin reloads (or retry_at)
     double retry_at = 0;   // a shipped plugin's failed claim is honoured again from then (fault_cooldown_s)
     int flavours = FLAVOUR_BOTH; // the looks it draws in
+    bool native_present = false; // the shipped classic draw has a native presenter
 };
 // Whether a claim is down now: failed, and (a shipped plugin's) not yet due to be tried again.
 bool claim_down(Claim* c)
@@ -245,7 +270,7 @@ int api_style(lua_State* L)
             return luaL_error(L, "rood.draw.style: fields are named (a %s key)", luaL_typename(L, -2));
         const char* k = lua_tostring(L, -2);
         if (!std::strcmp(k, "font"))
-            st.font = choice(L, k, FONTS, 6);
+            st.font = choice(L, k, STYLE_FONTS, 9), st.font = st.font >= 6 ? st.font + 1 : st.font; // (the pictures style is not offered)
         else if (!std::strcmp(k, "size"))
             st.size = (float)number(L, k, 1, 120);
         else if (!std::strcmp(k, "cap"))
@@ -304,7 +329,7 @@ int style_index(lua_State* L)
     const Style& st = slot_of(L, 1, "style").style;
     const char* k = luaL_checkstring(L, 2);
     if (!std::strcmp(k, "font"))
-        lua_pushstring(L, FONTS[st.font]);
+        lua_pushstring(L, font_name(st.font));
     else if (!std::strcmp(k, "size"))
         lua_pushnumber(L, st.size);
     else if (!std::strcmp(k, "cap"))
@@ -349,7 +374,7 @@ int style_gc(lua_State* L)
 int style_tostring(lua_State* L)
 {
     const Style& st = slot_of(L, 1, "style").style;
-    lua_pushfstring(L, "style(%s %d)", FONTS[st.font], (int)st.size);
+    lua_pushfstring(L, "style(%s %d)", font_name(st.font), (int)st.size);
     return 1;
 }
 
@@ -371,8 +396,11 @@ int classic_used;
 char classic_arena[8192];
 unsigned classic_arena_used;
 int classic_anchor = -1; // d.anchor in the last classic draw (PC_HUD_ANCHOR_*), -1: the element's
+int classic_piece = -1;  // d.edge: the edge the commands that follow hold (PC_HUD_ANCHOR_LEFT, _RIGHT, _GAME), -1: the draw's
 int classic_layer = PC_HUD_LAYER_KIND; // d.layer: the slot of the commands that follow
 int classic_opacity = 0;               // d.opacity: 1..255 of 256 for the commands that follow, 0 none
+int classic_fade[3] = { 0 };           // d.fade: on, a0, a1 for the commands that follow
+float classic_fade_y[2];
 
 pc_hud_classic_cmd* next_classic(int type)
 {
@@ -385,7 +413,10 @@ pc_hud_classic_cmd* next_classic(int type)
     c->type = type;
     c->alpha = 1;
     c->layer = classic_layer;
+    c->edge = classic_piece;
     c->opacity = classic_opacity;
+    c->fade_on = classic_fade[0], c->fade_a0 = classic_fade[1], c->fade_a1 = classic_fade[2];
+    c->fade_y0 = classic_fade_y[0], c->fade_y1 = classic_fade_y[1];
     return c;
 }
 int pixel(float v) { return (int)std::floor(v + 0.5f); }
@@ -402,6 +433,14 @@ void need_classic(lua_State* L, const char* fn)
     if (!classic_pass)
         luaL_error(L, "%s: the classic flavour only (a draw function's e.flavour == \"classic\": the classic look "
                       "with hud_classic_override)", fn);
+}
+
+// A primitive of the modern pass only (the modern menus' own drawing).
+void need_modern(lua_State* L, const char* fn)
+{
+    need_draw(L, fn);
+    if (classic_pass)
+        luaL_error(L, "%s: the modern pass only (a draw function's e.flavour == \"modern\")", fn);
 }
 
 float coordinate(lua_State* L, int idx, const char* fn)
@@ -454,6 +493,8 @@ int text_command(lua_State* L, const char* fn, bool fit)
     need_draw(L, fn);
     if (len > 255)
         return luaL_error(L, "%s: text longer than 255 bytes", fn);
+    if (classic_pass && theme_font(s.style.font))
+        return luaL_error(L, "%s: theme fonts are the modern pass's (a style with the game's fonts for the classic flavour)", fn);
     if (classic_pass) { // the game's font (its printers; ui_text restyles them)
         pc_hud_classic_cmd* c = classic_arena_used + len + 1 <= sizeof classic_arena ? next_classic(PC_HUD_CMD_TEXT)
                                                                                       : nullptr;
@@ -645,6 +686,116 @@ int api_gradient(lua_State* L)
     return 1;
 }
 
+// d.circle(cx, cy, r, color[, alpha[, width]]): a circle about (cx, cy), r in panel pixels; width nil or 0: filled,
+// else an outline that wide. The modern pass only.
+int api_circle(lua_State* L)
+{
+    const char* fn = "rood.draw.circle";
+    float x = coordinate(L, 1, fn), y = coordinate(L, 2, fn), r = coordinate(L, 3, fn);
+    unsigned colour = 0;
+    if (!colour_at(L, 4, &colour))
+        return luaL_error(L, "%s: argument 4 must be 0xRRGGBB or \"#rrggbb\"", fn);
+    float alpha = optional_alpha(L, 5, 1);
+    float width = lua_isnoneornil(L, 6) ? 0 : coordinate(L, 6, fn);
+    need_modern(L, fn);
+    Command* c = next_command();
+    if (c) {
+        *c = Command();
+        c->type = hud::CMD_CIRCLE;
+        c->anchor = (unsigned char)drawing.anchor;
+        c->x = x, c->y = y, c->w = r, c->h = width < 0 ? 0 : width;
+        c->color = colour, c->alpha = alpha;
+    }
+    lua_pushboolean(L, c != nullptr);
+    return 1;
+}
+
+// d.item_icon(kind, cx, cy, size, color[, alpha[, sub]]): the Items list's icon for a row of `kind` ("weapon",
+// "blade", "grip", "shield", "armor", "gem"), centred at (cx, cy), size panel pixels square; sub is the part's
+// category word ("Helm": an armour row picks its icon by it). The modern pass only.
+int api_item_icon(lua_State* L)
+{
+    const char* fn = "rood.draw.item_icon";
+    static const char* const kinds[] = { "weapon", "blade", "grip", "shield", "armor", "gem", nullptr };
+    int kind = luaL_checkoption(L, 1, nullptr, kinds); // (PC_UI_IC_WEAPON .. PC_UI_IC_GEM, in order)
+    float x = coordinate(L, 2, fn), y = coordinate(L, 3, fn), size = coordinate(L, 4, fn);
+    unsigned colour = 0;
+    if (!colour_at(L, 5, &colour))
+        return luaL_error(L, "%s: argument 5 must be 0xRRGGBB or \"#rrggbb\"", fn);
+    float alpha = optional_alpha(L, 6, 1);
+    size_t len = 0;
+    const char* sub = lua_isnoneornil(L, 7) ? "" : luaL_checklstring(L, 7, &len);
+    need_modern(L, fn);
+    if (len > 63)
+        return luaL_error(L, "%s: sub longer than 63 bytes", fn);
+    if (arena_used + len + 1 > HUD_TEXT_ARENA) {
+        ++dropped;
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+    Command* c = next_command();
+    if (c) {
+        std::memcpy(arena + arena_used, sub, len);
+        arena[arena_used + len] = 0;
+        *c = Command();
+        c->type = hud::CMD_ICON;
+        c->anchor = (unsigned char)drawing.anchor;
+        c->x = x, c->y = y, c->h = size;
+        c->button = kind;
+        c->color = colour, c->alpha = alpha;
+        c->text = arena_used, c->length = (unsigned)len;
+        arena_used += (unsigned)len + 1;
+    }
+    lua_pushboolean(L, c != nullptr);
+    return 1;
+}
+
+// rood.draw.theme() -> {colors, alpha, sizes, fonts} | nil: the modern menus' live theme (tinted; the same one they
+// draw with), a new table each call. Colours 0xRRGGBB, alpha 0..1, sizes in layout units (1280 x 720 or 960 x 720;
+// focus_grow in seconds), fonts the style font names for the menus' three. nil where the menus are not linked.
+int api_theme(lua_State* L)
+{
+    pc_ui_theme_view v;
+    if (!pc_ui_theme_view_get || !pc_ui_theme_view_get(&v)) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_createtable(L, 0, 4);
+    lua_createtable(L, 0, PC_UI_THEME_COLORS);
+    for (int i = 0; i < PC_UI_THEME_COLORS; ++i) {
+        lua_pushinteger(L, v.rgb[i]);
+        lua_setfield(L, -2, pc_ui_theme_color_names[i]);
+    }
+    lua_setfield(L, -2, "colors");
+    lua_createtable(L, 0, PC_UI_THEME_COLORS);
+    for (int i = 0; i < PC_UI_THEME_COLORS; ++i) {
+        lua_pushnumber(L, v.alpha[i]);
+        lua_setfield(L, -2, pc_ui_theme_color_names[i]);
+    }
+    lua_setfield(L, -2, "alpha");
+    const struct {
+        const char* name;
+        float value;
+    } sizes[] = { { "tab_size", v.tab_size }, { "label_size", v.label_size }, { "name_size", v.name_size },
+        { "body_size", v.body_size }, { "hint_size", v.hint_size }, { "margin_x", v.margin_x }, { "top", v.top },
+        { "tab_height", v.tab_height }, { "row_height", v.row_height }, { "rail_width", v.rail_width },
+        { "layout_min_w", v.layout_min_w }, { "focus_grow", v.focus_grow } };
+    lua_createtable(L, 0, 12);
+    for (const auto& z : sizes) {
+        lua_pushnumber(L, z.value);
+        lua_setfield(L, -2, z.name);
+    }
+    lua_setfield(L, -2, "sizes");
+    lua_createtable(L, 0, 3);
+    static const char* const roles[] = { "name", "label", "data" };
+    for (int i = 0; i < 3; ++i) {
+        lua_pushstring(L, THEME_FONTS[i]);
+        lua_setfield(L, -2, roles[i]);
+    }
+    lua_setfield(L, -2, "fonts");
+    return 1;
+}
+
 int int_field(lua_State* L, int t, const char* k, int lo, int hi, const char* fn)
 {
     lua_getfield(L, t, k);
@@ -822,9 +973,10 @@ int api_frame(lua_State* L)
 }
 
 // d.band(box, {top, edge, lines, settled?, icon?}): classic only: a text box's band across the screen drawn by the
-// game's own routine (func_800CD158: the name window's) on a copy of box `box` (0..7: its ordering-table entry):
-// top (true: from the screen's top), edge (the rows it has grown, 0..240), lines (its text's), settled (open: the
-// icon shown, at the bottom), icon (the box's icon field, 0..15).
+// game's own routine (vs_menu_drawInformationBoxBackdrop: the name window's, now the box layout's pc_info_box_emit) on a copy of box `box`
+// (0..7: its ordering-table entry): top (true: from the screen's top), edge (the rows it has grown, 0..240: a fraction of a row
+// is kept: the feather's edge moves by it), lines (its text's), settled (open: the icon shown, at the bottom), icon (the
+// box's icon field, 0..15).
 int api_band(lua_State* L)
 {
     const char* fn = "rood.draw.band";
@@ -837,7 +989,12 @@ int api_band(lua_State* L)
     lua_getfield(L, 2, "settled");
     bool settled = lua_toboolean(L, -1);
     lua_pop(L, 2);
-    int edge = int_field(L, 2, "edge", 0, 240, fn), lines = int_field(L, 2, "lines", 0, 127, fn);
+    lua_getfield(L, 2, "edge");
+    double edge_rows = luaL_checknumber(L, -1);
+    lua_pop(L, 1);
+    if (edge_rows < 0.0 || edge_rows > 240.0)
+        return luaL_error(L, "%s: edge 0..240", fn);
+    int edge = (int)edge_rows, lines = int_field(L, 2, "lines", 0, 127, fn);
     lua_getfield(L, 2, "icon");
     bool has_icon = !lua_isnil(L, -1);
     lua_pop(L, 1);
@@ -845,26 +1002,29 @@ int api_band(lua_State* L)
     need_classic(L, fn);
     pc_hud_classic_cmd* k = next_classic(PC_HUD_CMD_BAND);
     if (k)
-        k->a = (int)box, k->b = top, k->c = edge, k->d = lines, k->font = settled, k->align = icon;
+        k->a = (int)box, k->b = top, k->c = edge, k->d = lines, k->font = settled, k->align = icon, k->sub[0] = (float)(edge_rows - edge);
     lua_pushboolean(L, k != nullptr);
     return 1;
 }
 
-// d.char(code, x, y, font, style, brightness): classic only, box_text's: one glyph of the text boxes' font set by
+// d.char(code, x, y, font, style, brightness[, align]): classic only, box_text's: one glyph of the text boxes' font set by
 // the game's printer (vs_battle_printVariableWidthFontChar) in the element's box: code as the printer takes it, font
-// its table (0, 1), style its colour style (0..7), brightness its sprites' (0x80 full, 0x180 half blended).
+// its table (0, 1), style its colour style (0..7), brightness its sprites' (0x80 full, 0x180 half blended), align how the printer set
+// the glyph's line (box_text's 7th integer: ui_text's PC_TEXT_ALIGN_*, 0 nothing said, 1 left, 2 centre, 3 right).
+
 int api_char(lua_State* L)
 {
     const char* fn = "rood.draw.char";
     lua_Integer code = luaL_checkinteger(L, 1);
     float x = coordinate(L, 2, fn), y = coordinate(L, 3, fn);
-    lua_Integer table = luaL_checkinteger(L, 4), style = luaL_checkinteger(L, 5), brightness = luaL_checkinteger(L, 6);
-    if (code < 0 || code > 0xFF || table < 0 || table > 1 || style < 0 || style > 7 || brightness < 0 || brightness > 0x1FF)
-        return luaL_error(L, "%s: code 0..255, font 0 or 1, style 0..7, brightness 0..0x1FF", fn);
+    lua_Integer table = luaL_checkinteger(L, 4), style = luaL_checkinteger(L, 5), brightness = luaL_checkinteger(L, 6),
+                align = luaL_optinteger(L, 7, 0);
+    if (code < 0 || code > 0xFF || table < 0 || table > 1 || style < 0 || style > 7 || brightness < 0 || brightness > 0x1FF || align < 0 || align > 3)
+        return luaL_error(L, "%s: code 0..255, font 0 or 1, style 0..7, brightness 0..0x1FF, align 0..3", fn);
     need_classic(L, fn);
     pc_hud_classic_cmd* k = next_classic(PC_HUD_CMD_CHAR);
     if (k)
-        k->x = pixel(x), k->y = pixel(y), k->a = (int)code, k->b = (int)table, k->c = (int)style, k->d = (int)brightness;
+        k->x = pixel(x), k->y = pixel(y), k->a = (int)code, k->b = (int)table, k->c = (int)style, k->d = (int)brightness, k->align = (int)align;
     lua_pushboolean(L, k != nullptr);
     return 1;
 }
@@ -886,29 +1046,197 @@ int api_image(lua_State* L)
 }
 
 // d.menu_row([{x, y, w}]): classic only (menu_row's): the row the element recorded drawn by the game's own emit
-// (58EC.c: its window, label, counts, icons and scroll arrow, in vs_scratch.unk8's slots) on a copy of its record;
+// (58EC.c: its window, label, counts, icons and scroll arrow, in vs_scratch.frontOt's slots) on a copy of its record;
 // x, y (its place) and w (its window's width, 0..255) replace the record's when given.
 int api_menu_row(lua_State* L)
 {
     const char* fn = "rood.draw.menu_row";
-    int set = 0, x = 0, y = 0, w = 0;
+    int set = 0, w = 0;
+    float x = 0, y = 0;
     if (!lua_isnoneornil(L, 1)) {
         luaL_checktype(L, 1, LUA_TTABLE);
-        auto field = [&](const char* k, int bit, int lo, int hi, int* out) {
-            lua_getfield(L, 1, k);
-            bool none = lua_isnil(L, -1);
-            lua_pop(L, 1);
-            if (!none)
-                *out = int_field(L, 1, k, lo, hi, fn), set |= bit;
-        };
-        field("x", 1, -1024, 1024, &x);
-        field("y", 2, -1024, 1024, &y);
-        field("w", 4, 0, 255, &w);
+        lua_getfield(L, 1, "x");
+        if (!lua_isnil(L, -1)) {
+            x = coordinate(L, -1, fn);
+            set |= 1;
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "y");
+        if (!lua_isnil(L, -1)) {
+            y = coordinate(L, -1, fn);
+            set |= 2;
+        }
+        lua_pop(L, 1);
+        lua_getfield(L, 1, "w");
+        if (!lua_isnil(L, -1)) {
+            w = int_field(L, 1, "w", 0, 255, fn);
+            set |= 4;
+        }
+        lua_pop(L, 1);
     }
+    if (x < -1024 || x > 1024 || y < -1024 || y > 1024)
+        return luaL_error(L, "%s: x and y must be between -1024 and 1024", fn);
     need_classic(L, fn);
     pc_hud_classic_cmd* k = next_classic(PC_HUD_CMD_MENU_ROW);
+    if (k) {
+        k->x = pixel(x), k->y = pixel(y), k->w = w, k->a = set;
+    }
+    lua_pushboolean(L, k != nullptr);
+    return 1;
+}
+
+// d.menu_item{x, y, w, text, icon, material, selected, gradient, color, invert, background, count, max, scroll, outset, unselectable}: classic only: a menu
+// row by the game's own emit (58EC.c pc_mainmenu_render_row, as d.menu_row) on a row made from these fields instead of a recorded one: the
+// row's window (teal or blue by its gradient and icon), its words (UTF-8, the menu charset: vs_encode, at most 31 glyphs), the item icon
+// (the game's row icon number) and material mark, the counts, at x, y idle. The fields are the game's vs_battle_menuItem_t's: w the window's
+// width (0..255), icon rowIcon, material, selected (true: the lit row), gradient gradientState, color fontColor, invert invertGradient,
+// background backgroundWidth, count and max the counts, scroll isScrollable (1 the up arrow, 2 the down arrow), outset outsetIcon, unselectable (true: the unavailable row, its words in the
+// game's dim blue-grey: what Setup shows outside a workshop; only with color 0); those left out are 0.
+int api_menu_item(lua_State* L)
+{
+    const char* fn = "rood.draw.menu_item";
+    luaL_checktype(L, 1, LUA_TTABLE);
+    // (a key the row does not have is an error: a misspelt field would otherwise be ignored without a word)
+    static const char* const keys[] = { "x", "y", "w", "text", "icon", "material", "selected", "gradient", "color", "invert",
+        "background", "count", "max", "scroll", "outset", "unselectable" };
+    for (lua_pushnil(L); lua_next(L, 1) != 0; lua_pop(L, 1)) {
+        const char* name = lua_type(L, -2) == LUA_TSTRING ? lua_tostring(L, -2) : nullptr;
+        bool known = false;
+        for (const char* k : keys)
+            known = known || (name && std::strcmp(name, k) == 0);
+        if (!known)
+            return luaL_error(L, "%s: no field '%s' (x, y, w, text, icon, material, selected, gradient, color, invert, background, count, max, scroll, outset, unselectable)",
+                fn, name ? name : "?");
+    }
+    auto num = [&](const char* k, int lo, int hi) {
+        lua_getfield(L, 1, k);
+        int v = 0;
+        if (lua_isboolean(L, -1))
+            v = lua_toboolean(L, -1);
+        else if (!lua_isnil(L, -1)) {
+            if (!lua_isinteger(L, -1))
+                luaL_error(L, "%s: '%s' must be an integer", fn, k);
+            lua_Integer n = lua_tointeger(L, -1);
+            if (n < lo || n > hi)
+                luaL_error(L, "%s: '%s' %d is outside %d..%d", fn, k, (int)n, lo, hi);
+            v = (int)n;
+        }
+        lua_pop(L, 1);
+        return v;
+    };
+    lua_getfield(L, 1, "x");
+    float x = coordinate(L, -1, fn);
+    lua_pop(L, 1);
+    lua_getfield(L, 1, "y");
+    float y = coordinate(L, -1, fn);
+    lua_pop(L, 1);
+    int w = num("w", 0, 255), icon = num("icon", 0, 255), material = num("material", 0, 255), selected = num("selected", 0, 1);
+    int gradient = num("gradient", 0, 255), color = num("color", 0, 255), invert = num("invert", 0, 1), background = num("background", 0, 255);
+    int count = num("count", 0, 65535), max = num("max", 0, 65535), scroll = num("scroll", 0, 2), outset = num("outset", 0, 255);
+    int unselectable = num("unselectable", 0, 1);
+    lua_getfield(L, 1, "text");
+    size_t n = 0;
+    const char* utf8 = lua_isnil(L, -1) ? "" : luaL_checklstring(L, -1, &n);
+    if (n > 96)
+        n = 96; // (the row holds 31 glyphs: the bridge cuts what is encoded)
+    char words[97];
+    std::memcpy(words, utf8, n);
+    lua_pop(L, 1);
+    need_classic(L, fn);
+    pc_hud_classic_cmd* c = classic_arena_used + n + 1 <= sizeof classic_arena ? next_classic(PC_HUD_CMD_MENU_ITEM) : nullptr;
+    if (c) {
+        std::memcpy(classic_arena + classic_arena_used, words, n);
+        classic_arena[classic_arena_used + n] = 0;
+        c->text = classic_arena + classic_arena_used;
+        c->length = (int)n;
+        classic_arena_used += (unsigned)n + 1;
+        c->x = pixel(x), c->y = pixel(y), c->w = w, c->h = background;
+        c->a = icon | (material << 8) | (selected << 16) | (gradient << 24);
+        c->b = color | (invert << 8) | (scroll << 16) | (outset << 24);
+        c->c = count, c->d = max;
+        c->color = (unsigned)unselectable;
+    }
+    lua_pushboolean(L, c != nullptr);
+    return 1;
+}
+
+// d.information(text): classic only: the information box's words (the band under INFORMATION that every menu screen describes itself in) by the
+// game's own routine (vs_mainmenu_setInformationMessage), set when they change; `text` UTF-8, its lines split by "\n" (two lines, about 44
+// glyphs each; the rest is cut). Nothing is drawn by the plugin: the game's box types and shows them.
+int api_information(lua_State* L)
+{
+    const char* fn = "rood.draw.information";
+    size_t n;
+    const char* text = luaL_checklstring(L, 1, &n);
+    if (n > 96)
+        n = 96;
+    need_classic(L, fn);
+    pc_hud_classic_cmd* c = classic_arena_used + n + 1 <= sizeof classic_arena ? next_classic(PC_HUD_CMD_INFORMATION) : nullptr;
+    if (c) {
+        std::memcpy(classic_arena + classic_arena_used, text, n);
+        classic_arena[classic_arena_used + n] = 0;
+        c->text = classic_arena + classic_arena_used;
+        c->length = (int)n;
+        classic_arena_used += (unsigned)n + 1;
+    }
+    lua_pushboolean(L, c != nullptr);
+    return 1;
+}
+
+// The look's limits of a drawing made at the display's rate (hud.h pc_hud_shape_limits), table `idx` (none: no limits): max_turn, max_zoom,
+// max_pan, near; a field left out has none.
+static void shape_limits(lua_State* L, int idx, int kind, const char* fn)
+{
+    static const char* const names[4] = { "max_turn", "max_zoom", "max_pan", "near" };
+    int v[4] = { -1, -1, -1, -1 };
+    if (!lua_isnoneornil(L, idx)) {
+        luaL_checktype(L, idx, LUA_TTABLE);
+        for (int i = 0; i < 4; ++i) {
+            lua_getfield(L, idx, names[i]);
+            const bool given = !lua_isnil(L, -1);
+            lua_pop(L, 1);
+            if (given)
+                v[i] = int_field(L, idx, names[i], 0, 65536, fn);
+        }
+    }
+    if (pc_hud_shape_limits)
+        pc_hud_shape_limits(kind, v);
+}
+
+// d.map_rooms(yaw, pitch, distance, gx, gy[, limits]): classic only (map_rooms'): the map's rooms by MENU5's own draw (4D8.c) from this camera: the
+// yaw and pitch (game angles, 4096 a turn), the distance and the screen pan (gx, gy); `limits` how far a step between two game frames goes and is
+// still drawn between them (max_turn, max_zoom, max_pan, near: hud.h pc_hud_shape_limits).
+int api_map_rooms(lua_State* L)
+{
+    const char* fn = "rood.draw.map_rooms";
+    lua_Integer v[5];
+    for (int i = 0; i < 5; ++i)
+        v[i] = luaL_checkinteger(L, i + 1);
+    if (v[0] < -32768 || v[0] > 32767 || v[1] < -32768 || v[1] > 32767 || v[2] < 1 || v[2] > 0x7FFF || v[3] < -4096 || v[3] > 4096 || v[4] < -4096
+        || v[4] > 4096)
+        return luaL_error(L, "%s: yaw and pitch -32768..32767, distance 1..32767, the pan +-4096", fn);
+    need_classic(L, fn);
+    shape_limits(L, 6, PC_HUD_MAP_ROOMS, fn);
+    pc_hud_classic_cmd* k = next_classic(PC_HUD_CMD_MAP_ROOMS);
     if (k)
-        k->x = x, k->y = y, k->w = w, k->a = set;
+        k->a = (int)v[0], k->b = (int)v[1], k->c = (int)v[2], k->x = (int)v[3], k->y = (int)v[4];
+    lua_pushboolean(L, k != nullptr);
+    return 1;
+}
+
+// d.minimap(yaw, slide[, limits]): classic only (minimap's): the field's area map's rooms by the game's own draw (scene_submit.zig pc_field_minimap_draw) from this
+// yaw (game angles, 4096 a turn), slid in `slide` steps (1..8); `limits` as d.map_rooms' (max_turn, near).
+int api_minimap(lua_State* L)
+{
+    const char* fn = "rood.draw.minimap";
+    lua_Integer yaw = luaL_checkinteger(L, 1), slide = luaL_optinteger(L, 2, 8);
+    if (yaw < -32768 || yaw > 32767 || slide < 1 || slide > 8)
+        return luaL_error(L, "%s: yaw -32768..32767, slide 1..8", fn);
+    need_classic(L, fn);
+    shape_limits(L, 3, PC_HUD_MINIMAP, fn);
+    pc_hud_classic_cmd* k = next_classic(PC_HUD_CMD_MINIMAP);
+    if (k)
+        k->a = (int)yaw, k->b = (int)slide;
     lua_pushboolean(L, k != nullptr);
     return 1;
 }
@@ -1039,36 +1367,91 @@ int api_stat_bar(lua_State* L)
     return 1;
 }
 
-// d.packet(w1[, w2 .. w15]): classic only: one primitive of the game's own words (1..15 of them, after its tag,
-// which links it into the layer's slot as vs_battle_addTile and vs_battle_insertTpage link theirs): a tile
-// (code and colour, place, size), a draw mode word, a shaded line (colour, place, colour, place), a shaded
-// four-point polygon with its draw mode (the rename grid's: mode, colour, place, colour, place, ...); in an
-// immediate draw (MENU7's file menu) drawn at once, as DrawPrim draws one (a tile and a polygon in one tag: 12).
-int api_packet(lua_State* L)
+// d.draw_run(mode, after[, primitive[, primitive]]), with nil leaving the mode alone.
+// Each primitive supplies named geometry, colour and texture fields. A run is one draw at the current layer.
+int api_draw_run(lua_State* L)
 {
-    const char* fn = "rood.draw.packet";
-    int n = lua_gettop(L);
-    if (n < 1 || n > 15)
-        return luaL_error(L, "%s: 1..15 words", fn);
-    uint32_t w[15] = { 0 };
-    for (int i = 0; i < n; ++i) {
-        lua_Integer v = luaL_checkinteger(L, i + 1);
-        if (v < -0x80000000LL || v > 0xFFFFFFFFLL)
-            return luaL_error(L, "%s: word %d is not 32 bits", fn, i + 1);
-        w[i] = (uint32_t)v;
-    }
+    const char* fn = "rood.draw.draw_run";
     need_classic(L, fn);
-    // (words 5.. in the arena, aligned)
-    unsigned at = (classic_arena_used + 3u) & ~3u, extra = n > 4 ? (unsigned)(n - 4) * 4u : 0u;
-    pc_hud_classic_cmd* c = !extra || at + extra <= sizeof classic_arena ? next_classic(PC_HUD_CMD_PACKET) : nullptr;
-    if (c) {
-        c->w = n;
-        c->a = (int)w[0], c->b = (int)w[1], c->c = (int)w[2], c->d = (int)w[3];
-        if (extra) {
-            std::memcpy(classic_arena + at, w + 4, extra);
-            c->text = classic_arena + at;
-            classic_arena_used = at + extra;
+    pc_hud_draw_run run{};
+    run.mode = (int)luaL_optinteger(L, 1, -1);
+    run.after = (int)luaL_optinteger(L, 2, -1);
+    run.count = lua_gettop(L) - 2;
+    if (run.count < 0 || run.count > 2)
+        return luaL_error(L, "%s: expected two mode arguments and up to two primitives", fn);
+    for (int i = 0; i < run.count; ++i) {
+        int index = 3 + i;
+        luaL_checktype(L, index, LUA_TTABLE);
+        auto number = [&](const char* key) {
+            lua_getfield(L, index, key);
+            lua_Integer value = luaL_optinteger(L, -1, 0);
+            lua_pop(L, 1);
+            return value;
+        };
+        auto flag = [&](const char* key) {
+            lua_getfield(L, index, key);
+            bool value = lua_toboolean(L, -1);
+            lua_pop(L, 1);
+            return value;
+        };
+        pc_item& item = run.item[i];
+        if (i == 0) { // `fade` (a level 0..255; `fade_white` adds): the tile is a screen fade, published (pc_screen_fade_immediate)
+            lua_getfield(L, index, "fade");
+            run.fade_on = !lua_isnil(L, -1);
+            run.fade_level = run.fade_on ? (int)luaL_checkinteger(L, -1) : 0;
+            lua_pop(L, 1);
+            run.fade_white = flag("fade_white");
         }
+        lua_getfield(L, index, "kind");
+        const char* kind = luaL_checkstring(L, -1);
+        if (std::strcmp(kind, "quad") == 0)
+            item.kind = PC_ITEM_POLY, item.verts = 4;
+        else if (std::strcmp(kind, "line") == 0)
+            item.kind = PC_ITEM_LINE, item.verts = 2;
+        else if (std::strcmp(kind, "tile") == 0)
+            item.kind = PC_ITEM_TILE;
+        else if (std::strcmp(kind, "sprite") == 0)
+            item.kind = PC_ITEM_SPRITE;
+        else if (std::strcmp(kind, "area") == 0)
+            item.kind = PC_ITEM_AREA;
+        else
+            return luaL_error(L, "%s: unknown primitive %s", fn, kind);
+        lua_pop(L, 1);
+        item.mode = (unsigned short)number("page");
+        item.clut = (unsigned short)number("clut");
+        item.flags = (flag("semi") ? PC_ITEM_SEMI : 0) | (flag("raw") ? PC_ITEM_RAW : 0)
+            | (flag("textured") ? PC_ITEM_TEXTURED : 0) | (flag("shaded") ? PC_ITEM_SHADED : 0);
+        item.w = (short)number("w");
+        item.h = (short)number("h");
+        lua_getfield(L, index, "vertices");
+        luaL_checktype(L, -1, LUA_TTABLE);
+        for (int v = 0; v < (item.verts ? item.verts : 1); ++v) {
+            lua_rawgeti(L, -1, v + 1);
+            luaL_checktype(L, -1, LUA_TTABLE);
+            int vertex = lua_gettop(L);
+            auto component = [&](int slot) {
+                lua_rawgeti(L, vertex, slot);
+                lua_Integer value = luaL_optinteger(L, -1, 0);
+                lua_pop(L, 1);
+                return value;
+            };
+            item.x[v] = (short)component(1);
+            item.y[v] = (short)component(2);
+            unsigned rgb = (unsigned)component(3);
+            item.rgb[v][0] = (unsigned char)rgb;
+            item.rgb[v][1] = (unsigned char)(rgb >> 8);
+            item.rgb[v][2] = (unsigned char)(rgb >> 16);
+            item.u[v] = (unsigned char)component(4);
+            item.v[v] = (unsigned char)component(5);
+            lua_pop(L, 1);
+        }
+        lua_pop(L, 1);
+    }
+    pc_hud_classic_cmd* c = next_classic(PC_HUD_CMD_DRAW_RUN);
+    if (c) {
+        static pc_hud_draw_run runs[PC_HUD_CLASSIC_COMMANDS];
+        runs[classic_used - 1] = run;
+        c->run = &runs[classic_used - 1];
     }
     lua_pushboolean(L, c != nullptr);
     return 1;
@@ -1226,7 +1609,7 @@ int api_font_width(lua_State* L)
 // d.button_background(x, y, w, h): classic only: a button's window as MAINMENU draws it behind a button and its word
 // (vs_mainmenu_renderButtonBackground: h shaded lines, the i-th from x to x + w - i, dark gold to near black, each
 // semi-transparent; the Items screen's STATUS strip), at x, y. In the kind's slot unless d.layer names another (the
-// game's: vs_scratch.unk4 - 12).
+// game's: vs_scratch.depthOt - 12).
 int api_button_background(lua_State* L)
 {
     const char* fn = "rood.draw.button_background";
@@ -1243,7 +1626,7 @@ int api_button_background(lua_State* L)
 }
 
 // d.plate(x, y, w, h, left, right, shadow_x, shadow_y, shadow_w, shadow_h): classic only (target_row's): a target
-// row's plate as func_800C1DC4 builds it, one packet: a black tile (shadow_x, shadow_y, shadow_w x shadow_h), then a
+// row's plate as vs_battle_drawSphereTargetLabel builds it, one packet: a black tile (shadow_x, shadow_y, shadow_w x shadow_h), then a
 // gradient across x, y, w x h from the colour word left to right (PS1 BGR, 0x80 full), dithered.
 int api_plate(lua_State* L)
 {
@@ -1265,7 +1648,7 @@ int api_plate(lua_State* L)
 }
 
 // d.leader(x0, y0, x1, y1, count, left): classic only (target_line's): a target row's leader line by the game's own
-// routine (func_800C16FC; left true: func_800C1A40, the left half's) as func_800C1DC4 calls it: from x0, y0 (the
+// routine (vs_battle_drawRightTargetLabelLink; left true: vs_battle_drawLeftTargetLabelLink, the left half's) as vs_battle_drawSphereTargetLabel calls it: from x0, y0 (the
 // part's point) to x1, y1 (the row), count its sweep (the segments lit, their fade); in the kind's slot.
 int api_leader(lua_State* L)
 {
@@ -1351,6 +1734,8 @@ int api_measure(lua_State* L)
     size_t len;
     const char* text = luaL_checklstring(L, 2, &len);
     float w = 0, h = 0;
+    if (classic_pass && theme_font(s.style.font))
+        return luaL_error(L, "rood.draw.measure: theme fonts are the modern pass's");
     if (classic_pass && pc_hud_classic_measure) { // the game's font
         int iw = 0, ih = 0;
         pc_hud_classic_measure(s.style.font, text, (int)len, &iw, &ih);
@@ -1475,9 +1860,24 @@ int api_anchor(lua_State* L)
     return 0;
 }
 
+// d.edge(where): classic only: the screen edge the commands that follow hold in 16:9 (menu_edges: "left", "right"), "game" the
+// game's own placing, "element" the draw's (d.anchor's). A piece of a draw that holds its own edge: its packets and items are
+// anchored as a range of their own inside the draw's, or, in a draw made at once, drawn held to it.
+int api_edge(lua_State* L)
+{
+    const char* fn = "rood.draw.edge";
+    static const char* const names[] = { "game", "left", "right", "element", nullptr };
+    int i = luaL_checkoption(L, 1, nullptr, names);
+    need_draw(L, fn);
+    if (!classic_pass)
+        return luaL_error(L, "%s: the classic flavour's", fn);
+    classic_piece = i == 0 ? PC_HUD_ANCHOR_GAME : i == 1 ? PC_HUD_ANCHOR_LEFT : i == 2 ? PC_HUD_ANCHOR_RIGHT : -1;
+    return 0;
+}
+
 // d.layer(offset | nil): classic only: the ordering-table slot the commands that follow link into, as the
-// game names its slots: bytes from vs_scratch.unk4 (-64..64, a multiple of 4; the status words' -16, the
-// gauges' bars -12 and digits -16), "unk8" (vs_scratch.unk8: the menus'), "unk8", n (unk8 + n bytes, -64..64,
+// game names its slots: bytes from vs_scratch.depthOt (-64..64, a multiple of 4; the status words' -16, the
+// gauges' bars -12 and digits -16), "unk8" (vs_scratch.frontOt: the menus'), "unk8", n (unk8 + n bytes, -64..64,
 // a multiple of 4: a menu row icon's + 4); nil: the kind's own. The slot orders packets as the game's do.
 int api_layer(lua_State* L)
 {
@@ -1487,7 +1887,7 @@ int api_layer(lua_State* L)
         if (strcmp(lua_tostring(L, 1), "unk8"))
             return luaL_error(L, "%s: the named slot is 'unk8'", fn);
         layer = PC_HUD_LAYER_UNK8;
-        if (!lua_isnoneornil(L, 2)) { // ("unk8", bytes): vs_scratch.unk8 + bytes
+        if (!lua_isnoneornil(L, 2)) { // ("unk8", bytes): vs_scratch.frontOt + bytes
             lua_Integer v = luaL_checkinteger(L, 2);
             if (v < -64 || v > 64 || v % 4)
                 return luaL_error(L, "%s: unk8's offset is -64..64 bytes, a multiple of 4", fn);
@@ -1496,7 +1896,7 @@ int api_layer(lua_State* L)
     } else if (!lua_isnoneornil(L, 1)) {
         lua_Integer v = luaL_checkinteger(L, 1);
         if (v < -64 || v > 64 || v % 4)
-            return luaL_error(L, "%s: a slot is -64..64 bytes from vs_scratch.unk4, a multiple of 4", fn);
+            return luaL_error(L, "%s: a slot is -64..64 bytes from vs_scratch.depthOt, a multiple of 4", fn);
         layer = (int)v;
     }
     need_classic(L, fn);
@@ -1516,6 +1916,24 @@ int api_opacity(lua_State* L)
         return luaL_error(L, "%s: an opacity is 0..1", fn);
     int level = (int)std::floor(v * 256.0 + 0.5);
     classic_opacity = level >= 256 ? 0 : level < 1 ? 1 : level;
+    return 0;
+}
+
+// d.fade(y0, a0, y1, a1 | nil): classic only: the commands that follow draw at an opacity that runs from a0 (0..1) at screen line y0 to a1 at line y1
+// (clamped beyond them): a window's edge a row slides across (the game's own end fade is this: menu_end_fade); nil: whole.
+int api_fade(lua_State* L)
+{
+    const char* fn = "rood.draw.fade";
+    need_classic(L, fn);
+    if (lua_isnoneornil(L, 1)) {
+        classic_fade[0] = 0;
+        return 0;
+    }
+    double y0 = luaL_checknumber(L, 1), a0 = luaL_checknumber(L, 2), y1 = luaL_checknumber(L, 3), a1 = luaL_checknumber(L, 4);
+    if (!(a0 >= 0.0 && a0 <= 1.0 && a1 >= 0.0 && a1 <= 1.0))
+        return luaL_error(L, "%s: an opacity is 0..1", fn);
+    classic_fade[0] = 1, classic_fade[1] = (int)std::floor(a0 * 255.0 + 0.5), classic_fade[2] = (int)std::floor(a1 * 255.0 + 0.5);
+    classic_fade_y[0] = static_cast<float>(y0), classic_fade_y[1] = static_cast<float>(y1);
     return 0;
 }
 
@@ -1659,8 +2077,15 @@ int api_claim(lua_State* L)
             hud::kind_name(kind), hud::kind_name(kind));
     luaL_checktype(L, 2, LUA_TFUNCTION);
     int flavours = FLAVOUR_BOTH;
+    bool native_present = false;
     if (!lua_isnoneornil(L, 3)) {
+        // (an older plugin's `at`, a time function for the classic element's in-betweens, is accepted and not used: a classic-flavour draw
+        // runs once a game frame, with no in-betweens unless the kind has a native presenter, native_present below, the shipped rood.classic's
+        // alone; a modern-flavour draw runs in every presented frame's pass)
         luaL_checktype(L, 3, LUA_TTABLE);
+        lua_getfield(L, 3, "native_present");
+        native_present = lua_toboolean(L, -1);
+        lua_pop(L, 1);
         lua_getfield(L, 3, "flavour");
         static const char* const names[] = { "modern", "classic", "both", nullptr };
         if (!lua_isnil(L, -1))
@@ -1680,6 +2105,7 @@ int api_claim(lua_State* L)
     int ref = luaL_ref(L, LUA_REGISTRYINDEX);
     Claim made{ p, p->generation, ref, next_claim++ };
     made.flavours = flavours;
+    made.native_present = native_present && p->shipped && p->id() == "rood.classic";
     claims[kind].push_back(made);
     choose(kind);
     const Claim* now = owner(kind);
@@ -1924,7 +2350,7 @@ const char* const ANCHORS_OF[] = { "centre", "left", "right", "picture" };
 // An element's fields into the table on top (reused: every field set every time, those another
 // kind has to nil). parts: fresh tables (rood.dev.list), else the registry's reused ones.
 // MAINMENU's frame (58EC.c, the menu_* kinds): what each piece drew from. menu_background: fade (0..16), brightness
-// (opaque), ot_slot (bytes from vs_scratch.unk4), buffer (the frame buffer drawn: 0 or 1); menu_command: action (call_y its
+// (opaque), ot_slot (bytes from vs_scratch.depthOt), buffer (the frame buffer drawn: 0 or 1); menu_command: action (call_y its
 // slide); menu_cursor: step, color (call_x, call_y its place); menu_tabs: mode, step, lit; menu_row: row = the
 // record's fields (a copy, read before the emit steps its gradient), drawn as it is by d.menu_row.
 // clear: nil the menu kinds' keys first (the table last held another kind; each kind below sets all of its own).
@@ -1946,10 +2372,18 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         set_int(L, "dim", f.menu_dim);
         set_int(L, "open", f.menu_open);
     } else if (k == PC_HUD_MENU_COMMAND) {
+        lua_pushstring(L, "right"); // (the title holds the right edge)
+        lua_setfield(L, -2, "edge");
         set_int(L, "action", f.menu_action);
     } else if (k == PC_HUD_MENU_CURSOR) {
         set_int(L, "step", f.menu_step);
         set_int(L, "color", f.menu_color);
+        { // the edge the hand holds in 16:9 (menu_edges: the row it points at's)
+            static const char* const edges[] = { "game", "left", "right" };
+            int edge = pc_menu_cursor_edge ? pc_classic_edge_code(pc_menu_cursor_edge(f.call_x, f.call_y)) : 0;
+            lua_pushstring(L, edges[edge >= 0 && edge < 3 ? edge : 0]);
+            lua_setfield(L, -2, "edge");
+        }
     } else if (k == PC_HUD_MENU_TABS) {
         set_int(L, "step", f.menu_step);
         set_int(L, "mode", f.menu_mode);
@@ -1960,6 +2394,9 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         auto u16 = [&](int at) { return (int)(b[at] | b[at + 1] << 8); };
         lua_createtable(L, 0, 20);
         set_int(L, "id", f.menu_id);
+        set_int(L, "scroll", f.menu_scroll);
+        set_int(L, "first", f.menu_first);
+        set_int(L, "slots", f.menu_slots);
         set_int(L, "state", b[0]);
         set_int(L, "w", b[1]);
         set_int(L, "background", b[2]);
@@ -1978,6 +2415,13 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         set_int(L, "max", u16(18));
         set_int(L, "x", s16(20));
         set_int(L, "y", s16(22));
+        set_int(L, "target", s16(24));
+        { // the edge the row holds in 16:9 (menu_edges, pc/src/menu_edges.h: the game's own drawing places it by the same call)
+            static const char* const edges[] = { "game", "left", "right" };
+            int edge = pc_menu_row_edge ? pc_classic_edge_code(pc_menu_row_edge(f.menu_id, f.menu_item)) : 0;
+            lua_pushstring(L, edges[edge >= 0 && edge < 3 ? edge : 0]);
+            lua_setfield(L, -2, "edge");
+        }
         lock_table(L);
         lua_setfield(L, -2, "row");
     } else if (k == PC_HUD_OPTION_VALUE) { // our Option pages' value column: what classic_options.c draws it from
@@ -2000,6 +2444,11 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         set_bool(L, "link", f.opt_link != 0);
         set_bool(L, "upper", f.opt_upper != 0);
         set_int(L, "window_x", f.opt_window_x);
+        { // the edge its row holds in 16:9 (menu_edges): the value holds the same
+            static const char* const edges[] = { "game", "left", "right" };
+            lua_pushstring(L, edges[f.opt_edge >= 0 && f.opt_edge < 3 ? f.opt_edge : 0]);
+            lua_setfield(L, -2, "edge");
+        }
         lua_pushstring(L, f.opt_value);
         lua_setfield(L, -2, "value");
         lua_pushstring(L, f.opt_on);
@@ -2133,6 +2582,11 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         set_int(L, "cursor_color", m.cursor_color);
         set_int(L, "fade", m.fade);
         set_int(L, "arrow", m.arrow);
+        { // the edge the hand holds in 16:9 (menu_edges, menu_edges.h: the element it points at's)
+            static const char* const edges[] = { "game", "left", "right" };
+            lua_pushstring(L, edges[m.hand_edge >= 0 && m.hand_edge < 3 ? m.hand_edge : 0]);
+            lua_setfield(L, -2, "hand_edge");
+        }
         if (m.has_message) { // (its codes as the game keeps them: to 0xE7, the control pairs with it)
             int n = 0;
             while (n < (int)sizeof m.message && m.message[n] != 0xE7)
@@ -2188,6 +2642,16 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         set_int(L, "progress", e.progress);
         set_int(L, "progress_x", e.progress_x);
         set_int(L, "progress_colour", e.progress_colour);
+        set_int(L, "number", e.number);
+        set_int(L, "picture", e.picture);
+        set_int(L, "picture_page", e.picture_page);
+        set_int(L, "picture_u", e.picture_u);
+        set_int(L, "picture_v", e.picture_v);
+        { // the edge the panel holds in 16:9 (menu_edges, menu_edges.h: the game's own drawing places it by the same rule)
+            static const char* const edges[] = { "game", "left", "right" };
+            lua_pushstring(L, edges[e.edge >= 0 && e.edge < 3 ? e.edge : 0]);
+            lua_setfield(L, -2, "edge");
+        }
         codes(e.text, (int)sizeof e.text, 0xFF);
         lua_setfield(L, -2, "text");
         codes(e.place, (int)sizeof e.place, 0xE7);
@@ -2230,7 +2694,15 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         lua_createtable(L, n, 0);
         for (int i = 0; i < n; ++i) {
             const pc_classic_menuf_call& c = m->call[i];
-            lua_createtable(L, 0, 14);
+            lua_createtable(L, 0, 15);
+            // Saved call records can still carry the previous edge values.
+            const char* edge = "game";
+            if (c.layer == PC_LAYER_MENU_LEFT || c.layer == 1)
+                edge = "left";
+            else if (c.layer == PC_LAYER_MENU_RIGHT || c.layer == 2)
+                edge = "right";
+            lua_pushstring(L, edge);
+            lua_setfield(L, -2, "edge");
             set_int(L, "op", c.op);
             set_int(L, "tex", c.tex);
             set_int(L, "u", c.u);
@@ -2250,6 +2722,16 @@ void fill_menu(lua_State* L, const pc_hud_fields& f, bool clear)
         lua_setfield(L, -2, "calls");
         lock_table(L);
         lua_setfield(L, -2, "menuf");
+    } else if (k == PC_HUD_MAP_ROOMS) { // the map's camera: yaw, pitch, distance, the screen pan, the epoch
+        lua_createtable(L, 0, 6);
+        set_int(L, "yaw", f.map_rooms.yaw);
+        set_int(L, "pitch", f.map_rooms.pitch);
+        set_int(L, "distance", f.map_rooms.distance);
+        set_int(L, "gx", f.map_rooms.gx);
+        set_int(L, "gy", f.map_rooms.gy);
+        set_int(L, "epoch", f.map_rooms.epoch);
+        lock_table(L);
+        lua_setfield(L, -2, "map");
     } else if (k == PC_HUD_MENUF_LOAD) { // MENUF's uploads: each upload's rectangle and its pixels' handle
         lua_createtable(L, 0, 3);
         set_int(L, "screen", f.menuf_load.screen);
@@ -2384,7 +2866,7 @@ void fill_element(lua_State* L, const hud::Element& e, bool fresh = false)
         set_nil(L, "group");
         set_nil(L, "availability");
     }
-    if (k == PC_HUD_TEXT_BAND) { // the box as func_800CD158 reads it
+    if (k == PC_HUD_TEXT_BAND) { // the box as vs_menu_drawInformationBoxBackdrop reads it
         set_int(L, "box", f.box_id);
         set_bool(L, "top", f.band_top != 0);
         set_int(L, "edge", f.band_edge);
@@ -2406,23 +2888,29 @@ void fill_element(lua_State* L, const hud::Element& e, bool fresh = false)
         set_nil(L, "drawer");
         set_nil(L, "clut");
     }
-    if (k == PC_HUD_BOX_TEXT) { // the glyphs _printVariableWidthFont set: 6 integers each, one table reused
+    if (k == PC_HUD_BOX_TEXT) { // the glyphs _printVariableWidthFont set: 7 integers each, one table reused
         const int* g = nullptr;
         int n = pc_hud_box_text_glyphs ? pc_hud_box_text_glyphs(&g) : 0;
         set_int(L, "box", f.box_id);
+        { // the edge the box's text holds in 16:9 (menu_edges: a menu's information box, pc_menu_info_edge)
+            static const char* const edges[] = { "game", "left", "right" };
+            int edge = pc_menu_info_edge ? pc_menu_info_edge(f.box_id) : 0;
+            lua_pushstring(L, edges[edge >= 0 && edge < 3 ? edge : 0]);
+            lua_setfield(L, -2, "edge");
+        }
         lua_getfield(L, -1, "glyphs");
         if (!lua_istable(L, -1)) {
             lua_pop(L, 1);
-            lua_createtable(L, n * 6, 0);
+            lua_createtable(L, n * 7, 0);
             lua_pushvalue(L, -1);
             lua_setfield(L, -3, "glyphs");
         }
         lua_Integer had = (lua_Integer)lua_rawlen(L, -1);
-        for (int i = 0; i < n * 6; ++i) {
+        for (int i = 0; i < n * 7; ++i) {
             lua_pushinteger(L, g[i]);
             lua_rawseti(L, -2, i + 1);
         }
-        for (lua_Integer i = n * 6 + 1; i <= had; ++i) {
+        for (lua_Integer i = n * 7 + 1; i <= had; ++i) {
             lua_pushnil(L);
             lua_rawseti(L, -2, i);
         }
@@ -2444,7 +2932,7 @@ void fill_element(lua_State* L, const hud::Element& e, bool fresh = false)
         for (const char* k2 : box_fields)
             set_nil(L, k2);
     }
-    if (k == PC_HUD_EMOTE) { // what func_80095C18 decided
+    if (k == PC_HUD_EMOTE) { // what vs_battle_drawActorMarker decided
         set_str(L, "draw", f.emote_draw == 1 ? "balloon" : f.emote_draw == 2 ? "arrow" : "far");
         set_int(L, "emote", f.emote_kind);
         set_int(L, "side", f.emote_side);
@@ -2494,6 +2982,10 @@ void fill_element(lua_State* L, const hud::Element& e, bool fresh = false)
         set_nil(L, "stance");
     if (k == PC_HUD_STATUS_ICONS || k == PC_HUD_BATTLE_MODE)
         set_int(L, "slide", f.slide);
+    if (k == PC_HUD_MINIMAP) { // the area map: the yaw it was drawn from and its slide (flat: a game frame's record allocates nothing)
+        set_int(L, "minimap_yaw", f.minimap.yaw);
+        set_int(L, "slide", f.minimap.slide);
+    }
     if (k == PC_HUD_GAUGES) {
         set_int(L, "hp", f.hp);
         set_int(L, "max_hp", f.max_hp);
@@ -2516,7 +3008,7 @@ void fill_element(lua_State* L, const hud::Element& e, bool fresh = false)
         set_nil(L, "call_x");
         set_nil(L, "call_y");
     }
-    if (k == PC_HUD_TARGET_ROW) { // the row as func_800C1DC4 reads it (fade: before the game steps it)
+    if (k == PC_HUD_TARGET_ROW) { // the row as vs_battle_drawSphereTargetLabel reads it (fade: before the game steps it)
         set_bool(L, "selected", f.row_selected != 0);
         set_int(L, "fade", f.row_fade);
         set_int(L, "bank", f.row_bank);
@@ -2533,7 +3025,7 @@ void fill_element(lua_State* L, const hud::Element& e, bool fresh = false)
         set_nil(L, "row_x");
         set_nil(L, "row_y");
     }
-    if (k == PC_HUD_TARGET_MARKER) { // func_800C28AC's lock (arg1) and the brightness step it stepped
+    if (k == PC_HUD_TARGET_MARKER) { // vs_battle_drawSpherePositionCursor's lock (arg1) and the brightness step it stepped
         set_bool(L, "lock", f.marker_lock != 0);
         set_int(L, "step", f.marker_step);
     } else {
@@ -2688,6 +3180,58 @@ void draw_element(lua_State* L)
     job.ok = true;
 }
 
+// rood.hud.look_data(name): pc/assets/ui/classic_<name>.json as a table (nil when missing): the classic look the plugin and the
+// renderer's UI pass share.
+void push_json(lua_State* L, const prefab::Json& j)
+{
+    switch (j.type) {
+    case prefab::Json::Bool: lua_pushboolean(L, j.boolean); break;
+    case prefab::Json::Number:
+        if (j.number == (double)(long long)j.number)
+            lua_pushinteger(L, (lua_Integer)j.number);
+        else
+            lua_pushnumber(L, j.number);
+        break;
+    case prefab::Json::String: lua_pushstring(L, j.string.c_str()); break;
+    case prefab::Json::Array:
+        lua_createtable(L, (int)j.items.size(), 0);
+        for (size_t i = 0; i < j.items.size(); ++i) {
+            push_json(L, j.items[i]);
+            lua_rawseti(L, -2, (lua_Integer)i + 1);
+        }
+        break;
+    case prefab::Json::Object:
+        lua_createtable(L, 0, (int)j.members.size());
+        for (auto& m : j.members) {
+            push_json(L, m.second);
+            lua_setfield(L, -2, m.first.c_str());
+        }
+        break;
+    default: lua_pushnil(L);
+    }
+}
+int api_look_data(lua_State* L)
+{
+    const char* name = luaL_checkstring(L, 1);
+    for (const char* c = name; *c; ++c)
+        if (!((*c >= 'a' && *c <= 'z') || *c == '_'))
+            return luaL_error(L, "rood.hud.look_data: a name of lowercase letters and _");
+    const prefab::Json* j = pc_ui_look(name);
+    if (!j)
+        lua_pushnil(L);
+    else
+        push_json(L, *j);
+    return 1;
+}
+// rood.hud.view(): how many 4:3-screen pixels the view shows beyond each side of the 4:3 screen (0 at 4:3, 53 at 16:9): where a
+// classic row anchored to an edge lands (view.h).
+extern "C" int pc_view_n(void) __attribute__((weak)); // (the lua probe links without the view)
+int api_view(lua_State* L)
+{
+    lua_pushinteger(L, &pc_view_n ? pc_view_half_extra(pc_view_n()) : 0);
+    return 1;
+}
+
 void drop_hud(Plugin* p)
 {
     for (int i = 0; i < 8; ++i)
@@ -2733,6 +3277,8 @@ void open_hud(lua_State* L, Plugin* p)
     set_cfunction(L, -1, "honoured", api_honoured);
     set_cfunction(L, -1, "look", api_look);
     set_cfunction(L, -1, "typography", api_typography);
+    set_cfunction(L, -1, "view", api_view);
+    set_cfunction(L, -1, "look_data", api_look_data);
     lock_table(L);
     lua_setfield(L, -2, "hud");
     lua_newtable(L);
@@ -2744,14 +3290,21 @@ void open_hud(lua_State* L, Plugin* p)
     set_cfunction(L, -1, "glyph", api_glyph);
     set_cfunction(L, -1, "glyph_width", api_glyph_width);
     set_cfunction(L, -1, "gradient", api_gradient);
+    set_cfunction(L, -1, "circle", api_circle);
+    set_cfunction(L, -1, "item_icon", api_item_icon);
+    set_cfunction(L, -1, "theme", api_theme);
     set_cfunction(L, -1, "sprite", api_sprite);
     set_cfunction(L, -1, "quad", api_quad);
     set_cfunction(L, -1, "menu_row", api_menu_row);
+    set_cfunction(L, -1, "menu_item", api_menu_item);
+    set_cfunction(L, -1, "information", api_information);
+    set_cfunction(L, -1, "map_rooms", api_map_rooms);
+    set_cfunction(L, -1, "minimap", api_minimap);
     set_cfunction(L, -1, "option_text", api_option_text);
     set_cfunction(L, -1, "option_bar", api_option_bar);
     set_cfunction(L, -1, "button_background", api_button_background);
     set_cfunction(L, -1, "menu_int", api_menu_int);
-    set_cfunction(L, -1, "packet", api_packet);
+    set_cfunction(L, -1, "draw_run", api_draw_run);
     set_cfunction(L, -1, "image_store", api_image_store);
     set_cfunction(L, -1, "image_load", api_image_load);
     set_cfunction(L, -1, "image_restore", api_image_restore);
@@ -2771,8 +3324,10 @@ void open_hud(lua_State* L, Plugin* p)
     set_cfunction(L, -1, "bar", api_bar);
     set_cfunction(L, -1, "text_raw", api_text_raw);
     set_cfunction(L, -1, "anchor", api_anchor);
+    set_cfunction(L, -1, "edge", api_edge);
     set_cfunction(L, -1, "layer", api_layer);
     set_cfunction(L, -1, "opacity", api_opacity);
+    set_cfunction(L, -1, "fade", api_fade);
     set_cfunction(L, -1, "value", api_value);
     set_cfunction(L, -1, "digit", api_digit);
     set_cfunction(L, -1, "xy", api_xy);
@@ -2890,11 +3445,14 @@ int hud_pass()
         job = { c, &e, false };
         drawing.anchor = drawing.element_anchor = e.f.anchor;
         in_draw = true;
+        int first = command_used;
         std::string error;
         unsigned long long allocations = c->plugin->mem.allocations;
         bool ok = run(c->plugin, "hud draw", BUDGET_CALL, draw_element, &error) && job.ok;
         pass_allocations += c->plugin->mem.allocations - allocations;
         in_draw = false;
+        for (int k = first; k < command_used; ++k) // (the element's commands, scaled together: hud_draw.cpp)
+            command_buffer[k].group = (unsigned short)(i + 1);
         hud::KindStats& s = hud::stats(e.f.kind);
         if (ok) {
             ++s.drawn;
@@ -2914,7 +3472,7 @@ int hud_pass()
 // classic commands, a panel at a time.
 double panel_dt;
 float panel_width = 320; // the picture's width in square pixels (the last presented frame's)
-constexpr int PANEL_LAYER = -12; // classic panels link where the menus' windows do (bytes from vs_scratch.unk4)
+constexpr int PANEL_LAYER = -12; // classic panels link where the menus' windows do (bytes from vs_scratch.depthOt)
 bool panel_runs(Panel& pn)
 {
     Plugin* p = pn.plugin;
@@ -2979,16 +3537,17 @@ int panels_pass(float width, float height)
     return command_used;
 }
 // The last classic panels' first commands, for RPC hud stats (classic_buffer is the HUD claims' by then).
+constexpr int PANEL_SNAPSHOT_MAX = 128; // (a Make screen draws about a hundred: the rows, the gauges, the panel)
 struct PanelSnapshot {
     int count;
-    pc_hud_classic_cmd cmd[16];
-    char text[16][96];
+    pc_hud_classic_cmd cmd[PANEL_SNAPSHOT_MAX];
+    char text[PANEL_SNAPSHOT_MAX][96];
 } panel_snapshot;
 void panel_remember(int index)
 {
     if (index == 0)
         panel_snapshot.count = 0;
-    for (int i = 0; i < classic_used && panel_snapshot.count < 16; ++i) {
+    for (int i = 0; i < classic_used && panel_snapshot.count < PANEL_SNAPSHOT_MAX; ++i) {
         pc_hud_classic_cmd& c = panel_snapshot.cmd[panel_snapshot.count];
         c = classic_buffer[i];
         if (c.text) {
@@ -3012,8 +3571,10 @@ int panels_classic_next(int* cursor, int* anchor)
         classic_used = 0;
         classic_arena_used = 0;
         classic_anchor = -1;
+        classic_piece = -1;
         classic_layer = PANEL_LAYER;
         classic_opacity = 0;
+        classic_fade[0] = 0;
         draw_panel(i, panel_width, 240.0f, true);
         panel_remember(*cursor);
         *cursor = (int)i + 1;
@@ -3044,8 +3605,10 @@ int classic_draw(bool parity = false, const char** why = nullptr)
     classic_used = 0;
     classic_arena_used = 0;
     classic_anchor = -1;
+    classic_piece = -1;
     classic_layer = PC_HUD_LAYER_KIND;
     classic_opacity = 0;
+    classic_fade[0] = 0;
     hud::Element* e = hud::last_recorded();
     if (!e || !e->used || (!parity && !e->suppressed)) {
         if (why)
@@ -3099,7 +3662,6 @@ int classic_draw(bool parity = false, const char** why = nullptr)
     ++e->drawn;
     return classic_used;
 }
-
 namespace {
 std::string q(const std::string& s) { return prefab::json_quote(s); }
 std::string num(double v)
@@ -3218,6 +3780,8 @@ Summary summary(const double* ring, unsigned count, unsigned size)
     return out;
 }
 
+constexpr int STATS_COMMANDS = 256; // the commands stats["last"] lists: a full modern screen (the test tools read it), the JSON bounded
+
 std::string stats_json()
 {
     Summary modern = summary(frame_ms, frame_count, FRAME_RING);
@@ -3235,16 +3799,23 @@ std::string stats_json()
     }
     std::string cmds;
     size_t memory = 0;
-    for (int i = 0; i < command_used && i < 16; ++i) {
+    for (int i = 0; i < command_used && i < STATS_COMMANDS; ++i) {
         const Command& c = command_buffer[i];
         cmds += std::string(i ? "," : "") + "{\"type\":"
-            + q(c.type == hud::CMD_TEXT ? "text" : c.type == hud::CMD_GLYPH ? "glyph" : "rect")
+            + q(c.type == hud::CMD_TEXT ? "text" : c.type == hud::CMD_GLYPH ? "glyph"
+                    : c.type == hud::CMD_CIRCLE ? "circle" : c.type == hud::CMD_ICON ? "icon" : "rect")
             + ",\"x\":" + num(c.x) + ",\"y\":" + num(c.y) + ",\"color\":" + std::to_string(c.color);
         if (c.type == hud::CMD_TEXT) {
             const Style& st = style_slots[c.style].style;
-            cmds += ",\"text\":" + q(std::string(arena + c.text, c.length)) + ",\"font\":" + q(FONTS[st.font])
+            cmds += ",\"text\":" + q(std::string(arena + c.text, c.length)) + ",\"font\":" + q(font_name(st.font))
                 + ",\"size\":" + num(st.size) + ",\"cap\":" + num(st.cap) + ",\"stroke\":" + num(st.stroke)
                 + ",\"fit\":" + (c.fit ? "true" : "false") + ",\"w\":" + num(c.w) + ",\"h\":" + num(c.h);
+        } else if (c.type == hud::CMD_ICON) {
+            static const char* const kinds[] = { "weapon", "blade", "grip", "shield", "armor", "gem", "misc" };
+            cmds += ",\"kind\":" + q(kinds[c.button >= 0 && c.button < 7 ? c.button : 6]) + ",\"sub\":"
+                + q(std::string(arena + c.text, c.length)) + ",\"h\":" + num(c.h);
+        } else if (c.type == hud::CMD_CIRCLE) {
+            cmds += ",\"w\":" + num(c.w) + ",\"h\":" + num(c.h);
         } else if (c.type == hud::CMD_GLYPH) {
             cmds += ",\"button\":" + q(BUTTONS[c.button]) + ",\"w\":" + num(c.w) + ",\"h\":" + num(c.h);
         } else {
@@ -3259,15 +3830,18 @@ std::string stats_json()
         pc_hud_panel_range(&panel_first, &panel_last);
     auto classic_json = [&](const pc_hud_classic_cmd* buffer, int used) {
     std::string classic_cmds;
-    for (int i = 0; i < used && i < 16; ++i) {
+    for (int i = 0; i < used && i < PANEL_SNAPSHOT_MAX; ++i) {
         const pc_hud_classic_cmd& c = buffer[i];
         classic_cmds += std::string(i ? "," : "") + "{\"type\":"
-            + q(CLASSIC_TYPES[c.type >= 0 && c.type <= PC_HUD_CMD_QUAD ? c.type : 0]) + ",\"x\":"
+            + q(c.type == PC_HUD_CMD_INFORMATION ? "information" : c.type == PC_HUD_CMD_MENU_ITEM ? "menu_item" : c.type == PC_HUD_CMD_MENU_ROW ? "menu_row" : c.type == PC_HUD_CMD_MENU_INT ? "menu_int"
+                : c.type == PC_HUD_CMD_STAT_BAR ? "stat_bar" : c.type == PC_HUD_CMD_FONT_TEXT ? "font_text"
+                : CLASSIC_TYPES[c.type >= 0 && c.type <= PC_HUD_CMD_QUAD ? c.type : 0]) + ",\"x\":"
             + std::to_string(c.x) + ",\"y\":" + std::to_string(c.y) + ",\"w\":" + std::to_string(c.w) + ",\"h\":"
             + std::to_string(c.h) + ",\"color\":" + std::to_string(c.color)
-            + (c.type == PC_HUD_CMD_TEXT || c.type == PC_HUD_CMD_TEXT_RAW
+            + (c.type == PC_HUD_CMD_TEXT || c.type == PC_HUD_CMD_TEXT_RAW || c.type == PC_HUD_CMD_MENU_ITEM || c.type == PC_HUD_CMD_INFORMATION
                     ? ",\"text\":" + q(std::string(c.text, (size_t)c.length)) + ",\"font\":" + q(FONTS[c.font])
                         + ",\"align\":" + std::to_string(c.align) + ",\"word\":" + std::to_string(c.a)
+                        + (c.type == PC_HUD_CMD_MENU_ITEM ? ",\"fields\":" + std::to_string(c.b) + ",\"unselectable\":" + std::to_string(c.color) : std::string()) // (colour, invert, scroll, outset)
                     : std::string())
             + "}";
     }
@@ -3313,6 +3887,11 @@ extern "C" int pc_hud_classic_parity_draw(const pc_hud_classic_cmd** out, const 
     return rl::initialized() ? rl::classic_draw(true, why) : -1;
 }
 extern "C" int pc_hud_classic_anchor(void) { return rl::classic_anchor; }
+extern "C" int pc_hud_classic_native_present(int kind)
+{
+    const rl::Claim* claim = rl::owner(kind);
+    return claim && claim->native_present;
+}
 extern "C" int pc_hud_classic_panel(int* cursor, const pc_hud_classic_cmd** out, int* anchor)
 {
     *out = rl::classic_buffer;

@@ -5,6 +5,8 @@
 // Panels: graphics settings (internal resolution, presentation filter,
 // aspect), live game state, and run control (pause, frame step). Settings
 // persist in pc/build/boot/imgui.ini.
+extern "C" double pc_window_ui_present_delta(void) __attribute__((weak));
+extern "C" double pc_window_ui_field_delta(void) __attribute__((weak));
 #include <SDL3/SDL.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -12,6 +14,8 @@
 #include <string.h>
 #include <time.h>
 
+#include "view.h"
+#include "frame_cost.h"
 #include "emissive.h"
 #include "imgui.h"
 #include "imgui_internal.h" /* ClearActiveID (RPC editor_input) */
@@ -20,6 +24,10 @@
 #include "room_editor.h"
 #include "gameplay_walls.h"
 #include "occlusion.h"
+#include "actor_rim.h"
+#include "see_player.h"
+#include "range_disk.h"
+#include "hud_figure.h"
 #include "ui/option_peek.h"
 #include "editor_overlays.h"
 #include "lighting_quality.h"
@@ -38,9 +46,11 @@
 #include "particles_internal.h"
 #include "editor_selection.h"
 #include "camera_stick.h"
+#include <cfloat>
 #include <string>
 #include "fast_travel.h"
 #include "quit_options.h"
+#include "host_thread.h" /* SDL window calls on the window thread, injected events in its queue (T1 W1) */
 #include "ui/ui_shell.h"
 #include "ui/map_frame.h"
 #include "ui/data_frame.h"
@@ -58,21 +68,22 @@ extern "C" int pc_keyboard_replay(SDL_Keycode key); /* boot_controller.c */
 #endif
 
 extern "C" {
-extern int pc_hw_active, pc_hw_scale;
+extern int pc_hw_active, pc_hw_scale, pc_hw_scale_x;
 int pc_hw_set_scale(int scale);
 extern int pc_hw_scale_setting;
 extern int pc_hw_scale_auto; /* gpu_hw.c: internal_resolution auto */
-extern int pc_gl_filter, pc_gl_aspect, pc_gte_widescreen, pc_hw_perspective, pc_gl_show_depth;
-extern int pc_hw_subpixel, pc_hw_interpolate, pc_hw_texture_filter, pc_interp_skeleton,
-    pc_interp_holds, pc_interp_uv, pc_present_rate, pc_present_pacing;
+extern int pc_gl_filter, pc_gl_aspect, pc_hw_perspective, pc_gl_show_depth;
+extern int pc_hw_subpixel, pc_hw_interpolate, pc_hw_texture_filter, pc_present_rate, pc_present_pacing;
 unsigned pc_vsync_count(void);
 unsigned pc_battle_frame_count(void);
 void pc_rpc_set_paused(int paused);
 void pc_rpc_request_step(long vsyncs);
 int pc_rpc_is_paused(void);
+#include "sound_bank.h"
 }
 
 extern "C" void pc_settings_load(void);
+extern "C" bool pc_disc_log_reads; /* project_settings.cpp */
 extern "C" void pc_lua_frame(double dt);        /* pc/src/lua: plugins' frame handlers (ImGui frame open) */
 extern "C" void pc_lua_console_menu_item(void); /* lua_console.cpp */
 extern "C" void pc_lua_console_window(void);
@@ -95,7 +106,6 @@ extern "C" void pc_cutscene_camera_input(void);
 extern "C" void pc_editor_input(void);
 extern "C" void pc_editor_panel(void);
 extern "C" void pc_editor_grid(void);
-extern "C" int pc_hw_screen_copy; /* gpu_hw.c: screen_copy native (1) | ps1 (0) */
 
 static bool active, visible;
 static void register_commands(); /* the command registry: File/Edit/View/Window items, tools, shortcuts */
@@ -151,7 +161,10 @@ static float detect_scale(SDL_Window* window)
     const char* env = getenv("ROOD_UI_SCALE");
     if (env && atof(env) > 0)
         return (float)atof(env);
-    float scale = SDL_GetDisplayContentScale(SDL_GetDisplayForWindow(window));
+    (void)window;
+    pc_window_state st;
+    pc_host_window_state(&st);
+    float scale = st.content_scale;
     if (scale <= 0)
         scale = 1.0f;
     return scale < 1.0f ? 1.0f : scale > 4.0f ? 4.0f : scale;
@@ -167,6 +180,122 @@ static void apply_scale()
     applied_scale = ui_scale;
 }
 
+/* Dear ImGui's SDL3 platform backend makes SDL video calls (cursors, mouse capture, IME, the clipboard): its init and shutdown run
+ * on the window thread (host_thread.c), and its per-frame step (ImGui_ImplSDL3_NewFrame) is replaced by platform_frame below,
+ * which reads the window thread's snapshot and posts what changes. Its event handling (ImGui_ImplSDL3_ProcessEvent) makes no
+ * SDL call for one viewport and stays on the game's thread. */
+struct platform_init_call {
+    SDL_Window* window;
+    SDL_GLContext context;
+    bool ok;
+};
+static void platform_init_now(void* arg)
+{
+    auto* c = (platform_init_call*)arg;
+    c->ok = c->context ? ImGui_ImplSDL3_InitForOpenGL(c->window, c->context) : ImGui_ImplSDL3_InitForVulkan(c->window);
+}
+struct ime_call {
+    SDL_Window* window;
+    bool want, visible;
+    SDL_Rect area;
+    int cursor;
+};
+static SDL_Window* ime_window; /* (the window thread's) the text input the IME placement started, as the backend kept it */
+static void ime_now(void* arg)
+{
+    auto* c = (ime_call*)arg;
+    if (!c->want && ime_window) {
+        SDL_StopTextInput(ime_window);
+        ime_window = nullptr;
+    }
+    if (!c->want || !c->window)
+        return;
+    if (c->visible) {
+        SDL_SetTextInputArea(c->window, &c->area, c->cursor);
+        ime_window = c->window;
+    }
+    if (!SDL_TextInputActive(c->window))
+        SDL_StartTextInput(c->window);
+}
+static void platform_set_ime(ImGuiContext*, ImGuiViewport*, ImGuiPlatformImeData* data)
+{
+    static ime_call last;
+    ime_call c = { overlay_window, data->WantVisible || data->WantTextInput, data->WantVisible,
+        { (int)data->InputPos.x, (int)data->InputPos.y, 1, (int)data->InputLineHeight }, 0 };
+    if (c.want == last.want && c.visible == last.visible && !memcmp(&c.area, &last.area, sizeof c.area))
+        return;
+    last = c;
+    pc_host_window_post(ime_now, &c, sizeof c);
+}
+static const char* platform_get_clipboard(ImGuiContext*)
+{
+    static std::string text;
+    size_t n = pc_host_clipboard(nullptr, 0);
+    text.assign(n + 1, '\0');
+    pc_host_clipboard(&text[0], n + 1);
+    text.resize(n);
+    return text.c_str();
+}
+static void platform_set_clipboard(ImGuiContext*, const char* text) { pc_host_clipboard_set(text); }
+static void open_url_now(void* url) { SDL_OpenURL((const char*)url); }
+static bool platform_open(ImGuiContext*, const char* url)
+{
+    pc_host_window_post(open_url_now, url, strlen(url) + 1);
+    return true;
+}
+static bool platform_init(SDL_Window* window, SDL_GLContext context)
+{
+    platform_init_call c = { window, context, false };
+    pc_host_window_call(platform_init_now, &c);
+    if (!c.ok)
+        return false;
+    ImGuiPlatformIO& pio = ImGui::GetPlatformIO();
+    pio.Platform_SetImeDataFn = platform_set_ime;
+    pio.Platform_GetClipboardTextFn = platform_get_clipboard;
+    pio.Platform_SetClipboardTextFn = platform_set_clipboard;
+    pio.Platform_OpenInShellFn = platform_open;
+    return true;
+}
+/* The mouse captured while a button is held (Windows) or dragged (X11), as the backend did; SDL captures nowhere else. */
+static void capture_now(void* on) { SDL_CaptureMouse(*(bool*)on); }
+static void warp_now(void* xy) { SDL_WarpMouseInWindow(overlay_window, ((float*)xy)[0], ((float*)xy)[1]); }
+static unsigned overlay_window_id()
+{
+    pc_window_state st;
+    pc_host_window_state(&st);
+    return st.window_id;
+}
+extern "C" void pc_window_cursor_want(int system_cursor); /* boot_window.c: -1 none */
+static void platform_frame()
+{
+    ImGuiIO& io = ImGui::GetIO();
+    pc_window_state st;
+    pc_host_window_state(&st);
+    static bool captured;
+    const char* driver = st.video_driver ? st.video_driver : "";
+    bool capture = false;
+    if (!strcmp(driver, "windows"))
+        capture = ImGui::IsAnyMouseDown();
+    else if (!strcmp(driver, "x11")) /* once a drag has begun (a debugger's break leaves no grab behind a click) */
+        for (int b = 0; b < ImGuiMouseButton_COUNT && !capture; b++)
+            capture = ImGui::IsMouseDragging(b, 1.0f);
+    if (capture != captured) {
+        captured = capture;
+        pc_host_window_post(capture_now, &capture, sizeof capture);
+    }
+    if (io.WantSetMousePos && st.keyboard_focus) {
+        float xy[2] = { io.MousePos.x, io.MousePos.y };
+        pc_host_window_post(warp_now, xy, sizeof xy);
+    }
+    if (io.ConfigFlags & ImGuiConfigFlags_NoMouseCursorChange)
+        return;
+    static const SDL_SystemCursor shapes[ImGuiMouseCursor_COUNT] = { SDL_SYSTEM_CURSOR_DEFAULT, SDL_SYSTEM_CURSOR_TEXT,
+        SDL_SYSTEM_CURSOR_MOVE, SDL_SYSTEM_CURSOR_NS_RESIZE, SDL_SYSTEM_CURSOR_EW_RESIZE, SDL_SYSTEM_CURSOR_NESW_RESIZE,
+        SDL_SYSTEM_CURSOR_NWSE_RESIZE, SDL_SYSTEM_CURSOR_POINTER, SDL_SYSTEM_CURSOR_WAIT, SDL_SYSTEM_CURSOR_PROGRESS,
+        SDL_SYSTEM_CURSOR_NOT_ALLOWED };
+    ImGuiMouseCursor cursor = ImGui::GetMouseCursor();
+    pc_window_cursor_want(io.MouseDrawCursor || cursor < 0 || cursor >= ImGuiMouseCursor_COUNT ? -1 : (int)shapes[cursor]);
+}
 extern "C" void pc_overlay_init(SDL_Window* window, SDL_GLContext context)
 {
     IMGUI_CHECKVERSION();
@@ -189,14 +318,14 @@ extern "C" void pc_overlay_init(SDL_Window* window, SDL_GLContext context)
     register_commands();
 #ifdef ROOD_VULKAN
     if (pc_vk_on()) {
-        if (!ImGui_ImplSDL3_InitForVulkan(window) || !pc_vk_overlay_init()) {
+        if (!platform_init(window, nullptr) || !pc_vk_overlay_init()) {
             fprintf(stderr, "[overlay] SDL3/Vulkan backends unavailable\n");
             ImGui::DestroyContext();
             return;
         }
     } else
 #endif
-    if (!ImGui_ImplSDL3_InitForOpenGL(window, context) || !ImGui_ImplOpenGL3_Init("#version 330 core")) {
+    if (!platform_init(window, context) || !ImGui_ImplOpenGL3_Init("#version 330 core")) {
         fprintf(stderr, "[overlay] SDL3/OpenGL3 backends unavailable\n");
         ImGui::DestroyContext();
         return;
@@ -215,12 +344,14 @@ extern "C" void pc_overlay_init(SDL_Window* window, SDL_GLContext context)
  * overlay showed (F1, the editor) is returned for the next library. */
 static void set_visible(bool show);
 extern "C" void pc_vk_overlay_shutdown(void) __attribute__((weak));
+extern "C" void pc_ui_draw_shutdown(void); // ui_draw.cpp
 extern "C" void pc_overlay_shutdown(int* was_visible, int* editor)
 {
     *was_visible = active && visible;
     *editor = active && pc_editor_active();
     if (!active)
         return;
+    pc_ui_draw_shutdown(); // (the modern menus' own draw list: freed with the context it was made against)
 #ifdef ROOD_VULKAN
     if (pc_vk_on()) {
         if (pc_vk_overlay_shutdown)
@@ -228,7 +359,7 @@ extern "C" void pc_overlay_shutdown(int* was_visible, int* editor)
     } else
 #endif
         ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplSDL3_Shutdown();
+    pc_host_window_call([](void*) { ImGui_ImplSDL3_Shutdown(); }, nullptr); /* (its cursors are the window thread's) */
     ImGui::DestroyContext();
     active = visible = relative = false;
     overlay_window = nullptr;
@@ -346,12 +477,12 @@ extern "C" int pc_overlay_input(const char* keys, const char* text, int ctrl, in
         SDL_Event e;
         memset(&e, 0, sizeof e);
         e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
-        e.key.windowID = SDL_GetWindowID(overlay_window);
+        e.key.windowID = overlay_window_id();
         e.key.key = key;
-        e.key.scancode = SDL_GetScancodeFromKey(key, nullptr);
+        e.key.scancode = (SDL_Scancode)pc_host_scancode((int)key);
         e.key.mod = mods;
         e.key.down = down;
-        SDL_PushEvent(&e);
+        pc_host_events_inject(&e);
     };
     if (release)
         for (const auto& m : modifiers)
@@ -403,12 +534,12 @@ extern "C" int pc_overlay_input(const char* keys, const char* text, int ctrl, in
             SDL_Event e;
             memset(&e, 0, sizeof e);
             e.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
-            e.key.windowID = SDL_GetWindowID(overlay_window);
+            e.key.windowID = overlay_window_id();
             e.key.key = key;
-            e.key.scancode = SDL_GetScancodeFromKey(key, nullptr);
+            e.key.scancode = (SDL_Scancode)pc_host_scancode((int)key);
             e.key.mod = mod;
             e.key.down = down != 0;
-            SDL_PushEvent(&e);
+            pc_host_events_inject(&e);
         }
     }
     if (text && *text) {
@@ -417,9 +548,9 @@ extern "C" int pc_overlay_input(const char* keys, const char* text, int ctrl, in
         SDL_Event e;
         memset(&e, 0, sizeof e);
         e.type = SDL_EVENT_TEXT_INPUT;
-        e.text.windowID = SDL_GetWindowID(overlay_window);
+        e.text.windowID = overlay_window_id();
         e.text.text = held;
-        SDL_PushEvent(&e);
+        pc_host_events_inject(&e);
     }
     ImGuiIO& io = ImGui::GetIO();
     char held_names[48] = "";
@@ -441,23 +572,24 @@ static bool shell_text_on; /* text input started for it */
  * opened it (a key bound to Circle, Enter) neither types nor, held, repeats
  * into the field (an auto-repeated Enter would be Done at once). */
 static bool shell_text_armed;
+/* SDL's window calls run on the window thread (host_thread.c). */
+static void text_input_start(void* w) { SDL_StartTextInput(*(SDL_Window**)w); }
+static void text_input_stop(void* w) { SDL_StopTextInput(*(SDL_Window**)w); }
 static void shell_text_input()
 {
     bool want = shell_typing();
     if (want != shell_text_on && overlay_window) {
         if (want)
-            SDL_StartTextInput(overlay_window);
+            pc_host_window_post(text_input_start, &overlay_window, sizeof overlay_window);
         else if (!visible) /* the editor manages it while it shows */
-            SDL_StopTextInput(overlay_window);
+            pc_host_window_post(text_input_stop, &overlay_window, sizeof overlay_window);
         shell_text_on = want;
         shell_text_armed = false;
     }
     if (shell_text_on && !shell_text_armed) {
-        int n = 0;
-        const bool* keys = SDL_GetKeyboardState(&n);
-        bool held = false;
-        for (int i = 0; keys && i < n && !held; ++i)
-            held = keys[i];
+        pc_window_state st;
+        pc_host_window_state(&st);
+        bool held = st.keys_held;
         shell_text_armed = !held;
     }
 }
@@ -470,7 +602,12 @@ extern "C" int pc_overlay_event(const SDL_Event* event)
     ImGuiIO& io = ImGui::GetIO();
     /* Mouse positions in window pixels, as the presenter and editor use. */
     SDL_Event scaled = *event;
-    float density = SDL_GetWindowPixelDensity(overlay_window);
+    pc_window_state st;
+    pc_host_window_state(&st);
+    float density = st.pixel_density;
+    /* The pointer left the window: Dear ImGui's position goes (the backend's frame step did this). */
+    if (event->type == SDL_EVENT_WINDOW_MOUSE_LEAVE)
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
     if (density > 0 && density != 1) {
         if (scaled.type == SDL_EVENT_MOUSE_MOTION)
             scaled.motion.x *= density, scaled.motion.y *= density;
@@ -618,53 +755,83 @@ extern "C" int pc_overlay_event(const SDL_Event* event)
 
 /* Hold the mouse (hidden, relative motion) while the free camera flies, and
  * put the pointer back where the drag began. */
+struct grab_call {
+    bool want, ok;
+    float x, y;
+};
+static void mouse_grab(void* arg)
+{
+    grab_call* g = (grab_call*)arg;
+    g->ok = SDL_SetWindowRelativeMouseMode(overlay_window, g->want);
+    if (!g->want)
+        SDL_WarpMouseInWindow(overlay_window, g->x, g->y);
+}
 static void update_relative_mouse()
 {
     bool want = (!pc_editor_photo_camera() && pc_editor_flying()) || pc_cutscene_camera_flying();
     if (want == relative)
         return;
-    if (want)
-        SDL_GetMouseState(&held_x, &held_y);
-    if (!SDL_SetWindowRelativeMouseMode(overlay_window, want) && want)
+    if (want) {
+        pc_window_state st;
+        pc_host_window_state(&st);
+        held_x = st.mouse_x, held_y = st.mouse_y;
+    }
+    struct grab_call grab = { want, true, held_x, held_y };
+    pc_host_window_call(mouse_grab, &grab); /* (on the window thread) */
+    if (!grab.ok && want)
         return; /* unsupported: fall back to absolute motion */
-    if (!want)
-        SDL_WarpMouseInWindow(overlay_window, held_x, held_y);
     relative = want;
     look_dx = look_dy = 0;
 }
 
 extern "C" void pc_ui_upscale_panel(void);
-/* The Option pages' preview (option_peek.h): while the menu steps aside, a small readout of the
- * focused row and its value at the picture's bottom edge, unobtrusive (no menu chrome). */
-extern "C" int pc_gl_view[4]; /* gl_present.c: the picture's rectangle in the window */
-static void option_peek_readout()
+/* The Option pages' preview readout (option_peek.h), set in the Option page's own row-label typography
+ * (hud_draw.cpp). */
+extern "C" void pc_option_peek_draw(void);
+/* The characters' rim light (actor_rim.c): settings actor_rim_*, RPC actor_rim. */
+static void actor_rim_panel()
 {
-    const char *label, *value;
-    if (!pc_option_peek_text(&label, &value) || pc_gl_view[2] <= 0)
-        return;
-    char text[224];
-    snprintf(text, sizeof text, "%s  %s", label, value);
-    ImDrawList* dl = ImGui::GetForegroundDrawList();
-    float scale = pc_gl_view[3] / 720.0f, size = ImGui::GetFontSize() * (scale * 1.4f > 1.2f ? scale * 1.4f : 1.2f);
-    ImVec2 extent = ImGui::GetFont()->CalcTextSizeA(size, 1e9f, 0, text);
-    float x = pc_gl_view[0] + (pc_gl_view[2] - extent.x) * 0.5f, y = pc_gl_view[1] + pc_gl_view[3] - extent.y - 24 * scale;
-    dl->AddRectFilled(ImVec2(x - 10 * scale, y - 5 * scale), ImVec2(x + extent.x + 10 * scale, y + extent.y + 5 * scale),
-        IM_COL32(10, 10, 12, 150), 4 * scale);
-    dl->AddText(ImGui::GetFont(), size, ImVec2(x, y), IM_COL32(230, 226, 214, 235), text);
+    ImGui::TextWrapped("The game lights a character's edge (the status screen's figure, characters in cutscenes): drawn\n"
+                       "inside the body's outline, on the side and at the width the game's offset copy showed, in its colour.");
+    ImGui::SetNextItemWidth(160);
+    ImGui::SliderFloat("Strength##rim", &pc_actor_rim_strength, 0, 4, "%.2f");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings actor_rim_strength: how much of the game's colour the edge takes (1 its own).");
+    ImGui::SetNextItemWidth(160);
+    ImGui::SliderFloat("Width##rim", &pc_actor_rim_width, 0, 4, "%.2f");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings actor_rim_width: the band's width as a share of the copy's (its offset on screen).");
+    ImGui::SetNextItemWidth(160);
+    ImGui::SliderFloat("Softness##rim", &pc_actor_rim_softness, 0, 1, "%.2f");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings actor_rim_softness: the share of the width its inner edge fades over (0 hard).");
 }
 
 /* Occlusion in play (occlusion.c): its own header in the Graphics tab. */
 static void occlusion_panel()
 {
     /* Occlusion in play (occlusion.c): settings keys occlusion, occlusion_*; RPC occlusion. */
-    static const char* modes[] = { "Off", "Fade", "Fade + silhouettes", "Silhouettes" };
-    ImGui::SetNextItemWidth(160);
-    ImGui::Combo("Mode##occl", &pc_occlusion, modes, 4);
+    bool circle = pc_gameplay_walls == PC_WALLS_CIRCLE;
+    if (ImGui::Checkbox("Fade (Walls: See-through circle)##occl", &circle))
+        pc_gameplay_walls = circle ? PC_WALLS_CIRCLE : PC_WALLS_CLASSIC;
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Settings occlusion: off | fade | fade_silhouette | silhouette.\n"
-                          "Fade: what stands between the camera and a subject (Ashley; in battle the target,\n"
-                          "the action's actors, enemies near her) is dithered away in a soft ellipse around\n"
-                          "the subject while it hides it. Silhouettes: a subject's hidden pixels in a faint tint.");
+        ImGui::SetTooltip("Settings gameplay_walls circle: what stands between the camera and a subject (Ashley; in\n"
+                          "battle the target, the action's actors, enemies near him) fades in a soft ellipse around\n"
+                          "the subject while it hides it.");
+    static const char* modes[] = { "Off", "On" };
+    ImGui::SetNextItemWidth(160);
+    ImGui::Combo("Silhouettes##occl", &pc_occlusion, modes, 2);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings occlusion: off | silhouette. A subject's hidden pixels in a faint tint.");
+    static const char* styles[] = { "Dither", "Soft" };
+    ImGui::SetNextItemWidth(160);
+    ImGui::Combo("Look##occl", &pc_occlusion_style, styles, 2);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings occlusion_style: dither | soft.\n"
+                          "Dither: a share of the pixels left out (a screen door). Soft: real alpha, blended in\n"
+                          "the PS1's order: a subject's hidden pixels over the wall (its colour at the fade's\n"
+                          "share, its tint at the silhouette's strength, both falling off to the ellipse's rim\n"
+                          "over Softness), a prop drawn after a subject over it. Vulkan (OpenGL keeps the dither).");
     ImGui::SetNextItemWidth(160);
     ImGui::SliderFloat("Visibility kept##occl", &pc_occlusion_visibility, 0, 1, "%.2f");
     ImGui::SetNextItemWidth(160);
@@ -680,6 +847,19 @@ static void occlusion_panel()
     static const char* dithers[] = { "Bayer 8x8", "Noise" };
     ImGui::SetNextItemWidth(160);
     ImGui::Combo("Dither##occl", &pc_occlusion_dither, dithers, 2);
+    ImGui::SetNextItemWidth(160);
+    ImGui::SliderFloat("Dither cell (px)##occl", &pc_occlusion_dither_scale, 1, 16, "%.0f");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("occlusion_dither_scale: internal pixels one threshold of the pattern covers.");
+    ImGui::SetNextItemWidth(160);
+    ImGui::SliderFloat("Dither density##occl", &pc_occlusion_dither_density, 0, 2, "%.2f");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("occlusion_dither_density: the share of pixels a fade leaves out (and a silhouette tints) times this.");
+    bool animate = pc_occlusion_dither_animate != 0;
+    if (ImGui::Checkbox("Animated dither##occl", &animate))
+        pc_occlusion_dither_animate = animate;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("occlusion_dither_animate: the pattern moves every game frame (off: fixed to the screen).");
     ImGui::TextUnformatted("Subjects:");
     static const char* kinds[] = { "Ashley", "Target", "Action", "Enemies near" };
     for (int k = 0; k < 4; k++) {
@@ -702,6 +882,8 @@ static void occlusion_panel()
     ImGui::SliderFloat("Silhouette enemies##occl", &pc_occlusion_silhouette_enemy, 0, 1, "%.2f");
     ImGui::SetNextItemWidth(160);
     ImGui::SliderFloat("Silhouette rim##occl", &pc_occlusion_silhouette_rim, 0, 1, "%.2f");
+    ImGui::SetNextItemWidth(160);
+    ImGui::SliderFloat("Silhouette brightness##occl", &pc_occlusion_silhouette_brightness, 0, 4, "%.2f");
     ImGui::ColorEdit3("Tint Ashley##occl", pc_occlusion_tint_ashley, ImGuiColorEditFlags_NoInputs);
     ImGui::SameLine();
     ImGui::ColorEdit3("Tint enemies##occl", pc_occlusion_tint_enemy, ImGuiColorEditFlags_NoInputs);
@@ -778,7 +960,7 @@ static void graphics_panel()
             pc_hw_set_scale(scale);
         if (ImGui::Checkbox("Match window", &match)) // settings internal_resolution auto
             pc_hw_set_scale(match ? 0 : pc_hw_scale_setting);
-        ImGui::Text("Render target %d x %d%s", 1024 * pc_hw_scale, 512 * pc_hw_scale,
+        ImGui::Text("Render target %d x %d%s", 1024 * pc_hw_scale_x, 512 * pc_hw_scale,
             pc_hw_scale != pc_hw_scale_setting ? " (supersampling)" : "");
     } else {
 #ifdef ROOD_VULKAN
@@ -795,11 +977,15 @@ static void graphics_panel()
                           "true supersampling: Lighting quality > Display > Supersampling");
     static const char* aspects[] = { "Native aspect", "Stretch to window", "Integer scale" };
     ImGui::Combo("Aspect", &pc_gl_aspect, aspects, 3);
-    bool widescreen = pc_gte_widescreen != 0;
-    if (ImGui::Checkbox("Widescreen 16:9 (Hor+)", &widescreen))
-        pc_gte_widescreen = widescreen;
-    if (pc_gte_widescreen)
-        ImGui::TextDisabled("3D widens via the GTE; 2D stays 4:3 shaped (hardware path)");
+    static const char* views[] = { "4:3", "16:9", "Auto (window)", "Custom ratio" };
+    ImGui::Combo("Picture shape", &pc_view_mode, views, 4);
+    if (pc_view_mode == 3) {
+        ImGui::SliderFloat("Ratio (w / h)", &pc_view_ratio, 4.0f / 3.0f, 4.0f, "%.3f");
+    }
+    ImGui::SliderFloat("Narrowest shape", &pc_view_aspect_min, 1.3333f, 2.0f, "%.3f");
+    ImGui::SliderFloat("Widest shape", &pc_view_aspect_max, 1.7778f, 4.0f, "%.3f");
+    if (pc_view_n())
+        ImGui::TextDisabled("Hor+: %.3f wide, the 3D view widens by %d px a side (settings view_aspect, view_aspect_min / max)", pc_view_aspect(), pc_view_margin_now());
     if (pc_hw_active) {
         bool subpixel = pc_hw_subpixel != 0;
         if (ImGui::Checkbox("Sub-pixel precision (no vertex jitter)", &subpixel))
@@ -808,23 +994,7 @@ static void graphics_panel()
         if (ImGui::Checkbox("Frame interpolation (60 fps motion)", &interpolate))
             pc_hw_interpolate = interpolate;
         if (pc_hw_interpolate) {
-            bool skeleton = pc_interp_skeleton != 0;
             ImGui::Indent();
-            if (ImGui::Checkbox("Rotation-aware character in-betweens", &skeleton))
-                pc_interp_skeleton = skeleton;
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Bones turn on arcs through the skeleton (weapons stay in the hand);\n"
-                                  "off: linear matrix blending (fast swings shrink limbs)");
-            bool holds = pc_interp_holds != 0;
-            if (ImGui::Checkbox("Smooth held poses", &holds))
-                pc_interp_holds = holds;
-            ImGui::SetNextItemWidth(120);
-            ImGui::Combo("Texture scrolls", &pc_interp_uv, "Step\0Between frames\0Smooth\0");
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Room texture scrolls (the save point's sigil):\n"
-                                  "Step: with the game's frames; Between frames: drawn partway between\n"
-                                  "them, every game frame exact; Smooth: a constant speed through the\n"
-                                  "frames an effect holds between its steps");
             ImGui::SetNextItemWidth(120);
             ImGui::SliderInt("Images per vsync", &pc_present_rate, 0, 8, pc_present_rate ? "%d" : "match display");
             if (ImGui::IsItemHovered())
@@ -871,17 +1041,296 @@ static void graphics_panel()
             }
         }
         {
-            bool native = pc_hw_screen_copy != 0;
-            if (ImGui::Checkbox("Screen copies at the target's resolution", &native))
-                pc_hw_screen_copy = native;
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Sprites that sample a frame buffer (the menus' blend with the previous screen, the feathers\n"
-                                  "and rows they darken, the afterimage) read it at the render target's resolution. Off: the\n"
-                                  "PS1's own (a PS1-resolution copy, blocky). Settings key screen_copy (native | ps1).");
+            extern float pc_ui_glide_curve, pc_ui_glide_max;
+            extern int pc_native_sphere; /* draw_items.c */
+            {
+                extern int pc_ui_modern_phases; /* project_settings.cpp */
+                ImGui::SetNextItemWidth(120);
+                if (ImGui::SliderInt("Modern UI phases", &pc_ui_modern_phases, 0, 8, pc_ui_modern_phases ? "%d" : "auto"))
+                    pc_ui_modern_phases = pc_ui_modern_phases == 1 ? 2 : pc_ui_modern_phases; // (0 auto, else 2 to 8)
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Times a game field the modern menus are drawn again between two builds (auto: two for each image\n"
+                                      "a vsync can show, at most 8). Settings key ui_modern_phases.");
+            }
+            {
+                bool sphere = pc_native_sphere != 0;
+                if (ImGui::Checkbox("Targeting sphere", &sphere))
+                    pc_native_sphere = sphere;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The battle targeting sphere is a wire object built from the game's state: it turns, opens and follows the camera at the display's rate.\nOff: the game's lines, once per game frame. Settings key native_sphere.");
+                ImGui::SetNextItemWidth(120);
+                ImGui::Combo("Range disk", &pc_range_disk, "Classic\0Decal\0");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The filled floor circle of the battle targeting sphere.\nClassic: the game's rows of lines, cut by the collision map's tiles (and the only one on OpenGL).\nDecal: one disk the renderer paints on the scene, clipped only by what is there. Settings key range_disk.");
+                if (pc_range_disk) {
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(120);
+                    ImGui::ColorEdit3("Disk colour", pc_range_disk_color, ImGuiColorEditFlags_NoInputs);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Top", &pc_range_disk_top, 0.0f, 1.0f, "%.2f");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Bottom", &pc_range_disk_bottom, 0.0f, 1.0f, "%.2f");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("The disk's strength down the picture (added to the scene): the game's is 0 at the top to 0.44 at the bottom. Settings keys range_disk_top, range_disk_bottom.");
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Rim", &pc_range_disk_rim, 0.1f, 8.0f, "%.1f px");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Above plane", &pc_range_disk_above, 0.0f, 256.0f, "%.0f");
+                    ImGui::SliderFloat("Below plane", &pc_range_disk_below, 64.0f, 2048.0f, "%.0f");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Band fade", &pc_range_disk_soft, 1.0f, 256.0f, "%.0f");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Floor up to this far (world units) above the circle's plane still takes the disk, fading out over the fade; the sheet itself passes over anything lower. Settings keys range_disk_above, range_disk_below (the sheet is dropped over a deeper drop), range_disk_soft.");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Up-facing", &pc_range_disk_up, 0.0f, 0.7f, "%.2f");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("How far a surface must face up (the y of its normal) to be painted: walls and the sides of characters are not. Settings key range_disk_up.");
+                }
+                ImGui::SetNextItemWidth(120);
+                ImGui::Combo("HUD figure", &pc_hud_figure_mode, "Auto\0Sprite\0Model\0");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Ashley's body-part figure of the battle HUD.\nSprite: the game's five limb sprites. Model: his shaded model, each part tinted by its condition (Vulkan only).\nAuto: the model with the modern menus on. Takes effect at once. Settings key hud_figure.");
+                if (pc_hud_figure_mode != PC_FIGURE_SPRITE) {
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat2("Pose (animation, frame)", pc_hud_figure_pose, 0.0f, 250.0f, "%.0f");
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Turn", &pc_hud_figure_view[0], -180.0f, 180.0f, "%.0f deg");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Tilt", &pc_hud_figure_view[1], -45.0f, 45.0f, "%.0f deg");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Size", &pc_hud_figure_view[2], 0.5f, 1.5f, "%.2f");
+                    ImGui::SetNextItemWidth(140);
+                    ImGui::SliderFloat2("Offset", pc_hud_figure_offset, -16.0f, 16.0f, "%.1f px");
+                    ImGui::SetNextItemWidth(140);
+                    ImGui::SliderFloat3("Key (az, el, strength)", pc_hud_figure_key, -180.0f, 180.0f, "%.2f");
+                    ImGui::SetNextItemWidth(140);
+                    ImGui::SliderFloat3("Fill (az, el, strength)", pc_hud_figure_fill, -180.0f, 180.0f, "%.2f");
+                    ImGui::ColorEdit3("Fill colour", pc_hud_figure_fill_color, ImGuiColorEditFlags_NoInputs);
+                    ImGui::SetNextItemWidth(140);
+                    ImGui::SliderFloat2("Rim (strength, sharpness)", pc_hud_figure_rim, 0.0f, 8.0f, "%.2f");
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Ambient", &pc_hud_figure_ambient, 0.0f, 1.0f, "%.2f");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Wrap", &pc_hud_figure_wrap, 0.0f, 1.0f, "%.2f");
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Saturation", &pc_hud_figure_saturation, 0.0f, 2.0f, "%.2f");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Brightness", &pc_hud_figure_brightness, 0.2f, 1.5f, "%.2f");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Soft edge", &pc_hud_figure_edge, 0.0f, 4.0f, "%.1f px");
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Outline", &pc_hud_figure_outline, 0.0f, 4.0f, "%.2f game px");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("The outline round the figure's silhouette: its width in game pixels (0 off). Settings keys hud_figure_outline, hud_figure_outline_color.");
+                    ImGui::SameLine();
+                    ImGui::ColorEdit3("Outline colour", pc_hud_figure_outline_color, ImGuiColorEditFlags_NoInputs);
+                    ImGui::SameLine();
+                    ImGui::SetNextItemWidth(100);
+                    ImGui::SliderFloat("Hem", &pc_hud_figure_hem, 0.4f, 0.9f, "%.2f");
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Settings keys hud_figure_pose, _view, _offset, _key, _fill, _fill_color, _rim, _ambient, _wrap, _saturation, _brightness, _edge, _outline, _outline_color, _hem, _bones (the limb each bone moves), _color_critical .. _color_excellent.");
+                }
+                extern float pc_sky_dome_scale, pc_sky_dome_lift; /* draw_items.c */
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Sky dome size", &pc_sky_dome_scale, 0.25f, 4.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The gradient sky is a dome the renderer draws about the eye: its size (1: the game's, the horizon where the game puts it).\nSettings key sky_dome_scale.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Sky dome lift", &pc_sky_dome_lift, -120.0f, 120.0f, "%.0f px");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Screen pixels the gradient sky is moved down (0: the game's). Settings key sky_dome_lift.");
+                extern float pc_weather_density, pc_weather_size, pc_weather_brightness; /* draw_items.c */
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Weather density", &pc_weather_density, 0.0f, 1.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The share of the weather's sparkles the renderer draws (1: all, as the game did). Settings key weather_density.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Weather size", &pc_weather_size, 0.5f, 4.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The size of each sparkle (1: the game's). Settings key weather_size.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Weather brightness", &pc_weather_brightness, 0.0f, 2.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The sparkles' brightness (1: the game's). Settings key weather_brightness.");
+                extern float pc_effect_brightness; /* draw_items.c (prim_native.inc) */
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Effect brightness", &pc_effect_brightness, 0.0f, 2.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The colour of the spells' and abilities' rings, grids, trails and surfaces, drawn as primitives (1: as the game built them). Settings key effect_brightness.");
+                extern int pc_effect_hidden_by_surfaces; /* effect_native.c */
+                bool effects_hidden = pc_effect_hidden_by_surfaces != 0;
+                if (ImGui::Checkbox("Effects hidden by surfaces", &effects_hidden))
+                    pc_effect_hidden_by_surfaces = effects_hidden ? 1 : 0;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Rings, grids, trails and surfaces of spells hidden behind nearer walls and floors (off: the game's, which drew them over everything its table put them before). Settings key effect_hidden_by_surfaces.");
+                extern float pc_weather_box_size, pc_weather_box_density, pc_weather_box_fade; /* draw_items.c */
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Weather box size", &pc_weather_box_size, 2048.0f, 32768.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The box of rain, snow and streaks about a free camera (photo mode, the editor): its edge in world units. Settings key weather_box_size.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Weather box density", &pc_weather_box_density, 0.0f, 4.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The box's density per volume as a multiple of the game's at the game's camera (1: the same). Settings key weather_box_density.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Weather box fade", &pc_weather_box_fade, 1.0f, 60.0f, "%.0f frames");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Frames the game's particles take to give way to the box's when a free camera starts, and back. Settings key weather_box_fade.");
+                extern int pc_bubble_shadow_dx, pc_bubble_shadow_dy, pc_bubble_shadow_color, pc_bubble_outline_color, pc_bubble_outline_width; /* draw_items.c */
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderInt("Bubble shadow x", &pc_bubble_shadow_dx, -12, 12, "%d px");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("How far the talk bubbles' shadows lie to the right of the bubble (2: the game's). Settings key bubble_shadow_dx.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderInt("Bubble shadow y", &pc_bubble_shadow_dy, -12, 12, "%d px");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("How far the talk bubbles' shadows lie below the bubble (2: the game's). Settings key bubble_shadow_dy.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderInt("Bubble outline width", &pc_bubble_outline_width, 1, 6, "%d px");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The width of the lines round the talk bubbles' shadows (1: the game's lines). Settings key bubble_outline_width.");
+                for (int* colour : { &pc_bubble_shadow_color, &pc_bubble_outline_color }) {
+                    float rgb[3] = { (float)((*colour >> 16) & 255) / 255.0f, (float)((*colour >> 8) & 255) / 255.0f, (float)(*colour & 255) / 255.0f };
+                    ImGui::SetNextItemWidth(120);
+                    if (ImGui::ColorEdit3(colour == &pc_bubble_shadow_color ? "Bubble shadow" : "Bubble outline", rgb, ImGuiColorEditFlags_NoInputs))
+                        *colour = (int)(rgb[0] * 255.0f + 0.5f) << 16 | (int)(rgb[1] * 255.0f + 0.5f) << 8 | (int)(rgb[2] * 255.0f + 0.5f);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip(colour == &pc_bubble_shadow_color ? "The talk bubbles' shadow colour (black: the game's). Settings key bubble_shadow_color."
+                                                                            : "The colour of the lines round the talk bubbles' shadows (black: the game's). Settings key bubble_outline_color.");
+                    ImGui::SameLine();
+                }
+                ImGui::NewLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Hand glide curve", &pc_ui_glide_curve, 1.0f, 4.0f, "%.1f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("The exponent of the glide's ease-out (1 linear). Settings key ui_glide_curve.");
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Farthest glide", &pc_ui_glide_max, 0.0f, 320.0f, "%.0f px");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("A hand that moves farther than this in a game frame jumps. Settings key ui_glide_max.");
+            }
         }
-        extern int pc_screen_owner, pc_screen_owner_fill[3]; /* screen_owner.c */
+        {
+            extern int pc_load_screen; /* project_settings.cpp */
+            extern float pc_load_screen_delay;
+            static const char* screens[] = { "Auto", "Always" };
+            ImGui::SetNextItemWidth(120);
+            ImGui::Combo("NOW LOADING", &pc_load_screen, screens, 2);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Auto: a load finishes as soon as its work is done and the picture appears only when it\n"
+                                  "takes longer than the delay. Always: the original picture and waits.\n"
+                                  "Settings key load_screen.");
+            if (pc_load_screen == 0) {
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(100);
+                ImGui::SliderFloat("Delay (s)", &pc_load_screen_delay, 0.0f, 5.0f, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("How long a load runs before the picture shows. Settings key load_screen_delay.");
+            }
+        }
+        {
+            extern int pc_pause_unfocused; /* project_settings.cpp */
+            bool pause_unfocused = pc_pause_unfocused != 0;
+            if (ImGui::Checkbox("Pause when unfocused", &pause_unfocused))
+                pc_pause_unfocused = pause_unfocused;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The game stands still, its sound stopped, while its window does not have the focus.\n"
+                                  "Settings key pause_unfocused. Test windows (ROOD_WINDOW_NOFOCUS) never pause.");
+        }
+        {
+            extern int pc_title_menu_panel, pc_title_menu_feather; /* project_settings.cpp */
+            bool soft = pc_title_menu_panel != 0;
+            if (ImGui::Checkbox("Title menu: dim panel", &soft))
+                pc_title_menu_panel = soft;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Behind the title menu's labels: the original's darker panel (on, soft) or the plain backdrop (off, clear).\n"
+                                  "Read when the menu comes in. Settings key title_menu_panel.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderInt("Title menu: panel feather (px)", &pc_title_menu_feather, 0, 64);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("How far the dim panel's edges fade into the backdrop, in game pixels. Settings key title_menu_feather.");
+        }
+        ImGui::Checkbox("Log disc reads", &pc_disc_log_reads);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Log each asset read to stderr. Settings key disc_log_reads.");
+        {
+            extern int pc_movie_filter; /* project_settings.cpp */
+            static const char* filters[] = { "Nearest", "Bilinear" };
+            ImGui::SetNextItemWidth(120);
+            ImGui::Combo("Intro movie filter", &pc_movie_filter, filters, 2);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("How the intro movie's 320x224 picture is sampled. Nearest: the original's hard pixels.\nSettings key movie_filter.");
+        }
+        {
+            static const char* scales[] = { "Fit", "Fill" };
+            ImGui::SetNextItemWidth(120);
+            extern int pc_movie_scale;
+            ImGui::Combo("Intro movie scaling", &pc_movie_scale, scales, 2);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Fit keeps the movie's picture in view. Fill crops the movie to the game view.\nSettings key movie_scale.");
+        }
+        if (ImGui::TreeNode("Text boxes' band (INFORMATION, CAUTION, scene messages)")) {
+            extern float pc_info_box_feather_min, pc_info_box_feather_max, pc_info_box_alpha_near, pc_info_box_alpha_far, pc_info_box_cover, /* project_settings.cpp */
+                pc_info_box_inset, pc_info_box_body_indent, pc_info_box_header_dy, pc_info_box_body_dy;
+            ImGui::SliderFloat("Feather, least", &pc_info_box_feather_min, 1.0f, 48.0f, "%.1f lines");
+            ImGui::SliderFloat("Feather, greatest", &pc_info_box_feather_max, 1.0f, 48.0f, "%.1f lines");
+            ImGui::SliderFloat("Opacity at the near end", &pc_info_box_alpha_near, 0.0f, 1.0f, "%.2f");
+            ImGui::SliderFloat("Opacity at the far end", &pc_info_box_alpha_far, 0.0f, 1.0f, "%.2f");
+            ImGui::SliderFloat("Header inset", &pc_info_box_inset, 0.0f, 64.0f, "%.1f px");
+            ImGui::SliderFloat("Body indent", &pc_info_box_body_indent, 0.0f, 64.0f, "%.1f px");
+            ImGui::SliderFloat("Header height", &pc_info_box_header_dy, -32.0f, 16.0f, "%.1f px");
+            ImGui::SliderFloat("Text height", &pc_info_box_body_dy, -16.0f, 32.0f, "%.1f px");
+            ImGui::SliderFloat("Coverage past the sides", &pc_info_box_cover, 0.0f, 512.0f, "%.0f px");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("One layout for the band, its fading edge and the header, in game pixels (the viewport's height / 240):\n"
+                                  "settings keys info_box_feather_min, info_box_feather_max, info_box_alpha_near, info_box_alpha_far,\n"
+                                  "info_box_inset, info_box_body_indent, info_box_header_dy, info_box_body_dy, info_box_cover.");
+            ImGui::TreePop();
+        }
         extern int pc_menu_slide; /* gpu_hw.c */
         extern float pc_menu_end_fade, pc_menu_end_fade_length; /* gpu_hw.c */
+        ImGui::SliderFloat("Option preview: dim fade", &pc_ui_preview_fade, 0.0f, 2.0f, "%.2f s");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Holding Square on an Option row that offers a preview fades the room's own menu dim (the game scales\n"
+                              "its palettes down while a menu is open) out over this long, and back in on release. 0: at once.\n"
+                              "Settings key ui_preview_fade; RPC settings {apply: \"ui_preview_fade 0.5\"}.");
+        ImGui::SliderFloat("Option preview: label height", &pc_option_peek_classic_cap, 4.0f, 16.0f, "%.1f px");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The classic look's preview readout (the row's name and value in the menu font): its capitals'\n"
+                              "height in PS1 pixels until ui_text has measured the game's own menu capitals (and with\n"
+                              "ui_text original). Settings key ui_preview_label_cap.");
+        ImGui::SliderFloat("Option preview: label margin", &pc_option_peek_classic_margin, 0.0f, 60.0f, "%.0f px");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("The readout's baseline above the picture's bottom, in the game's pixels.\n"
+                              "Settings key ui_preview_label_margin.");
+        {
+            float rgb[3] = { pc_option_peek_classic_rgb[0] / 255.0f, pc_option_peek_classic_rgb[1] / 255.0f,
+                pc_option_peek_classic_rgb[2] / 255.0f };
+            if (ImGui::ColorEdit3("Option preview: label colour", rgb, ImGuiColorEditFlags_NoInputs))
+                for (int c = 0; c < 3; c++)
+                    pc_option_peek_classic_rgb[c] = (int)(rgb[c] * 255.0f + 0.5f);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("The readout's colour (the game's menu text). Settings key ui_preview_label_color.");
+        }
         ImGui::SliderFloat("Menu list end rows: fade", &pc_menu_end_fade, 0.0f, 1.0f, "%.2f");
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("The top and bottom row of a menu list that goes on fade out toward the list's edge: the row is drawn\n"
@@ -891,7 +1340,7 @@ static void graphics_panel()
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("The lines (of 240) over which the end row fades out; the row is 12 high, so past 12 it does not\n"
                               "reach nothing. Settings key menu_end_fade_length.");
-        if (pc_gte_widescreen) {
+        if (pc_view_n()) {
             bool slide = pc_menu_slide != 0;
             if (ImGui::Checkbox("16:9: menus slide in from the view's edges", &slide))
                 pc_menu_slide = slide;
@@ -900,11 +1349,10 @@ static void graphics_panel()
                                   "16:9 view's own edge. Off: the original's clip, so they appear from the 4:3 screen's edge.\n"
                                   "Settings key menu_slide.");
             bool owner = pc_screen_owner != 0;
-            if (ImGui::Checkbox("16:9: a full 2D screen clears the view's sides", &owner))
+            if (ImGui::Checkbox("Fullscreen artwork mattes", &owner))
                 pc_screen_owner = owner;
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("When opaque 2D (a picture in tiles: Game Over, a GIM image) covers the whole 4:3 screen, the\n"
-                                  "scene behind it no longer shows in the 16:9 view's sides. Off: the sides keep what was drawn.");
+                ImGui::SetTooltip("Fill the sides when fullscreen artwork declares a matte.");
             if (pc_screen_owner) {
                 ImGui::SameLine();
                 float fill[3] = { pc_screen_owner_fill[0] / 255.0f, pc_screen_owner_fill[1] / 255.0f, pc_screen_owner_fill[2] / 255.0f };
@@ -918,50 +1366,186 @@ static void graphics_panel()
         if (ImGui::Checkbox("Perspective-correct textures", &perspective))
             pc_hw_perspective = perspective;
         {
-            /* Cutaway walls in gameplay (gameplay_walls.c). */
-            static const char* walls[] = { "Original", "Smart" };
-            int mode = pc_gameplay_walls ? 1 : 0;
-            ImGui::SetNextItemWidth(120);
-            if (ImGui::Combo("Cutaway walls", &mode, walls, 2))
-                pc_gameplay_walls = mode;
+            /* Cutaway walls in gameplay: the choice (gameplay_walls) and wall pieces (gameplay_walls.c). */
+            static const char* walls[] = { "Classic", "Cut whole walls", "Fade whole walls", "Hole around Ashley",
+                "See-through circle" };
+            ImGui::SetNextItemWidth(160);
+            ImGui::Combo("Walls##walls", &pc_gameplay_walls, walls, PC_WALLS_MODES);
             if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("Original: the game hides every wall facing the camera's side, as on the PS1\n"
-                                  "(in rooms that are not a box this leaves black void and invisible walls).\n"
-                                  "Smart: such walls are drawn unless they stand between the camera and Ashley\n"
-                                  "(or the battle target) or cover the room in front of her; they fade in and out.\n"
-                                  "Cutscenes keep the original. Settings key gameplay_walls.");
-            if (pc_gameplay_walls) {
-                ImGui::SameLine();
-                bool ghost = pc_gameplay_walls_ghost != 0;
-                if (ImGui::Checkbox("Ghost walls in the way", &ghost))
-                    pc_gameplay_walls_ghost = ghost;
+                ImGui::SetTooltip("Settings gameplay_walls: classic | cut | fade | hole | circle. Classic: the game's own\n"
+                                  "cutaway at the angle below. Cut / fade: wall pieces in the way are cut or fade whole\n"
+                                  "(the sliders below). Hole: the Hole around Ashley. Circle: occlusion's fade.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Cutaway angle##walls", &pc_gameplay_walls_angle, 0, 45, "%.1f deg");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_angle: how near head-on the camera must look at a wall\n"
+                                  "the game cuts away before it is cut when near the line to Ashley. 45: the game's\n"
+                                  "own arcs; smaller keeps such a wall until the camera looks nearer straight at it;\n"
+                                  "0: only walls hiding Ashley go. A wall is cut only while it is in the way, and\n"
+                                  "whole (its ledges, frames and top with it).");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Clearance around Ashley##walls", &pc_gameplay_walls_radius, 0, 256, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_radius: world units around Ashley's body (and the battle\n"
+                                  "target, the enemies near him) a wall in front of him must keep clear of to stay.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Near the camera##walls", &pc_gameplay_walls_near, 0, 1024, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_near: world units from the camera. A wall the angle keeps\n"
+                                  "is cut too while a part of it this near covers Ashley or the screen's middle\n"
+                                  "(zoomed in: a wall top or beam over the view). 0: off.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Play space radius##walls", &pc_gameplay_walls_play_radius, 0, 2048, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_play_radius: world units around Ashley's feet. The floor\n"
+                                  "within it is the play space; a wall the game cuts that hides a share of it\n"
+                                  "(below) is cut even when it does not cover Ashley. 0: off.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Play space share##walls", &pc_gameplay_walls_play_share, 0, 0.5f, "%.2f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_play_share: the share of the play space in view a wall\n"
+                                  "the game cuts may hide and stay. Smaller cuts more eagerly.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Mount distance##walls", &pc_gameplay_walls_mount_distance, 0, 128, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_mount_distance: world units. A small piece (a lantern, saws\n"
+                                  "on a rack) this near a larger wall, standing on nothing, hangs on it and goes with it:\n"
+                                  "cut or faded with its piece, or gone while a never-cut wall looks away.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Mount size##walls", &pc_gameplay_walls_mount_size, 0, 1024, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_mount_size: world units, the largest a mount may be across.\n"
+                                  "0: nothing hangs on walls.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderFloat("Mount gap##walls", &pc_gameplay_walls_mount_gap, 0, 64, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_mount_gap: world units. A piece with a surface this near\n"
+                                  "below its lowest points stands on it (furniture) and is never a mount.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderInt("Outside shade##walls", &pc_gameplay_walls_outside_shade, 0, 64);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_outside_shade: a wall the game cuts but which stays (out of\n"
+                                  "the way) never draws its outside: polygons whose vertex colours are all this dark\n"
+                                  "or darker (the rooms bake the outside at 12..15). It shows its inside instead.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderInt("Fade out (frames)##walls", &pc_gameplay_walls_fade_out, 1, 30);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_fade_out: game frames a wall takes to fade out\n"
+                                  "when it gets in the way.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderInt("Fade in (frames)##walls", &pc_gameplay_walls_fade_in, 1, 30);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_fade_in: game frames a wall takes to come back.");
+            ImGui::SetNextItemWidth(120);
+            ImGui::SliderInt("Clear before back (frames)##walls", &pc_gameplay_walls_clear, 1, 60);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings gameplay_walls_clear: game frames a wall must stay clear of a\n"
+                                  "slightly wider region before it stops counting as in the way (no flicker).");
+            /* See-through cut walls (gameplay_walls fade, gameplay_walls_see_*; Vulkan). */
+            if (pc_gameplay_walls == PC_WALLS_FADE) {
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Window radius##walls", &pc_gameplay_walls_see_radius, 0, 512, "%.0f");
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Walls in the way stay as a dithered ghost with their edges (opacity below)\n"
-                                      "instead of being left out.");
-                if (pc_gameplay_walls_ghost) {
+                    ImGui::SetTooltip("Settings gameplay_walls_see_radius: world units around Ashley's body (feet to\n"
+                                      "head) at his distance; the window keeps that size on the screen.");
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Window edge##walls", &pc_gameplay_walls_see_softness, 0.01f, 1, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Settings gameplay_walls_see_softness: the share of the radius the edge fades over.");
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Wall opacity##walls", &pc_gameplay_walls_see_opacity, 0, 1, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Settings gameplay_walls_see_opacity: the wall in the window's middle (0 a hole).");
+                ImGui::SetNextItemWidth(120);
+                ImGui::SliderFloat("Whole wall opacity##walls", &pc_gameplay_walls_see_whole, 0, 1, "%.2f");
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Settings gameplay_walls_see_whole: a wall in the way fades whole to this\n"
+                                      "(the window around Ashley goes further, to the opacity above). 1: only the window.");
+                static const char* looks[] = { "Soft", "Dither" };
+                int look = pc_gameplay_walls_see_style ? 1 : 0;
+                ImGui::SetNextItemWidth(120);
+                if (ImGui::Combo("Window look##walls", &look, looks, 2))
+                    pc_gameplay_walls_see_style = look;
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Settings gameplay_walls_see_style: soft (blended, lit as what is beneath) or\n"
+                                      "dither (a share of the wall's pixels kept, exact G-buffer).");
+                if (pc_gameplay_walls_see_style) {
                     ImGui::SetNextItemWidth(120);
-                    ImGui::SliderFloat("Ghost opacity##walls", &pc_gameplay_walls_opacity, 0, 0.9f, "%.2f");
+                    ImGui::SliderFloat("Dither cell##walls", &pc_gameplay_walls_see_dither_scale, 1, 16, "%.0f px");
+                    bool noise = pc_gameplay_walls_see_dither_noise != 0;
+                    if (ImGui::Checkbox("Noise dither##walls", &noise))
+                        pc_gameplay_walls_see_dither_noise = noise;
                 }
-                ImGui::SetNextItemWidth(120);
-                ImGui::SliderFloat("Clearance around Ashley", &pc_gameplay_walls_radius, 0, 256, "%.0f");
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("World units around Ashley's body (and the battle target) that a wall must\n"
-                                      "keep clear of to be drawn.");
-                ImGui::SetNextItemWidth(120);
-                ImGui::SliderInt("Fade out (frames)##walls", &pc_gameplay_walls_fade_out, 1, 30);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Settings gameplay_walls_fade_out: game frames a wall takes to fade out\n"
-                                      "when it gets in the way.");
-                ImGui::SetNextItemWidth(120);
-                ImGui::SliderInt("Fade in (frames)##walls", &pc_gameplay_walls_fade_in, 1, 30);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Settings gameplay_walls_fade_in: game frames a wall takes to come back.");
-                ImGui::SetNextItemWidth(120);
-                ImGui::SliderInt("Clear before back (frames)##walls", &pc_gameplay_walls_clear, 1, 60);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("Settings gameplay_walls_clear: game frames a wall must stay clear of a\n"
-                                      "slightly wider region before it stops counting as in the way (no flicker).");
+                bool enemies = pc_gameplay_walls_see_enemies != 0;
+                if (ImGui::Checkbox("Enemy windows##walls", &enemies))
+                    pc_gameplay_walls_see_enemies = enemies;
             }
+        }
+        /* Seeing Ashley through walls (see_player.c: settings see_player, see_player_*; RPC graphics and see_player;
+         * Lua rood.settings). */
+        if (ImGui::TreeNode("Hole around Ashley")) {
+            static const char* modes[] = { "Off", "Auto (cameras that ask)" };
+            ImGui::SetNextItemWidth(160);
+            ImGui::Combo("Other cameras##hole", &pc_see_player, modes, 2);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player: off | auto. Room surfaces in a tube from the eye to Ashley's\n"
+                                  "chest, nearer than him and above the floor he stands on, are cut with a soft edge:\n"
+                                  "with every camera while Walls is Hole around Ashley (gameplay_walls hole); auto: also\n"
+                                  "while a camera that asks for it draws the view (the third-person camera). Vulkan;\n"
+                                  "never in events or photo mode.");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Radius##hole", &pc_see_player_radius, 0, 400, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_radius: the tube's radius at his chest, world units (Ashley is about 150 tall).");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Taper##hole", &pc_see_player_taper, 0, 1, "%.2f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_taper: how the tube narrows toward the eye; 0 a cylinder,\n"
+                                  "1 a cone from the eye (the same circle on the screen however near the surface).");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Behind by##hole", &pc_see_player_behind, -300, 300, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_behind: world units his chest must stand behind a surface's plane\n"
+                                  "for it to be cut (a wall he leans on, the floor, a side beside him stay).");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Edge softness##hole", &pc_see_player_softness, 0.01f, 1, "%.2f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_softness: the share of the radius the edge fades over (the cut's\n"
+                                  "end in front of him fades over the same length).");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Opacity##hole", &pc_see_player_opacity, 0, 1, "%.2f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_opacity: what is left of a cut surface in the middle (0 a hole).");
+            static const char* looks[] = { "Soft", "Dither" };
+            int look = pc_see_player_style ? 1 : 0;
+            ImGui::SetNextItemWidth(160);
+            if (ImGui::Combo("Edge look##hole", &look, looks, 2))
+                pc_see_player_style = look;
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_style: soft (the cut surface blended back over what it hid toward\n"
+                                  "the edge, lit as what is beneath) or dither (a share of its pixels kept).");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Aim height##hole", &pc_see_player_height, 0, 300, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_height: the tube's far end above his feet, world units (his chest).");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Floor cutoff##hole", &pc_see_player_floor, -200, 300, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_floor: nothing lower than this above his feet is cut (the floor he\n"
+                                  "stands on and anything lower stays), world units.");
+            ImGui::SetNextItemWidth(160);
+            ImGui::SliderFloat("Stops before him##hole", &pc_see_player_stop, -200, 400, "%.0f");
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("Settings see_player_stop: the cut ends this far in front of his chest along the tube,\n"
+                                  "world units (what stands at or behind him stays).");
+            if (pc_see_player_style) {
+                ImGui::SetNextItemWidth(160);
+                ImGui::SliderFloat("Dither cell##hole", &pc_see_player_dither_scale, 1, 16, "%.0f px");
+                bool noise = pc_see_player_dither_noise != 0;
+                if (ImGui::Checkbox("Noise dither##hole", &noise))
+                    pc_see_player_dither_noise = noise;
+            }
+            ImGui::TreePop();
         }
         bool order = pc_native_actor_order != 0;
         if (ImGui::Checkbox("PS1 order within a model", &order))
@@ -1076,6 +1660,26 @@ static void camera_stick_panel()
     bool keys = pc_camera_stick_keys != 0;
     if (ImGui::Checkbox("Keyboard J/L/I/K/O", &keys))
         pc_camera_stick_keys = keys;
+    if (ImGui::TreeNode("During actions")) {
+        /* The free view during attacks, spells, items and the enemies' actions (camera_stick.c). */
+        ImGui::SliderFloat("Orbit speed", &pc_camera_stick_action_speed, 30, 360, "%.0f deg/s");
+        ImGui::DragFloatRange2("Action zoom", &pc_camera_stick_action_zoom_min, &pc_camera_stick_action_zoom_max, 0.01f,
+            0.3f, 4, "in %.2fx", "out %.2fx");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Times the action camera's own distance");
+        ImGui::SliderFloat("Release", &pc_camera_stick_action_release, 0, 2, "%.2f s");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("How long the view eases back to the game's camera when the field does not take it over\n"
+                              "(a cutscene, a menu, the loot after a fight)");
+        ImGui::SliderFloat("Edge samples at", &pc_camera_stick_action_edge_inset, 0.5f, 1, "%.2f");
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Where on the view's border the orbit checks for room geometry (1: the screen's edge).\n"
+                              "The orbit and zoom stop where the view would see past the room more than the game's own view does");
+        ImGui::SliderInt("Edge slack", &pc_camera_stick_action_edge_slack, 0, 12);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Border samples (of 12) allowed past the room beyond the game's own view's");
+        ImGui::TreePop();
+    }
     if (ImGui::TreeNode("In menus")) {
         /* camera_stick_menus: a checkbox per context (camera_stick.h). */
         static const char* const contexts[] = { "command", "magic", "arts", "abilities", "loot", "chest",
@@ -1130,6 +1734,62 @@ static void look_panel()
 
 extern "C" int pc_rumble_strength, pc_analog_move, pc_analog_dead_zone, pc_analog_run, pc_audio_latency_ms, pc_analog_pace,
     pc_analog_curve, pc_analog_min_speed, pc_analog_anim_rate, pc_analog_hysteresis, pc_enemy_free_angle, pc_anim_blend, pc_sound_autopan_quirk; /* project_settings.cpp */
+extern "C" bool pc_xa_replace, pc_sample_replace; /* project_settings.cpp */
+
+static void sound_banks_panel()
+{
+    if (!ImGui::CollapsingHeader("SPU sample banks"))
+        return;
+    pc_sound_bank_view view;
+    pc_sound_bank_get_view(&view);
+    if (ImGui::BeginTable("spu-banks", 6, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg)) {
+        ImGui::TableSetupColumn("Kind");
+        ImGui::TableSetupColumn("SPU bytes");
+        ImGui::TableSetupColumn("Size");
+        ImGui::TableSetupColumn("Instruments");
+        ImGui::TableSetupColumn("Asset");
+        ImGui::TableSetupColumn("WAV overrides");
+        ImGui::TableHeadersRow();
+        for (unsigned i = 0; i < view.bank_count; ++i) {
+            const auto& bank = view.banks[i];
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(bank.kind);
+            ImGui::TableNextColumn();
+            ImGui::Text("%05X–%05X", bank.address, bank.address + bank.size);
+            ImGui::TableNextColumn();
+            ImGui::Text("%u", bank.size);
+            ImGui::TableNextColumn();
+            ImGui::Text("%u–%u", bank.first_instrument, bank.first_instrument + bank.instrument_count);
+            ImGui::TableNextColumn();
+            if (bank.asset)
+                ImGui::TextUnformatted(bank.asset);
+            else
+                ImGui::Text("AKAO %d", bank.akao_id);
+            ImGui::TableNextColumn();
+            std::string overrides;
+            for (unsigned j = 0; j < bank.instrument_count; ++j) {
+                if (bank.override_bits[j / 8] & (1u << (j % 8))) {
+                    if (!overrides.empty())
+                        overrides += ", ";
+                    overrides += std::to_string(bank.declared_first + j);
+                }
+            }
+            if (!overrides.empty())
+                ImGui::TextWrapped("%s", overrides.c_str());
+        }
+        ImGui::EndTable();
+    }
+    ImGui::TextDisabled("Range ends are exclusive.");
+    ImGui::TextUnformatted("Free SPU RAM");
+    for (unsigned i = 0; i < view.free_count; ++i) {
+        const auto& range = view.free_ranges[i];
+        ImGui::BulletText("%05X–%05X (%u bytes)", range.address, range.end, range.end - range.address);
+    }
+    if (!view.free_count)
+        ImGui::TextDisabled("No free ranges");
+}
+
 /* Graphics > Controls: analog movement (analog_move.c; off by default) and the gamepad's rumble. */
 static void analog_panel()
 {
@@ -1147,15 +1807,15 @@ static void analog_panel()
         pc_analog_pace = pace;
     ImGui::SliderInt("Analog run from % (two paces)", &pc_analog_run, 10, 100);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Two paces only: the stick travel at which she runs; below it she walks (the pace R2 held gives).");
+        ImGui::SetTooltip("Two paces only: the stick travel at which he runs; below it he walks (the pace R2 held gives).");
     ImGui::SliderInt("Pressure curve %", &pc_analog_curve, 25, 400);
     ImGui::SliderInt("Slowest speed %", &pc_analog_min_speed, 0, 50);
     ImGui::SliderInt("Stride follows speed %", &pc_analog_anim_rate, 0, 100);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("How much the stride's playback follows her speed (0: the original's fixed rate).");
+        ImGui::SetTooltip("How much the stride's playback follows his speed (0: the original's fixed rate).");
     ImGui::SliderInt("Stride pose blend %", &pc_anim_blend, 0, 100);
     if (ImGui::IsItemHovered())
-        ImGui::SetTooltip("Her slowed stride is drawn between its animation ticks, so the feet move on every image at a\n"
+        ImGui::SetTooltip("His slowed stride is drawn between its animation ticks, so the feet move on every image at a\n"
                           "light push (draw only; game state is the same). 0: the original's stepped poses.");
     ImGui::SliderInt("Interaction hold (degrees)", &pc_analog_hysteresis, 0, 44);
     if (ImGui::IsItemHovered())
@@ -1172,6 +1832,11 @@ static void analog_panel()
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("How far ahead the audio thread keeps the sound queued for the audio device. More rides out a\n"
                           "stall on a loaded machine and delays what you hear by as much. (No audio device: unused.)");
+    ImGui::Checkbox("Use XA replacement WAVs", &pc_xa_replace);
+    ImGui::Checkbox("Use sample replacement WAVs on bank load", &pc_sample_replace);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Use audio/ENDING.XA.wav or audio/TITLE.STR.wav from a user plugin folder.\n"
+                          "Takes effect when a stream starts or a state is loaded.");
     bool autopan = pc_sound_autopan_quirk != 0;
     if (ImGui::Checkbox("Original auto-pan quirk", &autopan))
         pc_sound_autopan_quirk = autopan;
@@ -1181,9 +1846,9 @@ static void analog_panel()
                           "original. Off: a flat wave, no pan movement. Takes effect when a note next starts its auto-pan.");
 }
 
-extern "C" int pc_qol_confirm_cross, pc_qol_field_cross_attack; /* project_settings.cpp */
+extern "C" int pc_qol_confirm_cross, pc_qol_field_cross_attack, pc_shortcut_menu; /* project_settings.cpp */
 /* Graphics > Controls: Circle and Cross exchanged where the game confirms or
- * attacks (button_roles.c; off by default). */
+ * attacks (button_roles.c; off by default), and how the shortcut menu opens. */
 static void button_roles_panel()
 {
     ImGui::Separator();
@@ -1201,6 +1866,12 @@ static void button_roles_panel()
         ImGui::SetTooltip("From eremtsov's QoL mod. In the field Cross draws the weapon and attacks (and confirms\n"
                           "the target); Circle talks, opens and sheathes. Chain and defense abilities keep\n"
                           "Circle, Triangle and Square.");
+    static const char* const shortcut_menu[] = { "Hold", "Tap" };
+    ImGui::Combo("Shortcut menu (L2)", &pc_shortcut_menu, shortcut_menu, 2);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings shortcut_menu. Hold (the game's own): the L2 shortcut menu shows while L2 is held.\n"
+                          "Tap: L2 opens it and it stays open; L2 again, a chosen shortcut, or Cross with nothing on\n"
+                          "its slot closes it. While it is open, R2 held counts as L2 + R2 (weapon slots).");
 }
 
 extern "C" int pc_qol_weapon_slots; /* project_settings.cpp; weapon_slots.c */
@@ -1212,9 +1883,21 @@ extern "C" int pc_skip_intro;       /* project_settings.cpp; boot_runtime.c */
 extern "C" int pc_qol_skip_charging, pc_qol_skip_charging_who; /* project_settings.cpp; charge_skip.c */
 extern "C" float pc_qol_skip_charging_name;                     /* project_settings.cpp; charge_skip.inc */
 extern "C" float pc_qol_skip_charging_hold_mine, pc_qol_skip_charging_hold_enemy; /* project_settings.cpp; charge_skip.inc */
+extern "C" int pc_container_capacity; /* project_settings.cpp; ui/container_caps.c */
+extern "C" int pc_ctr_cap(int category); /* ui/container_caps.c */
+extern "C" int pc_list_page_step;       /* project_settings.cpp; list_paging.h */
 /* Graphics > Gameplay: optional gameplay changes, all off by default. */
 static void gameplay_panel()
 {
+    ImGui::SliderInt("Storage container capacity", &pc_container_capacity, 1, 999);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings container_capacity: how many items of each category the storage container holds.\n"
+                          "Not above what the menus' buffers hold yet (weapons %d, gems %d, misc %d now).",
+            pc_ctr_cap(0), pc_ctr_cap(5), pc_ctr_cap(6));
+    ImGui::SliderInt("List paging (L1 / R1 rows)", &pc_list_page_step, 0, 30);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Settings list_page_step: L1 / R1 move a list's cursor this many rows, stopping at its ends\n"
+                          "(0 off). Items and Storage then change their category with L2 / R2.");
     bool slots = pc_qol_weapon_slots != 0;
     if (ImGui::Checkbox("Weapon slots (L2 + R2 quick swap)", &slots))
         pc_qol_weapon_slots = slots;
@@ -1358,15 +2041,18 @@ static void gameplay_panel()
 extern "C" void pc_memory_card_set_path(int slot, const char* path); /* memory_card.c */
 extern "C" const char* pc_memory_card_path_setting(int slot);
 extern "C" void pc_memory_card_describe(int slot, char* out, unsigned size);
-/* File > Memory cards...: the file each slot uses (settings card1 / card2). */
+extern "C" int pc_save_export_card(int slot, const char* path, char* msg, unsigned size);
+extern "C" int pc_save_import_card(int slot, const char* path, char* msg, unsigned size);
+#include "save_picture.h"
+extern "C" int pc_file_cue_extra_ms, pc_file_cue_max_ms; /* main.c: the file screens' beat after the select sound */
+/* File > Memory cards...: import or export emulator saves. */
 static bool show_memory_cards;
 static void memory_cards_panel()
 {
-    static char edit[2][512];
+    static char edit[2][512], export_to[2][512], note[2][400];
     static bool editing[2];
-    ImGui::TextWrapped("Card files as PS1 emulators keep them: raw .mcd/.mcr/.srm, DexDrive .gme and VGS .mem/.vgs "
-                       "are read and saved in their own format; PSP/PS Vita .vmp is read only. Any other file is "
-                       "left alone. A relative path starts in the rood-boi folder.");
+    ImGui::TextWrapped("Game saves are versioned JSON files. Import adds saves from a legacy card. "
+                       "Export writes a new card image for an emulator.");
     for (int slot = 0; slot < 2; slot++) {
         ImGui::PushID(slot);
         ImGui::SeparatorText(slot ? "Slot 2" : "Slot 1");
@@ -1380,7 +2066,7 @@ static void memory_cards_panel()
                 sizeof edit[slot]))
             editing[slot] = true;
         ImGui::SameLine();
-        if (ImGui::Button("Use")) {
+        if (ImGui::Button("Set import source")) {
             pc_memory_card_set_path(slot, edit[slot]);
             editing[slot] = false;
         }
@@ -1389,12 +2075,81 @@ static void memory_cards_panel()
             pc_memory_card_set_path(slot, "");
             editing[slot] = false;
         }
+        const char* from = *edit[slot] ? edit[slot] : slot ? "pc/save/card2.mcd" : "pc/save/card1.mcd";
+        ImGui::SetNextItemWidth(-ImGui::GetFontSize() * 9);
+        ImGui::InputTextWithHint("##export", slot ? "pc/save/export2.mcd" : "pc/save/export1.mcd", export_to[slot],
+            sizeof export_to[slot]);
+        ImGui::SameLine();
+        if (ImGui::Button("Export")) {
+            const char* to = *export_to[slot] ? export_to[slot] : slot ? "pc/save/export2.mcd" : "pc/save/export1.mcd";
+            pc_save_export_card(slot, to, note[slot], sizeof note[slot]);
+        }
+        if (ImGui::Button("Import the card above")) {
+            pc_save_import_card(slot, from, note[slot], sizeof note[slot]);
+            editing[slot] = false;
+        }
+        if (*note[slot])
+            ImGui::TextWrapped("%s", note[slot]);
         ImGui::PopID();
     }
     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-    ImGui::TextWrapped("A new card is inserted when the game next checks the card (opening Load or Save), never "
-                       "during a save; Save settings keeps the choice.");
+    ImGui::TextWrapped("The import source applies when the game next opens a file menu.");
     ImGui::PopStyleColor();
+    ImGui::SeparatorText("Load and save sounds");
+    {
+        ImGui::SliderInt("Beat after the select sound (ms)", &pc_file_cue_extra_ms, 0, 1000);
+        ImGui::SliderInt("Longest wait (ms)", &pc_file_cue_max_ms, 0, 5000);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Settings file_cue_extra_ms, file_cue_max_ms. A chosen file is loaded or saved once the select\n"
+                              "sound has ended and the beat has passed, so the done sound is heard on its own.");
+    }
+    ImGui::SeparatorText("Save pictures");
+    {
+        bool on = pc_save_picture != 0, ashley = pc_save_picture_ashley != 0;
+        if (ImGui::Checkbox("Keep a picture of the room with each save", &on))
+            pc_save_picture = on;
+        if (ImGui::Checkbox("Show Ashley in it", &ashley))
+            pc_save_picture_ashley = ashley;
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Settings save_picture, save_picture_ashley. Enemies and characters, the save point, the HUD\n"
+                              "and the menu are always left out.");
+        ImGui::SliderInt2("Stored size (w, h)", pc_save_picture_size, 64, 4096);
+        ImGui::SliderInt("Frames drawn before the capture", &pc_save_picture_settle, 0, 30);
+        ImGui::SliderInt("Capture frames allowed", &pc_save_picture_hold, 1, 600);
+        ImGui::SliderFloat("Save point light radius", &pc_save_picture_light_radius, 64.0f, 2048.0f, "%.0f");
+        ImGui::SliderFloat("Save point light removed", &pc_save_picture_light_strength, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Zoom", &pc_save_picture_zoom, 0.25f, 4.0f, "x%.2f");
+        ImGui::SliderFloat("Shift across", &pc_save_picture_dx, -1.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Shift down", &pc_save_picture_dy, -1.0f, 1.0f, "%.2f");
+        ImGui::SliderInt2("Row picture VRAM x, y", pc_save_picture_vram, 0, 960);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Settings save_picture_size, _hold, _light_radius, _light_strength, _zoom, _dx, _dy, _vram (x y).");
+        /* The camera each save location's picture is taken from (pc/assets/save_pictures/cameras.json; RPC save_picture_view). */
+        static int location = 1;
+        static char note[160];
+        ImGui::SliderInt("Save location", &location, 1, 35);
+        int zr[2] = { 0, 0 };
+        float position[3] = {}, target[3] = {};
+        float zoom = 1;
+        pc_save_picture_view_get(location, &zr[0], &zr[1], position, target, &zoom);
+        bool edited = false;
+        edited |= ImGui::DragInt2("Room (zone, room)", zr, 0.2f, 0, 63);
+        edited |= ImGui::DragFloat3("Camera position", position, 4.0f, -32768.0f, 32768.0f, "%.0f");
+        edited |= ImGui::DragFloat3("Camera target", target, 4.0f, -32768.0f, 32768.0f, "%.0f");
+        edited |= ImGui::DragFloat("Lens (2: half as wide)", &zoom, 0.01f, 0.25f, 8.0f, "x%.2f");
+        if (edited)
+            pc_save_picture_view_set(location, zr[0], zr[1], position, target, zoom);
+        bool held = pc_save_picture_preview_get() != 0;
+        if (ImGui::Checkbox("Look through it (the room's picture, as saved)", &held))
+            pc_save_picture_preview_set(held, location);
+        ImGui::SameLine();
+        if (ImGui::Button("Write the cameras"))
+            pc_save_picture_view_write(note, sizeof note);
+        if (*note)
+            ImGui::TextWrapped("%s", note);
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("World units, y down. A location without a camera is pictured from the player's.");
+    }
     if (ImGui::Button("Save settings"))
         pc_settings_save();
 }
@@ -1464,6 +2219,13 @@ static void render_panel()
         ImGui::SetTooltip("Room polygons lying on other room polygons (documents on a table, a notice on\n"
                           "a wall, a rug on the floor) paint in the PS1's ordering-table order instead of\n"
                           "z-fighting; occlusion stays per pixel beyond a small slack. Off: plain depth test.");
+    bool snap = pc_vertex_snap != 0;
+    if (ImGui::Checkbox("PS1 vertex snapping", &snap))
+        pc_vertex_snap = snap;
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("On: positions are floored to whole view units and the camera and room groups keep the\n"
+                          "game's whole-unit arithmetic (the PS1's wobble of characters, rooms and the camera while\n"
+                          "they move). Off: smooth, sub-unit positions end to end (vertex_snap in the settings).");
     extern float pc_native_actor_window;
     ImGui::SliderFloat("Characters in PS1 order near walls (GTE units)", &pc_native_actor_window, 0.0f, 256.0f, "%.0f");
     if (ImGui::IsItemHovered())
@@ -2334,6 +3096,8 @@ static void details(float x, float y, float w, float h, double frame_ms)
                 graphics_panel();
             if (pc_hw_active && ImGui::CollapsingHeader("Occlusion (see-through walls)"))
                 occlusion_panel();
+            if (pc_hw_active && ImGui::CollapsingHeader("Rim light (characters)"))
+                actor_rim_panel();
 #ifdef ROOD_VULKAN
             if (pc_vk_on() && ImGui::CollapsingHeader("Shader hot reload"))
                 shader_reload_panel();
@@ -2345,6 +3109,7 @@ static void details(float x, float y, float w, float h, double frame_ms)
                 camera_stick_panel();
                 look_panel();
                 analog_panel();
+                sound_banks_panel();
                 button_roles_panel();
             }
             if (ImGui::CollapsingHeader("Gameplay"))
@@ -2487,15 +3252,39 @@ extern "C" void pc_photo_format_draw(void) __attribute__((weak));
  * copied): the window's size as the last present left it, and a copy of the draw data for the renderer. */
 extern "C" void pc_vk_window_size(int* w, int* h);
 extern "C" void pc_vk_overlay_snapshot(void);
+extern "C" void pc_vk_overlay_phases_begin(const void* menus, int count);
+extern "C" void pc_vk_overlay_snapshot_phase(const void* menus, int k);
+extern "C" int pc_present_modern_phases(void); /* project_settings.cpp: ui_modern_phases */
 extern "C" void pc_overlay_frame(int width, int height);
+/* The modern menus at the display's rate: the pictures a field the last build asked for (1: the build alone), and
+ * how far (seconds) the menus' glides have already run past that build's time, which the next build's step leaves out. */
+static int modern_phases = 1;
+static double modern_ahead;
 extern "C" void pc_overlay_build(void)
 {
 #ifdef ROOD_VULKAN
     int w = 0, h = 0;
     pc_vk_window_size(&w, &h);
+    uint64_t cost = pc_cost_begin();
+    modern_phases = 1;
     if (w > 0 && h > 0)
         pc_overlay_frame(w, h);
     pc_vk_overlay_snapshot();
+    /* The menus again, visual only, at k / n of the game's field on, each a
+     * picture the presenter shows for the images nearest that time (vk_overlay.cpp pc_vk_overlay_render). */
+    int n = modern_phases;
+    pc_vk_overlay_phases_begin(n > 1 && pc_ui_draw_phasable() ? pc_ui_draw_own_list() : nullptr, n);
+    if (n > 1 && pc_ui_draw_phasable()) {
+        double field = pc_window_ui_field_delta ? pc_window_ui_field_delta() : 1.0 / 59.94;
+        float step = (float)(field / n);
+        for (int k = 1; k < n; k++) {
+            if (!pc_ui_draw_phase(step))
+                break;
+            pc_vk_overlay_snapshot_phase(pc_ui_draw_own_list(), k);
+            modern_ahead += step;
+        }
+    }
+    pc_cost_end(PC_COST_OVERLAY, cost);
 #endif
 }
 extern "C" void pc_overlay_frame(int width, int height)
@@ -2540,7 +3329,7 @@ extern "C" void pc_overlay_frame(int width, int height)
     else
 #endif
         ImGui_ImplOpenGL3_NewFrame();
-    ImGui_ImplSDL3_NewFrame();
+    platform_frame();
     io.DeltaTime = dt > 0 ? (float)dt : 1.0f / 60;
     io.DisplaySize = ImVec2((float)width, (float)height);
     io.DisplayFramebufferScale = ImVec2(1, 1);
@@ -2617,8 +3406,36 @@ extern "C" void pc_overlay_frame(int width, int height)
         pc_weapon_slots_text_draw();
         pc_hud_frame(); /* HUD elements plugins claim (pc/src/hud): over the picture, under the menus */
     }
-    pc_ui_draw_frame((float)dt); /* modern menus (pc/src/ui) over the game picture */
-    option_peek_readout(); /* the Option pages' preview: the row and its value, small, over the live view */
+    double ui_dt = pc_window_ui_present_delta ? pc_window_ui_present_delta() : 0;
+    /* The menus' step is the game's vsyncs since the last build (Vulkan): a present that runs no vsync (a paused redraw, an RPC's
+     * picture) steps nothing, so the menus' clock and glides are the same however often the picture was presented. */
+    static unsigned menu_vsync;
+    static bool menu_built;
+    const unsigned vsync_now = pc_vsync_count();
+    const bool menu_redraw = menu_built && vsync_now == menu_vsync;
+#ifdef ROOD_VULKAN
+    if (pc_vk_on() && pc_window_ui_field_delta)
+        ui_dt = menu_redraw ? 0.0 : pc_window_ui_field_delta() * (menu_built ? (double)(vsync_now - menu_vsync) : 1.0);
+#endif
+    menu_built = true, menu_vsync = vsync_now;
+    float menu_dt = (float)(ui_dt > 0 || menu_redraw ? ui_dt : dt);
+    int menu_phases = 1;
+#ifdef ROOD_VULKAN
+    if (pc_vk_on()) {
+        /* The menus in a list of their own (attached below, where the background list drew them), drawn again
+         * between this build and the next (pc_overlay_build); their glides ran on by modern_ahead already. A redraw draws no
+         * phases (they would step the glides again) and leaves modern_ahead for the next vsync's build. */
+        menu_phases = pc_present_modern_phases();
+        if (!menu_redraw) {
+            if (menu_phases > 1)
+                menu_dt = menu_dt > (float)modern_ahead ? menu_dt - (float)modern_ahead : 0.0f;
+            modern_ahead = 0;
+        }
+        modern_phases = menu_redraw ? 1 : menu_phases;
+    }
+#endif
+    pc_ui_draw_frame_ex(menu_dt, menu_phases > 1); /* modern menus over the game picture */
+    pc_option_peek_draw(); /* the Option pages' preview: the row and its value, small, over the live view */
     if (!hide_hud)
         pc_savestate_notice_draw(); /* the save state slots' notice, unless a plugin drew it (the HUD pass) */
     if (!visible && !hide_hud)
@@ -2630,6 +3447,8 @@ extern "C" void pc_overlay_frame(int width, int height)
         shader_error_banner();
 #endif
     ImGui::Render();
+    if (menu_phases > 1)
+        pc_ui_draw_attach(); /* (the menus' own list, after the background one) */
 #ifdef ROOD_VULKAN
     if (pc_vk_on())
         return; /* vk_present.c records the draw data (pc_vk_overlay_render) */

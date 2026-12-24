@@ -13,7 +13,6 @@
 extern unsigned pc_ui_text_glyph_at(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1)
     __attribute__((weak));
 /* gpu_hw.c: the widescreen anchor of a packet in the ordering table being built */
-extern int pc_hw_anchor_of(const void* packet) __attribute__((weak));
 
 /* draw_items.c: typed draw items placed in a table by marker packets (pc_frame_place); the walker draws them
  * where the marker is, so a capture reads them there (as the packets they lower to). Absent in the probe. */
@@ -25,8 +24,10 @@ extern int pc_frame_markers_at(const void* entry, const void* lo, const void* hi
 extern const void* pc_frame_packet(int index) __attribute__((weak));
 extern pc_item* pc_frame_item(int index) __attribute__((weak)); /* (absent in classic_parity_probe, as the others) */
 
+extern pc_view_placement pc_frame_item_placement(const pc_item* item) __attribute__((weak));
+
 static const char* const KIND_NAMES[PC_CLASSIC_KINDS] = { "", "status", "chain", "buff", "damage", "", "", "",
-    "gauges", "figure", "status_icons", "battle_mode", "ability_icons", "actor_word", "timer", "emote", "text_frame", "text_band", "box_text", "image", "target_row", "target_line", "target_marker", "menu_background", "menu_command", "menu_row", "menu_cursor", "menu_tabs", "option_value", "items_category", "items_status_button", "equip_stats", "dp_pp_bars", "gem_slots", "stat_page", "ok_mark", "storage_buttons", "storage_counts", "loot_capacities", "discard_count", "rename_grid", "rename_box", "file_menu", "file_element", "menuf", "menuf_load", "status_panel" }; /* (hud.h's travel, notice, name_window: not the classic layer's) */
+    "gauges", "figure", "status_icons", "battle_mode", "ability_icons", "actor_word", "timer", "emote", "text_frame", "text_band", "box_text", "image", "target_row", "target_line", "target_marker", "menu_background", "menu_command", "menu_row", "menu_cursor", "menu_tabs", "option_value", "items_category", "items_status_button", "equip_stats", "dp_pp_bars", "gem_slots", "stat_page", "ok_mark", "storage_buttons", "storage_counts", "loot_capacities", "discard_count", "rename_grid", "rename_box", "file_menu", "file_element", "menuf", "menuf_load", "map_rooms", "minimap", "status_panel" }; /* (hud.h's travel, notice, name_window: not the classic layer's) */
 const char* pc_classic_kind_name(int kind)
 {
     return kind > 0 && kind < PC_CLASSIC_KINDS ? KIND_NAMES[kind] : "";
@@ -41,8 +42,9 @@ int pc_classic_kind_of(const char* name)
 
 static int guest_anchor(const unsigned* tag, void* user)
 {
+    (void)tag;
     (void)user;
-    return pc_hw_anchor_of ? pc_hw_anchor_of(tag) : 0;
+    return PC_VIEW_CENTER;
 }
 pc_classic_walker pc_classic_guest(void)
 {
@@ -53,7 +55,7 @@ pc_classic_walker pc_classic_guest(void)
 /* What the GPU never reads is not compared: a raw-textured primitive's colour (setShadeTex 1: the texture
  * unmodulated), the upper halves of a textured polygon's third and fourth texel words and the top byte of a shaded
  * polygon's second to fourth colours (their pads). The
- * game's hand-built quads (func_80094B0C's stat icon, vs_battle_drawValueLabelCaption) leave them as the buffer held them. */
+ * game's hand-built quads (vs_battle_drawActorValueLabel's stat icon, vs_battle_drawValueLabelCaption) leave them as the buffer held them. */
 static void normalise(pc_classic_packet* p)
 {
     int i = 0;
@@ -103,7 +105,7 @@ static void keep(const pc_classic_walker* walker, const unsigned* tag, const voi
 
 int pc_classic_force_items(void)
 {
-    static int forced = -1;
+    static int forced __attribute__((section(".data.rood_host"))) = -1;
     if (forced < 0) {
         const char* v = getenv("ROOD_CLASSIC_ITEMS");
         forced = v && *v == '1';
@@ -115,8 +117,8 @@ int pc_classic_force_items(void)
  * told in the log at each power of ten. */
 void pc_classic_items_note(int converted, int type)
 {
-    static int counts[2], next[2] = { 1, 1 };
-    static unsigned long long seen[2];
+    static int counts[2] __attribute__((section(".data.rood_host"))), next[2] __attribute__((section(".data.rood_host"))) = { 1, 1 };
+    static unsigned long long seen[2] __attribute__((section(".data.rood_host")));
     if (pc_classic_force_items() && type >= 0 && type < 64 && !(seen[converted != 0] >> type & 1)) {
         seen[converted != 0] |= 1ull << type;
         fprintf(stderr, "[classic] command type %d: %s\n", type, converted ? "items" : "packets");
@@ -134,7 +136,7 @@ void pc_classic_items_note(int converted, int type)
 static int item_packets(const pc_classic_walker* walker, const unsigned* tag, const void* lo, int first, int count,
     int unplaced, pc_classic_packet* out, int max)
 {
-    static int order[ITEM_RUN];
+    static int order[ITEM_RUN] __attribute__((section(".data.rood_host")));
     int n, k, m = 0;
     if (!pc_frame_order || !pc_frame_lower)
         return 0;
@@ -148,9 +150,11 @@ static int item_packets(const pc_classic_walker* walker, const unsigned* tag, co
             p->words = (unsigned char)lengths[j];
             memcpy(p->w, words[j], (size_t)lengths[j] * sizeof words[j][0]);
             normalise(p);
-            {   /* (an item carries its own anchor: pc_frame_anchor; else the walker's, by its lowered packet's address) */
+            {   /* An item supplies its placement. The walker's fallback handles unplaced shadow items. */
                 const pc_item* held = pc_frame_item ? pc_frame_item(order[k]) : NULL;
-                p->anchor = (signed char)(held && (held->flags & PC_ITEM_ANCHORED) ? held->anchor & 0x1f
+                pc_view_geometry geometry = held && pc_frame_item_placement
+                    ? pc_frame_item_placement(held).geometry : PC_VIEW_UNPLACED;
+                p->anchor = (signed char)(geometry != PC_VIEW_UNPLACED ? geometry
                         : walker->anchor && pc_frame_packet ? walker->anchor(pc_frame_packet(order[k]), walker->user) : 0);
             }
             p->at = (unsigned short)(tag ? ((const char*)tag - (const char*)lo) / 4 : 0);
@@ -221,8 +225,8 @@ static struct {
     const unsigned* tag;
     unsigned char n;
 } suppressed[1024];
-static int suppressed_count;
-static unsigned suppressed_frame;
+static int suppressed_count __attribute__((section(".data.rood_host")));
+static unsigned suppressed_frame __attribute__((section(".data.rood_host")));
 
 static unsigned suppressed_length(const unsigned* tag)
 {
@@ -555,8 +559,8 @@ typedef struct {
     int first_game_ok, first_lua_ok;
     char skip_why[64];
 } kind_state;
-static kind_state kinds[PC_CLASSIC_KINDS];
-static int parity = -1, capturing;
+static kind_state kinds[PC_CLASSIC_KINDS] __attribute__((section(".data.rood_host")));
+static int parity __attribute__((section(".data.rood_host"))) = -1, capturing __attribute__((section(".data.rood_host")));
 
 static int dev_mode(void)
 {
@@ -671,7 +675,7 @@ void pc_classic_parity_compare(int kind, const pc_classic_packet* lua, int count
     k->lua_count = count;
     k->lua_vsync = vsync;
     ++k->frames;
-    static pc_classic_packet canon_game[CANON_MAX], canon_lua[CANON_MAX];
+    static pc_classic_packet canon_game[CANON_MAX] __attribute__((section(".data.rood_host"))), canon_lua[CANON_MAX] __attribute__((section(".data.rood_host")));
     int game_n = canonicalise(k->game, k->game_count, canon_game, CANON_MAX), lua_n = canonicalise(lua, count, canon_lua, CANON_MAX);
     if (!pc_classic_compare(canon_game, game_n, canon_lua, lua_n, &d)) {
         ++k->matched;
@@ -824,7 +828,7 @@ unsigned short* pc_classic_image_buffer(int** rect)
 
 /* MENUF's calls this frame (classic_hook.h pc_classic_menuf; hud_bridge.c pc_hud_menuf copies them here, out of the
  * save state's sections: the Lua side reads them as the element's). */
-static pc_classic_menuf menuf_calls;
+static pc_classic_menuf menuf_calls __attribute__((section(".data.rood_host")));
 pc_classic_menuf* pc_classic_menuf_calls(void) { return &menuf_calls; }
 
 #define HELD_POOL (160 * 1024) /* bytes of held or kept uploads (a CLUT row is 512; MENUF's three TIMs 32,640 each) */
@@ -858,9 +862,9 @@ static void hold_give_up(void)
     rec.held_ok = 0;
 }
 
-/* The arena a claim's immediate draw makes its packets in (hud_bridge.c immediate_packets: vs_scratch.unk0 pointed here
+/* The arena a claim's immediate draw makes its packets in (hud_bridge.c immediate_packets: vs_scratch_menu()->primitiveCursor pointed here
  * while it draws, then given back): not the game's primitive buffer, which the title does not keep (its file menu
- * draws from a buffer of its own; vs_scratch.unk0 is whatever the last screen left), and not game state (this unit's
+ * draws from a buffer of its own; vs_scratch_menu()->primitiveCursor is whatever the last screen left), and not game state (this unit's
  * statics are not saved). Below 4 GB (the executable is not PIE): a guest pointer may hold it. */
 static unsigned immediate_arena[PC_CLASSIC_IMMEDIATE_ARENA_WORDS] __attribute__((aligned(16)));
 void* pc_classic_immediate_arena(void) { return immediate_arena; }

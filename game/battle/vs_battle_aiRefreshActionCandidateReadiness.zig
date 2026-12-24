@@ -17,10 +17,10 @@ pub fn vs_battle_aiRefreshActionCandidateReadiness(state: ?*v.vs_battle_aiState)
     while (i < st.count470) : (i +%= 1) {
         const entry = psx.get(psx.at(&st.entries.candidates, i).*).?;
         if (psx.getBits(entry, "weight") != 0 and
-            @as(c_int, psx.getBits(entry, "threshold")) <= @as(c_int, v.g.vs_battle_aiRoomAiState().*.?.unk18))
+            @as(c_int, psx.getBits(entry, "threshold")) <= @as(c_int, v.g.vs_battle_aiRoomAiState().*.?.readinessLevel))
         {
             const targetId: c_int = @as(c_int, psx.getBits(entry, "targetId"));
-            if (c.func_800E4CF4(@ptrCast(st), @ptrCast(entry), targetId) == 0 or
+            if (c.vs_battle_aiCanAiActionAffectActor(@ptrCast(st), @ptrCast(entry), targetId) == 0 or
                 c.vs_battle_aiRefreshAiActionUsability(
                     @ptrCast(st),
                     @as(c_int, psx.getBits(entry, "row")),
@@ -59,7 +59,7 @@ pub fn vs_battle_aiRefreshActionCandidateReadiness(state: ?*v.vs_battle_aiState)
         if (actor == null) value = 3;
     } else {
         value = @intFromBool(
-            @as(c_int, v.g.vs_battle_aiRoomAiState().*.?.unk18) +% 30 <
+            @as(c_int, v.g.vs_battle_aiRoomAiState().*.?.readinessLevel) +% 30 <
                 @as(c_int, psx.getBits(psx.get(st.entries.candidates[0]).?, "threshold")),
         );
     }

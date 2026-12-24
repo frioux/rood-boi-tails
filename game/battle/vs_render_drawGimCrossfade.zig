@@ -4,6 +4,7 @@ const psx = common.psx;
 const v = @import("views_5BF94");
 const c = @import("c_5BF94");
 const sprite_item = @import("common").sprite_item;
+const frames = common.frames;
 
 /// getTPage(tp, abr, x, y) (libgpu's macro): a draw-mode word.
 fn tpage(tp: c_int, abr: c_int, x: c_int, y: c_int) c_uint {
@@ -15,13 +16,12 @@ fn tpage(tp: c_int, abr: c_int, x: c_int, y: c_int) c_uint {
 pub fn vs_render_drawGimCrossfade(image_arg: ?*v.gim_t, clut: c_int, ot: [*c]c_uint) callconv(.c) void {
     const image = image_arg.?;
     const tiles: [*]align(1) u16 = @ptrCast(&image.imageTable[4]); // the PS1's image + 0x200: past the table's first four words
-    const mode: c_int = psx.getBits(image, "unk0_2");
-    var fb: c_int = 0;
-    if (v.g.vs_main_frameBuf().* == 0) {
-        fb = 320;
-    }
-    var alpha: c_int = image.unk3;
-    const page: c_int = (@as(c_int, image.unk2) + @as(c_int, psx.getBits(image, "unk0_9")) - 16) << 6;
+    const mode: c_int = psx.getBits(image, "is8Bit");
+    // the frame shown (the other buffer): sampled per column, and drawn into (its draw area: fb, where it lies)
+    const shown = frames.buffer(if (v.g.vs_main_frameBuf().* == 0) 1 else 0);
+    const fb: c_int = frames.xy(shown, 0, 0) & 0xFFFF;
+    var alpha: c_int = image.brightness;
+    const page: c_int = (@as(c_int, image.vramSlot) + @as(c_int, psx.getBits(image, "pageCount")) - 16) << 6;
     if (alpha == 128) {
         c.vs_render_drawGimTiles(@ptrCast(image), clut, ot);
         return;
@@ -30,10 +30,10 @@ pub fn vs_render_drawGimCrossfade(image_arg: ?*v.gim_t, clut: c_int, ot: [*c]c_u
     alpha |= 256;
     inverse += 7;
     alpha += 7;
-    const dims: *const [2]u8 = @ptrCast(&image.unk4);
+    const dims: *const [2]u8 = @ptrCast(&image.tileDimensions);
     const columns: c_int = dims[0];
     const height: c_int = @as(c_int, dims[1]) * 15;
-    const top: c_int = @as(c_int, image.unkA) - ((height >> 1) - 120);
+    const top: c_int = @as(c_int, image.y) - ((height >> 1) - 120);
     // ROOD_PC: a picture of text the player's pack has the words of (gim_text.cpp): what its boxes cover is left out of the tiles (the rest is drawn as before) and
     // carriers of its lines are added, at the picture's brightness (the picture here is laid out from the left edge at its offset).
     const Replace = *const fn (?*v.gim_t) callconv(.c) c_int;
@@ -60,14 +60,14 @@ pub fn vs_render_drawGimCrossfade(image_arg: ?*v.gim_t, clut: c_int, ot: [*c]c_u
                 c.vs_render_setGimFramebufferDrawArea(ot, fb);
             }
         }
-        var x: c_int = @as(c_int, image.unkA) + 120;
+        var x: c_int = @as(c_int, image.y) + 120;
         y = 0;
         while (y < dims[1]) : (y += 1) {
             const tile: c_int = tiles[@intCast(y * columns + column)];
             if (tile != 0) {
                 const atlas = tile >> 2;
                 const uv = ((tile << 6) & 192) | (((atlas & 31) * 15) << 8) | clut;
-                const tx = ((@as(c_int, image.unk2) - 18) << 6) + (atlas & 448);
+                const tx = ((@as(c_int, image.vramSlot) - 18) << 6) + (atlas & 448);
                 const at_y = ((y * 30 - height) >> 1) + x - top;
                 // (the tile less the boxes of the words: pieces of it)
                 var pieces: [32][4]c_int = undefined;
@@ -129,9 +129,9 @@ pub fn vs_render_drawGimCrossfade(image_arg: ?*v.gim_t, clut: c_int, ot: [*c]c_u
         while (y < height) : (y += 15) {
             x = 0;
             while (x < 64) : (x += 32) {
-                _ = sprite_item.sprite(ot, inverse, (x + (column * 64)) | ((top + y) << 16), 0xF0020, @bitCast(tpage(2, 0, fb + column * 64, 0)), @bitCast(x | ((top + y) << 8)));
+                _ = sprite_item.sprite(ot, inverse, (x + (column * 64)) | ((top + y) << 16), 0xF0020, @bitCast(sprite_item.pageMode(@bitCast(frames.page(shown, column * 64, 0, 0)))), @bitCast(x | ((top + y) << 8)));
                 c.vs_render_setGimFramebufferDrawArea(ot, fb);
-                _ = sprite_item.sprite(ot, 128, x | (y << 16), 0xF0020, @bitCast(tpage(2, 0, fb + column * 64, 0)), @bitCast(x | ((top + y) << 8)));
+                _ = sprite_item.sprite(ot, 128, x | (y << 16), 0xF0020, @bitCast(sprite_item.pageMode(@bitCast(frames.page(shown, column * 64, 0, 0)))), @bitCast(x | ((top + y) << 8)));
                 c.vs_render_setGimWorkspaceDrawArea(ot, page);
             }
         }

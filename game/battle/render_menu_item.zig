@@ -6,9 +6,16 @@ const c = @import("c_5BF94");
 const sprite_item = @import("common").sprite_item;
 
 const Count = *const fn () callconv(.c) c_int;
-const Anchor = *const fn (c_int, c_int, c_int) callconv(.c) void;
-/// PC_ANCHOR_SLIDE (pc/src/widescreen.h): a row in a slide is clipped to the whole 16:9 view, not the 4:3 screen it slides in to.
-const anchor_slide: c_int = 0x17;
+const ViewLayer = *const fn (c_int, c_int) callconv(.c) void;
+const RowEdge = *const fn (c_int, ?*const anyopaque) callconv(.c) c_int;
+const LineAlign = *const fn (c_int) callconv(.c) void;
+
+/// Says to ui_text (ui_text.h pc_text_line_align) how the label being printed is set: PC_TEXT_ALIGN_LEFT (1) while the row prints it (a
+/// row's label always starts 6 pixels, or 22 past its icon, from the row's left), 0 when it is done. Without it, line layout guessed the
+/// alignment from the label's gaps to the rectangles drawn about it, and a label nearly as wide as its row was set centred on some frames.
+fn lineAlign(how: c_int) void {
+    if (psx.weak(LineAlign, "pc_text_line_align")) |set| set(how);
+}
 
 /// orig: vs_battle_renderMenuItem (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c)
 /// Draws a menu item's label, gradient background and sub text into the packet at the scratchpad cursor.
@@ -17,11 +24,19 @@ pub fn renderMenuItem(menuItem: ?*v.vs_battle_menuItem_t) callconv(.c) void {
     // ROOD_PC: the items this row draws are anchored as a slide while it slides (in, or out: states 2 to 5, away from its target), placed by the
     // producer, not left to gpu_hw.c's clip at the 4:3 screen's edge; a row parked at its target past the edge stays clipped there.
     const first: c_int = if (psx.weak(Count, "pc_frame_count")) |count| count() else 0;
-    defer if (m.state >= 2 and (m.x != m.targetPosition0 or m.y != m.targetPosition1)) {
-        if (psx.weak(Anchor, "pc_frame_anchor")) |anchor| anchor(first, psx.weak(Count, "pc_frame_count").?(), anchor_slide);
+    // menu_edges (pc/src/menu_edges.h): a row that holds an edge slides in anchored to it (from the view's edge, as it rests), not as the weaker slide
+    // anchor, which the classic look's drawing and the game's own would place differently.
+    const base: usize = if (v.g.vs_battle_menuItems().*) |b| @intFromPtr(b) else 0;
+    const at: usize = @intFromPtr(m);
+    const size: usize = @sizeOf(v.vs_battle_menuItem_t);
+    const index: c_int = if (at >= base and at < base + 40 * size and (at - base) % size == 0) @intCast((at - base) / size) else -1;
+    const holds: bool = if (psx.weak(RowEdge, "pc_menu_row_edge")) |edge_of| edge_of(index, m) != 0 else false;
+    defer if (!holds and m.state >= 2 and (m.x != m.targetPosition0 or m.y != m.targetPosition1)) {
+        if (psx.weak(ViewLayer, "pc_frame_view_layer")) |place| place(first, c.PC_LAYER_SLIDING_MENU);
     };
     var y: c_int = m.gradientState;
-    const scratch: [*c]c_uint = @ptrFromInt(@intFromPtr(v.g.vs_scratch().unk8) +% 8);
+    const table: [*c]u32 = @ptrCast(@alignCast(v.g.vs_scratch().frontOt));
+    const scratch = table + 2;
     const w: c_int = m.w;
     const bgWidth: c_int = m.backgroundWidth;
     const text: [*]u8 = &m.text;
@@ -46,6 +61,7 @@ pub fn renderMenuItem(menuItem: ?*v.vs_battle_menuItem_t) callconv(.c) void {
 
         var ch: c_int = text[0];
         var pText: [*]u8 = text + 1;
+        lineAlign(1); // ui_text.h PC_TEXT_ALIGN_LEFT
         while (ch != 0xFF) {
             if (ch == c.vs_char_spacing) {
                 penX +%= @as(c_int, pText[0]);
@@ -56,6 +72,7 @@ pub fn renderMenuItem(menuItem: ?*v.vs_battle_menuItem_t) callconv(.c) void {
             ch = @as(c_int, pText[0]);
             pText += 1;
         }
+        lineAlign(0);
 
         const topColor: c_int = c.vs_battle_uiGradientStop(psx.conv(c_uint, 8 -% y), psx.conv(c_uint, bgWidth), 128);
         const bottomColor: c_int = c.vs_battle_uiGradientStop(psx.conv(c_uint, y), psx.conv(c_uint, bgWidth), 128);

@@ -66,8 +66,14 @@ static struct tracked {
     int kind;
 } * tracked;
 static size_t tracked_count, tracked_capacity, tracked_dead;
+/* ROOD_PERF: live and ever-created objects per kind ([perf] vk objects, pc_vk_perf_objects), and descriptor sets allocated. */
+static unsigned long long track_live[TRACK_DEAD], track_created[TRACK_DEAD], sets_allocated, pool_resets;
+static int track_full; /* recorded for an engine reload's teardown (else ROOD_PERF's counting wrappers only) */
 static void track_add(int kind, uint64_t handle)
 {
+    ++track_live[kind], ++track_created[kind];
+    if (!track_full)
+        return; /* ROOD_PERF alone: counted, not recorded for a reload's teardown */
     if (tracked_count == tracked_capacity) {
         size_t capacity = tracked_capacity ? tracked_capacity * 2 : 1024;
         struct tracked* grown = realloc(tracked, capacity * sizeof *grown);
@@ -79,9 +85,15 @@ static void track_add(int kind, uint64_t handle)
 }
 static void track_remove(int kind, uint64_t handle)
 {
+    if (!track_full) {
+        if (track_live[kind])
+            --track_live[kind];
+        return;
+    }
     /* Newest first: short-lived objects (shader modules, staging) are near the end. */
     for (size_t i = tracked_count; i-- > 0;)
         if (tracked[i].handle == handle && tracked[i].kind == kind) {
+            --track_live[kind];
             if (i + 1 == tracked_count)
                 --tracked_count;
             else
@@ -122,12 +134,63 @@ static PFN_vkCreateGraphicsPipelines real_graphics_pipelines;
 static PFN_vkCreateComputePipelines real_compute_pipelines;
 static PFN_vkDestroyPipeline real_destroy_pipeline;
 static PFN_vkDestroyDevice real_destroy_device;
+static PFN_vkDeviceWaitIdle real_device_wait_idle;
+static PFN_vkQueueWaitIdle real_queue_wait_idle;
+static PFN_vkAllocateDescriptorSets real_allocate_sets;
+static PFN_vkResetDescriptorPool real_reset_pool;
+static VKAPI_ATTR VkResult VKAPI_CALL timed_device_wait_idle(VkDevice device)
+{
+    uint64_t cost = pc_cost_begin();
+    VkResult result = real_device_wait_idle(device);
+    pc_cost_end(PC_COST_IDLE, cost);
+    return result;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL timed_queue_wait_idle(VkQueue queue)
+{
+    uint64_t cost = pc_cost_begin();
+    VkResult result = real_queue_wait_idle(queue);
+    pc_cost_end(PC_COST_IDLE, cost);
+    return result;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL counted_allocate_sets(VkDevice device, const VkDescriptorSetAllocateInfo* info, VkDescriptorSet* out)
+{
+    VkResult result = real_allocate_sets(device, info, out);
+    if (result == VK_SUCCESS)
+        sets_allocated += info->descriptorSetCount;
+    return result;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL counted_reset_pool(VkDevice device, VkDescriptorPool pool, VkDescriptorPoolResetFlags flags)
+{
+    ++pool_resets;
+    return real_reset_pool(device, pool, flags);
+}
+/* The larger allocations' sizes, for a slow free's report (a free does not know its size). */
+static struct {
+    VkDeviceMemory memory;
+    VkDeviceSize size;
+} large_memory[64];
 static VKAPI_ATTR VkResult VKAPI_CALL track_allocate_memory(VkDevice device, const VkMemoryAllocateInfo* info,
     const VkAllocationCallbacks* allocator, VkDeviceMemory* out)
 {
+    uint64_t cost = pc_cost_begin();
+    uint64_t start = vk.serial ? SDL_GetTicksNS() : 0;
     VkResult result = real_allocate_memory(device, info, allocator, out);
-    if (result == VK_SUCCESS && *out)
+    pc_cost_end(PC_COST_ALLOC, cost);
+    if (start && SDL_GetTicksNS() - start > 3000000) /* a hitch once frames are being presented: which memory */
+        fprintf(stderr, "[vk] allocation of %.2f MiB (memory type %u, %s) took %.1f ms after frame %llu\n",
+            (double)info->allocationSize / 1048576.0, info->memoryTypeIndex,
+            vk.memory.memoryTypes[info->memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                ? (vk.memory.memoryTypes[info->memoryTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT ? "device, host-visible" : "device")
+                : "system",
+            (double)(SDL_GetTicksNS() - start) * 1e-6, (unsigned long long)vk.serial);
+    if (result == VK_SUCCESS && *out) {
         track_add(TRACK_MEMORY, (uint64_t)(uintptr_t)*out);
+        if (info->allocationSize >= (4 << 20)) {
+            static unsigned next;
+            large_memory[next % 64].memory = *out, large_memory[next % 64].size = info->allocationSize;
+            next++;
+        }
+    }
     return result;
 }
 static VKAPI_ATTR void VKAPI_CALL track_free_memory(VkDevice device, VkDeviceMemory memory,
@@ -135,7 +198,18 @@ static VKAPI_ATTR void VKAPI_CALL track_free_memory(VkDevice device, VkDeviceMem
 {
     if (memory)
         track_remove(TRACK_MEMORY, (uint64_t)(uintptr_t)memory);
+    uint64_t cost = pc_cost_begin();
+    uint64_t start = vk.serial ? SDL_GetTicksNS() : 0;
     real_free_memory(device, memory, allocator);
+    pc_cost_end(PC_COST_ALLOC, cost);
+    if (start && SDL_GetTicksNS() - start > 3000000) {
+        double mib = 0;
+        for (int i = 0; i < 64; i++)
+            if (large_memory[i].memory == memory)
+                mib = (double)large_memory[i].size / 1048576.0, large_memory[i].memory = VK_NULL_HANDLE;
+        fprintf(stderr, "[vk] free of %.2f MiB (0: under 4) took %.1f ms after frame %llu\n", mib,
+            (double)(SDL_GetTicksNS() - start) * 1e-6, (unsigned long long)vk.serial);
+    }
 }
 static void track_pipelines(VkResult result, uint32_t count, const VkPipeline* pipelines)
 {
@@ -148,14 +222,18 @@ static void track_pipelines(VkResult result, uint32_t count, const VkPipeline* p
 static VKAPI_ATTR VkResult VKAPI_CALL track_graphics_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
     const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* out)
 {
+    uint64_t cost = pc_cost_begin();
     VkResult result = real_graphics_pipelines(device, cache, count, infos, allocator, out);
+    pc_cost_end(PC_COST_PIPELINE, cost);
     track_pipelines(result, count, out);
     return result;
 }
 static VKAPI_ATTR VkResult VKAPI_CALL track_compute_pipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
     const VkComputePipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* out)
 {
+    uint64_t cost = pc_cost_begin();
     VkResult result = real_compute_pipelines(device, cache, count, infos, allocator, out);
+    pc_cost_end(PC_COST_PIPELINE, cost);
     track_pipelines(result, count, out);
     return result;
 }
@@ -183,6 +261,11 @@ static void track_install(void)
     real_compute_pipelines = vkCreateComputePipelines, vkCreateComputePipelines = track_compute_pipelines;
     real_destroy_pipeline = vkDestroyPipeline, vkDestroyPipeline = track_destroy_pipeline;
     real_destroy_device = vkDestroyDevice;
+    /* Timed and counted for ROOD_PERF (a load and a branch when it is off). */
+    real_device_wait_idle = vkDeviceWaitIdle, vkDeviceWaitIdle = timed_device_wait_idle;
+    real_queue_wait_idle = vkQueueWaitIdle, vkQueueWaitIdle = timed_queue_wait_idle;
+    real_allocate_sets = vkAllocateDescriptorSets, vkAllocateDescriptorSets = counted_allocate_sets;
+    real_reset_pool = vkResetDescriptorPool, vkResetDescriptorPool = counted_reset_pool;
 }
 static void destroy_tracked(const struct tracked* t)
 {
@@ -224,6 +307,7 @@ static struct {
     VkCommandPool pool;
     VkCommandBuffer cmd;
     VkFence fence;
+    uint64_t submitted_ns; /* ROOD_PERF: when it was submitted (wait_slot's "in flight") */
     int submitted; /* the fence signals when this slot's commands finish (0: never submitted, or failed) */
     arena_chunk* chunks;
     int chunk_count, chunk_current;
@@ -256,9 +340,123 @@ static int section_total_count;
 static struct {
     const char* name;
     double sum;
+    long runs; /* how many times the pass was recorded (a pass can run more than once a frame) */
 } section_rpc[VK_SECTIONS];
 static int section_rpc_count, section_rpc_frames;
 static vk_attachments current_attachments;
+/* Attachment checks (ROOD_VK_VALIDATE=1 or ROOD_VK_CHECKS=1): every 2D image's view is registered with its size
+ * and sample count, and every vkCmdBeginRendering checks each attachment against the render area and the others'
+ * sample count, naming the pass (the last vk_section) and the caller. A depth image shorter than the render area
+ * is a GPU fault ("3D HEIGHT ZT Violation"), not a validation message on every driver. */
+#define VK_VIEW_REGISTRY 2048
+static struct {
+    VkImageView view;
+    int width, height, samples;
+} view_registry[VK_VIEW_REGISTRY];
+static int checks_state = -1; /* -1: not asked yet */
+static const char* check_section = "frame";
+int vk_checks_on(void)
+{
+    if (checks_state < 0) {
+        const char* a = getenv("ROOD_VK_VALIDATE");
+        const char* b = getenv("ROOD_VK_CHECKS");
+        checks_state = (a && *a == '1') || (b && *b == '1');
+    }
+    return checks_state;
+}
+static void check_track(VkImageView view, int width, int height, int samples)
+{
+    if (!view || !vk_checks_on())
+        return;
+    for (int i = 0; i < VK_VIEW_REGISTRY; i++)
+        if (!view_registry[i].view) {
+            view_registry[i].view = view;
+            view_registry[i].width = width, view_registry[i].height = height, view_registry[i].samples = samples;
+            return;
+        }
+    fprintf(stderr, "[vk] CHECK: the view registry is full (%d)\n", VK_VIEW_REGISTRY);
+}
+static void check_untrack(VkImageView view)
+{
+    if (!view || checks_state <= 0)
+        return;
+    for (int i = 0; i < VK_VIEW_REGISTRY; i++)
+        if (view_registry[i].view == view)
+            memset(&view_registry[i], 0, sizeof view_registry[i]);
+}
+/* Whether the attachments fit the render area and agree in sample count; a log line per failure. */
+static int check_rendering(const vk_attachments* a, void* caller)
+{
+    int ok = 1, samples = 0;
+    VkImageView views[6];
+    int count = 0;
+    for (int i = 0; i < a->color_count; i++)
+        views[count++] = a->colors[i];
+    if (a->depth)
+        views[count++] = a->depth;
+    for (int k = 0; k < count; k++) {
+        const char* what = k < a->color_count ? "colour" : "depth";
+        int slot = -1;
+        for (int i = 0; i < VK_VIEW_REGISTRY && slot < 0; i++)
+            if (view_registry[i].view == views[k])
+                slot = i;
+        if (slot < 0) {
+            fprintf(stderr, "[vk] CHECK: pass '%s' (%p): %s attachment %d is not a live image (destroyed or never made)\n",
+                check_section, caller, what, k);
+            ok = 0;
+            continue;
+        }
+        if (view_registry[slot].width < a->width || view_registry[slot].height < a->height) {
+            fprintf(stderr, "[vk] CHECK: pass '%s' (%p): %s attachment %d is %d x %d, the render area %d x %d\n",
+                check_section, caller, what, k, view_registry[slot].width, view_registry[slot].height, a->width,
+                a->height);
+            ok = 0;
+        }
+        if (samples && view_registry[slot].samples != samples) {
+            fprintf(stderr, "[vk] CHECK: pass '%s' (%p): %s attachment %d has %d samples, another has %d\n",
+                check_section, caller, what, k, view_registry[slot].samples, samples);
+            ok = 0;
+        }
+        samples = view_registry[slot].samples;
+    }
+    return ok;
+}
+static int check_failures;
+int vk_check_failures(void) { return check_failures; }
+/* Pipelines: the sample count each was made for (vk_pipeline), compared at every bind with the open pass's. */
+static struct {
+    VkPipeline pipeline;
+    int samples;
+} pipeline_registry[1024];
+static void check_track_pipeline(VkPipeline pipeline, int samples)
+{
+    if (!pipeline || !vk_checks_on())
+        return;
+    for (int i = 0; i < 1024; i++)
+        if (!pipeline_registry[i].pipeline || pipeline_registry[i].pipeline == pipeline) {
+            pipeline_registry[i].pipeline = pipeline;
+            pipeline_registry[i].samples = samples < 1 ? 1 : samples;
+            return;
+        }
+}
+void vk_check_bind(VkPipelineBindPoint point, VkPipeline pipeline, void* caller)
+{
+    if (!vk_checks_on() || point != VK_PIPELINE_BIND_POINT_GRAPHICS || !rendering)
+        return;
+    int want = 0;
+    for (int i = 0; i < 1024 && !want; i++)
+        if (pipeline_registry[i].pipeline == pipeline)
+            want = pipeline_registry[i].samples;
+    if (!want)
+        return; /* made elsewhere (not tracked) */
+    VkImageView view = current_attachments.color_count ? current_attachments.colors[0] : current_attachments.depth;
+    for (int i = 0; i < VK_VIEW_REGISTRY; i++)
+        if (view_registry[i].view == view && view_registry[i].samples != want) {
+            fprintf(stderr, "[vk] CHECK: pass '%s' (%p): a %d-sample pipeline drawn into %d-sample attachments\n",
+                check_section, caller, want, view_registry[i].samples);
+            check_failures++;
+        }
+}
 static VkDebugUtilsMessengerEXT messenger;
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_message(VkDebugUtilsMessageSeverityFlagBitsEXT severity,
@@ -293,10 +491,15 @@ static int format_ok(VkFormat format, VkFormatFeatureFlags needed)
  * vulkan-pipelines-<vendor>-<device>.bin; ROOD_VK_PIPELINE_CACHE=path
  * chooses the file, =0 none). The data's own header (vendor, device, the
  * driver's cache UUID) is checked before use, and a different driver
- * version or shader set (VK_SHADERS_DIGEST) starts the cache afresh. Saved
+ * version starts the cache afresh. An edited shader set does not: the driver
+ * keys each entry on the shader's own code and the pipeline state, so the
+ * pipelines of the shaders that did not change stay warm across a rebuild
+ * (their entries of an edited shader are only dead weight, and a file past
+ * PIPELINE_CACHE_LIMIT with another shader set starts afresh). Saved
  * once pipeline creation has settled for 120 frames (vk_frame_submit), to a
  * temporary file renamed over the old one. Only start-up time changes. */
 #define PIPELINE_CACHE_MAGIC "ROODVKPC"
+#define PIPELINE_CACHE_LIMIT ((uint64_t)64 << 20)
 typedef struct {
     char magic[8];
     uint32_t version; /* 1 */
@@ -369,8 +572,8 @@ static void pipeline_cache_init(void)
                 ;
             else if (p.driver_version != vk.properties.driverVersion)
                 why = "the driver changed";
-            else if (memcmp(p.shaders, VK_SHADERS_DIGEST, sizeof p.shaders))
-                why = "the shaders changed";
+            else if (p.size > PIPELINE_CACHE_LIMIT && memcmp(p.shaders, VK_SHADERS_DIGEST, sizeof p.shaders))
+                why = "the shaders changed and the file is large";
             else if (p.size && p.size < ((uint64_t)1 << 30) && (data = malloc((size_t)p.size))
                      && fread(data, 1, (size_t)p.size, f) == p.size && pipeline_cache_data_ok(data, p.size))
                 size = p.size;
@@ -431,15 +634,15 @@ static void pipeline_cache_save(void)
         remove(temp);
 }
 
-void vk_pipeline_cache_note(uint64_t ns)
+void vk_pipeline_cache_note(uint64_t ns, const char* first, const char* second, int blend, int samples)
 {
     pipeline_cache.created++;
     pipeline_cache.ns += ns;
     pipeline_cache.dirty = 1;
     pipeline_cache.dirty_serial = vk.serial;
     if (vk.serial && ns > 5000000) /* a hitch once frames are being presented */
-        fprintf(stderr, "[vk] pipeline created after frame %llu in %.1f ms\n", (unsigned long long)vk.serial,
-            ns * 1e-6);
+        fprintf(stderr, "[vk] pipeline created after frame %llu in %.1f ms (%s %s blend %d samples %d)\n",
+            (unsigned long long)vk.serial, ns * 1e-6, first ? first : "?", second ? second : "", blend, samples);
 }
 
 int vk_core_init(const char* const* instance_extensions, uint32_t extension_count)
@@ -648,7 +851,9 @@ int vk_core_init(const char* const* instance_extensions, uint32_t extension_coun
     VkPhysicalDeviceFeatures2 on = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &on12 };
     on.features.geometryShader = VK_TRUE;
     on.features.independentBlend = VK_TRUE;
-    on.features.fragmentStoresAndAtomics = features.features.fragmentStoresAndAtomics;
+    vk.sample_rate_shading = on.features.sampleRateShading = features.features.sampleRateShading;
+    vk.fragment_stores = on.features.fragmentStoresAndAtomics = features.features.fragmentStoresAndAtomics;
+    vk.storage_ms = on.features.shaderStorageImageMultisample = features.features.shaderStorageImageMultisample;
     on.features.shaderInt64 = features.features.shaderInt64;
     /* NRD's shaders (HLSL through DXC) declare storage images without formats. */
     on.features.shaderStorageImageReadWithoutFormat = features.features.shaderStorageImageReadWithoutFormat;
@@ -696,7 +901,8 @@ int vk_core_init(const char* const* instance_extensions, uint32_t extension_coun
 #define LOAD_OPTIONAL(name) name = (PFN_##name)vkGetDeviceProcAddr(vk.device, #name);
     VK_OPTIONAL_DEVICE_FUNCTIONS(LOAD_OPTIONAL)
 #undef LOAD_OPTIONAL
-    if (pc_engine_reload_request) /* only where the engine can be reloaded (engine_host.c) */
+    track_full = pc_engine_reload_request != NULL; /* recording only where the engine can be reloaded (engine_host.c) */
+    if (track_full || pc_cost_on) /* (ROOD_PERF: the wrappers also count and time) */
         track_install();
     hot_install();
     if (!vkCmdPushDescriptorSetKHR)
@@ -766,6 +972,9 @@ int vk_core_init(const char* const* instance_extensions, uint32_t extension_coun
     vkCreateSampler(vk.device, &sampler, NULL, &vk.nearest);
     sampler.magFilter = sampler.minFilter = VK_FILTER_LINEAR;
     vkCreateSampler(vk.device, &sampler, NULL, &vk.linear);
+    sampler.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    sampler.maxLod = 16;
+    vkCreateSampler(vk.device, &sampler, NULL, &vk.mipmapped);
     fprintf(stderr, "[vk] %s, Vulkan %u.%u.%u%s, depth %s\n", vk.properties.deviceName,
         VK_API_VERSION_MAJOR(vk.properties.apiVersion), VK_API_VERSION_MINOR(vk.properties.apiVersion),
         VK_API_VERSION_PATCH(vk.properties.apiVersion), ray_query ? ", ray query" : "",
@@ -873,7 +1082,29 @@ int vk_buffer_create(vk_buffer* b, VkDeviceSize size, VkBufferUsageFlags usage, 
         .pNext = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? &flags : NULL,
         .allocationSize = req.size,
         .memoryTypeIndex = (uint32_t)type };
-    if (!vk_check(vkAllocateMemory(vk.device, &alloc, NULL, &b->memory), "vkAllocateMemory")) {
+    VkResult allocation = vkAllocateMemory(vk.device, &alloc, NULL, &b->memory);
+    if (allocation == VK_ERROR_OUT_OF_DEVICE_MEMORY && host
+        && (vk.memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+        /* A discrete GPU's CPU-visible VRAM window can be only 256 MiB,
+         * shared with other applications. Plenty of VRAM may remain while
+         * that heap is full. The same host-coherent buffer can live in
+         * system memory; keep its usage and device-address allocation flags. */
+        uint32_t system_bits = req.memoryTypeBits;
+        for (uint32_t i = 0; i < vk.memory.memoryTypeCount; ++i)
+            if (vk.memory.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                system_bits &= ~(1u << i);
+        int fallback = memory_type(system_bits, required | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, required);
+        if (fallback >= 0) {
+            alloc.memoryTypeIndex = (uint32_t)fallback;
+            allocation = vkAllocateMemory(vk.device, &alloc, NULL, &b->memory);
+            if (allocation == VK_SUCCESS) {
+                static int reported;
+                if (!reported++)
+                    fprintf(stderr, "[vk] CPU-visible VRAM full; host buffers fall back to system memory\n");
+            }
+        }
+    }
+    if (!vk_check(allocation, "vkAllocateMemory")) {
         vkDestroyBuffer(vk.device, b->buffer, NULL);
         b->buffer = VK_NULL_HANDLE;
         return 0;
@@ -976,6 +1207,7 @@ viewless:
     image->format = format;
     image->width = width;
     image->height = height;
+    check_track(image->view, width, height, samples);
     /* Every image lives in GENERAL; start it cleared (colour 0, depth far). */
     vk_end_rendering();
     VkCommandBuffer cmd = vk_cmd();
@@ -1004,6 +1236,66 @@ viewless:
         }
         vk_barrier();
     }
+    return 1;
+}
+int vk_image_create_array(vk_image* image, int width, int height, int layers, int mips, VkFormat format)
+{
+    memset(image, 0, sizeof *image);
+    VkImageCreateInfo info = { .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = format,
+        .extent = { (uint32_t)width, (uint32_t)height, 1 },
+        .mipLevels = (uint32_t)mips,
+        .arrayLayers = (uint32_t)layers,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED };
+    if (!vk_check(vkCreateImage(vk.device, &info, NULL, &image->image), "vkCreateImage array"))
+        return 0;
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(vk.device, image->image, &req);
+    int type = memory_type(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    VkMemoryAllocateInfo alloc = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = req.size,
+        .memoryTypeIndex = (uint32_t)type };
+    if (type < 0 || !vk_check(vkAllocateMemory(vk.device, &alloc, NULL, &image->memory), "vkAllocateMemory")) {
+        vkDestroyImage(vk.device, image->image, NULL);
+        image->image = VK_NULL_HANDLE;
+        return 0;
+    }
+    vkBindImageMemory(vk.device, image->image, image->memory, 0);
+    image->aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkImageViewCreateInfo view = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = image->image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        .format = format,
+        .subresourceRange = { image->aspect, 0, (uint32_t)mips, 0, (uint32_t)layers } };
+    if (!vk_check(vkCreateImageView(vk.device, &view, NULL, &image->view), "vkCreateImageView array"))
+        return 0;
+    image->format = format;
+    image->width = width;
+    image->height = height;
+    vk_end_rendering();
+    VkImageMemoryBarrier2 barrier = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = image->image,
+        .subresourceRange = { image->aspect, 0, (uint32_t)mips, 0, (uint32_t)layers } };
+    VkDependencyInfo dependency = { .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .imageMemoryBarrierCount = 1,
+        .pImageMemoryBarriers = &barrier };
+    vkCmdPipelineBarrier2(vk_cmd(), &dependency);
+    VkClearColorValue zero = { { 0, 0, 0, 0 } };
+    VkImageSubresourceRange all = { image->aspect, 0, (uint32_t)mips, 0, (uint32_t)layers };
+    vkCmdClearColorImage(vk_cmd(), image->image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &all);
+    vk_barrier();
     return 1;
 }
 int vk_image_create_3d(vk_image* image, int width, int height, int depth, VkFormat format, VkImageUsageFlags usage)
@@ -1064,6 +1356,7 @@ int vk_image_create_3d(vk_image* image, int width, int height, int depth, VkForm
 }
 void vk_image_destroy(vk_image* image)
 {
+    check_untrack(image->view);
     if (image->view)
         vkDestroyImageView(vk.device, image->view, NULL);
     if (image->image)
@@ -1140,7 +1433,9 @@ VkCommandBuffer vk_cmd(void)
     if (!recording) {
         VkCommandBufferBeginInfo begin = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        uint64_t begun = pc_cost_begin();
         vkBeginCommandBuffer(f->cmd, &begin);
+        pc_cost_end(PC_COST_POOL, begun);
         recording = 1;
         if (perf < 0) {
             perf = getenv("ROOD_PERF") != NULL;
@@ -1194,19 +1489,46 @@ void vk_barrier(void)
     vkCmdPipelineBarrier2(vk_cmd(), &dependency);
 }
 int vk_rendering_open(void) { return rendering; }
+static void (*rendering_hook)(const vk_attachments* next);
+static int in_rendering_hook;
+void vk_set_rendering_hook(void (*hook)(const vk_attachments* next)) { rendering_hook = hook; }
+static void (*begin_hook)(const vk_attachments* attachments);
+void vk_set_begin_hook(void (*hook)(const vk_attachments* attachments)) { begin_hook = hook; }
+static void end_scope(void)
+{
+    vkCmdEndRendering(vk_cmd());
+    rendering = 0;
+    vk_barrier();
+}
 void vk_end_rendering(void)
 {
     if (!rendering)
         return;
-    vkCmdEndRendering(vk_cmd());
-    rendering = 0;
-    vk_barrier();
+    if (rendering_hook && !in_rendering_hook) {
+        in_rendering_hook = 1;
+        rendering_hook(NULL); /* (may draw in scopes of its own: they end for real) */
+        in_rendering_hook = 0;
+        if (!rendering)
+            return;
+    }
+    end_scope();
 }
 void vk_begin_rendering(const vk_attachments* a)
 {
     if (rendering && !memcmp(a, &current_attachments, sizeof *a))
         return;
-    vk_end_rendering();
+    if (rendering && rendering_hook && !in_rendering_hook) {
+        /* (the hook may leave a scope of its own open: the one wanted, then, is not begun again) */
+        in_rendering_hook = 1;
+        rendering_hook(a);
+        in_rendering_hook = 0;
+        if (rendering && !memcmp(a, &current_attachments, sizeof *a))
+            return;
+    }
+    if (rendering)
+        end_scope();
+    if (vk_checks_on() && !check_rendering(a, __builtin_return_address(0)))
+        check_failures++;
     VkRenderingAttachmentInfo colors[5], depth;
     for (int i = 0; i < a->color_count; i++)
         colors[i] = (VkRenderingAttachmentInfo){ .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
@@ -1229,6 +1551,8 @@ void vk_begin_rendering(const vk_attachments* a)
     pc_cost_count(PC_COUNT_PASSES, 1);
     current_attachments = *a;
     rendering = 1;
+    if (begin_hook)
+        begin_hook(a);
 }
 
 static void run_frame_done(int slot)
@@ -1280,7 +1604,10 @@ static void submit(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaphor
     f->submitted = 0;
     if (!vk.lost) { /* a lost device takes no more work: the frame is dropped */
         vkResetFences(vk.device, 1, &f->fence);
+        uint64_t cost = pc_cost_begin();
         VkResult result = vkQueueSubmit(vk.queue, 1, &info, f->fence);
+        pc_cost_end(PC_COST_SUBMIT, cost);
+        f->submitted_ns = cost; /* (0 with ROOD_PERF off) */
         if (result == VK_SUCCESS)
             f->submitted = 1;
         else if (result == VK_ERROR_DEVICE_LOST)
@@ -1303,7 +1630,7 @@ void vk_device_lost(const char* where)
  * arena and deferred objects can be reused. Never fatal: a lost device (or a
  * frame still not done after 30 s, a hung GPU) is noted (vk.lost) and the
  * frames go on unsubmitted. */
-static void wait_slot(int slot)
+static void wait_slot(int slot, const char* why)
 {
     typeof(frames[0])* f = &frames[slot];
     uint64_t cost = pc_cost_begin();
@@ -1319,13 +1646,23 @@ static void wait_slot(int slot)
         }
     }
     pc_cost_end(PC_COST_FENCE, cost);
+    if (cost) { /* ROOD_PERF: a long wait names its fence (the slot, why it waited, how long the frame had been in flight) */
+        uint64_t now = pc_cost_clock();
+        static int named;
+        if (now - cost >= 4000000u && named < 400)
+            fprintf(stderr, "[perf] fence wait %.1f ms: frame slot %d (%s), serial %llu, in flight %.1f ms\n",
+                (double)(now - cost) * 1e-6, slot, why, (unsigned long long)vk.serial,
+                f->submitted_ns ? (double)(now - f->submitted_ns) * 1e-6 : 0.0), ++named;
+    }
     f->submitted = 0;
+    uint64_t reset = pc_cost_begin();
     vkResetCommandPool(vk.device, f->pool, 0);
+    pc_cost_end(PC_COST_POOL, reset);
 }
 void vk_flush_wait(void)
 {
     submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
-    wait_slot(vk.frame);
+    wait_slot(vk.frame, "flush");
     /* Arena data of this frame stays (recorded slices may still be in use by
      * the caller); deferred objects are no longer referenced by anything. */
     typeof(frames[0])* f = &frames[vk.frame];
@@ -1337,8 +1674,34 @@ void vk_flush_wait(void)
     }
     f->destroy_count = 0;
 }
+/* ROOD_PERF: one line of the presenter's live Vulkan objects (live, +created since start), to catch a per-room leak:
+ * `[perf] vk objects: images 310(+9120) views ... sets +N` (boot_window.c prints it with the frame work line). Frame
+ * buffers do not exist (dynamic rendering). Returns the bytes written. */
+int pc_vk_perf_objects(char* out, int size)
+{
+    static const struct {
+        const char* name;
+        int kind;
+    } shown[] = { { "images", TRACK_Image }, { "views", TRACK_ImageView }, { "buffers", TRACK_Buffer },
+        { "memory", TRACK_MEMORY }, { "pipelines", TRACK_PIPELINE }, { "samplers", TRACK_Sampler },
+        { "desc_pools", TRACK_DescriptorPool }, { "desc_layouts", TRACK_DescriptorSetLayout },
+        { "pipe_layouts", TRACK_PipelineLayout }, { "shaders", TRACK_ShaderModule }, { "semaphores", TRACK_Semaphore },
+        { "fences", TRACK_Fence }, { "swapchains", TRACK_SwapchainKHR }, { "accel", TRACK_AccelerationStructureKHR } };
+    int n = snprintf(out, (size_t)size, "[perf] vk objects (live, +created since start):");
+    for (size_t i = 0; i < sizeof shown / sizeof *shown && n < size; i++)
+        n += snprintf(out + n, (size_t)(size - n), " %s %llu(+%llu)", shown[i].name, track_live[shown[i].kind],
+            track_created[shown[i].kind]);
+    int chunks = 0;
+    for (int i = 0; i < VK_FRAMES; i++)
+        chunks += frames[i].chunk_count;
+    if (n < size)
+        n += snprintf(out + n, (size_t)(size - n), " arena_chunks %d desc_sets +%llu pool_resets +%llu framebuffers 0", chunks,
+            sets_allocated, pool_resets);
+    return n < size ? n : size - 1;
+}
 void vk_section(const char* name)
 {
+    check_section = name;
     if (perf <= 0 || !section_pool || !frame_started[vk.frame] || section_count[vk.frame] >= VK_SECTIONS)
         return;
     vk_end_rendering();
@@ -1377,9 +1740,11 @@ static void read_sections(int slot)
             if (k == VK_SECTIONS)
                 continue;
             section_rpc[section_rpc_count].name = name;
+            section_rpc[section_rpc_count].runs = 0;
             section_rpc[section_rpc_count++].sum = 0;
         }
         section_rpc[k].sum += ms;
+        ++section_rpc[k].runs;
     }
     ++section_rpc_frames;
 }
@@ -1393,6 +1758,10 @@ int pc_vk_perf_sections_json(char* out, int size, int reset)
         for (int k = 0; k < section_rpc_count && n < size - 64; k++)
             n += snprintf(out + n, (size_t)(size - n), "%s\"%s\":%.4f", k ? "," : "", section_rpc[k].name,
                 section_rpc[k].sum / section_rpc_frames);
+        n += snprintf(out + n, (size_t)(size - n), "},\"section_runs\":{");
+        for (int k = 0; k < section_rpc_count && n < size - 64; k++)
+            n += snprintf(out + n, (size_t)(size - n), "%s\"%s\":%.3f", k ? "," : "", section_rpc[k].name,
+                (double)section_rpc[k].runs / section_rpc_frames);
         n += snprintf(out + n, (size_t)(size - n), "}");
     }
     if (reset)
@@ -1410,9 +1779,12 @@ void vk_frame_submit(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaph
         frame_timed[vk.frame] = 1;
     }
     frame_started[vk.frame] = 0;
+    pc_cost_mark("end_frame_timestamps");
     submit(wait, wait_stage, signal);
+    pc_cost_mark("submit");
     vk.frame = (vk.frame + 1) % VK_FRAMES;
-    wait_slot(vk.frame);
+    wait_slot(vk.frame, "frame reuse");
+    pc_cost_mark("slot_wait_and_pool_reset");
     if (perf > 0 && frame_timed[vk.frame]) {
         uint64_t t[2];
         frame_timed[vk.frame] = 0;
@@ -1428,7 +1800,7 @@ void vk_frame_submit(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaph
                 fprintf(stderr, "[perf] Vulkan GPU time per presented frame avg %.2f ms, max %.2f ms\n",
                     gpu_sum / 300, gpu_max);
                 if (section_total_count) {
-                    char line[1024];
+                    char line[2048];
                     int used = snprintf(line, sizeof line, "[perf] GPU sections per frame:");
                     for (int k = 0; k < section_total_count && used < (int)sizeof line - 64; k++)
                         used += snprintf(line + used, sizeof line - (size_t)used, " %s %.3f ms%s", section_totals[k].name,
@@ -1441,9 +1813,12 @@ void vk_frame_submit(VkSemaphore wait, VkPipelineStageFlags wait_stage, VkSemaph
             }
         }
     }
+    pc_cost_mark("timestamp_readback");
     run_frame_done(vk.frame);
+    pc_cost_mark("frame_done_callbacks");
     if (pipeline_cache.dirty && vk.serial - pipeline_cache.dirty_serial >= 120)
         pipeline_cache_save();
+    pc_cost_mark("pipeline_cache_save");
     typeof(frames[0])* f = &frames[vk.frame];
     for (int i = 0; i < f->chunk_count; i++)
         f->chunks[i].used = 0;
@@ -1821,7 +2196,9 @@ static VkPipelineColorBlendAttachmentState blend_state(int blend, unsigned mask)
     if (blend < 0 || !mask)
         return s;
     s.blendEnable = VK_TRUE;
-    s.colorBlendOp = s.alphaBlendOp = blend == 2 || blend == 6 ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
+    s.colorBlendOp = s.alphaBlendOp = blend == 2 || blend == 6 ? VK_BLEND_OP_REVERSE_SUBTRACT
+                                    : blend == 11                ? VK_BLEND_OP_MAX
+                                                                 : VK_BLEND_OP_ADD;
     switch (blend) {
     case 0: /* B/2 + F/2 */
         s.srcColorBlendFactor = s.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
@@ -1841,6 +2218,23 @@ static VkPipelineColorBlendAttachmentState blend_state(int blend, unsigned mask)
     case 6: /* B - F * alpha */
         s.srcColorBlendFactor = s.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
         s.dstColorBlendFactor = s.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        break;
+    case 11: /* max(B, F) (the factors are not used): with F 0, a floor at black (vk_hw.c, a subtracting screen fade in a float target) */
+        s.srcColorBlendFactor = s.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        s.dstColorBlendFactor = s.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        break;
+    case 7: /* a linear-light target (vk_hw.c's session): B (1 - a) + F a, the target's alpha kept */
+    case 8: /* B + F */
+    case 9: /* B - F */
+    case 10: /* B (1 - F) */
+        s.colorBlendOp = blend == 9 ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
+        s.alphaBlendOp = VK_BLEND_OP_ADD;
+        s.srcColorBlendFactor = blend == 7 ? VK_BLEND_FACTOR_SRC_ALPHA : blend == 10 ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_ONE;
+        s.dstColorBlendFactor = blend == 7 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA
+                              : blend == 10 ? VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR
+                                            : VK_BLEND_FACTOR_ONE;
+        s.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        s.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         break;
     default: /* B + F, B - F */
         s.srcColorBlendFactor = s.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
@@ -1882,7 +2276,9 @@ static VkPipeline create_graphics(const vk_pipeline_desc* d)
         .lineWidth = 1.0f };
     VkPipelineMultisampleStateCreateInfo multisample = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-        .rasterizationSamples = d->samples > 1 ? (VkSampleCountFlagBits)d->samples : VK_SAMPLE_COUNT_1_BIT };
+        .rasterizationSamples = d->samples > 1 ? (VkSampleCountFlagBits)d->samples : VK_SAMPLE_COUNT_1_BIT,
+        .sampleShadingEnable = d->sample_shading && d->samples > 1 && vk.sample_rate_shading,
+        .minSampleShading = 1.0f };
     /* Every sample at the pixel centre: coverage and depth as single-sampled. */
     VkSampleLocationEXT centres[16];
     for (int i = 0; i < 16; i++)
@@ -1932,7 +2328,8 @@ static VkPipeline create_graphics(const vk_pipeline_desc* d)
     uint64_t start = SDL_GetTicksNS();
     vk_check(vkCreateGraphicsPipelines(vk.device, vk.pipeline_cache, 1, &info, NULL, &pipeline),
         "vkCreateGraphicsPipelines");
-    vk_pipeline_cache_note(SDL_GetTicksNS() - start);
+    const hot_module *vs = hot_find_module(d->vertex), *fs = hot_find_module(d->fragment);
+    vk_pipeline_cache_note(SDL_GetTicksNS() - start, vs ? vs->name : NULL, fs ? fs->name : NULL, d->blend, d->samples);
     return pipeline;
 }
 static VkPipeline create_compute(VkShaderModule module, VkPipelineLayout layout)
@@ -1947,7 +2344,8 @@ static VkPipeline create_compute(VkShaderModule module, VkPipelineLayout layout)
     uint64_t start = SDL_GetTicksNS();
     vk_check(vkCreateComputePipelines(vk.device, vk.pipeline_cache, 1, &info, NULL, &pipeline),
         "vkCreateComputePipelines");
-    vk_pipeline_cache_note(SDL_GetTicksNS() - start);
+    const hot_module* cs = hot_find_module(module);
+    vk_pipeline_cache_note(SDL_GetTicksNS() - start, cs ? cs->name : NULL, NULL, -1, 0);
     return pipeline;
 }
 /* A pipeline that fails with an overridden stage is made again from the
@@ -1974,7 +2372,14 @@ static int hot_fallback(VkShaderModule* modules, int count)
     }
     return 1;
 }
+static VkPipeline vk_pipeline_made(const vk_pipeline_desc* d);
 VkPipeline vk_pipeline(const vk_pipeline_desc* d)
+{
+    VkPipeline pipeline = vk_pipeline_made(d);
+    check_track_pipeline(pipeline, d->samples);
+    return pipeline;
+}
+static VkPipeline vk_pipeline_made(const vk_pipeline_desc* d)
 {
     VkPipeline pipeline = create_graphics(d);
     if (!pipeline && hot_on > 0) {

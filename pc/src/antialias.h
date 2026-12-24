@@ -40,10 +40,21 @@ const char* pc_aa_autodetect(int integrated);
 int pc_aa_parse(const char* text);
 /* The settings as such a string ("off" when none). */
 const char* pc_aa_string(void);
+/* The last session lost the graphics device while this aa value was set: the settings file's `aa_device_lost`
+ * (empty: none). The next start runs with the previous working value (pc_aa_device_lost) and says so once
+ * (pc_aa_lost_note_take). */
+extern char pc_aa_lost_note[64];
+/* Per game tick: remembers the value that has been in use for a while without trouble (the "stable" one). */
+void pc_aa_track(void);
+/* The device was lost: when the value in use is not the stable one, it is parked in pc_aa_lost_note and the
+ * stable one (or a safe one) is set. Returns 1 when the settings changed (to be saved). */
+int pc_aa_device_lost(void);
+/* Takes the note (a copy in `out`) and clears it: 1 when there was one. */
+int pc_aa_lost_note_take(char* out, int size);
 /* The scale supersampling asks for at a view `view_h` window pixels tall
  * showing a display area `display_h` VRAM pixels tall (1-8), or 0 when
  * supersampling is off. */
-int pc_aa_ssaa_scale(int view_h, int display_h);
+int pc_aa_ssaa_scale(float factor, int output, int source);
 
 /* SMAA's lookup textures (pc/third_party/smaa/Textures, MIT): the area
  * texture (R8G8, 160 x 560) and the search texture (R8, 64 x 16). */

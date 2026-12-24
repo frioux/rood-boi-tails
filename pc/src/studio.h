@@ -1,27 +1,40 @@
 /* The model studio (pc/docs/plans/2026-11-22-model-studio-and-paint-channels-design.md, phase P2).
  *
- * studio.cpp (the host: the Look, the camera, the catalog, RPC `studio`) holds the game with the photo
- * mode's pause (photo.h) and, at the start of every render, calls pc_studio_scene (studio.c, the game
- * side) once: it overwrites the loaded room's geometry block with a synthetic stage (a floor, a fillet
- * and a wall: a room-format block, so every consumer of the room sees it, ray tracing included), hides
- * the room's actors and builds the summoned model in a spare actor slot. Nothing of it needs undoing:
- * the render ends by rewinding the guest's state to the held moment (photo.cpp), so leaving the studio
- * leaves the game exactly as it was held. */
+ * The camera, look and catalog live in studio.cpp. The in-game and standalone Studio share the native model
+ * and stage renderer in rood_studio.c. The live model oracle uses studio.c to sample the game's own poses. */
 #ifndef ROOD_STUDIO_H
 #define ROOD_STUDIO_H
 #ifdef __cplusplus
 extern "C" {
 #endif
 
+/* The look's own lights (studio.cpp looks.<name>.lights, the pointer light), handed to the light list (lights.cpp pc_lights_studio): world units, y down.
+ * They are lit apart from the room's: the look's room.light_intensity (the room's own lights) does not scale them. */
+typedef struct {
+    int type;           /* 0 point, 1 spot, 2 rect */
+    float position[3];
+    float direction[3]; /* where it faces (spot, rect) */
+    float color[3];     /* 0..1 */
+    float intensity;
+    float radius;       /* the reach: nothing beyond it is lit */
+    float size[2];      /* rect: width, height */
+    float cone, inner;  /* spot: full angle, degrees */
+    int shadows;        /* the light's shadow rays (the ray-traced paths) */
+} pc_studio_light;
+/* Replaces the studio's lights (n = 0 clears them). */
+void pc_lights_studio(const pc_studio_light* lights, int n);
+
 /* What pc_studio_scene builds. The files are host memory (read from the disc by studio.cpp). */
 enum { PC_STUDIO_NONE = 0, PC_STUDIO_SHP = 1, PC_STUDIO_ZUD = 2, PC_STUDIO_WEP = 3 };
 typedef struct {
-    /* the stage, in world units about the player's feet (y down: the floor is at the player's y) */
-    int stage;                    /* 0: leave the room as it is */
+    /* The native stage, in world units around its origin, with y down. */
     float radius, fillet, height; /* the floor's, the curve's, the wall's */
     int grey;                     /* the stage's grey (0..255) */
     float facet;                  /* the widest a facet may be round the stage, units */
     float floor_step, wall_step;  /* the longest side of a floor ring's and a wall ring's facets (a facet is never clipped: keep them small) */
+    int shape;                    /* 0: the cyclorama (radius, fillet, height), 1: the plane (radius, the rest below): pc_stage_cfg */
+    float ring_max, ring_growth, facet_growth;
+    int sky;                      /* 1: the stage stays and the background is the one colour `backdrop_rgb` (0xBBGGRR), as `backdrop` draws it: the plane's horizon */
     int actor_light;              /* the light the game's own shading gives the model: 0xBBGGRR everywhere (0x808080: none) */
     /* the model */
     int kind;                     /* PC_STUDIO_* */
@@ -58,6 +71,8 @@ typedef struct {
  * switch), the camera (yaw and pitch in radians, distance to the target, fov in degrees), the look. */
 typedef struct {
     int serial, has_item, id, framed, rig;
+    float orient[3]; /* the model's turn about its centre for display: pitch, yaw, roll in degrees (data model.orient, model.orient_defaults) */
+    int weapon_material; /* a weapon shown alone takes this material's palette of its file's seven (data model.weapon_material) */
     int hold, hold_material; /* a character holds this weapon (catalog id, -1 none) of this material (data model.hold, model.hold_material) */
     char kind[12], look[24];
     pc_studio_scene_cfg scene;
@@ -77,12 +92,19 @@ typedef struct {
  * set number; 0 when the shape lists no common set. */
 int pc_studio_sequence_set(const unsigned char* overlays, int set, unsigned char** data, unsigned* size); /* one set of the header's list (0 the common one, 1 to 10 a weapon category's) */
 int pc_studio_sequences(const unsigned char* overlays, int weapon_id, unsigned char** common, unsigned* common_size, unsigned char** battle, unsigned* battle_size, int* category);
+int pc_studio_held_present(void);
+void pc_studio_held_drop(void);
 void pc_studio_app_begin(void);
 int pc_studio_app_frame(pc_studio_app_view* view);
 void pc_studio_app_measured(const float lo[3], const float hi[3], const unsigned* meshes, const unsigned long long* keys, int count);
 void pc_studio_app_landed(void);
 void pc_studio_app_animations(const int* ids, int count, int frames, int shown); /* the model's animations, the shown one's length and number */
 int pc_studio_app_summon(const char* kind, int id, char* why, int size); /* 0, or -1 with the reason */
+int pc_studio_app_find_key(const char* key, char* kind, int kind_size, int* id); /* the model with this content key (10 hex digits, an m before them allowed): its kind and id; 0 when no model of the disc has it */
+/* Open in Studio (the editor's command): the game's studio entered and the model with this content key summoned; the same model in rood-studio (--model KEY) as a detached child
+ * (its pid). 0, or -1 with the reason. */
+int pc_studio_open_model(const char* key, char* why, int size);
+int pc_studio_launch_app(const char* key, int* pid, char* why, int size);
 void pc_studio_app_set_look(const char* name);
 void pc_studio_app_ui(int on); /* the app's screen (the panels): off for a picture asked for */
 
@@ -93,13 +115,10 @@ typedef struct {
     int bones;
     int animation, animation_frames; /* the sequence the game started (its numbering), and its length in frames */
     char message[160]; /* why it failed */
-    char info[96];     /* what it built (the stage's size) */
 } pc_studio_scene_out;
 
 /* Game side (studio.c). Returns 0, or -1 with out->message. */
 int pc_studio_scene(const pc_studio_scene_cfg* cfg, pc_studio_scene_out* out);
-/* The room is loaded (a field with geometry). */
-int pc_studio_room_ready(void);
 
 /* actor_native.c: the world-space bounding box of every model drawn since pc_studio_bounds_reset (min, max;
  * valid when the box has points), and what studio.cpp has the renderers leave out (pc_studio_hide_bodies, 0 in play):

@@ -7,17 +7,26 @@
  * 4-byte long: no plain long here (pc/tools/decl_mismatch.py --windows). unsigned int is 4
  * bytes on every target, and needs no <stdint.h>, which game units can't include. */
 void pc_spu_sync_registers(void);
-void pc_spu_render(short* out, int frames);
+/* Returns whether a voice decoded the watched ADPCM block during this slice.
+ * Zero as the block address disables observation. */
+int pc_spu_render(short* out, int frames, unsigned watch_block);
 void pc_spu_reset(void);
 void pc_spu_set_control(unsigned short value);
-unsigned int pc_spu_set_transfer_addr(unsigned int addr);
-void pc_spu_set_transfer_mode(int io);
-unsigned int pc_spu_write(const unsigned char* data, unsigned int size);
-unsigned int pc_spu_read(unsigned char* data, unsigned int size);
-void pc_spu_init_malloc(int records, unsigned int base);
-void pc_spu_set_irq(int enabled, unsigned int addr);
-int pc_spu_take_irq(void);
-void pc_spu_irq_get(int* enabled, unsigned int* addr);
+#define PC_SPU_RAM_SIZE (512u * 1024)
+void pc_spu_upload(unsigned int addr, const void* data, unsigned int size);
+/* Bank override operations hold the sound lock in the bank loader. */
+void pc_spu_register_sample_override(unsigned addr, const short* pcm, unsigned count,
+    unsigned loop_start, unsigned loop_end, unsigned bank_addr);
+void pc_spu_unregister_sample_bank(unsigned bank_addr);
+int pc_spu_has_sample_override(unsigned addr);
+void pc_spu_rebind_sample_overrides(void);
+int pc_spu_sample_loop(unsigned addr, unsigned repeat, unsigned end,
+    unsigned* loop_start, unsigned* loop_end);
+int pc_spu_dump_sample(unsigned addr, unsigned repeat, unsigned end, const char* path);
+unsigned long long pc_spu_ram_digest(void);
+/* Bank diagnostics only. The caller holds the sound lock while reading RAM. */
+const unsigned char* pc_spu_ram_data(unsigned* reverb_start);
+unsigned long long pc_audio_digest(const void* data, unsigned int size);
 int pc_spu_status_json(char* out, int size);
 void pc_spu_set_reverb(int on);
 void pc_spu_set_reverb_mode(int type, int depth_left, int depth_right, int mask);
@@ -25,10 +34,18 @@ int pc_spu_get_reverb_mode(void);
 void pc_spu_set_noise_clock(int clock);
 short pc_spu_get_envelope(int voice);
 void pc_spu_set_master_volume(short left, short right);
-/* CD-audio input (XA from the CD drive), 44.1 kHz stereo frames. */
+/* CD-audio input (XA streams, xa_audio.c), 44.1 kHz stereo frames. */
 void pc_spu_push_cd(const short* frames, int count);
 int pc_spu_cd_pending(void);
 void pc_spu_clear_cd(void);
+/* Shared XA decoder, also used by the movie. Sector playback holds the sound lock. */
+void pc_xa_reset(int asset);
+void pc_xa_close(int asset);
+void pc_xa_attenuation_get(unsigned char atv[4]);
+void pc_xa_play_sector(int asset, int index, const unsigned char* sector, const unsigned char atv[4]);
+/* Ending XA clock and active sector index, called under the sound lock. */
+void pc_xa_stream_fill(int frames);
+int pc_xa_stream_index(void);
 
 void pc_audio_output_push(const short* frames, int count);
 void pc_audio_output_start(void);

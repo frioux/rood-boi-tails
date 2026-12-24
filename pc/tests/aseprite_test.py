@@ -155,7 +155,7 @@ with tempfile.TemporaryDirectory() as d:
     check(sorted(p.name for p in (pkg / "aseprite").iterdir()) == ["aaaaaaaaaa_g100.aseprite", "aaaaaaaaaa_g200.aseprite"], "an .aseprite file per material, named as the material")
     sprite = ase.read(pkg / "aseprite" / "aaaaaaaaaa_g100.aseprite")
     names = [layer.name for layer in sprite.layers]
-    check(names == ["Game colour (reference)", "Height", "Metal", "Roughness", "Material"] and (sprite.width, sprite.height) == (8, 6), f"layers bottom to top (the channel table's order) at the texture's own size: {names}")
+    check(names == ["Game colour (reference)", "Height", "Metal", "Roughness", "Emissive", "Material"] and (sprite.width, sprite.height) == (8, 6), f"layers bottom to top (the channel table's order) at the texture's own size: {names}")
     check(sprite.layer("Material").opacity == 178 and sprite.layer("Material").visible and not sprite.layer("Material").pixels.any(), "Material above them at 70%, shown, empty")
     check(sprite.layers[0].locked and np.array_equal(sprite.layers[0].pixels, base), "the game's colour is locked and is the texture")
     check(sprite.layer("Metal").opacity == 153 and sprite.layer("Metal").visible and not sprite.layer("Roughness").visible and not sprite.layer("Height").visible,
@@ -394,7 +394,7 @@ with tempfile.TemporaryDirectory() as d:
     def save_layers(path, material=None, metal=None, rough=None):
         rows = [{"name": ly.name, "pixels": ly.pixels, "locked": ly.locked, "visible": ly.visible, "opacity": ly.opacity} for ly in ase.read(path).layers]
         if material is not None:
-            rows[4]["pixels"] = material
+            rows[-1]["pixels"] = material
         if metal is not None:
             rows[2]["pixels"] = metal
         if rough is not None:
@@ -507,7 +507,7 @@ with tempfile.TemporaryDirectory() as d:
     check(any(c == "roughness" and (a[0:2, 0:3] == round(0.9 * 255)).all() for _, _, c, a in pushed[n0:]), "a changed preset file is re-read on the next message: the swatch's new values are pushed")
 
     # ---------------------------------------------------------------- the Height channel (the channel table's row; no code of its own)
-    check([r["channel"] for r in pch.ROWS] == ["height", "metal", "roughness"] and all(pch.blank(c) == b for c, b in (("height", 128), ("metal", 0), ("roughness", 255))),
+    check([r["channel"] for r in pch.ROWS] == ["height", "metal", "roughness", "emissive"] and all(pch.blank(c) == b for c, b in (("height", 128), ("metal", 0), ("roughness", 255), ("emissive", 0))),
           "the channel table: height, metal, roughness in layer order, blank values as the game's blank_value")
     hbake = d / "hbake"
     (hbake / "aaaaaaaaaa" / "@g100").mkdir(parents=True)
@@ -571,7 +571,7 @@ with tempfile.TemporaryDirectory() as d:
     hpushed = []
     hbridge.push = lambda key, obj, channel, array: hpushed.append((key, obj, channel, array.copy())) or True
     hello = hbridge.message(None, miniws.TEXT, b"hello")
-    check([x["layer"] for x in hello["layers"]] == ["Height", "Metal", "Roughness"] and hello["preset_layer"] == "Material"
+    check([x["layer"] for x in hello["layers"]] == ["Height", "Metal", "Roughness", "Emissive"] and hello["preset_layer"] == "Material"
           and next(p for p in hello["presets"] if p["name"] == "Bumpy")["about"] == "height 1", f"the bridge's greeting names the layers and each preset's values: {hello['layers']}")
     unpainted = ase.read(hbridge.folder / "aseprite" / "aaaaaaaaaa_g100.aseprite").layer("Height").pixels
     reply = hbridge.message(None, miniws.BINARY, message("Height", unpainted, 0, 0))
@@ -688,6 +688,64 @@ with tempfile.TemporaryDirectory() as d:
     pushed = json.loads(client.recv()[1])
     check(pushed == {"select": {"material": "mabc_p10_c3b70", "x": 70, "y": 5, "scroll": True}}, f"over the socket: the studio's pick arrives as a select ({pushed})")
     sock.close()
+    # paint starts the live link: the port probe, a link already running (same package: reused, another: named, never touched), and stopping with Aseprite
+    import paint_live as pl
+    port = server.server_address[1]
+    check(pl.probe_port(port, lb.folder)[0] == "same", "the port probe finds a live link of this package")
+    check(pl.probe_port(port, lb.folder / "elsewhere")[0] == "other", "...and one of another package")
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        free_port = free.getsockname()[1]
+    check(pl.probe_port(free_port, lb.folder)[0] == "free", "...and a free port")
+    with socket.socket() as plain:
+        plain.bind(("127.0.0.1", 0))
+        plain.listen(1)
+        threading.Thread(target=lambda: plain.accept(), daemon=True).start()
+        check(pl.probe_port(plain.getsockname()[1], lb.folder, timeout=0.5)[0] == "unknown", "...and something that is not a live link")
+
+    class FakeAseprite:
+        def __init__(self):
+            self.code = None
+
+        def poll(self):
+            return self.code
+    lines = []
+    pl.LAUNCHER_GRACE = 0.3
+    live_args = argparse.Namespace(dir=str(lb.folder), layer=None, catalog=None, debounce=0.3, port=port, no_watch=True, rpc=None)
+    fake_ase = FakeAseprite()
+    threading.Timer(0.8, lambda: setattr(fake_ase, "code", 0)).start()
+    check(pl.live(live_args, proc=fake_ase, say=lines.append) == 0 and any("already running" in t for t in lines), f"a live link of the same package on the port is reused, and paint ends with Aseprite ({lines})")
+    lines.clear()
+    other_args = argparse.Namespace(**{**vars(live_args), "dir": str(lb.folder / "elsewhere")})
+    check(pl.live(other_args, proc=FakeAseprite(), say=lines.append) == 1 and str(lb.folder) in lines[0] and "another package" in lines[0],
+          f"a live link of another package is named, not replaced ({lines})")
+    lines.clear()
+    free_args = argparse.Namespace(**{**vars(live_args), "port": free_port, "rpc": [os.path.join(tempfile.gettempdir(), "aseprite_test_no_such.sock")]})
+    fake_ase = FakeAseprite()
+    result = []
+    runner = threading.Thread(target=lambda: result.append(pl.live(free_args, proc=fake_ase, say=lines.append)))
+    runner.start()
+    for _ in range(50):
+        if pl.probe_port(free_port, lb.folder)[0] == "same":
+            break
+        time.sleep(0.1)
+    check(pl.probe_port(free_port, lb.folder)[0] == "same", "paint's live link serves its package on a free port")
+    time.sleep(0.5)  # (past the launcher's grace)
+    fake_ase.code = 0
+    runner.join(10)
+    check(result == [0] and not runner.is_alive() and any("Aseprite closed" in t for t in lines) and pl.probe_port(free_port, lb.folder)[0] == "free",
+          f"the live link stops when Aseprite exits, and frees the port ({lines})")
+    lines.clear()
+    quick = FakeAseprite()
+    quick.code = 0  # an aseprite command that ended at once (handed to a running copy): the link stays up
+    result = []
+    pl.LAUNCHER_GRACE = 5.0
+    runner = threading.Thread(target=lambda: result.append(pl.live(free_args, proc=quick, say=lines.append)), daemon=True)
+    runner.start()
+    time.sleep(1.5)
+    check(runner.is_alive() and any("ended at once" in t for t in lines), f"an aseprite command that ends at once does not stop the live link ({lines})")
+    check(pl.probe_port(free_port, lb.folder)[0] == "same", "...it keeps serving")
+    # (only Ctrl+C ends that one; its thread is a daemon of this test)
     server.shutdown()
     # the extension's side, in Lua with Aseprite's API faked
     manifest = json.loads((ROOT / "pc/tools/aseprite/rood-live/package.json").read_text())
@@ -743,6 +801,60 @@ s:saveAs("{d / "saved.aseprite"}")
 
 
 # ---- finding the game: the socket pc/run-game.sh opens, and the model summoned in the studio ----
+# ---------------------------------------------------------------- one layer of a model's stack (paint_layer.py: the `layer` command)
+import paint_layer as player  # noqa: E402
+
+
+class StackGame:
+    """A stack of one layer and one 8 x 6 page, answering the layers RPC (get_plane, paint) as studio_layers.cpp does; `painted` has every call."""
+
+    def __init__(self):
+        self.mask = np.arange(48, dtype=np.uint8).reshape(6, 8) * 5
+        self.painted = []
+
+    def call(self, method, **p):
+        if method == "material":
+            return {"w": 2, "h": 2, "rgba": __import__("base64").b64encode(bytes([10, 20, 30, 255]) * 4).decode()}
+        assert method == "studio" and p["action"] == "layers", method
+        if p["op"] == "get_plane":
+            x, y, w, h = p["rect"]
+            return {"plane": {"w": w, "h": h, "x": x, "y": y, "data": __import__("base64").b64encode(self.mask[y:y + h, x:x + w].tobytes()).decode()}}
+        if p["op"] == "paint":
+            self.painted.append(p)
+            for x, y, v in p["texels"]:
+                self.mask[y, x] = v
+            return {}
+        raise AssertionError(p["op"])
+
+
+stack = StackGame()
+summary = {"model_key": "1234567890", "pages": [{"label": "m1234567890_p16_c0000", "texture_key": "k", "w": 8, "h": 6, "slices": [{"key": "t", "box": [1, 1, 2, 2]}]}], "layers": [{"name": "steel"}]}
+layer_dir = d / "layer-pkg"
+spec = player.export_layer(stack, summary, 0, "mask", "aseprite", layer_dir)
+check(sorted(p.name for p in (layer_dir / "aseprite").glob("*")) == ["m1234567890_p16_c0000.aseprite"] and not (layer_dir / "photocraft").exists(),
+      "layer export for Aseprite: one file per page")
+lb2 = player.LayerBridge(layer_dir, rpc=["/nonexistent/x.sock"], layer=str(d / "layer-l"), catalog=str(d / "cat-l.json"))
+lb2.call_studio = lb2.sink.call = lambda **kw: stack.call("studio", action="layers", **kw)
+greeting = lb2.message(None, miniws.TEXT, b"hello")
+check(greeting["layers"] == [{"layer": "Mask", "channel": "mask"}] and greeting["presets"] == [], "the live bridge of a layer package greets with its one layer")
+layered = ase.read(layer_dir / "aseprite" / "m1234567890_p16_c0000.aseprite")
+check([layer.name for layer in layered.layers] == ["Game colour (reference)", "Mask"] and layered.layers[0].locked and not layered.layers[1].locked
+      and (layered.layers[0].pixels[1:3, 1:3] == (10, 20, 30, 255)).all() and not layered.layers[0].pixels[0].any(),
+      "layer export: the game colour is a locked reference layer at the bottom")
+ref_head = json.dumps({"material": "m1234567890_p16_c0000", "layer": "Game colour (reference)", "x": 0, "y": 0, "w": 8, "h": 6, "canvas": [8, 6]}).encode()
+ref_reply = lb2.message(None, miniws.BINARY, struct.pack(">I", len(ref_head)) + ref_head + bytes(8 * 6 * 4))
+check(not ref_reply["ok"] and not stack.painted, "...a cel of the reference layer is refused and not written back")
+cel = layered.layers[1].pixels.copy()
+check(np.array_equal(cel[..., 0], stack.mask) and (cel[..., 3] == 255).all(), "...its pixels are the layer's mask")
+cel[1, 2, :3], cel[4, 5, :3] = 255, 0
+head = json.dumps({"material": "m1234567890_p16_c0000", "layer": "Mask", "x": 0, "y": 0, "w": 8, "h": 6, "canvas": [8, 6]}).encode()
+before = stack.mask.copy()
+reply = lb2.message(None, miniws.BINARY, struct.pack(">I", len(head)) + head + cel.tobytes())
+changed = {(int(x), int(y)) for y, x in zip(*np.nonzero(before != stack.mask))}
+check(reply["ok"] and changed == {(2, 1), (5, 4)} and stack.mask[1, 2] == 255 and stack.mask[4, 5] == 0 and len(stack.painted) == 1 and stack.painted[0]["set"] is True,
+      f"a stroke sent by the extension changes exactly its texels of the layer's mask: {reply}")
+check(player.read_spec(layer_dir)["target"] == "mask" and player.read_spec(d) is None, "layer.json marks a layer package (live then does not watch files)")
+
 saved_rpc = os.environ.pop("ROOD_RPC", None)
 try:
     check(paint_live.default_socket() in (str(pr.ROOT / "pc/build/boot/rpc-live.sock"), paint_live.rood_rpc.DEFAULT_SOCKET), "the bridge's default socket is the played game's (rpc-live.sock) when there is one")

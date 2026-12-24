@@ -8,7 +8,7 @@
 Runs the game (the renderer and GPU as the environment says: ROOD_RENDERER,
 ROOD_VK_DEVICE, ROOD_EGL_DEVICE, ROOD_ARCH) into the save room from the
 card (Continue, Ashley in view; --light adds a shadow-casting test light by
-her), or the first room of New Game without a card. For each window size and
+him), or the first room of New Game without a card. For each window size and
 each `aa` mode:
 
   - cost: RPC perf over --vsyncs vsyncs of play (ROOD_PERF=1): the GPU time
@@ -112,7 +112,7 @@ def main():
             game.call("graphics", interpolate=True, **extra)
             if card:
                 game.press("start", vsyncs=4, settle=90)
-                for _ in range(3):  # Continue, the card, its first save
+                for _ in range(2):  # Continue, the newest save (the list comes straight up)
                     game.press("circle", vsyncs=3, settle=90)
                 game.run(400)
                 state = game.state()

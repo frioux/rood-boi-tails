@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_control_flow_attributes : require
 // Present from the hardware rasterizer's scaled VRAM target with lighting,
 // GI, haze and the post effects' inputs (gl_present.c's scaled shader).
 // Depth is GTE SZ / 65536 (0 = 2D/UI, 1 = far); effects leave UI alone.
@@ -8,7 +9,7 @@ layout(location = 0) out vec4 color;
 layout(std140, binding = 0) uniform Present {
     ivec4 rect; // display x, y, width, height in VRAM pixels
     ivec4 i0; // scale, filtered (0 nearest, 1 bilinear, 2 supersample), show_depth, post
-    ivec4 i1; // view_mode, light_count, gi_on (bits: 1 add, 2 show alone, 4 traced visibility, 8 show it, 16 baked visibility, 32 show it, 64 probe field, 128 a GI result is bound, 256 its rgb is the probe field, 512 the probe field is readable), unused
+    ivec4 i1; // view_mode, light_count, gi_on (bits: 1 add, 2 show alone, 4 traced visibility, 8 show it, 16 baked visibility, 32 show it, 64 probe field, 128 a GI result is bound, 256 its rgb is the probe field, 512 the probe field is readable), the translucent layer is bound
     ivec4 i2; // gi_size.xy
     vec4 view_; // viewport size in window pixels
     vec4 f0; // focus_sz, dof_radius, aperture, baked
@@ -53,7 +54,7 @@ layout(std140, binding = 0) uniform Present {
     ivec4 backdrop; // y: the model view's studio light (menu_studio.glsl)
     vec4 studio_[9]; // its rig (ui/menu_light.h pc_menu_light_pack: PC_MENU_LIGHT_VEC4S)
     ivec4 particles_; // the particles (vk_particles.inc): on, the display's size in game pixels
-    vec4 look_; // post.h pc_post_frame: the soft shoulder's start and width, tilt-shift's feather
+    vec4 look_; // post.h pc_post_frame: the soft shoulder's start and width, tilt-shift's feather, the focus range's far edge
     // Material response (emissive.h, pc/docs/Materials.md): x global specular
     // strength, y roughness bias, z 1 the material target is lit (0: the
     // specular lobe off, the picture exactly as without materials), w 1 a
@@ -82,10 +83,25 @@ layout(std140, binding = 0) uniform Present {
     // zero: off), w the highlight's strength; [2].x the relief gain (how many times the maps' slopes the
     // relief share exaggerates).
     vec4 key_[3];
+    // The battle range disk (range_disk.c, vk_present.c): [0] the circle's centre (world), w 1 on; [1] its axes' inverse (row-major 2 x 2);
+    // [2] its colour, mean radius (world units); [3] the ramp's top and bottom strength down the screen, the rim's softness (game pixels);
+    // [4] a surface above the plane still takes the disk up to this much (x), the fade over it (z), and how upward it must face (the y of its normal, full + 0.3).
+    vec4 disk_[5];
+    // A character's rim light (actor_rim.h pc_actor_rim_slots): per slot (tag 1..8) [2 tag - 2] the colour (texel x it),
+    // w 1 in use, [2 tag - 1] the copy's offset in view space; [16] strength, softness, width (times the copy's).
+    vec4 rim_[17];
 } u;
 #include "material_pack.glsl"
 layout(binding = 23) uniform sampler2D material_tex; // the material target (material_pack.glsl)
 layout(binding = 24) uniform sampler2D reflect_tex; // traced reflections (rgb), GI resolution
+// The target's translucent layer (vk_hw.h vk_layer; i1.w 1 when bound): the G-buffer and depth of the nearest
+// translucent surface in front of what the target holds (colour .a its opacity; depth 1 where there is none).
+layout(binding = 25) uniform sampler2D layer_color;
+layout(binding = 26) uniform sampler2D layer_normal;
+layout(binding = 27) uniform sampler2D layer_albedo;
+layout(binding = 28) uniform sampler2D layer_shade;
+layout(binding = 29) uniform sampler2D layer_material;
+layout(binding = 30) uniform sampler2D layer_depth;
 layout(binding = 20) uniform sampler2D backdrop_tex;
 layout(binding = 21) uniform usampler2D particle_keys; // the particles' key image (particles.glsl)
 layout(binding = 22) uniform sampler2D particle_colours;
@@ -142,7 +158,7 @@ layout(binding = 14) uniform sampler2D probe_depth;
 layout(binding = 15) uniform sampler2D probe_data;
 #include "probe_common.glsl"
 #define rect u.rect
-#define scale u.i0.x
+#define scale (textureSize(target, 0) / ivec2(1024, 512))
 #define filtered u.i0.y
 #define show_depth u.i0.z
 #define post u.i0.w
@@ -175,6 +191,7 @@ vec3 baked_shadow(vec3 vertex_light, float shade_a, float surface)
 #define tilt u.tilt_.xyz
 #define shoulder u.look_.xy
 #define tilt_feather u.look_.z
+#define focus_far u.look_.w
 #define fog u.fog_
 #define fog_range u.fog_range_.xy
 #define room_lo u.room_lo_.xyz
@@ -190,7 +207,7 @@ int light_shadow(int i) { return lights[i].info.x; }
 vec3 smooth_normal(ivec2 q, vec3 n, float z) {
     if (normal_smoothing <= 0.0) return n;
     vec3 sum = n;
-    float r = normal_smoothing * float(scale);
+    vec2 r = normal_smoothing * vec2(scale);
     for (int k = 0; k < 12; k++) {
         float a = float(k) * 0.5236, f = (k & 1) != 0 ? 1.0 : 0.55;
         ivec2 o = q + ivec2(vec2(cos(a), sin(a)) * r * f);
@@ -203,15 +220,35 @@ vec3 smooth_normal(ivec2 q, vec3 n, float z) {
     }
     return normalize(sum);
 }
-vec2 full() { return vec2(1024.0, 512.0) * float(scale); }
+vec2 full() { return vec2(1024.0, 512.0) * vec2(scale); }
 ivec2 texel(vec2 uv_) {
     vec2 size = vec2(rect.zw * scale);
     ivec2 p = clamp(ivec2(floor(uv_ * size)), ivec2(0), ivec2(size) - 1);
-    return ivec2((rect.x * scale + p.x) % (1024 * scale), (rect.y * scale + p.y) % (512 * scale));
+    return ((rect.xy * scale + p) % (ivec2(1024, 512) * scale));
 }
 float depth_at(vec2 uv_) { return texelFetch(depth_tex, texel(uv_), 0).r; }
 vec3 base(vec2 uv_) {
     vec2 size = vec2(rect.zw * scale);
+    if (filtered == 3) { // 2, but a texel the other side of an edge between a surface and what is drawn flat (the backdrop) is left out: the pixel's light is that of
+                         // its own depth texel, so a mix of both would be lit as the one while holding the other (a line along the stage's far rim)
+        vec2 per = size / view;
+        ivec2 n = clamp(ivec2(ceil(per - 0.001)), ivec2(1), ivec2(8));
+        vec2 origin = uv_ * size - per * 0.5;
+        float dc = depth_at(uv_);
+        bool surface = dc < 1.0 && dc * 65536.0 >= 0.5;
+        vec3 sum = vec3(0.0), all = vec3(0.0);
+        float kept = 0.0;
+        for (int j = 0; j < n.y; j++)
+            for (int i = 0; i < n.x; i++) {
+                ivec2 p = clamp(ivec2(origin + (vec2(i, j) + 0.5) * per / vec2(n)), ivec2(0), ivec2(size) - 1);
+                ivec2 t = ((rect.xy * scale + p) % (ivec2(1024, 512) * scale));
+                vec3 c = texelFetch(target, t, 0).rgb;
+                float ds = texelFetch(depth_tex, t, 0).r;
+                all += c;
+                if ((ds < 1.0 && ds * 65536.0 >= 0.5) == surface) sum += c, kept += 1.0;
+            }
+        return kept > 0.0 ? sum / kept : all / float(n.x * n.y);
+    }
     if (filtered == 2) { // average every target texel under this window pixel
         vec2 per = size / view;
         ivec2 n = clamp(ivec2(ceil(per - 0.001)), ivec2(1), ivec2(8));
@@ -220,7 +257,7 @@ vec3 base(vec2 uv_) {
         for (int j = 0; j < n.y; j++)
             for (int i = 0; i < n.x; i++) {
                 ivec2 p = clamp(ivec2(origin + (vec2(i, j) + 0.5) * per / vec2(n)), ivec2(0), ivec2(size) - 1);
-                sum += texelFetch(target, ivec2((rect.x * scale + p.x) % (1024 * scale), (rect.y * scale + p.y) % (512 * scale)), 0).rgb;
+                sum += texelFetch(target, ((rect.xy * scale + p) % (ivec2(1024, 512) * scale)), 0).rgb;
             }
         return sum / float(n.x * n.y);
     }
@@ -302,8 +339,8 @@ float screen_ao(vec3 world, vec3 wn) {
         if (v.z < 1.0) continue;
         vec2 s = v.xy * projection.xy / v.z + screen_offset;
         if (any(lessThan(s, vec2(0.0))) || any(greaterThanEqual(s, vec2(rect.zw)))) continue;
-        ivec2 q = ivec2((s + vec2(rect.xy)) * float(scale));
-        q = ivec2(q.x % (1024 * scale), q.y % (512 * scale));
+        ivec2 q = ivec2((s + vec2(rect.xy)) * vec2(scale));
+        q = (q % (ivec2(1024, 512) * scale));
         float sz = texelFetch(depth_tex, q, 0).r * 65536.0;
         if (sz < 0.5) continue; // UI
         float behind = v.z - sz;
@@ -351,19 +388,77 @@ vec3 low_haze(vec3 c, vec3 world) {
     return c * transmittance + medium_limit_light(sum);
 }
 vec3 world_at(ivec2 q, float z) {
-    vec2 s = (vec2(q) + 0.5) / float(scale) - vec2(rect.xy) - screen_offset;
+    vec2 s = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;
     return inverse_rotation() * (vec3(s.x * z / projection.x, s.y * z / projection.y, z) - camera_translation);
+}
+// The battle range disk (range_disk.c): the circle's flat sheet at the plane's height, added to what is behind it and clipped by the scene's own
+// depth. Per pixel the first thing its ray meets, the plane or the surface: where the plane comes first (it is in front of the surface) that point
+// is the sheet's, else the surface's (the floor a little above the plane: it takes the disk too, up to `above`, fading out over `soft`, and only
+// where it faces up: a wall or a character's side is not painted). The point inside the circle's ellipse in x and z is painted; the rim is
+// coverage over `rim` game pixels, from the neighbours' own points, so it is as smooth as the picture is fine.
+// The strength is the game's own ramp: green, 0 at the picture's top to 112 / 255 at its bottom (the rows of its lines).
+// Returns f (world units out of the rim, negative inside), gap (the surface below the plane: positive), and whether the plane is in front.
+void range_disk_at(ivec2 q, out float f, out float gap, out bool sheet) {
+    ivec2 c = clamp(q, ivec2(0), textureSize(depth_tex, 0) - 1);
+    float zs = max(texelFetch(depth_tex, c, 0).r * 65536.0, 1.0);
+    vec2 s = (vec2(c) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;
+    mat3 rot = inverse_rotation();
+    vec3 eye = rot * -camera_translation;
+    vec3 dir = rot * vec3(s.x / projection.x, s.y / projection.y, 1.0);
+    vec3 surface = eye + dir * zs;
+    float zp = abs(dir.y) > 1e-5 ? (u.disk_[0].y - eye.y) / dir.y : -1.0;
+    sheet = zp > 0.0 && zp <= zs;
+    vec3 w = sheet ? eye + dir * zp : surface;
+    gap = surface.y - u.disk_[0].y;
+    vec2 r = w.xz - u.disk_[0].xz;
+    vec2 e = vec2(u.disk_[1].x * r.x + u.disk_[1].y * r.y, u.disk_[1].z * r.x + u.disk_[1].w * r.y);
+    f = (length(e) - 1.0) * u.disk_[2].w;
+}
+vec3 range_disk_add(ivec2 q, float d, vec4 n, bool void_px) {
+    // (the void around the room, nothing drawn or the black shells: no floor there for it to lie over)
+    if (u.disk_[0].w < 0.5 || d <= 0.0 || d >= 1.0 || view_mode != 0 || void_px) return vec3(0.0);
+    float z = d * 65536.0;
+    if (z < 0.5) return vec3(0.0);
+    float f, gap, fx, fy, unused;
+    bool sheet, other;
+    range_disk_at(q, f, gap, sheet);
+    // The rim: this pixel's change of f across the picture, from its neighbours (clamped: a silhouette's neighbour is another surface).
+    float per = z / projection.y / float(scale.y); // world units across one texel, face on
+    range_disk_at(q + ivec2(1, 0), fx, unused, other);
+    range_disk_at(q + ivec2(0, 1), fy, unused, other);
+    float g = clamp(max(abs(fx - f), abs(fy - f)), per * 0.5, per * 6.0);
+    float rim = max(u.disk_[3].z, 0.05) * float(scale.y);
+    float inside = clamp(0.5 - f / (g * rim), 0.0, 1.0);
+    if (inside <= 0.0) return vec3(0.0);
+    // A surface higher than the plane is cut, fading in from `above` over it over `soft`; one that takes the disk itself must face up.
+    float soft = max(u.disk_[4].z, 1.0);
+    float band = smoothstep(-u.disk_[4].x, -u.disk_[4].x + soft, gap);
+    // (the plane over a drop deeper than `below`, a pit or the black shell under the room: no floor there for the sheet to lie over)
+    band *= 1.0 - smoothstep(u.disk_[4].y, u.disk_[4].y + soft, gap);
+    float facing = 1.0;
+    if (!sheet) {
+        if (n.a < 0.5) return vec3(0.0);
+        vec3 wn = normalize(normal_to_world() * normalize(n.xyz * 2.0 - 1.0));
+        facing = smoothstep(u.disk_[4].w, u.disk_[4].w + 0.3, -wn.y);
+    }
+    float row = clamp(((float(q.y) + 0.5) / float(scale.y) - float(rect.y)) / float(rect.w), 0.0, 1.0);
+    float strength = mix(u.disk_[3].x, u.disk_[3].y, row);
+    return u.disk_[2].rgb * (strength * inside * band * facing);
 }
 // The GI result at this pixel: its 2 x 2 GI pixels weighted bilinearly and by
 // how well their surface matches this one (joint bilateral); when none
 // matches (silhouettes, thin geometry), the best-matching of the 3 x 3 around.
+// The translucent layer's surface (search 3) was not traced (the GI follows the
+// target's depth, the surface behind it): its own surface's GI pixels nearby,
+// the best-matching of the 7 x 7 around, and none (nothing traced: no indirect
+// light, nothing shadowed) where none of them is its surface.
 float gi_match(ivec2 h, vec3 world, vec3 wn) {
     vec4 gp = texelFetch(gi_position, h, 0);
     if (gp.w < 0.5) return 0.0;
     vec3 gn = texelFetch(gi_normal, h, 0).xyz;
     return exp(-abs(dot(gp.xyz - world, wn)) / 4.0) * pow(max(dot(gn, wn), 0.0), 8.0);
 }
-vec4 gi_at(vec2 display, vec3 world, vec3 wn, out vec4 extra_out) {
+vec4 gi_at(vec2 display, vec3 world, vec3 wn, out vec4 extra_out, int search) {
     vec2 sp = display / vec2(rect.zw) * vec2(gi_size) - 0.5;
     ivec2 b = ivec2(floor(sp)); vec2 f = sp - vec2(b);
     vec4 sum = vec4(0.0), extra = vec4(0.0); float weight = 0.0;
@@ -376,13 +471,13 @@ vec4 gi_at(vec2 display, vec3 world, vec3 wn, out vec4 extra_out) {
     if (weight < 1e-4) {
         ivec2 c = clamp(ivec2(floor(sp + 0.5)), ivec2(0), gi_size - 1), best = c;
         float best_w = -1.0;
-        for (int y = -1; y <= 1; y++)
-            for (int x = -1; x <= 1; x++) {
+        for (int y = -search; y <= search; y++)
+            for (int x = -search; x <= search; x++) {
                 ivec2 h = clamp(c + ivec2(x, y), ivec2(0), gi_size - 1);
                 float w = gi_match(h, world, wn) - 1e-3 * float(abs(x) + abs(y));
                 if (w > best_w) { best_w = w; best = h; }
             }
-        if (texelFetch(gi_position, best, 0).w > 0.5) {
+        if (texelFetch(gi_position, best, 0).w > 0.5 && (search <= 1 || best_w > 1e-3)) {
             sum = texelFetch(gi_tex, best, 0); extra = texelFetch(gi_extra, best, 0); weight = 1.0;
         }
     }
@@ -430,18 +525,18 @@ vec3 relief_solve(vec3 a, vec3 b, float da, float db, vec3 n) {
 void relief_gradients(ivec2 q, vec3 world, vec3 wn, float z, float e_baked, float e_gi, bool want_gi,
                       out vec3 g_baked, out vec3 g_gi) {
     float radius = clamp(u.material3_.z * 0.125, 8.0, 64.0);
-    int r = int(clamp(radius * projection.x / max(z, 1.0) * float(scale), 1.0, 32.0 * float(scale)));
+    ivec2 r = ivec2(clamp(radius * projection.x / max(z, 1.0) * vec2(scale), vec2(1.0), 32.0 * vec2(scale)));
     vec3 axis_w[2] = vec3[2](vec3(0.0), vec3(0.0));
     float axis_b[2] = float[2](0.0, 0.0), axis_g[2] = float[2](0.0, 0.0);
     mat3 to_world = normal_to_world();
     for (int a = 0; a < 2; a++) {
         vec3 wp[2]; float eb[2], eg[2]; bool ok[2];
         for (int sgn = 0; sgn < 2; sgn++) {
-            ivec2 o = q + (a == 0 ? ivec2(r, 0) : ivec2(0, r)) * (sgn == 0 ? 1 : -1);
+            ivec2 o = q + (a == 0 ? ivec2(r.x, 0) : ivec2(0, r.y)) * (sgn == 0 ? 1 : -1);
             ok[sgn] = false; wp[sgn] = world; eb[sgn] = e_baked; eg[sgn] = e_gi;
-            vec2 disp = (vec2(o) + 0.5) / float(scale) - vec2(rect.xy);
+            vec2 disp = (vec2(o) + 0.5) / vec2(scale) - vec2(rect.xy);
             if (any(lessThan(disp, vec2(0.0))) || any(greaterThanEqual(disp, vec2(rect.zw)))) continue;
-            o = ivec2(o.x % (1024 * scale), o.y % (512 * scale));
+            o = (o % (ivec2(1024, 512) * scale));
             vec4 nn = texelFetch(normal_tex, o, 0);
             vec4 sh = texelFetch(shade_tex, o, 0);
             float zo = texelFetch(depth_tex, o, 0).r * 65536.0;
@@ -451,7 +546,7 @@ void relief_gradients(ivec2 q, vec3 world, vec3 wn, float z, float e_baked, floa
             if (dot(wno, wn) < 0.9 || abs(dot(dw, wn)) > 0.1 * length(dw) + 1.0) continue;
             ok[sgn] = true; wp[sgn] = w;
             eb[sgn] = relief_luma(sh.rgb * (255.0 / 128.0));
-            if (want_gi) { vec4 ex; eg[sgn] = relief_luma(gi_at(disp, w, wno, ex).rgb); }
+            if (want_gi) { vec4 ex; eg[sgn] = relief_luma(gi_at(disp, w, wno, ex, 1).rgb); }
         }
         if (ok[0] && ok[1]) { axis_w[a] = wp[0] - wp[1]; axis_b[a] = eb[0] - eb[1]; axis_g[a] = eg[0] - eg[1]; }
         else if (ok[0]) { axis_w[a] = wp[0] - world; axis_b[a] = eb[0] - e_baked; axis_g[a] = eg[0] - e_gi; }
@@ -570,7 +665,7 @@ vec4 haze_at(vec2 display, float z) {
     return mix(a, b, f);
 }
 vec3 hazed(vec3 c, ivec2 q, float d) {
-    vec4 h = haze_at((vec2(q) + 0.5) / float(scale) - vec2(rect.xy), d * 65536.0);
+    vec4 h = haze_at((vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy), d * 65536.0);
     return any(isnan(h)) ? c : c * clamp(h.a, 0.0, 1.0) + max(h.rgb, vec3(0.0));
 }
 // A void pixel's haze (medium.glsl medium_void_pixel): the traced haze's froxels, else haze Low, only
@@ -607,95 +702,128 @@ vec4 fogvol_at(vec2 display, float z) {
 }
 vec3 fogvol_apply(vec3 c, ivec2 q, float d) {
     bool far = d >= 1.0 || d * 65536.0 < 0.5;
-    vec4 f = fogvol_at((vec2(q) + 0.5) / float(scale) - vec2(rect.xy), far ? 1e6 : d * 65536.0);
+    vec4 f = fogvol_at((vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy), far ? 1e6 : d * 65536.0);
     return c * clamp(f.a, 0.0, 1.0) + max(f.rgb, vec3(0.0));
 }
-void main() {
-    float d = depth_at(uv);
+// A surface's picture at window position uv (target texel q): the surface the target's G-buffer holds, or the
+// translucent layer's in front of it (vk_hw.h vk_layer: its own G-buffer and depth, read the same way): its light at
+// its own position, then the battle disk, the particles in front of it, the fog volumes and the haze along its own
+// ray. Its neighbours (normal smoothing, AO, the relief's light gradients, the GI's bilateral match) are the target's.
+// early: a debug view's colour, returned as it is; over: the colour may stay above 1.
+struct Surface {
+    vec3 c; // the target's colour (the PS1's own light)
+    vec4 n, albedo, shade, material; // the G-buffer
+    float d; // depth (SZ / 65536)
+    bool layer; // the translucent layer's (not what the GI traced)
+};
+// A character's rim light (actor_rim.h). The game drew a lit character's body a second time, moved a few world units
+// (the slot's offset), behind it and flat in a colour (texel x colour / 128): a sliver of the copy showed past the
+// outline on the offset's side, at least a pixel of the PS1's 320x240 wide. Here a pixel of that body (its slot's tag
+// in the albedo's alpha, native_frag.glsl) takes the copy's colour where the copy, moved from this point, would have
+// shown: where the picture at the moved point holds neither this body nor anything nearer than the copy. That is the
+// copy's band, inside the outline instead of past it: the offset as the camera sees it, times `width` (an offset under
+// a game pixel: a pixel's band at that share, as the PS1's whole-pixel sliver shows along that share of the outline);
+// its inner edge fades over `softness` of it (samples along the offset). Something drawn over the body (a menu's lines) hides what is under it: a point with this body past it (one
+// band further) counts as the body (and so does a gap in the body narrower than the band). Returns the colour (rgb) and its share (a; 0 none).
+bool rim_body(ivec2 q2, int tag) {
+    float d2 = texelFetch(depth_tex, q2, 0).r;
+    return d2 * 65536.0 >= 0.5 && d2 < 1.0 && int(round(texelFetch(albedo_tex, q2, 0).a * 255.0)) == tag;
+}
+vec4 actor_rim(Surface s, ivec2 q) {
+    if (s.layer || u.rim_[16].x <= 0.0 || projection.x <= 0.0 || projection.y <= 0.0) return vec4(0.0);
+    int tag = int(round(s.albedo.a * 255.0));
+    if (tag < 1 || tag > 8) return vec4(0.0);
+    vec4 slot = u.rim_[tag * 2 - 2];
+    vec3 o = u.rim_[tag * 2 - 1].xyz;
+    float z = s.d * 65536.0;
+    if (slot.w <= 0.0 || s.d >= 1.0 || z < 0.5 || z + o.z < 1.0) return vec4(0.0);
+    vec2 sp = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;
+    vec3 p = vec3(sp.x * z / projection.x, sp.y * z / projection.y, z);
+    vec2 step_ = projection.xy * (p.xy + o.xy) / (z + o.z) - sp; // the copy's shift on screen (game pixels)
+    float len = length(step_);
+    if (len < 1e-4) return vec4(0.0);
+    // Rasterised, a sliver is whole game pixels: an offset under a pixel shows a one-pixel sliver along that share of
+    // the outline (where the shifted corners round across a pixel), so a pixel's band at that share.
+    float coverage = min(len, 1.0);
+    step_ *= max(len, 1.0) * u.rim_[16].z / len;
+    float soft = clamp(u.rim_[16].y, 0.0, 1.0), lit = 0.0, copy_z = z + o.z;
+    vec2 lo = vec2(rect.xy * scale), hi = vec2((rect.xy + rect.zw) * scale);
+    const int samples = 6;
+    for (int k = 0; k < samples; k++) {
+        float t = 1.0 - soft * (float(k) + 0.5) / float(samples);
+        vec2 at = (sp + step_ * t + screen_offset + vec2(rect.xy)) * vec2(scale);
+        if (any(lessThan(at, lo)) || any(greaterThanEqual(at, hi))) { lit += 1.0; continue; } // past the picture's edge
+        ivec2 q2 = ivec2(floor(at));
+        if (rim_body(q2, tag)) continue;
+        // something drawn over the body (a menu's lines, 2D or not): the body goes on past it
+        vec2 past = (sp + step_ * (t + 1.0) + screen_offset + vec2(rect.xy)) * vec2(scale);
+        if (all(greaterThanEqual(past, lo)) && all(lessThan(past, hi)) && rim_body(ivec2(floor(past)), tag)) continue;
+        float d2 = texelFetch(depth_tex, q2, 0).r * 65536.0;
+        if (d2 < 0.5 || d2 >= 65535.5 || d2 >= copy_z - 0.5) lit += 1.0; // 2D under it, nothing, or farther than the copy
+    }
+    float share = coverage * lit / float(samples);
+    return share > 0.0 ? vec4(s.albedo.rgb * slot.rgb * u.rim_[16].x, share) : vec4(0.0);
+}
+vec3 rim_over(vec3 c, vec4 rim) { return rim.a > 0.0 ? mix(c, max(c, rim.rgb), rim.a) : c; }
+vec4 surface_colour(Surface s, ivec2 q, out bool early, out bool over) {
+    early = false;
+    float d = s.d;
     // The void around the room (medium.glsl medium_void_pixel): the room's haze and ground fog only up to
     // where the ray leaves the interior (none past a cut-away wall; all of it in front of a black doorway).
-    bool void_px = medium_void_pixel(d, texelFetch(shade_tex, texel(uv), 0));
+    bool void_px = medium_void_pixel(d, s.shade);
     float reach = void_px && d < 1.0 && d * 65536.0 >= 0.5
-        ? medium_void_reach(inverse_rotation() * -camera_translation, world_at(texel(uv), d * 65536.0)) : 0.0;
-    if (u.fogvol.w != 0) { // fog_volume_debug: 1 the volumes' light alone, 2 their transmittance
-        bool ui_ = d * 65536.0 < 0.5;
-        vec4 f = ui_ || u.fogvol.z == 0 ? vec4(0.0, 0.0, 0.0, 1.0) : fogvol_at((vec2(texel(uv)) + 0.5) / float(scale) - vec2(rect.xy), d >= 1.0 ? 1e6 : d * 65536.0);
-        color = vec4(u.fogvol.w == 2 ? vec3(clamp(f.a, 0.0, 1.0)) : min(f.rgb, vec3(1.0)), ui_ ? 9999.0 : 0.0);
-        return;
-    }
-    bool haze_done = false, fogvol_done = false, particles_done = false;
-    if (u.quality1.z != 0) { // haze_debug 1: the haze's light alone (over black); 2: where the room's air is
-        bool ui_ = d * 65536.0 < 0.5;
-        if (u.quality1.z == 2) { // red: a void pixel; green: the room's interior at the surface (medium_interior);
-                                 // blue: a void pixel's reach (the share of its ray that keeps the room's air)
-            float inside = !ui_ && d < 1.0 ? medium_interior(world_at(texel(uv), d * 65536.0)) : 0.0;
-            color = vec4(!ui_ && void_px ? 1.0 : 0.0, inside, !ui_ && void_px ? reach : 0.0, ui_ ? 9999.0 : 0.0);
-            return;
-        }
-        vec3 hz = vec3(0.0);
-        if (!ui_ && void_px) hz = void_haze(vec3(0.0), texel(uv), min(d, 1.0), reach);
-        else if (!ui_ && u.haze_grid.w != 0) hz = hazed(vec3(0.0), texel(uv), min(d, 1.0));
-        else if (!ui_ && u.quality0.x > 0.0) hz = low_haze(vec3(0.0), world_at(texel(uv), min(d, 0.999) * 65536.0));
-        if (!ui_ && u.fogvol.z != 0) hz += fogvol_apply(vec3(0.0), texel(uv), d);
-        color = vec4(min(hz, vec3(1.0)), ui_ ? 9999.0 : 0.0);
-        return;
-    }
-    if (show_depth != 0) { // far black, UI magenta, 3D log-grey near-bright
-        float sz = d * 65536.0;
-        color = d >= 1.0 ? vec4(0.0, 0.0, 0.0, 1.0)
-              : sz < 0.5 ? vec4(0.6, 0.0, 0.6, 1.0)
-              : vec4(vec3(1.0 - clamp((log2(sz) - 6.0) / 8.0, 0.0, 1.0)), 1.0);
-        return;
-    }
-    vec3 c = base(uv);
+        ? medium_void_reach(inverse_rotation() * -camera_translation, world_at(q, d * 65536.0)) : 0.0;
+    bool haze_done = false, fogvol_done = false, particles_done = false, disk_done = false;
+    vec3 c = s.c;
+    bool blend_hdr = (post & 64) != 0 && any(greaterThan(c, vec3(1.0)));
     // Emissive texels (post bit 16; emissive.h): the shade target's alpha 0.25
     // marks them, its rgb is their emission / 2. Kept above the lit result
     // (never darkened), above 1 for bloom when the grade pass runs (bit 32).
     bool em_px = false, lit_done = false;
     vec3 em = vec3(0.0);
+    vec4 rim = actor_rim(s, q); // a character's rim light (above): over the lit surface, never darkened
     if ((post & 16) != 0 && view_mode != 1) {
-        vec4 es = texelFetch(shade_tex, texel(uv), 0);
+        vec4 es = s.shade;
         if (abs(es.a - 0.25) < 0.05 && d > 0.0) { em_px = true; em = es.rgb * 2.0; }
     }
     // The menu's model view: its own studio light (menu_studio.glsl), not the room's.
     if (u.backdrop.y != 0 && view_mode == 0) {
-        ivec2 q = texel(uv);
-        vec4 n = texelFetch(normal_tex, q, 0);
+        vec4 n = s.n;
         if (n.a > 0.5 && d > 0.0) {
-            float z = texelFetch(depth_tex, q, 0).r * 65536.0;
-            vec2 s = (vec2(q) + 0.5) / float(scale) - vec2(rect.xy) - screen_offset;
-            vec3 p = vec3(s.x * z / projection.x, s.y * z / projection.y, z);
-            c = menu_studio(texelFetch(albedo_tex, q, 0).rgb, smooth_normal(q, normalize(n.xyz * 2.0 - 1.0), z), p);
+            float z = d * 65536.0;
+            vec2 sp = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;
+            vec3 p = vec3(sp.x * z / projection.x, sp.y * z / projection.y, z);
+            c = menu_studio(s.albedo.rgb, smooth_normal(q, normalize(n.xyz * 2.0 - 1.0), z), p);
             if (em_px) c = max(c, em);
-            else if ((post & 8) == 0) c = mix(c, 1.0 - shoulder.y * exp(-(c - shoulder.x) / shoulder.y), step(shoulder.x, c));
-            if (any(isnan(c)) || any(isinf(c))) c = base(uv);
+            else if ((post & 8) == 0 && rim.a <= 0.0) c = mix(c, 1.0 - shoulder.y * exp(-(c - shoulder.x) / shoulder.y), step(shoulder.x, c));
+            if (any(isnan(c)) || any(isinf(c))) c = s.c;
+            c = rim_over(c, rim);
             lit_done = haze_done = fogvol_done = particles_done = true;
         }
     }
     if (!lit_done && (light_count > 0 || baked != 1.0 || gi_on != 0 || view_mode != 0 || u.quality1.y != 0 || u.env_mode.z != 0 || key_on()) && view_mode != 1) {
-        ivec2 q = texel(uv);
-        vec4 n = texelFetch(normal_tex, q, 0);
+        vec4 n = s.n;
         if (n.a > 0.5 && d > 0.0) { // lit 3D surface (not under UI): its view-space position
-            float z = texelFetch(depth_tex, q, 0).r * 65536.0;
-            vec2 s = (vec2(q) + 0.5) / float(scale) - vec2(rect.xy) - screen_offset;
-            vec3 p = vec3(s.x * z / projection.x, s.y * z / projection.y, z);
+            float z = d * 65536.0;
+            vec2 sp = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;
+            vec3 p = vec3(sp.x * z / projection.x, sp.y * z / projection.y, z);
             vec3 normal = smooth_normal(q, normalize(n.xyz * 2.0 - 1.0), z);
-            vec3 albedo = texelFetch(albedo_tex, q, 0).rgb;
+            vec3 albedo = s.albedo.rgb;
             vec3 sum = vec3(0.0);
-            vec4 shade = texelFetch(shade_tex, q, 0);
+            vec4 shade = s.shade;
             vec3 vertex_light = shade.a > 0.75 ? shade.rgb * (255.0 / 128.0) : shade.rgb;
             vec3 bsh = baked_shadow(vertex_light, shade.a, n.a); // (sun and sky, indirect, lights)
             vec3 world = inverse_rotation() * (p - camera_translation);
             vec3 world_normal = normalize(normal_to_world() * normal);
             vec4 extra = vec4(1.0, 0.0, 0.0, 0.0);
-            vec4 gi = (gi_on & 128) != 0 ? gi_at((vec2(q) + 0.5) / float(scale) - vec2(rect.xy), world, world_normal, extra) : vec4(0.0, 0.0, 0.0, 1.0);
+            vec4 gi = (gi_on & 128) != 0 ? gi_at((vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy), world, world_normal, extra, s.layer ? 3 : 1) : vec4(0.0, 0.0, 0.0, 1.0);
             // gi_on 64: indirect light from the probe field (in place of the path-traced gi.rgb).
             vec3 eye_world = inverse_rotation() * -camera_translation;
             if ((gi_on & 64) != 0) gi.rgb += probe_irradiance_at(world, world_normal, normalize(world - eye_world));
             float baked_vis = (gi_on & 16) != 0 ? extra.r : 1.0;
             float ao = u.quality1.y != 0 ? screen_ao(world, world_normal) : 1.0;
             // Material response: this pixel's roughness, specular, metal, relief (material_pack.glsl).
-            Material mp = material_unpack(u.material_.z > 0.5 ? texelFetch(material_tex, q, 0) : vec4(0.0));
+            Material mp = material_unpack(u.material_.z > 0.5 ? s.material : vec4(0.0));
             vec4 mat = mp.surface;
             bool has_mat = mat.a > 0.5;
             float m_rough = clamp(mat.r + u.material_.y, 0.03, 1.0), m_alpha = m_rough * m_rough;
@@ -820,24 +948,24 @@ void main() {
                     : u.env_mode.x == 0 ? env_sun_map_visibility(world, world_normal, ign(gl_FragCoord.xy) * 6.2831853) : ao;
                 spec += env_sun_col.rgb * sv * bsh.x * spec_brdf(n_s, m_view, env_sun_dir.xyz, m_alpha, m_f0, m_f90, env_sun_dir.w);
             }
-            if ((gi_on & 2) != 0) { color = vec4(min((gi.rgb + extra.gba) * gi_strength, vec3(1.0)), 1.0); return; }
-            if ((gi_on & 8) != 0) { color = vec4(vec3(gi.a), 1.0); return; }
-            if ((gi_on & 32) != 0) { color = vec4(vec3(baked_vis * ao), 1.0); return; }
+            if ((gi_on & 2) != 0) { early = true; return vec4(min((gi.rgb + extra.gba) * gi_strength, vec3(1.0)), 1.0); }
+            if ((gi_on & 8) != 0) { early = true; return vec4(vec3(gi.a), 1.0); }
+            if ((gi_on & 32) != 0) { early = true; return vec4(vec3(baked_vis * ao), 1.0); }
             vec3 indirect = vec3(0.0); // (the material's environment where no reflection is traced)
             vec3 gi_lit = gi.rgb; // on the relief (relief_indirect)
             if (r_indirect) gi_lit *= f_indirect;
             gi_lit *= f_key;
             if ((gi_on & 1) != 0) { indirect = gi.rgb * ao * gi_strength * bsh.y; sum += (gi_lit * ao * m_cav + extra.gba) * gi_strength * bsh.y; } // indirect + glows
             else if ((gi_on & (64 | 256)) != 0) { indirect = gi.rgb * ao * gi_strength * bsh.y; sum += ((r_indirect || f_key != 1.0) ? gi_lit * ao * gi_strength * bsh.y : indirect) * m_cav; } // probes alone (no traced GI result)
-            if (view_mode == 11) { color = vec4(bsh, 1.0); return; }
-            if (view_mode == 3) { color = vec4(shade.a > 0.75 ? albedo : shade.rgb, 1.0); return; }
-            if (view_mode == 4) { color = vec4(min(shade.a > 0.75 ? vertex_light * 0.5 : shade.rgb, vec3(1.0)), 1.0); return; }
-            if (view_mode == 5) { color = vec4(world_normal * 0.5 + 0.5, 1.0); return; }
+            if (view_mode == 11) { early = true; return vec4(bsh, 1.0); }
+            if (view_mode == 3) { early = true; return vec4(shade.a > 0.75 ? albedo : shade.rgb, 1.0); }
+            if (view_mode == 4) { early = true; return vec4(min(shade.a > 0.75 ? vertex_light * 0.5 : shade.rgb, vec3(1.0)), 1.0); }
+            if (view_mode == 5) { early = true; return vec4(world_normal * 0.5 + 0.5, 1.0); }
             // Click-to-inspect's view modes (editor_inspect.cpp): 13 roughness, 14 metal, 15 emissive, 16 AO
-            if (view_mode == 13) { color = vec4(vec3(has_mat ? m_rough : 0.0), 1.0); return; }
-            if (view_mode == 14) { color = vec4(vec3(has_mat ? mat.b : 0.0), 1.0); return; }
-            if (view_mode == 15) { color = vec4(em_px ? min(em, vec3(1.0)) : vec3(0.0), 1.0); return; }
-            if (view_mode == 16) { color = vec4(vec3(ao * m_cav), 1.0); return; }
+            if (view_mode == 13) { early = true; return vec4(vec3(has_mat ? m_rough : 0.0), 1.0); }
+            if (view_mode == 14) { early = true; return vec4(vec3(has_mat ? mat.b : 0.0), 1.0); }
+            if (view_mode == 15) { early = true; return vec4(em_px ? min(em, vec3(1.0)) : vec3(0.0), 1.0); }
+            if (view_mode == 16) { early = true; return vec4(vec3(ao * m_cav), 1.0); }
             if (view_mode == 2) { c = vertex_light * 0.5; albedo = vec3(0.5); }
             if (has_mat) {
                 // Energy: what the lobe reflects (Fresnel at the view) is not diffused; metal diffuses nothing.
@@ -853,27 +981,30 @@ void main() {
                 // light it brings here is reflected as a uniform surround (env_specular), as is the
                 // indirect light where no reflection is traced.
                 float env_k = clamp(u.material2_.z, 0.0, 1.0);
-                if (u.material_.w > 0.5) spec += (texture(reflect_tex, ((vec2(q) + 0.5) / float(scale) - vec2(rect.xy)) / vec2(rect.zw)).rgb * ao * m_cav + baked_in * env_k) * f_env;
+                if (u.material_.w > 0.5) spec += (texture(reflect_tex, ((vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy)) / vec2(rect.zw)).rgb * ao * m_cav + baked_in * env_k) * f_env;
                 else spec += (baked_in + indirect * m_cav) * f_env * env_k;
                 spec *= u.material_.x;
-                if (view_mode == 6) { color = vec4(mat.rgb, 1.0); return; }
-                if (view_mode == 9) { color = vec4(n_s * 0.5 + 0.5, 1.0); return; }
-                if (view_mode == 10) { color = vec4(vec3(m_cav), 1.0); return; }
-                if (view_mode == 12) { color = vec4(f_baked * 0.5, f_indirect * 0.5, min(length(tau_b) * 0.5, 1.0), 1.0); return; }
+                if (view_mode == 6) { early = true; return vec4(mat.rgb, 1.0); }
+                if (view_mode == 9) { early = true; return vec4(n_s * 0.5 + 0.5, 1.0); }
+                if (view_mode == 10) { early = true; return vec4(vec3(m_cav), 1.0); }
+                if (view_mode == 12) { early = true; return vec4(f_baked * 0.5, f_indirect * 0.5, min(length(tau_b) * 0.5, 1.0), 1.0); }
                 // 8: the traced reflections alone (before Fresnel), magenta when none is bound
-                if (view_mode == 8) { color = u.material_.w > 0.5 ? vec4(min(texture(reflect_tex, ((vec2(q) + 0.5) / float(scale) - vec2(rect.xy)) / vec2(rect.zw)).rgb, vec3(1.0)), 1.0) : vec4(1.0, 0.0, 1.0, 1.0); return; }
-                if (view_mode == 7) { color = vec4(min(spec, vec3(1.0)), 1.0); return; }
+                if (view_mode == 8) { early = true; return u.material_.w > 0.5 ? vec4(min(texture(reflect_tex, ((vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy)) / vec2(rect.zw)).rgb, vec3(1.0)), 1.0) : vec4(1.0, 0.0, 1.0, 1.0); }
+                if (view_mode == 7) { early = true; return vec4(min(spec, vec3(1.0)), 1.0); }
                 // The baked light under the same split as the dynamic light (baked_energy; 0: untouched).
                 vec3 kb = mix(vec3(1.0), kd, clamp(u.material2_.w, 0.0, 1.0) * min(u.material_.x, 1.0));
                 if (r_baked) c *= f_baked; // the baked light on the relief (relief_baked)
                 c *= f_key; // and under the key light
                 c = c * baked * baked_vis * ao * m_cav * kb + albedo * sum * mix(vec3(1.0), kd, min(u.material_.x, 1.0)) + spec;
             } else {
-                if ((view_mode >= 6 && view_mode <= 10) || view_mode == 12) { color = vec4(0.0, 0.0, 0.0, 1.0); return; }
+                if ((view_mode >= 6 && view_mode <= 10) || view_mode == 12) { early = true; return vec4(0.0, 0.0, 0.0, 1.0); }
                 c = c * baked * baked_vis * ao + albedo * sum;
             }
             if (em_px) c = max(c, em);
+            c = rim_over(c, rim);
             lit_done = true;
+            c += range_disk_add(q, d, n, void_px); // the battle range disk (above), under the fog and the haze like the surface
+            disk_done = true;
             if (u.particles_.x != 0 && view_mode == 0) { // the motes in front of it, before the fog and haze
                 c += particles_at(particle_keys, particle_colours, u.particles_.yz, uv, d);
                 particles_done = true;
@@ -883,13 +1014,15 @@ void main() {
             else if (u.haze_grid.w != 0) { c = hazed(c, q, d); haze_done = true; }
             else if (u.quality0.x > 0.0) { c = low_haze(c, world); haze_done = true; }
             // Soft shoulder above 0.8 (post shoulder_start, _width) instead of clipping at white (lit pixels only).
-            if ((post & 8) == 0 && !em_px) c = mix(c, 1.0 - shoulder.y * exp(-(c - shoulder.x) / shoulder.y), step(shoulder.x, c)); // 8: HDR out
-            if (any(isnan(c)) || any(isinf(c))) c = base(uv);
+            if ((post & 8) == 0 && !em_px && rim.a <= 0.0 && !blend_hdr) c = mix(c, 1.0 - shoulder.y * exp(-(c - shoulder.x) / shoulder.y), step(shoulder.x, c)); // 8: HDR out
+            if (any(isnan(c)) || any(isinf(c))) c = s.c;
         }
     }
     bool ui = d * 65536.0 < 0.5;
     if (em_px && !lit_done) c = max(c, em); // unlit: the raster's colour has it up to 1
-    bool over = (post & 8) != 0 || (em_px && (post & 32) != 0);
+    if (!lit_done) c = rim_over(c, rim);
+    if (!disk_done && u.disk_[0].w > 0.5 && !ui) c += range_disk_add(q, d, s.n, void_px); // (the lit branch's, else here)
+    over = blend_hdr || (post & 8) != 0 || (em_px && (post & 32) != 0);
     if (ui && u.backdrop.x != 0) // the menu's model view: the world behind, under the ground
         c = mix(u.backdrop.x == 2 ? texture(backdrop_tex, uv).rgb : u.backdrop_color.rgb, u.backdrop_color.rgb,
             u.backdrop_color.a);
@@ -898,11 +1031,84 @@ void main() {
     // where nothing is drawn (their far side).
     if (u.particles_.x != 0 && !particles_done && view_mode == 0) // unlit pixels, and where nothing is drawn
         c += particles_at(particle_keys, particle_colours, u.particles_.yz, uv, d);
-    if (u.fogvol.z != 0 && !fogvol_done && !ui && view_mode != 1) c = fogvol_apply(c, texel(uv), d);
-    if (void_px && !haze_done && !ui && d < 1.0 && view_mode != 1) c = void_haze(c, texel(uv), d, reach);
-    else if (u.haze_grid.w != 0 && !haze_done && !ui && !void_px && d < 1.0 && view_mode != 1) c = hazed(c, texel(uv), d);
+    if (u.fogvol.z != 0 && !fogvol_done && !ui && view_mode != 1) c = fogvol_apply(c, q, d);
+    if (void_px && !haze_done && !ui && d < 1.0 && view_mode != 1) c = void_haze(c, q, d, reach);
+    else if (u.haze_grid.w != 0 && !haze_done && !ui && !void_px && d < 1.0 && view_mode != 1) c = hazed(c, q, d);
     else if (u.quality0.x > 0.0 && !haze_done && !ui && !void_px && d < 1.0 && view_mode != 1)
-        c = low_haze(c, world_at(texel(uv), d * 65536.0));
+        c = low_haze(c, world_at(q, d * 65536.0));
+    return vec4(c, 0.0);
+}
+void main() {
+    float d = depth_at(uv);
+    ivec2 q = texel(uv);
+    if (u.fogvol.w != 0) { // fog_volume_debug: 1 the volumes' light alone, 2 their transmittance
+        bool ui_ = d * 65536.0 < 0.5;
+        vec4 f = ui_ || u.fogvol.z == 0 ? vec4(0.0, 0.0, 0.0, 1.0) : fogvol_at((vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy), d >= 1.0 ? 1e6 : d * 65536.0);
+        color = vec4(u.fogvol.w == 2 ? vec3(clamp(f.a, 0.0, 1.0)) : min(f.rgb, vec3(1.0)), ui_ ? 9999.0 : 0.0);
+        return;
+    }
+    if (u.quality1.z != 0) { // haze_debug 1: the haze's light alone (over black); 2: where the room's air is
+        bool ui_ = d * 65536.0 < 0.5;
+        bool void_px = medium_void_pixel(d, texelFetch(shade_tex, q, 0));
+        float reach = void_px && d < 1.0 && d * 65536.0 >= 0.5
+            ? medium_void_reach(inverse_rotation() * -camera_translation, world_at(q, d * 65536.0)) : 0.0;
+        if (u.quality1.z == 2) { // red: a void pixel; green: the room's interior at the surface (medium_interior);
+                                 // blue: a void pixel's reach (the share of its ray that keeps the room's air)
+            float inside = !ui_ && d < 1.0 ? medium_interior(world_at(q, d * 65536.0)) : 0.0;
+            color = vec4(!ui_ && void_px ? 1.0 : 0.0, inside, !ui_ && void_px ? reach : 0.0, ui_ ? 9999.0 : 0.0);
+            return;
+        }
+        vec3 hz = vec3(0.0);
+        if (!ui_ && void_px) hz = void_haze(vec3(0.0), q, min(d, 1.0), reach);
+        else if (!ui_ && u.haze_grid.w != 0) hz = hazed(vec3(0.0), q, min(d, 1.0));
+        else if (!ui_ && u.quality0.x > 0.0) hz = low_haze(vec3(0.0), world_at(q, min(d, 0.999) * 65536.0));
+        if (!ui_ && u.fogvol.z != 0) hz += fogvol_apply(vec3(0.0), q, d);
+        color = vec4(min(hz, vec3(1.0)), ui_ ? 9999.0 : 0.0);
+        return;
+    }
+    if (show_depth != 0) { // far black, UI magenta, 3D log-grey near-bright
+        float sz = d * 65536.0;
+        color = d >= 1.0 ? vec4(0.0, 0.0, 0.0, 1.0)
+              : sz < 0.5 ? vec4(0.6, 0.0, 0.6, 1.0)
+              : vec4(vec3(1.0 - clamp((log2(sz) - 6.0) / 8.0, 0.0, 1.0)), 1.0);
+        return;
+    }
+    bool ui = d * 65536.0 < 0.5;
+    // The surface, then the translucent layer's (vk_hw.h vk_layer; i1.w 1: bound) where it holds the nearest
+    // translucent surface in front of it (a see-through wall, the soft edge of the hole around Ashley): lit where it
+    // stands and over the first by its opacity. One call site for both (a loop, not unrolled), so the shader's size
+    // and registers are those of one surface's lighting.
+    Surface s = Surface(base(uv), texelFetch(normal_tex, q, 0), texelFetch(albedo_tex, q, 0), texelFetch(shade_tex, q, 0),
+        texelFetch(material_tex, q, 0), d, false);
+    vec4 r = vec4(0.0);
+    bool early = false, over = false;
+    float layer_a = 0.0, layer_d = 1.0;
+    [[dont_unroll]] for (int k = 0; k < 2; k++) {
+        bool e, o;
+        vec4 x = surface_colour(s, q, e, o);
+        if (k == 1) {
+            if (e == early) {
+                r = mix(r, x, layer_a);
+                if (layer_a >= 0.5) over = o;
+            } else {
+                layer_a = 0.0;
+            }
+            break;
+        }
+        r = x, early = e, over = o;
+        if (u.i1.w == 0 || ui)
+            break;
+        vec4 lc = texelFetch(layer_color, q, 0);
+        layer_d = texelFetch(layer_depth, q, 0).r;
+        if (!(lc.a > 0.0 && layer_d < d && layer_d * 65536.0 >= 0.5))
+            break;
+        layer_a = clamp(lc.a, 0.0, 1.0);
+        s = Surface(lc.rgb, texelFetch(layer_normal, q, 0), texelFetch(layer_albedo, q, 0), texelFetch(layer_shade, q, 0),
+            texelFetch(layer_material, q, 0), layer_d, true);
+    }
+    vec3 c = r.rgb;
+    if (early) { color = r; return; }
+    if (layer_a >= 0.5) d = layer_d; // (the post effects' depth: the nearer surface, where it is most of the pixel)
     vec3 out_c = over && !ui ? max(c, vec3(0.0)) : min(c, vec3(1.0));
     if ((post & 7) == 0 || ui) { color = vec4(out_c, ui ? 9999.0 : 0.0); return; }
     float sz = d >= 1.0 ? 65535.0 : d * 65536.0;
@@ -923,7 +1129,9 @@ void main() {
             }
             focus = n > 0.0 ? exp2(sum / n) : 1024.0;
         }
-        coc = dof_radius * clamp(aperture * (1.0 - focus / sz), -1.0, 1.0);
+        // A focus range (post.h focus_far): no blur between its edges, growing outside from the nearer or the farther one.
+        float focus_edge = sz > focus ? max(focus, focus_far) : focus;
+        coc = sz > focus && sz <= focus_edge ? 0.0 : dof_radius * clamp(aperture * (1.0 - focus_edge / sz), -1.0, 1.0);
         if (coc < 0.0) coc *= u.tilt_.w; // the share in front of the focal plane (post.h near_blur)
     }
     if ((post & 2) != 0) {

@@ -3,19 +3,17 @@
 //! (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c).
 const common = @import("common");
 const psx = common.psx;
+const image = common.image;
+const frames = common.frames;
 const v = @import("views_5BF94");
 const c = @import("c_5BF94");
 
+const DialogueBegin = *const fn (c_int, c_int, c_int) callconv(.c) void;
+const DialogueEnd = *const fn (c_int) callconv(.c) void;
 const OpacityOn = *const fn () callconv(.c) c_int;
-const OpacityPackets = *const fn (?*const anyopaque, ?*const anyopaque, c_int) callconv(.c) void;
+const GlyphFadeRange = *const fn (?*const anyopaque, ?*const anyopaque, c_int) callconv(.c) void;
 const ItemCount = *const fn () callconv(.c) c_int;
 const ItemOpacity = *const fn (c_int, c_int, c_int) callconv(.c) void;
-
-/// The C's `NULL + slot` on u_long elements.
-fn nullPlus(slot: c_int) ?[*]u32 {
-    const addr: usize = @as(usize, @bitCast(@as(isize, slot))) *% @sizeOf(u32);
-    return if (addr == 0) null else @ptrFromInt(addr);
-}
 
 /// orig: _pcFadeBegin (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c)
 /// 1 when the box's text is drawn as glyph sprites (then nothing is read
@@ -23,19 +21,16 @@ fn nullPlus(slot: c_int) ?[*]u32 {
 /// and the brightness in the C's file statics (globalised by the build:
 /// views _pcFadeOt, _pcFadeStart, _pcFadeColor, _pcFadeBrightness) and sets
 /// the box's colour and brightness.
-fn fadeBegin(box: *v.vs_battle_textBox) bool {
-    const on = psx.weak(OpacityOn, "pc_hw_opacity_on") orelse return false;
+fn fadeBegin(box: *v.vs_battle_textBox, box_id: c_int) bool {
+    const on = psx.weak(OpacityOn, "pc_frame_glyph_fade_enabled") orelse return false;
     if (on() == 0) return false;
-    // C: vs_menu_activeTextBoxOrderingTable + D_800F4E80 * 4 (u_long elements), no dereference: a null base gives plain address arithmetic.
-    const slot: c_int = @as(c_int, v.g.D_800F4E80().*) *% 4;
-    v.g._pcFadeOt().* = if (v.g.vs_menu_activeTextBoxOrderingTable().*) |ot|
-        @ptrCast(psx.at(ot, slot))
-    else
-        nullPlus(slot);
-    v.g._pcFadeStart().* = psx.get(v.g.vs_scratch().unk0);
-    v.g._pcFadeColor().* = v.g.D_800F4CB8().*;
+    const table: [*c]u32 = @ptrCast(v.g.vs_menu_activeTextBoxOrderingTable().*);
+    const slot = box_id *% 4;
+    v.g._pcFadeOt().* = @ptrCast(table + @as(usize, @bitCast(@as(isize, slot))));
+    v.g._pcFadeStart().* = psx.get(v.g.vs_scratch().nextPrim);
+    v.g._pcFadeColor().* = v.g.vs_render_fontPaletteStyle().*;
     v.g._pcFadeBrightness().* = v.g._fontBrightness().*;
-    v.g.D_800F4CB8().* = psx.conv(u8, (1 -% (@as(c_int, @as(*const u8, @ptrCast(box)).*) & 1)) *% 4);
+    v.g.vs_render_fontPaletteStyle().* = psx.conv(u8, (1 -% (@as(c_int, @as(*const u8, @ptrCast(box)).*) & 1)) *% 4);
     v.g._fontBrightness().* = box.brightness;
     return true;
 }
@@ -49,15 +44,19 @@ fn fadeGlyph(character: c_uint, x: c_int, y: c_int) void {
 /// orig: _pcFadeEnd (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c)
 /// The glyphs drawn since fadeBegin at `alpha` (16.16); the colour and brightness restored.
 fn fadeEnd(alpha: c_int, first_item: c_int) void {
-    if (psx.weak(OpacityPackets, "pc_hw_opacity_packets")) |packets| {
-        packets(v.g._pcFadeStart().*, psx.get(v.g.vs_scratch().unk0), alpha);
+    if (psx.weak(GlyphFadeRange, "pc_frame_glyph_fade_range")) |packets| {
+        packets(v.g._pcFadeStart().*, psx.get(v.g.vs_scratch().nextPrim), alpha);
     }
     // The glyphs are draw items: faded as the packets are.
     if (psx.weak(ItemCount, "pc_frame_count")) |count| {
-        if (psx.weak(ItemOpacity, "pc_frame_opacity")) |opacity| opacity(first_item, count(), alpha);
+        const end = count();
+        if (psx.weak(ItemOpacity, "pc_frame_opacity")) |opacity| opacity(first_item, end, alpha);
     }
-    v.g.D_800F4CB8().* = psx.conv(u8, v.g._pcFadeColor().*);
+    v.g.vs_render_fontPaletteStyle().* = psx.conv(u8, v.g._pcFadeColor().*);
     v.g._fontBrightness().* = v.g._pcFadeBrightness().*;
+    // ROOD_PC: the packet position and ordering-table slot are the box's only between fadeBegin and here.
+    v.g._pcFadeStart().* = null;
+    v.g._pcFadeOt().* = null;
 }
 
 /// orig: _renderTextImmediate (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c)
@@ -65,7 +64,7 @@ fn fadeEnd(alpha: c_int, first_item: c_int) void {
 /// moves, font switches, justification) at `arg1` (16.16 opacity, capped at
 /// 1.0): on the PC's glyph path as faded sprites, else into a copy of the
 /// box's screen area that is drawn back and freed. A box that does not fit
-/// on the 320x224 screen is skipped.
+/// inside the frame is skipped.
 pub fn renderTextImmediate(arg0: ?*v.vs_battle_textBox, arg1_in: c_int) callconv(.c) void {
     const box = arg0.?;
     var arg1 = arg1_in;
@@ -81,20 +80,19 @@ pub fn renderTextImmediate(arg0: ?*v.vs_battle_textBox, arg1_in: c_int) callconv
     const width: c_int = @as(c_int, box.charsPerLine) *% 12 +% 10;
     const height: c_int = @as(c_int, box.lineCount) *% 13 +% 4;
 
-    if (x < 0 or y < 0 or x +% width >= 320 or y +% height >= 224) return;
+    const bounds = frames.size(frames.buffer(v.g.vs_main_frameBuf().*));
+    if (x < 0 or y < 0 or x +% width >= bounds[0] or y +% height >= bounds[1]) return;
 
     const first_item: c_int = if (psx.weak(ItemCount, "pc_frame_count")) |count| count() else 0;
-    const buf: ?[*]u16 = if (fadeBegin(box)) null else @ptrCast(@alignCast(c.vs_main_allocHeapR(@bitCast(width *% height *% 2))));
+    const box_id: c_int = v.g.vs_render_activeTextBoxIndex().*;
+    const buf: ?[*]u16 = if (fadeBegin(box, box_id)) null else @ptrCast(@alignCast(c.vs_main_allocHeapR(@bitCast(width *% height *% 2))));
 
+    if (buf == null) if (psx.weak(DialogueBegin, "pc_dialogue_text_begin")) |begin| begin(box_id, 0, 0);
     if ((arg1 >> 0x10) != 0) arg1 = 0x10000;
 
-    var rect: v.RECT = .{
-        .x = psx.conv(i16, x +% v.g.vs_main_frameBuf().* *% 320),
-        .y = psx.conv(i16, y),
-        .w = psx.conv(i16, width),
-        .h = psx.conv(i16, height),
-    };
-    if (buf) |b| _ = c.StoreImage(@ptrCast(&rect), @ptrCast(@alignCast(b)));
+    // the box's pixels of the frame being drawn: the glyphs are blended into them and the box drawn back
+    const frame = frames.buffer(v.g.vs_main_frameBuf().*);
+    if (buf) |b| _ = frames.capture(frame, x, y, width, height, @ptrCast(b));
 
     v.g.vs_battle_fontBank().* = 1;
 
@@ -110,8 +108,7 @@ pub fn renderTextImmediate(arg0: ?*v.vs_battle_textBox, arg1_in: c_int) callconv
                         if (buf) |b| {
                             c.vs_render_blendGlyphIntoPixels(@ptrCast(psx.at(b, printX +% printY *% @as(c_uint, @bitCast(width)))), currentChar, width, @bitCast(arg1));
                         } else {
-                            fadeGlyph(currentChar -% @as(c_uint, v.g.vs_battle_fontBank().*) *% 21 *% 9,
-                                x +% @as(c_int, @bitCast(printX)), y +% @as(c_int, @bitCast(printY)));
+                            fadeGlyph(currentChar -% @as(c_uint, v.g.vs_battle_fontBank().*) *% 21 *% 9, x +% @as(c_int, @bitCast(printX)), y +% @as(c_int, @bitCast(printY)));
                         }
                     }
                 } else if (buf == null) {
@@ -171,9 +168,9 @@ pub fn renderTextImmediate(arg0: ?*v.vs_battle_textBox, arg1_in: c_int) callconv
 
     const b = buf orelse {
         fadeEnd(arg1, first_item);
+        if (psx.weak(DialogueEnd, "pc_dialogue_text_end")) |end| end(arg1);
         return;
     };
-    c.vs_battle_renderImage((x +% v.g.vs_main_frameBuf().* *% 320) | (_y << 0x10), @ptrCast(b), width | (height << 0x10));
-    _ = c.DrawSync(0);
+    c.vs_battle_renderImage(frames.xy(frames.buffer(v.g.vs_main_frameBuf().*), x, _y), @ptrCast(b), width | (height << 0x10), image.picture, "text.immediate");
     c.vs_main_freeHeapR(@ptrCast(b));
 }

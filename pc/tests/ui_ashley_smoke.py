@@ -13,7 +13,7 @@ From a copy of the card (skipped without one), in the save room, ui_menus on,
     (0x10000) set in RAM: both listed with names, STR-up a buff with its
     timer's seconds, curse an ailment without a timer (-1)
   - the model: `model` reaches 2 (shown); the world is frozen meanwhile
-    (vs_field_isFieldRenderingEnabled 0, D_800EB9AE 1); the JSON's heap_free (the game heap's
+    (vs_field_isFieldRenderingEnabled 0, vs_battle_hudStatusIconsHidden 1); the JSON's heap_free (the game heap's
     largest free block) covers heap_need (what the clone took, plus a
     margin) minus the clone's own bytes; in the presented picture the model
     column shows the model (a torso sample at the column's centre, 45% down,
@@ -26,7 +26,7 @@ From a copy of the card (skipped without one), in the save room, ui_menus on,
     (the control) every other image repeats the one before (30 fps game
     frames on a 60 Hz display); on, none does (each image an in-between)
   - the heap check: with ui_menu {model_heap_extra} asking for more than the
-    heap has, the tab shows no model (model 0, model_blocked "heap", the
+    heap can grow to (its reservation), the tab shows no model (model 0, model_blocked "heap", the
     world not frozen, slot 1 empty); back to 0, the model is built
   - the editor's free camera on (editor_camera at the game camera's place):
     the model goes (model 0, model_blocked "free_camera", the world runs);
@@ -36,13 +36,13 @@ From a copy of the card (skipped without one), in the save room, ui_menus on,
     turns it (8 angle units per layout unit: right lowers the yaw, down
     raises the pitch)
   - tabs: R1 to Equipment frees the clone (model 0, actor slot 1 empty) and
-    gives the world back (vs_field_isFieldRenderingEnabled 1, D_800EB9AE 0); L1 back shows it
+    gives the world back (vs_field_isFieldRenderingEnabled 1, vs_battle_hudStatusIconsHidden 0); L1 back shows it
     again; another weapon equipped on Equipment, then Ashley: the JSON's
     weapon name follows, the model comes back holding the new weapon (the
     clone's weapon model id = actor 0's)
   - Square opens the original Status (currentMenu 0x45, model 0); Cross
     back: model 2, the yaw kept
-  - Triangle closes: vs_field_isFieldRenderingEnabled 1, D_800EB9AE 0, the HUD flag as before the
+  - Triangle closes: vs_field_isFieldRenderingEnabled 1, vs_battle_hudStatusIconsHidden 0, the HUD flag as before the
     open, vs_main_projectionDistance and the camera (scratchpad 0x1F800014,
     0x54 bytes) equal to their values before the menu opened
   - 16:9 (graphics widescreen, letterboxed in the same window): the model
@@ -218,7 +218,7 @@ class Test:
 
     def world(self):
         """What the menu changes and must give back."""
-        return {"190C": self.i32("vs_field_isFieldRenderingEnabled"), "9AE": self.u8("D_800EB9AE"), "hud": self.u8("vs_battle_hudHidden"),
+        return {"190C": self.i32("vs_field_isFieldRenderingEnabled"), "9AE": self.u8("vs_battle_hudStatusIconsHidden"), "hud": self.u8("vs_battle_hudHidden"),
                 "H": self.i32("vs_main_projectionDistance"), "camera": self.g.data("vs_view.viewMatrix", 0x54)}  # (the view matrix and the camera)
 
     def ui(self, **params):
@@ -388,7 +388,7 @@ class Test:
         w = self.world()
         check(True, f"the model shows {n} vsyncs after the Ashley tab")
         check(w["190C"] == 0 and w["9AE"] == 1 and self.clone() != 0,
-              f"meanwhile the world is frozen (vs_field_isFieldRenderingEnabled {w['190C']}, D_800EB9AE {w['9AE']}), clone built")
+              f"meanwhile the world is frozen (vs_field_isFieldRenderingEnabled {w['190C']}, vs_battle_hudStatusIconsHidden {w['9AE']}), clone built")
         a = self.ash()
         # the clone's allocations: records 0x1900, animation 0x7800, two weapons (0x5E8 + 0x800 each), headers
         check(40000 < a.get("heap_need", 0) < 80000 and a.get("heap_free", 0) > 0 and a.get("model_blocked") == "",
@@ -433,7 +433,7 @@ class Test:
         a = self.ui().get("ashley")
         check(w["190C"] == 1 and w["9AE"] == 0 and self.clone() == 0,
               f"R1 Equipment: the clone is freed (slot 1 {self.clone():#x}), the world runs "
-              f"(vs_field_isFieldRenderingEnabled {w['190C']}, D_800EB9AE {w['9AE']})")
+              f"(vs_field_isFieldRenderingEnabled {w['190C']}, vs_battle_hudStatusIconsHidden {w['9AE']})")
         g.press("l1", vsyncs=3, settle=2)
         n = self.wait_model(2)
         check(self.world()["190C"] == 0, f"L1 Ashley: the model again ({n} vsyncs)")
@@ -483,10 +483,10 @@ class Test:
     def heap_and_free_camera(self):
         """No model without heap for it, nor with the editor's free camera on."""
         g, check = self.g, self.check
-        # a heap too small: R1 / L1 rebuilds with the check asking for 64 MB more
+        # a heap too small: R1 / L1 rebuilds with the check asking for 512 MB more (past what the heap can grow to)
         g.press("r1", vsyncs=3, settle=2)
         self.wait_tab("equipment")
-        self.ui(model_heap_extra=64 << 20)
+        self.ui(model_heap_extra=512 << 20)
         g.press("l1", vsyncs=3, settle=2)
         self.wait_tab("ashley")
         n = self.wait(lambda: self.ash().get("model_blocked") == "heap", 120, "the heap check", quiet=True)
@@ -520,7 +520,7 @@ class Test:
         w = self.world()
         diff = [k for k in before if before[k] != w[k]]
         self.check(not diff and w["190C"] == 1 and w["9AE"] == 0 and self.clone() == 0,
-                   f"{name}: closed, the world given back (vs_field_isFieldRenderingEnabled {w['190C']}, D_800EB9AE {w['9AE']}, "
+                   f"{name}: closed, the world given back (vs_field_isFieldRenderingEnabled {w['190C']}, vs_battle_hudStatusIconsHidden {w['9AE']}, "
                    f"HUD {w['hud']}, H {w['H']}; differ from before the open: {diff})")
 
     def equip_other_weapon(self):

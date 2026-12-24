@@ -6,18 +6,32 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "tex_provider.h"
+#include "frames.h"
+#include "view.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
 void pc_hw_init(void);
 pc_tex_view pc_hw_emissive_tex_view(int renderer_side); /* emissive.cpp: the renderer's copy with its versions (none: no versions to key on) */
-int pc_hw_dump(const char* path, int replay_target);
+typedef enum {
+    PC_HW_DUMP_LIVE,
+    PC_HW_DUMP_REPLAY,
+    PC_HW_DUMP_COMPOSED
+} pc_hw_dump_target;
+/* rect is optional and receives the sampled image's display region in native pixels. */
+int pc_hw_dump(const char* path, pc_hw_dump_target target, int rect[4]);
 int pc_hw_redraw(int area[4]);
 int pc_hw_redraw_present(void);
 int pc_hw_set_scale(int scale);
+/* A host picture (full colour, RGBA, top row first) a 15-bit sprite whose CLUT word is 0x8000 | layer shows in place of its texels
+ * (the save list's pictures; Vulkan: elsewhere the sprite's own texels stay). rgba NULL: none in that layer. */
+void pc_hw_picture_set(int layer, const unsigned char* rgba, int width, int height);
 void pc_hw_text_overlay_stats(long* held, long* baked, long* presented);
 void pc_hw_display_rect(int r[4]);
-int pc_hw_pick(float vram_x, float vram_y, float* sz, float normal[3]);
+void pc_hw_recorded_frames(int counts[2][PC_FRAME_COUNT + 1]); /* RPC graphics: the newest frame's ops by frame */
+/* Editor picking at native VRAM (vram_x, vram_y): the depth and normal of the target pixel there, and `at` the centre of that pixel (what it
+ * shows: unprojected from anywhere else in it, its depth lands on a part of the surface it did not draw). */
+int pc_hw_pick(float vram_x, float vram_y, float* sz, float normal[3], float at[2]);
 float pc_hw_native_per_output(void);
 int pc_hw_present_all_lists(uint32_t* lists, int max);
 int pc_hw_present_lists(uint32_t* lists, int max, float* t);
@@ -26,16 +40,16 @@ int pc_hw_present_lists(uint32_t* lists, int max, float* t);
 const float* pc_hw_casters(int* count, int* serial);
 const void* pc_hw_caster_surfaces(void);
 unsigned pc_hw_native_texture(void); /* GLuint: the native VRAM as an R16UI texture, fully up to date */
-const uint16_t* pc_hw_renderer_vram(void); /* the renderer's VRAM: on the game thread a copy as of every record made so far */
-const uint16_t* pc_hw_emissive_vram(int renderer_side);
 int pc_hw_present_world(void);
 int pc_hw_present_menu_model(void);
 void pc_hw_detail_view(int on);
-void pc_hw_supersample(int view_h, int display_h);
+void pc_hw_supersample(pc_view_sampling sampling);
 int pc_hw_view_camera(float r[3][3], float t[3], float* h, float* ofx, float* ofy);
 int pc_hw_replay_camera(float r[3][3], float t[3]);
 int pc_hw_replay_projection(float* h, float* ofx, float* ofy);
-int pc_hw_photo_prepare(void);
+int pc_hw_photo_needs_frame(void);
+int pc_hw_photo_has_displayed_room(void);
+int pc_hw_photo_prepare(int require_scene);
 void pc_hw_photo_drop(void);
 int pc_hw_photo_mark(void);
 int pc_hw_photo_restore(void);

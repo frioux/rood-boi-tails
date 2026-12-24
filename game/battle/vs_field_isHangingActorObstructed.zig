@@ -1,4 +1,5 @@
 //! Sweeps the actor's collision probe over the scratchpad contact slots (pc/src/game/BATTLE/BATTLE.PRG/3A1A0.c).
+const fixed_angle = @import("common").fixed_angle;
 const common = @import("common");
 const pad = @import("common").pad;
 const psx = common.psx;
@@ -9,30 +10,29 @@ const c = @import("c_3A1A0");
 /// Clears the actor's contact slots at its probe position, then reports whether any of the eight slots is set.
 pub fn vs_field_isHangingActorObstructed(actor: ?*v.D_800F4538_t) callconv(.c) c_int {
     const a = actor.?;
-    const scratch: *v.collisionScratchView = pad.collision(v.collisionScratchView);
+    // The eight contact slots, one byte each, from the view's `contact`.
+    const contacts: [*]u8 = @ptrCast(&pad.collision(v.collisionScratchView).contact);
 
-    const saved = psx.getBits(&a.unk0, "unkC_0");
+    const saved = psx.getBits(&a.instance, "supportLayer");
     const radius: c_int = a.collisionRadius;
 
-    psx.setBits(&a.unk0, "unkC_0", 0);
-    psx.setBits(&a.unk0, "unkA_3", 0);
-    psx.setBits(&a.unk0, "unk9_6", 0);
-    _ = c.vs_field_sampleActorCollisionPerimeter(@ptrCast(a), @divTrunc(c.rsin(512) *% radius, 4096));
-    psx.setBits(&a.unk0, "unkC_0", saved);
-    psx.setBits(&a.unk0, "unkA_3", 2);
+    psx.setBits(&a.instance, "supportLayer", 0);
+    psx.setBits(&a.instance, "locomotionState", 0);
+    psx.setBits(&a.instance, "movementPending", 0);
+    _ = c.vs_field_sampleActorCollisionPerimeter(@ptrCast(a), @divTrunc(fixed_angle.sineQ12(512) *% radius, 4096));
+    psx.setBits(&a.instance, "supportLayer", saved);
+    psx.setBits(&a.instance, "locomotionState", 2);
 
-    var direction: c_int = @as(c_int, psx.conv(u16, a.unk1800)) >> 9;
-    const hit = psx.byteAt(v.collisionScratchView, scratch, @as(isize, direction));
-    hit.contact = 0;
-    hit.nextContact = 0;
+    var direction: c_int = @as(c_int, psx.conv(u16, a.moveFacing)) >> 9;
+    contacts[@intCast(direction)] = 0;
+    contacts[@intCast(direction + 1)] = 0;
 
     direction = (direction -% 1) & 7;
-    const previous = psx.byteAt(v.collisionScratchView, scratch, @as(isize, direction));
-    previous.contact = 0;
+    contacts[@intCast(direction)] = 0;
 
     var i: c_int = 0;
     while (i < 8) : (i +%= 1) {
-        if (psx.byteAt(v.collisionScratchView, scratch, @as(isize, i)).contact != 0) {
+        if (contacts[@intCast(i)] != 0) {
             return 1;
         }
     }

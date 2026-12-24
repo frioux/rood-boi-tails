@@ -9,43 +9,29 @@ fn at(comptime T: type, base: *anyopaque, offset: usize) *T {
     return @ptrCast(@alignCast(@as([*]u8, @ptrCast(base)) + offset));
 }
 
-/// The saved state of this spawn when the room is the one the save names (D_80061078[vs_state_currentRoomStateSlot]).
+/// The saved state of this spawn when the room is the one the save names (vs_state_recentRoomEnemyStates[vs_state_currentRoomStateSlot]).
 fn savedState(index: u8) ?*v.savedEnemyState {
     const zone = v.g._zoneContext();
-    const place = psx.at(v.g.D_80061078(), v.g.vs_state_currentRoomStateSlot().*);
+    const place = psx.at(v.g.vs_state_recentRoomEnemyStates(), v.g.vs_state_currentRoomStateSlot().*);
     if (@as(c_int, place.zndId) == zone.zndId and @as(c_int, place.mapId) == zone.mapId) {
         return @ptrCast(@alignCast(c.vs_actors_findRememberedEnemy(index)));
     }
     return null;
 }
 
-/// orig: vs_actors_spawnRoomEnemy (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
-/// For an empty slot `id`: allocates the actor block (a two-part enemy, vs_actors_usesSecondaryBodyModel, gets a second model block
-/// instead of a shield's), loads its ZUD file (kept when it is the one already loaded), requests its model (at
-/// its saved place, else the spawn's), its second part or weapon and shield, and its weapon and own effects, waits
-/// for the queue, then sets it up (vs_actors_initializeActorFromTemplate and the animation, speed, list and spawn fields, its saved stats)
-/// and returns it; null for a slot in use.
-pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.vs_battle_charInitData, flags: c_int) callconv(.c) ?*v.vs_battle_actor {
-    // The C's request local starts uninitialised; vs_battle_populateDataSlot copies all of it into a slot (unk11
-    // before its first store): those bytes are 0 here (PORTING.md §11.4).
-    var object = std.mem.zeroes(v.vs_battle_objectData);
-    var file: v.vs_main_CdFile = undefined;
-    const zone = v.g._zoneContext();
-    const actors = v.g.vs_battle_actors();
-    const enemy = spawn.?;
-    const data = init.?;
-    // the slot is not bounded by the C
-    if (psx.at(actors, id).* != null) {
-        return null;
-    }
-    const zudIndex = data.mpdIdentifer;
+const pendingActor = psx.Global(?*v.vs_battle_actor, "vs_actors_pendingSpawn");
+const spawnPhase = psx.Global(c_int, "vs_actors_spawnLoadPhase");
+const Phase = enum(c_int) { models, zud_wait, drain };
+
+/// The actor's heap block (the actor, its stats, its model, then two weapon records or a two-part enemy's second part)
+/// and its weapon category, from its record.
+fn allocate(data: *v.vs_battle_charInitData) *v.vs_battle_actor {
     const bladeId: c_int = @as(u8, @bitCast(data.weapon.blade.wepId));
-    const shieldId: c_int = @as(u8, @bitCast(data.shield.base.wepId));
     const two_part = psx.GlobalMany(u8, "vs_actors_usesSecondaryBodyModel").ptr()[data.characterKind] != 0;
     var actor: *v.vs_battle_actor = undefined;
-    // The block: the actor, its stats, its object (the model), then the unk48 records: two weapon records,
+    // The block: the actor, its stats, its object (the model), then the equipment model records: two weapon records,
     // or for a two-part enemy the second part's object.
-    const stats_at = @offsetOf(v.vs_battle_actor_dat2, "unk0") + @offsetOf(@FieldType(v.vs_battle_actor_dat2, "unk0"), "unk50");
+    const stats_at = @offsetOf(v.vs_battle_actor_dat2, "actorAndStats") + @offsetOf(@FieldType(v.vs_battle_actor_dat2, "actorAndStats"), "stats");
     const object_at = @offsetOf(v.vs_battle_actor_dat2, "model");
     const records_at = @offsetOf(v.vs_battle_actor_dat, "modelSlots");
     const object_size = common.object.region(v.D_800F4538_t);
@@ -53,23 +39,36 @@ pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.v
         const block = c.vs_main_allocHeap(@intCast(records_at + object_size)).?;
         actor = @ptrCast(@alignCast(block));
         psx.put(&actor.stats, at(v.vs_battle_actor2, block, stats_at));
-        actor.unk40 = 2;
-        psx.put(&actor.unk44, at(v.vs_actors_ModelInstance, block, object_at));
-        psx.put(&actor.unk48[0], at(v.vs_battle_actor4, block, records_at));
+        actor.allocationKind = 2;
+        psx.put(&actor.model, at(v.vs_actors_ModelInstance, block, object_at));
+        psx.put(&actor.equipmentModels[0], at(v.vs_battle_actor4, block, records_at));
     } else {
         const block = c.vs_main_allocHeap(@intCast(@sizeOf(v.vs_battle_actor_dat))).?;
         actor = @ptrCast(@alignCast(block));
         psx.put(&actor.stats, at(v.vs_battle_actor2, block, stats_at));
-        actor.unk40 = 1;
-        psx.put(&actor.unk44, at(v.vs_actors_ModelInstance, block, object_at));
-        psx.put(&actor.unk48[0], at(v.vs_battle_actor4, block, records_at));
-        psx.put(&actor.unk48[1], at(v.vs_battle_actor4, block, records_at + @sizeOf(v.vs_battle_actor4)));
+        actor.allocationKind = 1;
+        psx.put(&actor.model, at(v.vs_actors_ModelInstance, block, object_at));
+        psx.put(&actor.equipmentModels[0], at(v.vs_battle_actor4, block, records_at));
+        psx.put(&actor.equipmentModels[1], at(v.vs_battle_actor4, block, records_at + @sizeOf(v.vs_battle_actor4)));
     }
     var category: c_int = 10;
     if (bladeId != 0) {
         category = data.weapon.blade.category;
     }
     actor.equippedWeaponCategory = psx.conv(u8, category);
+    return actor;
+}
+
+pub fn begin(id: c_int, data: *v.vs_battle_charInitData) bool {
+    const zone = v.g._zoneContext();
+    const actors = v.g.vs_battle_actors();
+    // the slot is not bounded by the C
+    if (psx.at(actors, id).* != null) {
+        return false;
+    }
+    const zudIndex = data.mpdIdentifer;
+    pendingActor.ptr().* = allocate(data);
+    spawnPhase.ptr().* = @intFromEnum(Phase.models);
     var loaded = false;
     if (psx.get(zone.zudData) != null) {
         if (zudIndex +% 1 == zone.loadedZudIndexPlusOne) {
@@ -81,56 +80,59 @@ pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.v
         }
     }
     if (!loaded) {
-        file.lba = psx.at(psx.get(zone.zudFiles).?, zudIndex).lba;
-        file.size = psx.at(psx.get(zone.zudFiles).?, zudIndex).size;
+        const file = psx.at(psx.get(zone.zudFiles).?, zudIndex);
         if (psx.get(zone.zudDiscRequest) != null) {
             c.vs_main_nop9(0xA7, 0);
         }
-        psx.put(&zone.zudDiscRequest, @as(?*v.vs_main_CdQueueSlot, @ptrCast(@alignCast(c.vs_main_allocateCdQueueSlot(@ptrCast(&file))))));
+        psx.put(&zone.zudDiscRequest, @as(?*v.vs_main_CdQueueSlot, @ptrCast(@alignCast(c.vs_main_allocateDataSlot(@ptrCast(file))))));
         psx.put(&zone.zudData, c.vs_main_allocHeapR(psx.conv(c_uint, file.size)));
         c.vs_main_cdEnqueuePriority(@ptrCast(@alignCast(psx.get(zone.zudDiscRequest))), psx.get(zone.zudData));
-        while (psx.get(zone.zudDiscRequest).?.state != 4) {
-            _ = c.vs_main_gametimeUpdate(0);
-        }
-        c.vs_main_freeCdQueueSlot(@ptrCast(@alignCast(psx.get(zone.zudDiscRequest))));
-        psx.put(&zone.zudDiscRequest, null);
-        zone.loadedZudIndexPlusOne = zudIndex +% 1;
+        spawnPhase.ptr().* = @intFromEnum(Phase.zud_wait);
     }
+    return true;
+}
+
+/// Queues the enemy's models from its ZUD file `file`: the body, a two-part enemy's second part or its weapon and shield,
+/// and its animations. `models` is the record at the ZUD's index (the model ids), `saved` the remembered state that places it.
+fn queueModels(id: c_int, enemy: *v.mpdEnemySpawn, data: *v.vs_battle_charInitData, flags: c_int, actor: *v.vs_battle_actor,
+    file: ?*anyopaque, models: *const v.vs_battle_charInitData, saved_state: ?*v.savedEnemyState) void {
+    var object = std.mem.zeroes(v.vs_battle_objectData);
+    const bladeId: c_int = @as(u8, @bitCast(data.weapon.blade.wepId));
+    const shieldId: c_int = @as(u8, @bitCast(data.shield.base.wepId));
     var zud: c.pc_nm_zud = undefined;
-    c.pc_nm_zud_decode(&zud, psx.get(zone.zudData));
+    c.pc_nm_zud_decode(&zud, file);
     object.dataType = 2;
     object.index = psx.conv(i8, id);
     object.dataAddr = @intFromPtr(zud.shp.data);
-    object.modelId = psx.at(@as([*]v._zndEnemy, @ptrCast(psx.get(zone.zndEnemies).?)), zudIndex).unk0[2];
+    object.modelId = models.characterKind;
     var height: c_int = undefined;
-    if (savedState(enemy.index)) |saved| {
-        psx.setBits(&object.placement, "unk0_0", saved.x);
-        psx.setBits(&object.placement, "unk0_16", saved.z);
-        psx.setBits(&object.placement, "unk0_8", saved.direction);
+    if (saved_state) |saved| {
+        psx.setBits(&object.placement.enemySpawn, "tileX", saved.x);
+        psx.setBits(&object.placement.enemySpawn, "tileZ", saved.z);
+        psx.setBits(&object.placement.enemySpawn, "direction", saved.direction);
         height = saved.height;
-        psx.setBits(&object.placement, "unk0_8", psx.getBits(&object.placement, "unk0_8") & 1);
+        psx.setBits(&object.placement.enemySpawn, "direction", psx.getBits(&object.placement.enemySpawn, "direction") & 1);
     } else {
-        psx.setBits(&object.placement, "unk0_0", enemy.x);
-        psx.setBits(&object.placement, "unk0_16", enemy.z);
-        psx.setBits(&object.placement, "unk0_8", enemy.direction);
+        psx.setBits(&object.placement.enemySpawn, "tileX", enemy.x);
+        psx.setBits(&object.placement.enemySpawn, "tileZ", enemy.z);
+        psx.setBits(&object.placement.enemySpawn, "direction", enemy.direction);
         height = @as(c_int, enemy.height) << 6;
-        psx.setBits(&object.placement, "unk0_8", psx.getBits(&object.placement, "unk0_8") & 1);
+        psx.setBits(&object.placement.enemySpawn, "direction", psx.getBits(&object.placement.enemySpawn, "direction") & 1);
     }
-    psx.setBits(&object.placement, "unk0_24", psx.conv(u8, height));
-    psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.unk44)));
+    psx.setBits(&object.placement.enemySpawn, "height", psx.conv(u8, height));
+    psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.model)));
     object.actorId = 0xFF;
     object.variant = enemy.variant & 1;
-    object.material = data.unk24;
+    object.material = data.body.material;
     _ = c.vs_battle_populateDataSlot(@ptrCast(&object));
     if (data.characterKind != 0x7F) {
         if (psx.GlobalMany(u8, "vs_actors_usesSecondaryBodyModel").ptr()[data.characterKind] != 0) {
             object.dataType = 1;
             object.index = psx.conv(i8, id +% 4);
-            const templates: [*]v.vs_battle_charInitData = @ptrCast(@alignCast(psx.get(zone.zndEnemies).?));
-            object.modelId = @as(i16, psx.at(templates, zudIndex).characterKind) + 1;
-            psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.unk48[0])));
+            object.modelId = @as(i16, models.characterKind) + 1;
+            psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.equipmentModels[0])));
             object.actorId = psx.conv(u8, id);
-            object.unk11 = 0xFC;
+            object.asset.attachmentSlot = 0xFC;
             object.variant = 0;
             _ = c.vs_battle_populateDataSlot(@ptrCast(&object));
         } else {
@@ -139,9 +141,9 @@ pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.v
                 object.index = psx.conv(i8, id *% 2);
                 object.dataAddr = @intFromPtr(zud.weaponWep.data);
                 object.modelId = @intCast(bladeId); // a byte
-                psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.unk48[0])));
+                psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.equipmentModels[0])));
                 object.actorId = psx.conv(u8, id);
-                object.unk11 = 0xF0;
+                object.asset.attachmentSlot = 0xF0;
                 object.material = psx.conv(u8, data.weapon.material);
                 _ = c.vs_battle_populateDataSlot(@ptrCast(&object));
             }
@@ -150,9 +152,9 @@ pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.v
                 object.index = psx.conv(i8, id *% 2 +% 1);
                 object.dataAddr = @intFromPtr(zud.shieldWep.data);
                 object.modelId = @intCast(shieldId); // a byte
-                psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.unk48[1])));
+                psx.put(&object.destination, @as(?*anyopaque, psx.get(actor.equipmentModels[1])));
                 object.actorId = psx.conv(u8, id);
-                object.unk11 = 0xF1;
+                object.asset.attachmentSlot = 0xF1;
                 object.material = psx.conv(u8, data.shield.material);
                 _ = c.vs_battle_populateDataSlot(@ptrCast(&object));
             }
@@ -174,10 +176,49 @@ pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.v
             _ = c.vs_battle_populateDataSlot(@ptrCast(&object));
         }
     }
-    while (c.vs_battle_getEmptyObjectDataSlot() != 0) {
-        _ = c.vs_battle_processObjectDataQueue();
-        _ = c.vs_main_gametimeUpdate(0);
+}
+
+pub fn step(id: c_int, enemy: *v.mpdEnemySpawn, data: *v.vs_battle_charInitData, flags: c_int) bool {
+    const zone = v.g._zoneContext();
+    if (spawnPhase.ptr().* == @intFromEnum(Phase.zud_wait)) {
+        const slot = psx.get(zone.zudDiscRequest).?;
+        if (c.vs_main_cdSlotLoaded(@ptrCast(slot)) == 0)
+            return false;
+        c.vs_main_freeCdQueueSlot(@ptrCast(@alignCast(slot)));
+        psx.put(&zone.zudDiscRequest, null);
+        zone.loadedZudIndexPlusOne = data.mpdIdentifer +% 1;
+        spawnPhase.ptr().* = @intFromEnum(Phase.models);
     }
+    if (spawnPhase.ptr().* == @intFromEnum(Phase.models)) {
+        const templates: [*]v.vs_battle_charInitData = @ptrCast(@alignCast(psx.get(zone.zndEnemies).?));
+        queueModels(id, enemy, data, flags, pendingActor.ptr().*.?, psx.get(zone.zudData), psx.at(templates, data.mpdIdentifer),
+            savedState(enemy.index));
+        spawnPhase.ptr().* = @intFromEnum(Phase.drain);
+    }
+    if (c.vs_battle_getEmptyObjectDataSlot() != 0) {
+        _ = c.vs_battle_processObjectDataQueue();
+        return false;
+    }
+    _ = vs_actors_spawnRoomEnemy(id, enemy, data, flags);
+    return true;
+}
+
+/// orig: vs_actors_spawnRoomEnemy (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
+/// Install the actor after its model and equipment queue finishes.
+pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.vs_battle_charInitData, flags: c_int) callconv(.c) ?*v.vs_battle_actor {
+    const actor = pendingActor.ptr().*.?;
+    pendingActor.ptr().* = null;
+    install(id, spawn.?, init.?, flags, actor, savedState(spawn.?.index));
+    return actor;
+}
+
+/// The actor `actor` (its models loaded) installed in slot `id` from its record and its spawn: its stats, drops, settings
+/// and AI state; `saved_state` the remembered state that replaces its stats.
+fn install(id: c_int, enemy: *v.mpdEnemySpawn, data: *v.vs_battle_charInitData, flags: c_int, actor: *v.vs_battle_actor,
+    saved_state: ?*v.savedEnemyState) void {
+    const actors = v.g.vs_battle_actors();
+    const bladeId: c_int = @as(u8, @bitCast(data.weapon.blade.wepId));
+    const shieldId: c_int = @as(u8, @bitCast(data.shield.base.wepId));
     psx.at(actors, id).* = actor;
     c.vs_actors_initializeActorFromTemplate(id, @ptrCast(data), bladeId, shieldId, flags, 1);
     if (actor.weaponDrawn & 1 != 0) {
@@ -187,28 +228,38 @@ pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.v
     }
     _ = c.vs_actors_playActorAnimation(id, 0, 0, 0);
     const stats = psx.get(actor.stats).?;
-    c.vs_actors_setActorWalkRunSpeeds(id, @as(c_int, stats.unk31) << 12, @as(c_int, psx.get(actor.stats).?.unk33) << 12);
+    c.vs_actors_setActorWalkRunSpeeds(id, @as(c_int, stats.walkSpeed) << 12, @as(c_int, psx.get(actor.stats).?.runSpeed) << 12);
     if (actor.allegiance & 7 != 0) {
         psx.put(&actor.next, psx.get(actors[0].?.next)); // the C copies the raw word
         psx.put(&actors[0].?.next, actor);
     }
-    actor.unk1E = enemy.facing;
-    actor.unk1F = enemy.unk26;
-    actor.unk27 = enemy.index;
-    actor.unk29 = 0;
+    actor.facing = enemy.facing;
+    actor.combatPose = enemy.combatPose;
+    actor.roomSpawnIndex = enemy.index;
+    actor.killCounted = 0;
     actor.defeated = 0;
-    stats.miscItem.id = enemy.itemId;
-    stats.miscItem.count = enemy.itemCount;
-    psx.byteAt(u16, stats, 0x95C).* = enemy.item2Id;
-    psx.byteAt(u8, stats, 0x95E).* = enemy.item2Count;
-    stats.unk960.id = enemy.item3Id;
-    stats.unk960.dropRate = enemy.item3Count;
-    // the spawn's 8 setting bytes fill flags30 and unk34
+    const DropRecords = extern struct {
+        misc: v.vs_battle_uiMisc,
+        second: extern struct { id: u16, count: u8, padding: u8 },
+
+        comptime {
+            std.debug.assert(@offsetOf(@This(), "second") ==
+                @offsetOf(v.vs_battle_actor2, "unk95C") - @offsetOf(v.vs_battle_actor2, "miscItem"));
+        }
+    };
+    const drops: *DropRecords = @ptrCast(&stats.miscItem);
+    drops.misc.id = enemy.itemId;
+    drops.misc.count = enemy.itemCount;
+    drops.second.id = enemy.item2Id;
+    drops.second.count = enemy.item2Count;
+    stats.randomDropItem.id = enemy.item3Id;
+    stats.randomDropItem.dropRate = enemy.item3Count;
+    // the spawn's 8 setting bytes fill flags30 and spawnAiSettings
     actor.flags30.raw = std.mem.readInt(u32, enemy.settings.bytes[0..4], .little);
-    actor.unk34 = std.mem.readInt(i32, enemy.settings.bytes[4..8], .little);
-    actor.unk38 = data.unk2C;
+    actor.spawnAiSettings = std.mem.readInt(i32, enemy.settings.bytes[4..8], .little);
+    actor.aiSettings = data.aiSettings;
     var result: c_int = undefined;
-    if (savedState(enemy.index)) |saved| {
+    if (saved_state) |saved| {
         stats.currentHP = saved.currentHP;
         stats.maxHP = saved.maxHP;
         stats.currentMP = saved.currentMP;
@@ -228,9 +279,44 @@ pub fn vs_actors_spawnRoomEnemy(id: c_int, spawn: ?*v.mpdEnemySpawn, init: ?*v.v
         result = c.vs_battle_aiCreateActorAiState(@ptrCast(actor), -1);
     }
     if (result == 0) {
-        c.func_8009DF3C(id, enemy.unk26);
+        c.vs_battle_setEnemyCombatPose(id, enemy.combatPose);
     } else {
-        c.func_8009DF3C(id, 0);
+        c.vs_battle_setEnemyCombatPose(id, 0);
     }
+}
+
+/// ROOD_PC: an enemy spawned from a record and a ZUD file the caller holds, never the zone's (pc/src/enemy_spawn.c: the
+/// training spawns; pc/docs/plans/2026-12-14-enemy-spawn.md). The game's own steps: the actor's block, its models queued
+/// from `file` (the caller then runs the object-data queue until it is empty and calls pc_enemy_spawn_install). Null when
+/// slot `id` is taken. `data` is the record and the models' record both (a ZUD's record is the one at its index).
+export fn pc_enemy_spawn_queue(id: c_int, data: *v.vs_battle_charInitData, file: *anyopaque, spawn: *v.mpdEnemySpawn, flags: c_int) ?*v.vs_battle_actor {
+    if (id < 1 or id >= 16 or psx.at(v.g.vs_battle_actors(), id).* != null) return null;
+    const actor = allocate(data);
+    queueModels(id, spawn, data, flags, actor, file, data, null);
     return actor;
+}
+
+/// ROOD_PC: the actor pc_enemy_spawn_queue made, installed in slot `id` once its models are loaded (no remembered state),
+/// marked a training spawn (trainingIndex): no kill, loot, kill flag or remembered state comes of it, and its blows count
+/// no weapon kills (killCounted already set).
+export fn pc_enemy_spawn_install(id: c_int, data: *v.vs_battle_charInitData, spawn: *v.mpdEnemySpawn, flags: c_int, actor: *v.vs_battle_actor,
+    passive: c_int) void {
+    install(id, spawn, data, flags, actor, null);
+    // the room's load enables every actor after its spawns (vs_field_finishRoomLoad: vs_actors_enableAllActorModels):
+    // without it the actor neither animates nor leaves its first command
+    c.vs_actors_enableActorModel(id);
+    actor.roomSpawnIndex = trainingIndex(id, passive != 0);
+    actor.killCounted = 1;
+}
+
+/// ROOD_PC: a training spawn's roomSpawnIndex: 0x60 + its slot, 0x70 + its slot when passive. A room's spawns are numbered
+/// below 32 and 0x80 is the game's "no room spawn" (no damage numbers, no defeat), so the mark keeps the actor an enemy
+/// in every other way and lives in the game's memory (save states and rewinds keep it).
+pub fn trainingIndex(id: c_int, passive: bool) u8 {
+    return @as(u8, if (passive) 0x70 else 0x60) | @as(u8, @intCast(id & 15));
+}
+
+/// ROOD_PC: whether roomSpawnIndex `index` marks a training spawn (trainingIndex).
+pub fn isTraining(index: u8) bool {
+    return index >= 0x60 and index < 0x80;
 }

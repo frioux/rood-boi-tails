@@ -1,3 +1,5 @@
+#include "pc/src/material_catalog.h"
+#include "pc/src/workshop_catalog.h"
 /* Modern menus, the Workshop (the Items tab's Workshop sub-tab): the game
  * side (battle builds). menu_bridge.c calls pc_ui_workshop_fill at the start
  * of every tick of the shell's top level (after items_bridge.c's fill, which
@@ -63,11 +65,8 @@
  *               sfx 0x7E, 0xD
  *   COMBINE     _combineBladeMenu (2750) / _combineShieldMenu (3346) /
  *               _combineArmorMenu (3903) confirmed: the result of
- *               _combineBlades / _combineShields / _combineArmor (4657, 4727,
- *               4768: BLADE.SYD / SHIELD.SYD / ARMOR.SYD read from the disc
- *               through item_names.c, never written anywhere; the tables'
- *               index formulas, vs_main_materialModifiers, _setClassAffinities
- *               4497, _setTypeValues 4595) computed before the commit (3068,
+ *               shared workshop combine calculation, applied to the catalog
+ *               recipe and material modifiers before the commit (3068,
  *               3663, 4151): the weapon a blade is part of disassembled (the
  *               equipped one unequipped first, models reloaded), an equipped
  *               shield unequipped (models), worn armor taken off
@@ -77,7 +76,7 @@
  *               0x7E, 0x18
  * After each change every list is rebuilt (MENUC goes back to its state 1,
  * vs_mainMenu_rebuildInventory 0..6). The workshop (vs_battle_inWorkshop,
- * 146C.c:16710) and its materials (_workshopMaterials, 1055) grey what MENUC
+ * 146C.c:16710) and its catalog material mask grey what MENUC
  * greys: outside a workshop Repair, Combine and Assemble (notInWorkshop:
  * its loop from row 3 stops when it wraps to row 0, so Gems, Disassemble
  * and Rename stay usable anywhere, as in the game),
@@ -125,11 +124,14 @@
 #include "build/assets/MENU/MENU8.PRG/rename.h"
 #include "vs_string.h"
 #include "inventory_ops.h"
+#include "container_move.h"
 #include "item_names.h"
+#include "menu_effects.h"
 #include "ui_shell.h"
 #include "ui_workshop.h"
 #include <stdlib.h>
 #include <string.h>
+#include "pc/src/disc_text.h"
 
 /* ui_text.h (stdio in a game-header unit is avoided) */
 int pc_ui_text_decode(const unsigned char* text, int max_bytes, char* out, int out_size);
@@ -158,9 +160,11 @@ void pc_weapon_slots_clear(int slot);
 static u_short menu12_text[] = {
 #include "build/assets/MENU/MENU12.BIN.vsString"
 };
+PC_DISC_TEXT(menu12_text, "MENU/MENU12.BIN");
 static u_short rename_text[] = {
 #include "build/assets/MENU/MENU8.PRG/rename.vsString"
 };
+PC_DISC_TEXT(rename_text, "MENU/MENU8.PRG/rename");
 
 #define SETUP_MEMORY 53        /* vs_menuC_exec's command list (0x135) */
 #define GEMS_MEMORY 54         /* _attachGemsTopMenu (566 = 0x236), its lists 55 + isShield */
@@ -169,14 +173,14 @@ static u_short rename_text[] = {
 #define COMBINE_MEMORY 61      /* _combineTopMenu (0x23D) */
 #define ITEM_MASK 7            /* vs_menu_frameworkActionRestrictions bits that grey the Items menu (and so Setup) */
 
-static pc_ui_workshop snap;
+static pc_ui_workshop snap __attribute__((section(".data.rood_host"))); /* (a host copy of what the game holds, made each frame: not the game's memory) */
 static int resident;
 static int filled;   /* the snapshot was filled on this tick */
 static int shown;    /* the sub-tab showed on the last fill */
 
 static vs_battle_actor2* ashley(void)
 {
-    return vs_battle_characterState ? vs_battle_characterState->unk3C : NULL;
+    return vs_battle_characterState ? vs_battle_characterState->stats : NULL;
 }
 
 /* UTF-8 text into out, cut at a code point boundary (as items_bridge.c). */
@@ -331,6 +335,12 @@ static int valid_grip(vs_main_inventoryBlade* blade, vs_main_inventoryGrip* grip
     return (1 << (blade->category & 0x1F)) & _validGripFlags[grip->category];
 }
 
+/* Whether the grip fits the blade (the assemble check's no_fit), for the crafting plugin's Reassemble option. */
+int pc_workshop_valid_grip(const vs_main_inventoryBlade* blade, const vs_main_inventoryGrip* grip)
+{
+    return valid_grip((vs_main_inventoryBlade*)blade, (vs_main_inventoryGrip*)grip) != 0;
+}
+
 /* _attachGems (1498) without its menu: combiningItem the weapon / shield. */
 static void attach_gems(int combiningItem, const char* gems, int isShield)
 {
@@ -451,366 +461,10 @@ static void repair(void)
     }
 }
 
-/* _setClassAffinities (4497). */
-static void set_class_affinities(signed char* first, signed char* second, signed char* result, int materialsDifferent,
-    int setAffinities)
-{
-    static char _classFactorLookup[][6] = { { 2, 0, 1, 1, 1, 0 }, { 0, 2, 0, 1, 1, 1 }, { 1, 0, 2, 0, 1, 1 },
-        { 1, 1, 0, 2, 0, 1 }, { 1, 1, 1, 0, 2, 0 }, { 0, 1, 1, 1, 0, 2 } };
-
-    static char _affinityFactorLookup[][7] = { { 2, 1, 1, 1, 1, 1, 1 }, { 1, 2, 1, 0, 1, 1, 1 },
-        { 1, 1, 2, 1, 0, 1, 1 }, { 1, 0, 1, 2, 1, 1, 1 }, { 1, 1, 0, 1, 2, 1, 1 }, { 1, 1, 1, 1, 1, 2, 0 },
-        { 1, 1, 1, 1, 1, 0, 2 } };
-
-    static short _sameMaterialStatFactors[] = { 4, 6, 8 };
-    static short _differentMaterialStatFactors[] = { 3, 5, 7 };
-
-    short statSum;
-    short statValue;
-    int i;
-    int nStats;
-    u_int firstMaxStat;
-    u_int secondMaxStat;
-    signed char firstMaxVal;
-    signed char secondMaxVal;
-    signed char minStatVal;
-    signed char maxStatValue;
-    short factorLookup;
-
-    nStats = 6;
-    if (setAffinities != 0) {
-        nStats = 7;
-    }
-    secondMaxVal = -128;
-    firstMaxVal = -128;
-    maxStatValue = -128;
-    secondMaxStat = 0;
-    firstMaxStat = 0;
-
-    for (i = 0; i < nStats; ++i) {
-        if (firstMaxVal < first[i]) {
-            firstMaxVal = first[i];
-            firstMaxStat = i;
-        }
-        if (maxStatValue < first[i]) {
-            maxStatValue = first[i];
-        }
-    }
-
-    for (i = 0; i < nStats; ++i) {
-        if (secondMaxVal < second[i]) {
-            secondMaxVal = second[i];
-            secondMaxStat = i;
-        }
-        if (maxStatValue < second[i]) {
-            maxStatValue = second[i];
-        }
-    }
-
-    minStatVal = 127;
-
-    for (i = 0; i < nStats; ++i) {
-        if (first[i] < minStatVal) {
-            minStatVal = first[i];
-        }
-    }
-
-    for (i = 0; i < nStats; ++i) {
-        if (second[i] < minStatVal) {
-            minStatVal = second[i];
-        }
-    }
-
-    for (i = 0; i < nStats; ++i) {
-        if ((first[i] == maxStatValue) || ((second[i] == maxStatValue))) {
-            result[i] = maxStatValue;
-        } else if ((first[i] == minStatVal) || (second[i] == minStatVal)) {
-            result[i] = minStatVal;
-        } else {
-            if (setAffinities == 0) {
-                factorLookup = _classFactorLookup[firstMaxStat][secondMaxStat];
-            } else {
-                factorLookup = _affinityFactorLookup[firstMaxStat][secondMaxStat];
-            }
-            statSum = first[i] + second[i];
-            if (materialsDifferent == 0) {
-                statValue = (statSum * _sameMaterialStatFactors[factorLookup]) / 10;
-            } else {
-                statValue = (statSum * *(factorLookup + _differentMaterialStatFactors)) / 10;
-            }
-            if (statValue > 100) {
-                statValue = 100;
-            } else if (statValue < -100) {
-                statValue = -100;
-            }
-            result[i] = statValue;
-        }
-    }
-}
-
-/* _setTypeValues (4595). */
-static void set_type_values(signed char* first, signed char* second, signed char* result, int materialsDifferent)
-{
-    static short _sameMaterialTypeFactors[] = { 6, 8 };
-    static short _differentMaterialTypeFactors[] = { 4, 6 };
-
-    short typeValue;
-    short typeValueSum;
-    int sameMaxType;
-    int i;
-    u_int firstMaxType;
-    u_int secondMaxType;
-    signed char firstMaxVal;
-    signed char secondMaxVal;
-
-    secondMaxVal = -128;
-    firstMaxVal = -128;
-    secondMaxType = 1;
-    firstMaxType = 1;
-
-    for (i = 1; i < 4; ++i) {
-        if (firstMaxVal < first[i]) {
-            firstMaxVal = first[i];
-            firstMaxType = i;
-        }
-    }
-
-    for (i = 1; i < 4; ++i) {
-        if (secondMaxVal < second[i]) {
-            secondMaxVal = second[i];
-            secondMaxType = i;
-        }
-    }
-
-    for (i = 1; i < 4; ++i) {
-        sameMaxType = firstMaxType == secondMaxType;
-        typeValueSum = first[i] + second[i];
-        if (materialsDifferent == 0) {
-            typeValue = (typeValueSum * _sameMaterialTypeFactors[sameMaxType]) / 10;
-        } else {
-            typeValue = (typeValueSum * _differentMaterialTypeFactors[sameMaxType]) / 10;
-        }
-        if (typeValue > 100) {
-            typeValue = 100;
-        } else if (typeValue < -100) {
-            typeValue = -100;
-        }
-        result[i] = typeValue;
-    }
-}
-
-/* The SYD files (BLADE, SHIELD, ARMOR: _loadSyd's), read from the disc once
- * (host memory only). Their header (_syd, 4646): three little-endian u_longs,
- * the offsets of the combinations, materials and init data. */
-static unsigned char* syd_data[3];
-static unsigned syd_size[3];
-static int syd_state[3]; /* 0 not read, 1 read, -1 failed */
-
-static const unsigned char* syd(int kind)
-{
-    static const char* const paths[3] = { "MENU/BLADE.SYD", "MENU/SHIELD.SYD", "MENU/ARMOR.SYD" };
-    if (!syd_state[kind]) {
-        syd_state[kind] = pc_ui_disc_read(paths[kind], &syd_data[kind], &syd_size[kind]) ? 1 : -1;
-        if (syd_state[kind] > 0 && syd_size[kind] < 12) { /* no header: not a SYD file */
-            free(syd_data[kind]);
-            syd_data[kind] = NULL;
-            syd_size[kind] = 0;
-            syd_state[kind] = -1;
-        }
-    }
-    return syd_state[kind] > 0 ? syd_data[kind] : NULL;
-}
-
-static u_int syd_offset(const unsigned char* p, int i)
-{
-    p += i * 4;
-    return p[0] | p[1] << 8 | p[2] << 16 | (u_int)p[3] << 24;
-}
-
-/* A table entry inside the file, a plain char as the original's char*
- * tables give it (the original reads its heap copy unchecked; a short file
- * reads 0 here). */
-static int syd_byte(int kind, u_int offset)
-{
-    return offset < syd_size[kind] ? (char)syd_data[kind][offset] : 0;
-}
-
-/* Init record idx of `size` bytes at initData lies inside the file (no
- * unsigned wrap for a corrupt offset or index). */
-static int syd_record_ok(int kind, u_int initData, u_int idx, u_int size)
-{
-    return initData <= syd_size[kind] && (syd_size[kind] - initData) / size > idx;
-}
-
-/* Divergence: a material the tables give past vs_main_materialModifiers'
- * eight rows (a corrupt file; the original indexes it unchecked) refuses
- * the combine. */
-static int material_in_range(int material) { return material >= 0 && material < 8; }
-
-/* _combineBlades (4657). 0 when BLADE.SYD cannot be read. */
-static int combine_blades(vs_main_inventoryBlade* first, vs_main_inventoryBlade* second, vs_main_inventoryBlade* result)
-{
-    struct {
-        char subId;
-        char wepId;
-        char category;
-        char damageType;
-        char costType;
-        char cost;
-        char unk6;
-        char unk7;
-        char strength;
-        char intelligence;
-        char agility;
-        char _;
-        vs_battle_range_t range;
-    } info;
-    const unsigned char* sydData = syd(0);
-    u_int combinations, materials, initData;
-
-    if (sydData == NULL) {
-        return 0;
-    }
-    combinations = syd_offset(sydData, 0);
-    materials = syd_offset(sydData, 1);
-    initData = syd_offset(sydData, 2);
-
-    vs_main_memcpy(result, first, sizeof *result);
-
-    result->material = syd_byte(0, materials + (first->material - 3) * 500 + first->category * 50
-            + (second->material - 3) * 10 + second->category);
-    result->subId = syd_byte(0, combinations + (first->id * 96) + second->id);
-    result->id = result->subId;
-    /* the original's records are 16 bytes apart (info is 16 bytes) */
-    if (!syd_record_ok(0, initData, (u_char)result->id, 16) || !material_in_range(result->material)) {
-        return 0;
-    }
-    memcpy(&info, sydData + initData + (u_char)result->id * 16, sizeof info);
-    result->wepId = info.wepId;
-    result->category = info.category;
-    result->cost = info.cost;
-    result->damageType = info.damageType & 3;
-    result->costType = info.costType & 7;
-    result->unk12 = info.unk6;
-    result->range = info.range;
-    result->strength = info.strength + vs_main_materialModifiers[result->material][24];
-    result->intelligence = info.intelligence + vs_main_materialModifiers[result->material][26];
-    result->agility = info.agility + vs_main_materialModifiers[result->material][28];
-    result->maxDp = result->currentDp = (first->maxDp + second->maxDp) >> 1;
-    result->maxPp = (first->maxPp + second->maxPp) >> 1;
-    result->currentPp = (first->currentPp + second->currentPp) >> 1;
-
-    if (first->material == second->material) {
-        set_class_affinities(first->classes, second->classes, result->classes, 0, 0);
-        set_class_affinities(first->affinities, second->affinities, result->affinities, 0, 1);
-    } else {
-        set_class_affinities(first->classes, second->classes, result->classes, 1, 0);
-        set_class_affinities(first->affinities, second->affinities, result->affinities, 1, 1);
-    }
-    return 1;
-}
-
-/* _armorInfo (4714): the shields' and armor's init records. */
-typedef struct {
-    char subId;
-    char wepId;
-    char category;
-    char gemSlots;
-    char strength;
-    char intelligence;
-    char agility;
-    char _;
-} armor_info;
-
-/* _combineShields (4727). */
-static int combine_shields(vs_main_inventoryArmor* first, vs_main_inventoryArmor* second, vs_main_inventoryArmor* result)
-{
-    armor_info info;
-    const unsigned char* sydData = syd(1);
-    u_int combinations, materials, initData;
-
-    if (sydData == NULL) {
-        return 0;
-    }
-    combinations = syd_offset(sydData, 0);
-    materials = syd_offset(sydData, 1);
-    initData = syd_offset(sydData, 2);
-
-    vs_main_memcpy(result, first, sizeof *result);
-
-    result->material = syd_byte(1, materials + (first->material * 8) + second->material);
-    result->subId = syd_byte(1, combinations + (first->subId * 17) + second->subId);
-    result->id = result->subId + 126;
-    if (!syd_record_ok(1, initData, (u_char)result->subId, sizeof info) || !material_in_range(result->material)) {
-        return 0;
-    }
-    memcpy(&info, sydData + initData + (u_char)result->subId * sizeof info, sizeof info);
-    result->wepId = info.wepId;
-    result->category = info.category;
-    result->gemSlots = info.gemSlots;
-    result->strength = info.strength + vs_main_materialModifiers[result->material][24];
-    result->intelligence = info.intelligence + vs_main_materialModifiers[result->material][26];
-    result->agility = info.agility + vs_main_materialModifiers[result->material][28];
-    result->maxDp = result->currentDp = (first->maxDp + second->maxDp) / 2;
-    result->maxPp = ((first->maxPp + second->maxPp) >> 1);
-    result->currentPp = ((first->currentPp + second->currentPp) >> 1);
-    if (first->material == second->material) {
-        set_class_affinities(first->classes, second->classes, result->classes, 0, 0);
-        set_class_affinities(first->affinities, second->affinities, result->affinities, 0, 1);
-        set_type_values(first->types, second->types, result->types, 0);
-    } else {
-        set_class_affinities(first->classes, second->classes, result->classes, 1, 0);
-        set_class_affinities(first->affinities, second->affinities, result->affinities, 1, 1);
-        set_type_values(first->types, second->types, result->types, 1);
-    }
-    return 1;
-}
-
-/* _combineArmor (4768). */
-static int combine_armor(vs_main_inventoryArmor* first, vs_main_inventoryArmor* second, vs_main_inventoryArmor* result)
-{
-    armor_info info;
-    const unsigned char* sydData = syd(2);
-    u_int combinations, materials, initData;
-
-    if (sydData == NULL) {
-        return 0;
-    }
-    combinations = syd_offset(sydData, 0);
-    materials = syd_offset(sydData, 1);
-    initData = syd_offset(sydData, 2);
-
-    vs_main_memcpy(result, first, sizeof *result);
-
-    result->material = syd_byte(2, materials + first->material * 128 + (first->category - 2) * 32
-            + second->material * 4 + (second->category - 2));
-    result->subId = syd_byte(2, combinations + (first->subId - 16) * 65 + (second->subId - 16));
-    result->id = result->subId + 126;
-    if (!syd_record_ok(2, initData, (u_char)result->subId, sizeof info) || !material_in_range(result->material)) {
-        return 0;
-    }
-    memcpy(&info, sydData + initData + (u_char)result->subId * sizeof info, sizeof info);
-    result->category = info.category;
-    result->strength = info.strength + vs_main_materialModifiers[result->material][24];
-    result->intelligence = info.intelligence + vs_main_materialModifiers[result->material][26];
-    result->agility = info.agility + vs_main_materialModifiers[result->material][28];
-    result->maxDp = result->currentDp = (first->maxDp + second->maxDp) / 2;
-    if (first->material == second->material) {
-        set_class_affinities(first->classes, second->classes, result->classes, 0, 0);
-        set_class_affinities(first->affinities, second->affinities, result->affinities, 0, 1);
-        set_type_values(first->types, second->types, result->types, 0);
-    } else {
-        set_class_affinities(first->classes, second->classes, result->classes, 1, 0);
-        set_class_affinities(first->affinities, second->affinities, result->affinities, 1, 1);
-        set_type_values(first->types, second->types, result->types, 1);
-    }
-    return 1;
-}
-
 /* The combine's result as _setCombineBladeUi (2561) / _initCombineShields
  * (3155) / _initCombineArmor (3725) leave it in their buffers for both
  * sources set: zeroed, combined, assembledWeaponIndex / isEquipped / limb 0.
- * a, b: records (0-based). 0 when the SYD file cannot be read. */
+ * a, b: records (0-based). 0 when the pair is outside the recipe matrices. */
 static vs_main_inventoryBlade blade_buf;
 static vs_main_inventoryShield shield_buf;
 static vs_main_inventoryArmor armor_buf;
@@ -820,19 +474,19 @@ static int combine_result(int category, int a, int b)
     switch (category) {
     case 0:
         vs_battle_rMemzero(&blade_buf, sizeof blade_buf);
-        if (!combine_blades(&vs_main_inventory.blades[a], &vs_main_inventory.blades[b], &blade_buf))
+        if (!pc_workshop_combine(PC_WORKSHOP_BLADE, &vs_main_inventory.blades[a], &vs_main_inventory.blades[b], &blade_buf))
             return 0;
         blade_buf.assembledWeaponIndex = 0;
         return 1;
     case 1:
         vs_battle_rMemzero(&shield_buf, sizeof shield_buf);
-        if (!combine_shields(&vs_main_inventory.shields[a].base, &vs_main_inventory.shields[b].base, &shield_buf.base))
+        if (!pc_workshop_combine(PC_WORKSHOP_SHIELD, &vs_main_inventory.shields[a].base, &vs_main_inventory.shields[b].base, &shield_buf.base))
             return 0;
         shield_buf.isEquipped = 0;
         return 1;
     default:
         vs_battle_rMemzero(&armor_buf, sizeof armor_buf);
-        if (!combine_armor(&vs_main_inventory.armor[a], &vs_main_inventory.armor[b], &armor_buf))
+        if (!pc_workshop_combine(PC_WORKSHOP_ARMOR, &vs_main_inventory.armor[a], &vs_main_inventory.armor[b], &armor_buf))
             return 0;
         armor_buf.limb = 0;
         return 1;
@@ -1463,14 +1117,8 @@ static void fill_snapshot(int with_preview)
     memcpy(snap.glyph, statics.glyph, sizeof snap.glyph);
     memcpy(snap.material, statics.material, sizeof snap.material);
     snap.valid = ashley() != NULL;
-    {
-        /* _workshopMaterials (1055) by vs_battle_inWorkshop (146C.c:16710) */
-        static char _workshopMaterials[] = { 0, 0xE, 0x18, 0x38, 0xC0, 0x3E, 0xFE };
-        u_char _currentWorkshop = vs_battle_roomData.sectionB != NULL ? vs_battle_inWorkshop() : 0;
-        snap.workshop = _currentWorkshop;
-        /* Divergence: an id past the table (none in the game's rooms) works nothing */
-        snap.materials = _currentWorkshop < sizeof _workshopMaterials ? (u_char)_workshopMaterials[_currentWorkshop] : 0;
-    }
+    snap.workshop = vs_battle_roomData.sectionB != NULL ? vs_battle_inWorkshop() : 0;
+    snap.materials = pc_workshop_material_mask(snap.workshop);
     snap.locked = ((u_int)vs_menu_frameworkActionRestrictions & ITEM_MASK) != 0;
     mask_reason(snap.locked_reason, sizeof snap.locked_reason);
     snap.busy = !resident || pc_ui_equip_busy();
@@ -1582,25 +1230,71 @@ static void drop_quick_slot(int weapon)
         pc_weapon_slots_clear(slot);
 }
 
+/* The checks of an assemble on the bag as it is now (the request's and the effect's): PC_MOVE_OK or the reason, as
+ * pc_effect_code words it. The shell's own gate (the menu mask, a reload under way) is the caller's. */
+static int in_workshop(void) { return vs_battle_roomData.sectionB != NULL ? vs_battle_inWorkshop() : 0; }
+
+static int locked_now(void) { return ((u_int)vs_menu_frameworkActionRestrictions & ITEM_MASK) != 0; }
+
+static int assemble_check(int b, int g, int gems)
+{
+    if (!ashley() || locked_now())
+        return PC_EFFECT_REFUSED;
+    if (!in_workshop())
+        return PC_EFFECT_NOT_WORKSHOP;
+    if (!exists(PC_UI_IC_BLADE, b) || !exists(PC_UI_IC_GRIP, g))
+        return PC_MOVE_NO_ITEM;
+    if (vs_main_inventory.blades[b].assembledWeaponIndex || vs_main_inventory.grips[g].assembledWeaponIndex)
+        return PC_MOVE_ASSEMBLED;
+    if (!valid_grip(&vs_main_inventory.blades[b], &vs_main_inventory.grips[g]))
+        return PC_EFFECT_NO_FIT;
+    if (!gems_ok(gems, vs_main_inventory.grips[g].gemSlots, -1, 0))
+        return PC_MOVE_NO_ITEM;
+    if (first_empty_weapon() >= 8)
+        return PC_MOVE_FULL;
+    if (!pc_ui_item_name_bytes(vs_main_inventory.blades[b].id))
+        return PC_EFFECT_REFUSED;
+    return PC_MOVE_OK;
+}
+
+/* _assembleMenu's commit: the original's slot menu assembles on every frame (state 2): at least twice; then MENU8's name step
+ * (write_name, defined below). Returns the new weapon's record. */
+static int write_name(int weaponId, const unsigned char* field);
+
+static int commit_assemble(int b, int g, int gems, const unsigned char* name)
+{
+    int combining = first_empty_weapon();
+    assemble_weapon(combining, b, g, gems);
+    assemble_weapon(combining, b, g, gems);
+    write_name(combining, name);
+    return combining;
+}
+
 static int do_assemble(const pc_ui_request* r)
 {
-    int b = r->slot, g = r->item, gems = r->shield, combining;
-    if (!snap.action_enabled[PC_UI_WSA_ASSEMBLE] || !exists(PC_UI_IC_BLADE, b) || !exists(PC_UI_IC_GRIP, g)
-        || vs_main_inventory.blades[b].assembledWeaponIndex || vs_main_inventory.grips[g].assembledWeaponIndex
-        || !valid_grip(&vs_main_inventory.blades[b], &vs_main_inventory.grips[g])
-        || !gems_ok(gems, vs_main_inventory.grips[g].gemSlots, -1, 0))
-        return 0;
-    combining = first_empty_weapon();
-    if (combining >= 8 || !pc_ui_item_name_bytes(vs_main_inventory.blades[b].id))
+    int b = r->slot, g = r->item, gems = r->shield;
+    if (!snap.action_enabled[PC_UI_WSA_ASSEMBLE] || assemble_check(b, g, gems) != PC_MOVE_OK)
         return 0;
     remember(SETUP_MEMORY, PC_UI_WSA_ASSEMBLE, 0);
     vs_battle_playMenuSelectSfx(); /* _assembleMenu's confirm */
-    /* the original's slot menu assembles on every frame (state 2): at least twice */
-    assemble_weapon(combining, b, g, gems);
-    assemble_weapon(combining, b, g, gems);
-    write_name(combining, r->name);
+    commit_assemble(b, g, gems, r->name);
     return 1;
 }
+
+/* The effect's (menu_effects.c): the name left blank, as the original's player leaves it, so the weapon takes its blade's.
+ * PC_MOVE_OK or the reason. */
+int pc_workshop_commit_assemble(int blade, int grip, int gems)
+{
+    unsigned char blank[20];
+    int r = assemble_check(blade, grip, gems);
+    if (r == PC_MOVE_OK) {
+        memset(blank, vs_char_terminator, sizeof blank);
+        commit_assemble(blade, grip, gems, blank);
+    }
+    return r;
+}
+
+int pc_workshop_check_assemble(int blade, int grip, int gems) { return assemble_check(blade, grip, gems); }
 
 /* The gems weapon / shield `target` holds now (packed as the requests'), its
  * slot count in *slots; -1 when the request's target is not one. */
@@ -1736,41 +1430,54 @@ static int do_repair(void)
     return 1;
 }
 
-static int do_combine(const pc_ui_request* r)
+/* A combine's checks on the bag as it is now (the request's and the effect's): PC_MOVE_OK or the reason. c: 0 blades, 1
+ * shields, 2 armor; a, b: records (0-based). *unload: one of them is worn (the models reload). */
+static int combine_check(int c, int a, int b, int* unload)
 {
     static const int cats[3] = { PC_UI_IC_BLADE, PC_UI_IC_SHIELD, PC_UI_IC_ARMOR };
-    int c = r->slot, ids[2], i, unload = 0, armor_count = 0;
-    if (!snap.action_enabled[PC_UI_WSA_COMBINE] || c < 0 || c > 2 || r->item == r->shield
-        || !exists(cats[c], r->item) || !exists(cats[c], r->shield))
-        return 0;
-    ids[0] = r->item + 1;
-    ids[1] = r->shield + 1;
+    int ids[2], i, armor_count = 0, un = 0, workshop = in_workshop();
+    *unload = 0;
+    if (!ashley() || locked_now())
+        return PC_EFFECT_REFUSED;
+    if (!workshop)
+        return PC_EFFECT_NOT_WORKSHOP;
+    if (c < 0 || c > 2 || a == b || !exists(cats[c], a) || !exists(cats[c], b))
+        return PC_MOVE_NO_ITEM;
+    ids[0] = a + 1;
+    ids[1] = b + 1;
     /* the lists' checks: the material the workshop works; armor: no accessory */
     for (i = 0; i < 2; ++i) {
         int material = c == 0 ? vs_main_inventory.blades[ids[i] - 1].material
             : c == 1          ? vs_main_inventory.shields[ids[i] - 1].base.material
                               : vs_main_inventory.armor[ids[i] - 1].material;
-        if (!material_ok(material) || (c == 2 && vs_main_inventory.armor[ids[i] - 1].category == 7))
-            return 0;
+        if (material < 0 || material >= 8 || !((pc_workshop_material_mask(workshop) >> material) & 1))
+            return PC_EFFECT_MATERIAL;
+        if (c == 2 && vs_main_inventory.armor[ids[i] - 1].category == 7)
+            return PC_EFFECT_NO_COMBINE;
         if (c == 0) {
             int w = vs_main_inventory.blades[ids[i] - 1].assembledWeaponIndex;
-            unload |= w >= 1 && w <= 8 && vs_main_inventory.weapons[w - 1].isEquipped;
+            un |= w >= 1 && w <= 8 && vs_main_inventory.weapons[w - 1].isEquipped;
         } else if (c == 1) {
-            unload |= vs_main_inventory.shields[ids[i] - 1].isEquipped != 0;
+            un |= vs_main_inventory.shields[ids[i] - 1].isEquipped != 0;
         }
     }
     /* _combineTopMenu: fewer than two in the category greys it */
     for (i = 0; i < 16; ++i)
         armor_count += vs_main_inventory.armor[i].id != 0 && vs_main_inventory.armor[i].category != 7;
-    if ((c == 2 ? armor_count : item_count(cats[c])) < 2)
-        return 0;
-    if (unload && !pc_weapon_slots_menu_can_load())
-        return 0;
-    if (!combine_result(c, ids[0] - 1, ids[1] - 1))
-        return 0;
-    remember(SETUP_MEMORY, PC_UI_WSA_COMBINE, 0);
-    remember(COMBINE_MEMORY, c, 0);
-    vs_main_playSfxDefault(0x7E, 0x18);
+    if ((c == 2 ? armor_count : item_count(cats[c])) < 2 || !combine_result(c, a, b))
+        return PC_EFFECT_NO_COMBINE;
+    if (un && !pc_weapon_slots_menu_can_load())
+        return PC_EFFECT_BUSY;
+    *unload = un;
+    return PC_MOVE_OK;
+}
+
+/* The combine's commit (combine_check passed, its result in the buffers). */
+static void commit_combine(int c, int a, int b, int unload)
+{
+    int ids[2], i;
+    ids[0] = a + 1;
+    ids[1] = b + 1;
     if (unload)
         pc_ui_equip_models_mark();
     switch (c) {
@@ -1851,7 +1558,36 @@ static int do_combine(const pc_ui_request* r)
     }
     if (unload)
         pc_ui_equip_models_reload();
+}
+
+static int do_combine(const pc_ui_request* r)
+{
+    int c = r->slot, unload;
+    if (!snap.action_enabled[PC_UI_WSA_COMBINE] || combine_check(c, r->item, r->shield, &unload) != PC_MOVE_OK)
+        return 0;
+    remember(SETUP_MEMORY, PC_UI_WSA_COMBINE, 0);
+    remember(COMBINE_MEMORY, c, 0);
+    vs_main_playSfxDefault(0x7E, 0x18);
+    commit_combine(c, r->item, r->shield, unload);
     return 1;
+}
+
+/* The effects' (menu_effects.c): category 1 blades, 3 shields, 4 armor (PC_UI_IC_*), a, b the records (0-based). Check, or
+ * check and do (the game's own commit, a worn weapon / shield unequipped and its models reloaded): PC_MOVE_OK or the reason. */
+static int combine_category(int category) { return category == PC_UI_IC_BLADE ? 0 : category == PC_UI_IC_SHIELD ? 1 : category == PC_UI_IC_ARMOR ? 2 : -1; }
+
+int pc_workshop_check_combine(int category, int a, int b)
+{
+    int unload;
+    return combine_check(combine_category(category), a, b, &unload);
+}
+
+int pc_workshop_commit_combine(int category, int a, int b)
+{
+    int c = combine_category(category), unload, r = combine_check(c, a, b, &unload);
+    if (r == PC_MOVE_OK)
+        commit_combine(c, a, b, unload);
+    return r;
 }
 
 /* Returns 1 when the request was one of ours. */

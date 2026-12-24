@@ -1,5 +1,6 @@
 //! Points actor `slot` at a target and starts its move, or turns it in place
 //! (pc/src/game/BATTLE/BATTLE.PRG/40564.c).
+const fixed_angle = @import("common").fixed_angle;
 const common = @import("common");
 const psx = common.psx;
 const v = @import("views_40564");
@@ -17,13 +18,13 @@ fn scanFloor(arg0: c_int, arg1: c_int) c_int {
         const temp_v1 = slots[@intCast(i)] orelse continue;
 
         if (psx.getBits(temp_v1, "unk8_0") == 0 and
-            @as(c_int, temp_v1.unk5C) == arg0 and
-            @as(c_int, temp_v1.unk5E) == arg1 and
+            @as(c_int, temp_v1.tileX) == arg0 and
+            @as(c_int, temp_v1.tileZ) == arg1 and
             psx.getBits(temp_v1, "unk9_0") == 0 and
-            @as(c_int, temp_v1.unk1A) != 0xFE and
-            @as(c_int, temp_v1.unk1E) < var_t0)
+            @as(c_int, temp_v1.mode) != 0xFE and
+            @as(c_int, temp_v1.positionY) < var_t0)
         {
-            var_t0 = @as(c_int, temp_v1.unk1E);
+            var_t0 = @as(c_int, temp_v1.positionY);
             v.g.vs_actors_supportingGimmickIndex().* = psx.conv(u8, i);
         }
     }
@@ -47,26 +48,26 @@ pub fn vs_actors_moveActorToPositionAtRate(arg0: c_int, arg1: ?*v.SVECTOR, arg2:
         const s = arg1.?;
         const temp_a2: u16 = psx.conv(u16, s.pad);
         if (temp_a2 == 0x8000) {
-            var angle: c_int = @as(c_int, s.vx) -% @as(c_int, temp_s0.unk0.position.vx);
-            const a0_2: c_int = @as(c_int, s.vz) -% @as(c_int, temp_s0.unk0.position.vz);
+            var angle: c_int = @as(c_int, s.vx) -% @as(c_int, temp_s0.instance.position.vx);
+            const a0_2: c_int = @as(c_int, s.vz) -% @as(c_int, temp_s0.instance.position.vz);
             if (angle == 0 and a0_2 == 0) {
                 angle = @as(c_int, psx.conv(i16, @as(c_int, temp_a2)));
             } else {
-                angle = 0xC00 -% c.ratan2(a0_2, angle);
+                angle = 0xC00 -% fixed_angle.atan2Angle(a0_2, angle);
                 angle &= 0xFFF;
             }
-            temp_s0.unk0.facing = psx.conv(i16, angle);
+            temp_s0.instance.facing = psx.conv(i16, angle);
         } else {
-            temp_s0.unk0.facing = psx.conv(i16, @as(c_int, temp_a2));
+            temp_s0.instance.facing = psx.conv(i16, @as(c_int, temp_a2));
         }
-        temp_s0.unk0.turnFrames = 0;
+        temp_s0.instance.turnFrames = 0;
         c.vs_actors_translateActorToAtRate(arg0, psx.cptr(c.SVECTOR, s), 0);
         return;
     }
 
     const s = arg1.?;
-    var angle: c_int = @as(c_int, s.vx) -% @as(c_int, temp_s0.unk0.position.vx);
-    var a0_2: c_int = @as(c_int, s.vz) -% @as(c_int, temp_s0.unk0.position.vz);
+    var angle: c_int = @as(c_int, s.vx) -% @as(c_int, temp_s0.instance.position.vx);
+    var a0_2: c_int = @as(c_int, s.vz) -% @as(c_int, temp_s0.instance.position.vz);
     if (angle == 0 and a0_2 == 0) {
         const temp_v1: u16 = psx.conv(u16, s.pad);
         if (temp_v1 == 0x8000) {
@@ -74,7 +75,7 @@ pub fn vs_actors_moveActorToPositionAtRate(arg0: c_int, arg1: ?*v.SVECTOR, arg2:
         }
         angle = @as(c_int, psx.conv(i16, @as(c_int, temp_v1)));
     } else {
-        angle = 0xC00 -% c.ratan2(a0_2, angle);
+        angle = 0xC00 -% fixed_angle.atan2Angle(a0_2, angle);
         angle &= 0xFFF;
     }
 
@@ -82,17 +83,17 @@ pub fn vs_actors_moveActorToPositionAtRate(arg0: c_int, arg1: ?*v.SVECTOR, arg2:
     const angle16: i16 = psx.conv(i16, angle);
     c.vs_actors_turnActorToAtRate(arg0, angle16, arg3);
     if (arg2 == -1) {
-        temp_s0.unk5C4 = temp_s0.unk5C2;
+        temp_s0.routeMoveRate = temp_s0.moveRate;
     } else {
-        temp_s0.unk5C4 = psx.conv(u16, arg2);
+        temp_s0.routeMoveRate = psx.conv(u16, arg2);
     }
     if (arg3 == -1) {
-        temp_s0.unk5C6 = temp_s0.unk5C0;
+        temp_s0.routeTurnRate = temp_s0.turnRate;
     } else {
-        temp_s0.unk5C6 = psx.conv(u16, arg3);
+        temp_s0.routeTurnRate = psx.conv(u16, arg3);
     }
-    temp_s0.unk5EC.vx = psx.conv(i16, psx.conv(u16, s.vx));
-    temp_s0.unk5EC.vz = psx.conv(i16, psx.conv(u16, s.vz));
+    temp_s0.routeTarget.vx = psx.conv(i16, psx.conv(u16, s.vx));
+    temp_s0.routeTarget.vz = psx.conv(i16, psx.conv(u16, s.vz));
 
     angle = @as(c_int, psx.conv(u16, s.vy));
     if (angle == 0x8000) {
@@ -105,12 +106,12 @@ pub fn vs_actors_moveActorToPositionAtRate(arg0: c_int, arg1: ?*v.SVECTOR, arg2:
         if (a0_2 != 0) {
             angle = a0_2;
         }
-        temp_s0.unk5EC.vy = psx.conv(i16, angle);
+        temp_s0.routeTarget.vy = psx.conv(i16, angle);
     } else {
-        temp_s0.unk5EC.vy = psx.conv(i16, angle);
+        temp_s0.routeTarget.vy = psx.conv(i16, angle);
     }
 
-    temp_s0.unk5EC.pad = psx.conv(i16, psx.conv(u16, s.pad));
-    psx.setBits(temp_s0, "unk5AC_0", 1);
-    psx.setBits(temp_s0, "unk5AC_2", 0);
+    temp_s0.routeTarget.pad = psx.conv(i16, psx.conv(u16, s.pad));
+    psx.setBits(temp_s0, "routePhase", 1);
+    psx.setBits(temp_s0, "routeUsesDuration", 0);
 }

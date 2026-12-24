@@ -1,5 +1,6 @@
 //! Battle load and scene state machine step, driven by vs_effects_primaryPhase (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c).
 const psx = @import("common").psx;
+const assets = @import("assets");
 const v = @import("views_5BF94");
 const c = @import("c_5BF94");
 
@@ -17,16 +18,16 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
             if (c.vs_battle_loadEffPurge() == 0) {
                 c.vs_main_wait();
                 c.vs_effpurge_exec();
-                if (v.g.vs_effects_actionRequest().effectId != 0 and v.g.vs_battle_pFileLoadContext().lba == 0) {
+                if (v.g.vs_effects_actionRequest().effectId != 0 and v.g.vs_battle_pFileLoadContext().asset == assets.VS_E000_P_ASSET) {
                     c.vs_effects_setPrimaryEffectPhase(4);
                     v.g.vs_effects_trackCount().* = 0;
                     v.g.vs_effects_startedTrackCount().* = 0;
                 } else {
                     c.vs_effects_setPrimaryEffectPhase(2);
                 }
-                if (v.g.D_800F5684().* != 0) {
-                    _ = c.func_8007E1C0(2);
-                    v.g.D_800F5684().* = 0;
+                if (v.g.vs_effects_purgeOverlayLoaded().* != 0) {
+                    _ = c.vs_content_releaseOverlayWorkspace(2);
+                    v.g.vs_effects_purgeOverlayLoaded().* = 0;
                 }
             }
         },
@@ -46,7 +47,7 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
                 c.vs_effects_bindEffectPackageBlocks(v.g.vs_battle_pfileBuf().*);
                 c.vs_effects_setPrimaryEffectPhase(5);
 
-                v.g.vs_effects_trackCount().* = @as(i32, psx.get(v.g.vs_effects_package().*.?.block9Data).?.unk14);
+                v.g.vs_effects_trackCount().* = @as(i32, psx.get(v.g.vs_effects_package().*.?.block9Data).?.trackCount);
                 v.g.vs_effects_startedTrackCount().* = 0;
 
                 var i: c_int = 0;
@@ -57,11 +58,8 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
                 }
 
                 v.g.vs_effects_primaryLoaded().* = 1;
-                var sp38: v.vs_main_CdFile = undefined;
-                sp38.lba = c.vs_battle_getMainMenuLba();
-                sp38.size = 0;
-                v.g.D_800F5218().* = @ptrCast(c.vs_main_allocateCdQueueSlot(psx.cptr(c.vs_main_CdFile, &sp38)));
-                c.vs_main_cdEnqueue(@ptrCast(v.g.D_800F5218().*), null);
+                v.g.vs_effects_menuReloadSlot().* = @ptrCast(c.vs_main_allocateAssetSlot(assets.VS_MAINMENU_PRG_ASSET, 0));
+                c.vs_main_cdEnqueue(@ptrCast(v.g.vs_effects_menuReloadSlot().*), null);
             }
         },
         4 => {
@@ -70,7 +68,7 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
                 v.g.vs_effects_currentInstance().* = node;
 
                 if (psx.get(v.g.vs_effects_package().*.?.curveBlock) != null) {
-                    c.vs_effects_sampleAllEffectCurves(@as(c_int, psx.getBits(node, "unk14_16")));
+                    c.vs_effects_sampleAllEffectCurves(@as(c_int, psx.getBits(node, "frame")));
                 }
 
                 c.vs_effects_updateParticleGravityAndDrag();
@@ -78,7 +76,7 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
                 if (c.vs_effects_runScript(@ptrCast(node)) == 0) {
                     _ = c.vs_effects_destroyPrimaryEffectInstance(@ptrCast(node));
                 } else {
-                    psx.setBits(node, "unk14_16", psx.conv(u16, @as(c_int, psx.getBits(node, "unk14_16")) +% 1));
+                    psx.setBits(node, "frame", psx.conv(u16, @as(c_int, psx.getBits(node, "frame")) +% 1));
                 }
 
                 var_s0 = temp_s1;
@@ -95,7 +93,7 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
                 if (psx.get(v.g.vs_effects_package().*.?.block13Data) != null) {
                     _ = c.vs_audio_unbindRoomCutsceneStream();
                     psx.put(&v.g.vs_effects_package().*.?.block13Data, null);
-                    v.g.vs_effects_package().*.?.unkCC = 0;
+                    v.g.vs_effects_package().*.?.auxiliarySoundHandle = 0;
                 }
 
                 _ = c.vs_input_stopVibrationPatterns(0, 1);
@@ -106,9 +104,9 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
                 v.g.vs_effects_primaryLoaded().* = 0;
                 v.g.vs_effects_primaryToken().* = 0;
 
-                if (v.g.D_800F5684().* != 0) {
-                    _ = c.func_8007E1C0(2);
-                    v.g.D_800F5684().* = 0;
+                if (v.g.vs_effects_purgeOverlayLoaded().* != 0) {
+                    _ = c.vs_content_releaseOverlayWorkspace(2);
+                    v.g.vs_effects_purgeOverlayLoaded().* = 0;
                 }
 
                 c.vs_effects_resetEffectCameraMotion();
@@ -120,13 +118,14 @@ pub fn vs_effects_updatePrimaryEffects() callconv(.c) c_int {
             var_s2 = 1;
         },
         9 => {
-            if (v.g.D_800F5218().*) |slot| {
-                if (slot.state != 4) {
+            if (v.g.vs_effects_menuReloadSlot().*) |slot| {
+                if (c.vs_main_cdSlotLoaded(@ptrCast(slot)) == 0) {
                     var_s2 = 1;
                     break :sw;
                 }
+                c.vs_main_openOverlay(assets.VS_MAINMENU_PRG_ASSET);
                 c.vs_main_freeCdQueueSlot(@ptrCast(slot));
-                v.g.D_800F5218().* = null;
+                v.g.vs_effects_menuReloadSlot().* = null;
             }
             c.vs_effects_setPrimaryEffectPhase(0);
             var_s2 = 0;

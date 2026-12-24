@@ -8,7 +8,7 @@
  *   vs_render_drawModelFlatPolygons (weapon_packets.c)  flat-lit textured records, the model's
  *                                     colour from the room lighting
  *   vs_render_drawModelGouraudPolygons (actor_packets.c)   per-vertex coloured records
- *   func_800B516C (weapon_packets.c)  the flat records in material groups
+ *   vs_render_drawModelFlatPolygonsWithOverrides (weapon_packets.c)  the flat records in material groups
  *                                     (alternate CLUT per group), optionally
  *                                     the whole model semi-transparent
  *   vs_render_drawModelGouraudPolygonsWithOverrides (actor_packets.c)   the same for the coloured records
@@ -34,8 +34,10 @@
  *   in front of the model's packets there: they draw
  *   exactly where the PS1 draws them relative to everything else. */
 #define _POSIX_C_SOURCE 200809L
+#include "view.h"
 #include "psx_types.h"
 #include "render.h"
+#include "actor_rim.h"
 #include <math.h>
 #include "model_key.h"
 #include "native_model/native_model.h"
@@ -45,9 +47,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "gte_value_core.h" /* vs_gte_screen_current: the projection the game set */
+#include "photo_projection.h"
+#include "photo_view.h"
+#include "photo_actor_pose.h"
+#include "dev_state.h"
 extern float pc_gte_view_ofx(void);
-extern int pc_gte_widescreen;
 extern int pc_hw_active;
 extern void render_count_object_mesh_built(void);
 /* emissive.cpp: the model a mesh draws (its content hash: emissive scopes). */
@@ -56,31 +60,25 @@ extern int pc_live_camera_active(void) __attribute__((weak));
 /* photo.h (rood.ui.hide{actors}): bit 1 Ashley, bit 2 the other characters not drawn; dev_state.c. */
 extern int pc_photo_hide_actors __attribute__((weak));
 extern int pc_dev_actor_of(const void* p) __attribute__((weak));
+extern unsigned long long pc_camera_eye_pose(const float* bones, int count) __attribute__((weak)); /* camera_stick.c */
 /* studio.cpp (the model studio, studio.h): the actor slots whose body is not drawn (a weapon shown alone: its holder). */
 extern int pc_studio_hide_bodies __attribute__((weak));
 extern int pc_dev_actor_body_of(const void* p) __attribute__((weak));
+extern int pc_dev_actor_gear_of(const void* p) __attribute__((weak));
 /* actor_prepare.c: the pose state of the actor whose record an object is (0: not an actor's record; absent in rood-studio's own executable). */
 extern int pc_actor_pose_state(const void* object, pc_nm_actor_pose* state) __attribute__((weak));
 /* actor_prepare.c: the pose state of a loaded weapon's record (0: not a weapon's record). */
 extern int pc_weapon_pose_state(const void* weapon, pc_nm_weapon_pose* pose) __attribute__((weak));
+extern int pc_weapon_texture_column(const void* weapon) __attribute__((weak)); /* actor_prepare.c */
 /* editor_inspect.cpp: which actor slot a model mesh was drawn for (-1: none known). */
 extern void pc_inspect_model_actor(uint32_t mesh, int slot) __attribute__((weak));
 
-typedef struct {
-    short m[3][3];
-    short pad;
-    int t[3];
-} gte_matrix; /* libgte MATRIX */
+typedef photo_matrix gte_matrix; /* libgte MATRIX */
+extern int pc_gte_anchored, pc_widescreen_layout;
 
 /* The packet builders (pc_object_native_draw's `kind`). */
-enum {
-    KIND_FLAT, /* vs_render_drawModelFlatPolygons */
-    KIND_COLORED, /* vs_render_drawModelGouraudPolygons */
-    KIND_FLAT_GROUPS, /* func_800B516C */
-    KIND_COLORED_GROUPS, /* vs_render_drawModelGouraudPolygonsWithOverrides */
-};
-#define COLORED(kind) ((kind) == KIND_COLORED || (kind) == KIND_COLORED_GROUPS)
-#define GROUPS(kind) ((kind) >= KIND_FLAT_GROUPS)
+#define COLORED(kind) ((kind) == PHOTO_ACTOR_COLORED || (kind) == PHOTO_ACTOR_COLORED_OVERRIDES)
+#define GROUPS(kind) ((kind) >= PHOTO_ACTOR_FLAT_OVERRIDES)
 static const char* const kind_names[4] = { "flat", "coloured", "flat grouped", "coloured grouped" };
 
 /* ---- the model being drawn (vs_render_projectModelVertices) ---- */
@@ -90,6 +88,142 @@ static const gte_matrix* last_matrices;
 /* The matrices the palette is taken from: last_matrices, or what pose_blend.c drew in their place (Ashley's slowed stride
  * between its ticks, setting anim_blend). last_matrices stays the game's: it names the draw (palette records). */
 static const gte_matrix* draw_matrices;
+extern void pc_photo_actor_view(int eye[3], int angles[3]) __attribute__((weak));
+typedef struct {
+    const photo_matrix* matrices;
+    int first, inherited, bones;
+} staged_photo_pose;
+
+static staged_photo_pose* photo_poses;
+static int photo_pose_used, photo_pose_capacity;
+static photo_bone_pose* photo_bones;
+static int photo_bone_used, photo_bone_capacity;
+static uint32_t photo_pose_serial;
+
+/* Staging addresses are identities for this frame's submissions. The
+ * checkpoint copies the flattened operands, with indices for all links. */
+static const staged_photo_pose* find_photo_pose(const void* matrices, int* bone)
+{
+    uintptr_t address = (uintptr_t)matrices;
+    for (int i = photo_pose_used; i > 0; --i) {
+        const staged_photo_pose* stage = &photo_poses[i - 1];
+        uintptr_t start = (uintptr_t)stage->matrices;
+        if (address >= start && address - start < (size_t)stage->bones * sizeof(photo_matrix)
+            && (address - start) % sizeof(photo_matrix) == 0) {
+            *bone = (int)((address - start) / sizeof(photo_matrix));
+            return stage;
+        }
+    }
+    return NULL;
+}
+
+void pc_photo_actor_pose(const void* matrices, const void* parent, const photo_bone_pose* bones, int count)
+{
+    if (!pc_hw_active || count <= 0 || count > RENDER_MAX_BONES)
+        return;
+    uint32_t serial = render_frame_serial();
+    if (serial != photo_pose_serial) {
+        photo_pose_serial = serial;
+        photo_pose_used = photo_bone_used = 0;
+    }
+    int parent_bone = 0;
+    int inherited = 0, first = 0, external = PHOTO_POSE_VIEW;
+    if (parent != PC_VIEW_MATRIX) {
+        const staged_photo_pose* base = find_photo_pose(parent, &parent_bone);
+        if (base) {
+            first = base->first;
+            inherited = base->inherited + parent_bone + 1;
+            external = inherited - 1;
+        } else {
+            const photo_matrix zero = {0};
+            if (!parent || memcmp(parent, &zero, sizeof zero))
+                return;
+            external = PHOTO_POSE_ZERO;
+        }
+    }
+    if (inherited + count > 32767)
+        return;
+    if (photo_pose_used == photo_pose_capacity) {
+        int capacity = photo_pose_capacity ? photo_pose_capacity * 2 : 16;
+        staged_photo_pose* grown = realloc(photo_poses, (size_t)capacity * sizeof *grown);
+        if (!grown)
+            return;
+        photo_poses = grown;
+        photo_pose_capacity = capacity;
+    }
+    int end = photo_bone_used + inherited + count;
+    if (end > photo_bone_capacity) {
+        int capacity = photo_bone_capacity * 2;
+        if (capacity < end)
+            capacity = end;
+        photo_bone_pose* grown = realloc(photo_bones, (size_t)capacity * sizeof *grown);
+        if (!grown)
+            return;
+        photo_bones = grown;
+        photo_bone_capacity = capacity;
+    }
+    photo_bone_pose* destination = photo_bones + photo_bone_used;
+    memcpy(destination, photo_bones + first, (size_t)inherited * sizeof *destination);
+    for (int i = 0; i < count; ++i) {
+        photo_bone_pose* next = &destination[inherited + i];
+        *next = bones[i];
+        int translation = next->translation_parent, rotation = next->rotation_parent;
+        if (translation >= i || rotation >= i)
+            return;
+        next->translation_parent = translation == PHOTO_POSE_VIEW ? external : translation < 0 ? translation : inherited + translation;
+        next->rotation_parent = rotation == PHOTO_POSE_VIEW ? external : rotation < 0 ? rotation : inherited + rotation;
+        if (rotation == PHOTO_POSE_VIEW && external >= 0)
+            next->rotation_uses_draw = 1;
+    }
+    photo_poses[photo_pose_used++] = (staged_photo_pose){ matrices, photo_bone_used, inherited, count };
+    photo_bone_used = end;
+}
+static photo_bone_pose photo_local_pose(int parent, int x, int y, int z)
+{
+    return (photo_bone_pose){
+        .rotation = {{4096, 0, 0}, {0, 4096, 0}, {0, 0, 4096}},
+        .translation = {x, y, z},
+        .scale = {{4096, 4096, 4096}, {4096, 4096, 4096}},
+        .draw_scale = {4096, 4096, 4096},
+        .translation_parent = parent,
+        .rotation_parent = parent,
+    };
+}
+
+void pc_photo_weapon_pose(const void* matrices, const void* source, const pc_nm_weapon_pose* weapon,
+    const photo_matrix* rotations)
+{
+    if (weapon->bones < 1 || weapon->bones > PC_NM_WEAPON_BONES)
+        return;
+    photo_bone_pose pose[PC_NM_WEAPON_BONES];
+    pose[0] = photo_local_pose(PHOTO_POSE_VIEW, 0, 0, 0);
+    for (int axis = 0; axis < 3; ++axis)
+        pose[0].scale[0][axis] = weapon->scale * 64;
+    for (int i = 1; i < weapon->bones; ++i) {
+        pose[i] = photo_local_pose(weapon->parent[i], -weapon->parent_length[i], 0, 0);
+        memcpy(pose[i].rotation, rotations[i].m, sizeof pose[i].rotation);
+    }
+    pc_photo_actor_pose(matrices, source, pose, weapon->bones);
+}
+
+void pc_photo_gimmick_pose(const void* matrices, const void* camera, const photo_matrix* rotation,
+    const photo_matrix* post_rotation, const short offset[3], const int scale[3], const int draw_scale[3])
+{
+    photo_bone_pose pose[2];
+    pose[0] = photo_local_pose(PHOTO_POSE_VIEW, offset[0], offset[1], offset[2]);
+    memcpy(pose[0].rotation, rotation->m, sizeof pose[0].rotation);
+    for (int axis = 0; axis < 3; ++axis) {
+        pose[0].scale[0][axis] = scale[axis];
+        pose[0].scale[1][axis] = draw_scale[axis];
+    }
+    if (post_rotation) {
+        pose[0].has_post_rotation = 1;
+        memcpy(pose[0].post_rotation, post_rotation->m, sizeof pose[0].post_rotation);
+    }
+    pose[1] = pose[0];
+    pc_photo_actor_pose(matrices, camera, pose, 2);
+}
+
 extern const void* pc_pose_blend_matrices(const void*) __attribute__((weak));
 void pc_object_native_matrices(const void* object, const void* matrices, const void* model)
 {
@@ -105,13 +239,15 @@ void pc_object_native_matrices(const void* object, const void* matrices, const v
 typedef struct {
     const void* model;
     int kind;
-    unsigned hash;
+    unsigned hash, topology;
     uint64_t key; /* the content key (model_key.h) */
     render_mesh mesh; /* 0: the model could not be built (stays packets) */
     int bones;
     uint32_t used; /* frame serial */
     pc_nm_sort* sort; /* one per mesh polygon */
     int polygons, semi;
+    float centre[RENDER_MAX_BONES][3]; /* each bone's vertices' middle, in its own space (the eye view: his head's) */
+    unsigned char has[RENDER_MAX_BONES]; /* the bone has vertices */
 } model_mesh;
 #define MESH_CACHE 256
 static model_mesh cache[MESH_CACHE];
@@ -160,10 +296,10 @@ static unsigned record_words(const model_view* m, int kind)
         }
     return (unsigned)(r - m->records);
 }
-/* The grouped builders' material groups (func_800B516C next_group,
+/* The grouped builders' material groups (vs_render_drawModelFlatPolygonsWithOverrides next_group,
  * vs_render_drawModelGouraudPolygonsWithOverrides actor_blend_group): per section up to eight counts read
  * from the model (alternate CLUT when the mask bit for the group is set),
- * then the remainder of the section with the model's CLUT. func_800B516C
+ * then the remainder of the section with the model's CLUT. vs_render_drawModelFlatPolygonsWithOverrides
  * skips an empty section's eight counts, vs_render_drawModelGouraudPolygonsWithOverrides does not. Writes 1
  * per record that takes the alternate CLUT; returns 0 when the counts
  * disagree with the sections. */
@@ -174,7 +310,7 @@ static int group_cluts(const model_view* m, int kind, uint8_t* alternate)
     for (int section = 0; section < 3; section++) {
         unsigned total = m->counts[section];
         if (!total) {
-            if (kind == KIND_FLAT_GROUPS && section < 2)
+            if (kind == PHOTO_ACTOR_FLAT_OVERRIDES && section < 2)
                 counts += 8;
             continue;
         }
@@ -221,6 +357,8 @@ static render_mesh build_mesh(const model_view* m, int kind, const unsigned char
     pc_nm_sort* sort = NULL;
     int semi = 0;
     int count = pc_nm_view_polygons(&view, 0, 0, &polygons, &sort, &semi);
+    for (int p = 0; p < count; ++p)
+        polygons[p].actor_sort_offset = sort[p].offset;
     render_mesh mesh = count > 0 ? render_mesh_create(polygons, count) : 0;
     if (mesh) {
         *sort_out = sort;
@@ -249,6 +387,32 @@ static render_mesh build_mesh(const model_view* m, int kind, const unsigned char
     *bones = most;
     return mesh;
 }
+/* The game copies an actor's texture window at a tick. Collect the old
+ * and new sources for that actor's native list, beside its palette. */
+static struct {
+    const void* actor[RENDER_MAX_UV_EFFECTS];
+    render_texture_motion motion[RENDER_MAX_UV_EFFECTS];
+    uint32_t frame;
+    int count;
+} texture_steps;
+void pc_actor_texture_scroll(const void* actor, const int16_t move[4], int dx, int dy, int previous_x, int previous_y)
+{
+    uint32_t frame = render_frame_serial();
+    if (texture_steps.frame != frame)
+        texture_steps.frame = frame, texture_steps.count = 0;
+    int width = move[2], height = move[3];
+    if (texture_steps.count >= RENDER_MAX_UV_EFFECTS || width < 1 || height < 1
+        || (move[0] == previous_x && move[1] == previous_y)
+        || abs(move[0] - previous_x) > 4 || abs(move[1] - previous_y) > 4)
+        return;
+    int n = texture_steps.count++;
+    texture_steps.actor[n] = actor;
+    texture_steps.motion[n] = (render_texture_motion){
+        .destination = { (int16_t)dx, (int16_t)dy, move[2], move[3] },
+        .source = { (int16_t)previous_x, (int16_t)previous_y, move[0], move[1] }
+    };
+}
+
 static model_mesh* mesh_for(const void* object, const void* model, int kind, uint32_t serial)
 {
     model_view m;
@@ -297,9 +461,18 @@ static model_mesh* mesh_for(const void* object, const void* model, int kind, uin
     c->model = model;
     c->kind = kind;
     c->hash = hash;
+    /* SEQ vertex edits change the mesh hash. The model's groups and face
+     * records identify the vertices shared with the preceding version. */
+    unsigned topology = hash_words((2166136261u ^ (unsigned)kind) * 16777619u, (const unsigned*)(const void*)obj, 2);
+    topology = hash_words(topology, m.groups, m.group_count);
+    topology = hash_words(topology, m.records, words);
+    if (GROUPS(kind))
+        topology = hash_words((topology ^ m.mask) * 16777619u, model, 12);
+    c->topology = topology;
     c->used = serial;
     if (words)
-        c->key = pc_model_content_key(kind, obj, m.groups, m.group_count, m.vertices, m.vertex_count, (const unsigned*)model, m.records, m.counts);
+        c->key = pc_model_content_key(kind, obj, m.groups, m.group_count, m.vertices, m.vertex_count, (const unsigned*)model, m.records, m.counts,
+            pc_weapon_texture_column ? pc_weapon_texture_column(object) : 0);
     if (!words && (m.counts[0] || m.counts[1] || m.counts[2])) {
         static int logged;
         if (logged++ < 8)
@@ -315,7 +488,37 @@ static model_mesh* mesh_for(const void* object, const void* model, int kind, uin
         for (; cursor < end; cursor++)
             bone_of[cursor] = (unsigned char)bone;
     }
+    { /* each bone's vertices' middle */
+        int n[RENDER_MAX_BONES] = { 0 };
+        for (unsigned v = 0; v < cursor; v++)
+            for (int k = 0; k < 3; k++)
+                c->centre[bone_of[v]][k] += m.vertices[v * 4 + k];
+        for (unsigned v = 0; v < cursor; v++)
+            n[bone_of[v]]++;
+        for (int b = 0; b < RENDER_MAX_BONES; b++) {
+            c->has[b] = n[b] > 0;
+            for (int k = 0; k < 3 && n[b]; k++)
+                c->centre[b][k] /= (float)n[b];
+        }
+    }
     c->mesh = build_mesh(&m, kind, bone_of, &c->bones, &c->sort, &c->polygons, &c->semi);
+    if (c->mesh && !GROUPS(kind) && obj[0] > 1 && obj[0] <= RENDER_MAX_BONES) { /* the bind pose: where each bone's origin is at rest (material detail's one frame across the bone seams) */
+        float rest[RENDER_MAX_BONES][3];
+        const unsigned char* arm = (const unsigned char*)model + 0x40;
+        int bones = obj[0], ok = 1;
+        memset(rest, 0, sizeof rest);
+        for (int b = 1; b < bones && ok; b++) {
+            int parent = arm[16 * b + 4];
+            if (parent >= b) {
+                ok = 0;
+                break;
+            }
+            int length = (short)(arm[16 * parent] | arm[16 * parent + 1] << 8); /* (the file's value: a child sits that far back along x) */
+            rest[b][0] = rest[parent][0] - (float)length, rest[b][1] = rest[parent][1], rest[b][2] = rest[parent][2];
+        }
+        if (ok)
+            render_mesh_rest(c->mesh, (const float(*)[3])rest, bones);
+    }
     if (c->mesh && pc_emissive_model_mesh)
         pc_emissive_model_mesh(c->mesh, hash, c->key);
     render_count_object_mesh_built();
@@ -342,8 +545,10 @@ typedef struct {
     int occurrence; /* the same model drawn again in one frame */
     uint32_t serial;
     int bones;
+    render_mesh mesh;
+    unsigned topology;
     render_transform palette[RENDER_MAX_BONES];
-    /* Held poses (pc_interp_holds): the segment being blended (from `from`
+    /* Held poses: the segment being blended (from `from`
      * to `palette` over `frames` game frames, `k` of them shown so far),
      * the frames the pose has been held since it last changed, the hold
      * before that change (1-3, else 0) and how many changes in a row came
@@ -364,8 +569,9 @@ static int record_count;
  * hold + 1 game frames (the shorter of the last two holds; one frame of
  * extra lag for those slow motions, none for anything that changes every
  * frame). A change that comes sooner starts from the pose shown at that
- * moment (no snap). */
-int pc_interp_holds = 1;
+ * moment (no snap). Part of frame interpolation: without it (a studio
+ * render, a still) each game frame shows its own pose. */
+extern int pc_hw_interpolate __attribute__((weak));
 /* Unchanged: the same matrices from the game (only float noise; a moving
  * camera's fixed-point rounding already counts as a change). */
 static int palettes_equal(const render_transform* a, const render_transform* b, int bones)
@@ -412,7 +618,7 @@ static void hold_segment(palette_record* rec, const render_transform* palette, i
     int shorter = hold && rec->last_hold && rec->last_hold < hold ? rec->last_hold : hold;
     rec->last_hold = hold;
     rec->held = 0;
-    rec->frames = pc_interp_holds && rec->streak >= 2 ? shorter + 1 : 1;
+    rec->frames = &pc_hw_interpolate && pc_hw_interpolate && rec->streak >= 2 ? shorter + 1 : 1;
     rec->k = 0;
     memcpy(rec->from, from, (size_t)bones * sizeof *from);
     if (rec->frames > 1) {
@@ -427,19 +633,127 @@ static double camera_inverse[3][3], camera_translation[3];
 static uint32_t camera_serial = ~0u;
 static render_camera camera;
 
+/* ---- the camera without the game's whole-unit arithmetic ----
+ * vs_render_buildCameraViewMatrix truncates the camera's 20.12 position and look-at to whole units before it
+ * normalises (the direction), keeps 4096ths in the matrix and whole units in its translation, so the view the game
+ * draws with wanders a few units from frame to frame while the camera it describes moves smoothly (the camera wobble
+ * of a slow pan). The build's hook (the Zig port calls pc_camera_view_built) keeps the same camera in double, from
+ * the position and look-at it was built from; a reader that finds the game's matrix unchanged since takes the double
+ * one (vertex_snap 0). The game's own matrix stays what the game's GTE draws with (packets, the room's groups'
+ * model-view matrices); native lists take the world transforms out of those and view them through this one. */
+static struct {
+    short m[9];
+    int t[3];
+    double rotation[3][3], translation[3];
+    int valid;
+} float_view;
+extern int pc_camera_follow_offset(const int look_at[4], float out[3]) __attribute__((weak)); /* actor_prepare.c */
+int pc_float_camera(const int position[4], const int look_at[4], int roll, int far_clip,
+    double rotation[3][3], double translation[3])
+{
+    /* The game's own delta: whole units, and a camera straight above its look-at is nudged. */
+    int whole_x = (position[0] - look_at[0]) / 4096, whole_z = (look_at[2] - position[2]) / 4096;
+    double d[3] = { (position[0] - look_at[0]) / 4096.0, (look_at[1] - position[1]) / 4096.0, (look_at[2] - position[2]) / 4096.0 };
+    if ((whole_x | whole_z) == 0)
+        d[2] = 1;
+    double length = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    if (length < 1e-9)
+        return 0;
+    double f[3] = { d[0] / length, d[1] / length, d[2] / length };
+    /* right = forward x up (0, 1, 0), up = right x forward */
+    double rt[3] = { f[1] * 0 - f[2] * 1, f[2] * 0 - f[0] * 0, f[0] * 1 - f[1] * 0 };
+    double rl = sqrt(rt[0] * rt[0] + rt[1] * rt[1] + rt[2] * rt[2]);
+    if (rl < 1e-9)
+        return 0;
+    for (int i = 0; i < 3; i++)
+        rt[i] /= rl;
+    double u[3] = { rt[1] * f[2] - rt[2] * f[1], rt[2] * f[0] - rt[0] * f[2], rt[0] * f[1] - rt[1] * f[0] };
+    double ul = sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+    for (int i = 0; i < 3; i++)
+        u[i] /= ul;
+    double basis[3][3] = {
+        { -rt[0], rt[1], rt[2] },
+        { -u[0], u[1], u[2] },
+        { -f[0], f[1], f[2] },
+    };
+    /* Roll (angles.vz, 4096 to the turn) with the 4608/4096 stretch across (ScaleMatrix scales the columns). */
+    double angle = roll * (2.0 * 3.14159265358979323846 / 4096.0), c = cos(angle), sn = sin(angle);
+    double rollm[3][3] = { { c * 4608.0 / 4096.0, -sn, 0 }, { sn * 4608.0 / 4096.0, c, 0 }, { 0, 0, 1 } };
+    /* The follow camera is rigid on Ashley; he is drawn his fraction of a unit past his whole-unit position, and so is the camera
+     * (the view only: the game's camera stays whole). Not under the classic setting (the hook's matrix is not read then). */
+    float follow[3] = { 0, 0, 0 };
+    if (!pc_vertex_snap && pc_camera_follow_offset)
+        pc_camera_follow_offset(look_at, follow);
+    double scale = far_clip / 4096.0, v[3][3];
+    for (int a = 0; a < 3; a++)
+        for (int b = 0; b < 3; b++)
+            v[a][b] = rollm[a][0] * basis[0][b] + rollm[a][1] * basis[1][b] + rollm[a][2] * basis[2][b];
+    for (int a = 0; a < 3; a++) {
+        double t = 0;
+        for (int b = 0; b < 3; b++) {
+            rotation[a][b] = v[a][b] * scale;
+            t += v[a][b] * (-position[b] / 4096.0 - follow[b]);
+        }
+        translation[a] = t * scale;
+    }
+    return 1;
+}
+void pc_camera_view_built(const int position[4], const int look_at[4], int roll, int far_clip, const void* view_matrix)
+{
+    const gte_matrix* view = view_matrix;
+    float_view.valid = 0;
+    if (!pc_float_camera(position, look_at, roll, far_clip, float_view.rotation, float_view.translation))
+        return;
+    memcpy(float_view.m, view->m, sizeof float_view.m);
+    memcpy(float_view.t, view->t, sizeof float_view.t);
+    float_view.valid = 1;
+}
+/* The double camera for the game's matrix `view` when it is the one the hook saw (and the classic setting is off). */
+int pc_camera_float(const void* view_matrix, double rotation[3][3], double translation[3])
+{
+    const gte_matrix* view = view_matrix;
+    if (pc_vertex_snap || !float_view.valid || memcmp(float_view.m, view->m, sizeof float_view.m)
+        || memcmp(float_view.t, view->t, sizeof float_view.t))
+        return 0;
+    memcpy(rotation, float_view.rotation, sizeof float_view.rotation);
+    memcpy(translation, float_view.translation, sizeof float_view.translation);
+    return 1;
+}
+
+void pc_native_camera_lens(render_camera* camera, int focal, int centre_y)
+{
+    camera->h = (float)((unsigned)focal & 0xffff);
+    camera->ofx = pc_gte_view_ofx();
+    camera->ofy = centre_y / 65536.0f;
+    camera->view_n = pc_view_n();
+}
+
+/* The right stick's free view during an action (camera_stick.c): the game composes with its own view (the matrices the world
+ * transforms come out of), the view drawn is the free one; NULL when they are one. */
+extern const void* pc_camera_stick_drawn_view(void) __attribute__((weak));
 static int read_camera(uint32_t serial)
 {
     const gte_matrix* view = (const gte_matrix*)PC_VIEW_MATRIX;
-    double r[3][3];
+    const gte_matrix* drawn = pc_camera_stick_drawn_view ? pc_camera_stick_drawn_view() : NULL;
+    if (!drawn)
+        drawn = view;
+    double r[3][3], exact[3][3], exact_t[3];
     for (int a = 0; a < 3; a++) {
-        for (int b = 0; b < 3; b++)
-            camera.rotation[a][b] = (float)(r[a][b] = view->m[a][b] / 4096.0);
-        camera.translation[a] = (float)(camera_translation[a] = view->t[a]);
+        for (int b = 0; b < 3; b++) {
+            r[a][b] = view->m[a][b] / 4096.0;
+            camera.rotation[a][b] = (float)(drawn->m[a][b] / 4096.0);
+        }
+        camera_translation[a] = view->t[a];
+        camera.translation[a] = (float)drawn->t[a];
     }
-    camera.h = (float)((unsigned)vs_gte_screen_current().h & 0xffff);
-    camera.ofx = pc_gte_view_ofx(); /* widescreen: as narrowed (PsyX_GTE.cpp) */
-    camera.ofy = vs_gte_screen_current().ofy / 65536.0f;
-    camera.widescreen = pc_gte_widescreen;
+    if (pc_camera_float(drawn, exact, exact_t)) /* (r and camera_translation stay the game's: the world transforms come out of its matrices) */
+        for (int a = 0; a < 3; a++) {
+            for (int b = 0; b < 3; b++)
+                camera.rotation[a][b] = (float)exact[a][b];
+            camera.translation[a] = (float)exact_t[a];
+        }
+    const vs_gte_screen screen = vs_gte_screen_current();
+    pc_native_camera_lens(&camera, screen.h, screen.ofy);
     double c[3][3] = {
         { r[1][1] * r[2][2] - r[1][2] * r[2][1], r[0][2] * r[2][1] - r[0][1] * r[2][2], r[0][1] * r[1][2] - r[0][2] * r[1][1] },
         { r[1][2] * r[2][0] - r[1][0] * r[2][2], r[0][0] * r[2][2] - r[0][2] * r[2][0], r[0][2] * r[1][0] - r[0][0] * r[1][2] },
@@ -470,19 +784,104 @@ static void world_transform(const gte_matrix* mv, render_transform* out)
         out->translation[a] = (float)sum;
     }
 }
+/* The bone chain's translations without the game's truncation. The game places each bone at its parent's translation plus the parent's
+ * matrix applied to (-length, 0, 0) and truncates that to whole units at every link, so a walking actor's bones carry up to a unit of
+ * noise each frame. Here the same sum is taken in float in world space from the draw's offset (a whole-unit world position, exact)
+ * down the chain, with the game's rotations (the palette's), and a bone keeps the game's own translation where the sum disagrees by
+ * more than truncation can (a locked bone, a model that is not an actor's, anything unexpected). Smooth positions only: vertex_snap 1
+ * draws the game's matrices as they are. */
+extern int pc_actor_bone_links(const void* object, const void* model, int bones, int* parent, int* length, int* locked, int offset[3], float fraction[3])
+    __attribute__((weak));
+static void float_bone_chain(const void* object, const void* model, int bones, render_transform* palette)
+{
+    int parent[RENDER_MAX_BONES], length[RENDER_MAX_BONES], locked[RENDER_MAX_BONES], offset[3];
+    float fraction[3];
+    if (pc_vertex_snap || !pc_actor_bone_links || bones > RENDER_MAX_BONES
+        || !pc_actor_bone_links(object, model, bones, parent, length, locked, offset, fraction))
+        return;
+    double out[RENDER_MAX_BONES][3];
+    render_transform chain[RENDER_MAX_BONES];
+    double slack = fmax(fabs(fraction[0]), fmax(fabs(fraction[1]), fabs(fraction[2]))); /* the root is drawn that far past the game's offset */
+    memcpy(chain, palette, (size_t)bones * sizeof *chain);
+    for (int i = 0; i < bones; i++) {
+        double w[3];
+        if (i == 0) {
+            for (int a = 0; a < 3; a++)
+                w[a] = offset[a] + (double)fraction[a];
+        } else if (locked[i]) {
+            for (int a = 0; a < 3; a++)
+                w[a] = palette[i].translation[a];
+        } else {
+            for (int a = 0; a < 3; a++)
+                w[a] = (double)chain[parent[i]].translation[a] + length[i] * (double)chain[parent[i]].rotation[a][0];
+        }
+        /* each link of the game's chain truncates by up to a unit, so the two drift apart down it (and the root's own whole-unit
+         * view of the offset is up to a unit off): beyond that it is not this actor's chain, and the game's stays whole */
+        for (int a = 0; a < 3; a++)
+            if (fabs(w[a] - palette[i].translation[a]) > 2.5 + i + slack)
+                return;
+        for (int a = 0; a < 3; a++)
+            out[i][a] = w[a], chain[i].translation[a] = (float)w[a];
+    }
+    for (int i = 0; i < bones; i++)
+        for (int a = 0; a < 3; a++)
+            palette[i].translation[a] = (float)out[i][a];
+}
+/* A weapon or shield an actor holds goes with its holder: the game places it from the holder's bone matrix, whole units, and the holder is drawn
+ * its fraction of a unit past them (float_bone_chain; actor_prepare.c pc_actor_weapon_fraction). */
+extern int pc_actor_weapon_fraction(const void* weapon, float out[3]) __attribute__((weak));
+static void weapon_fraction(const void* object, int bones, render_transform* palette)
+{
+    float fraction[3];
+    if (pc_vertex_snap || !pc_actor_weapon_fraction || !pc_actor_weapon_fraction(object, fraction))
+        return;
+    for (int b = 0; b < bones; b++)
+        for (int a = 0; a < 3; a++)
+            palette[b].translation[a] += fraction[a];
+}
 /* For the other native submitters (effect_native.c): the game's camera this
  * frame as a render_camera, and a GTE matrix (camera-composed, as the GTE
  * uses it) as a model -> world transform. */
+/* The camera inverse of the last pc_native_camera, apart from the actors' (an actor drawn between an effect's camera and its
+ * points may be posed on another view: the right stick's free view, camera_stick.c). */
+static double effect_inverse[3][3], effect_translation[3];
 int pc_native_camera(render_camera* out)
 {
     if (!read_camera(render_frame_serial()))
         return 0;
+    memcpy(effect_inverse, camera_inverse, sizeof effect_inverse);
+    memcpy(effect_translation, camera_translation, sizeof effect_translation);
     *out = camera;
     return 1;
 }
 void pc_native_world_transform(const void* matrix, render_transform* out)
 {
-    world_transform((const gte_matrix*)matrix, out);
+    const gte_matrix* mv = matrix;
+    for (int a = 0; a < 3; a++) {
+        for (int b = 0; b < 3; b++) {
+            double sum = 0;
+            for (int k = 0; k < 3; k++)
+                sum += effect_inverse[a][k] * (mv->m[k][b] / 4096.0);
+            out->rotation[a][b] = (float)sum;
+        }
+        double sum = 0;
+        for (int k = 0; k < 3; k++)
+            sum += effect_inverse[a][k] * ((double)mv->t[k] - effect_translation[k]);
+        out->translation[a] = (float)sum;
+    }
+}
+/* Whether a view is the game's camera itself (the effects drawn in the world); else it is an actor's matrix (the effects attached to one). */
+int pc_native_view_is_camera(const vs_gte_view* view)
+{
+    const gte_matrix* game = (const gte_matrix*)PC_VIEW_MATRIX;
+    for (int a = 0; a < 3; a++) {
+        if (view->t[a] != game->t[a])
+            return 0;
+        for (int b = 0; b < 3; b++)
+            if (view->rot[a][b] != game->m[a][b])
+                return 0;
+    }
+    return 1;
 }
 /* A view-space point (GTE units) in world space, with the camera of the last
  * pc_native_camera. */
@@ -491,15 +890,21 @@ void pc_native_world_point(const double view[3], float out[3])
     for (int a = 0; a < 3; a++) {
         double sum = 0;
         for (int k = 0; k < 3; k++)
-            sum += camera_inverse[a][k] * (view[k] - camera_translation[k]);
+            sum += effect_inverse[a][k] * (view[k] - effect_translation[k]);
         out[a] = (float)sum;
     }
 }
+/* The linear part of that map: the camera's inverse rotation (a view-space direction in GTE units to a world direction). */
+void pc_native_world_basis(double out[3][3])
+{
+    for (int a = 0; a < 3; a++)
+        for (int k = 0; k < 3; k++)
+            out[a][k] = effect_inverse[a][k];
+}
 /* The list being filled: a model drawn again right after itself in the same
- * frame (BATTLE/44F14.c draws some actors twice through vs_actors_drawActorModel: a
- * second, slightly offset copy with its own colour and an ordering-table
- * shift) joins the same list, so the PS1 order interleaves both copies as
- * the ordering table does. */
+ * frame with the same matrices joins the same list, so the PS1 order
+ * interleaves both draws as the ordering table does. (The game's rim light,
+ * a second offset copy of a body, is not drawn: actor_rim.h.) */
 #define GROUP_INSTANCES 8
 #define GROUP_POLYGONS 8192
 static struct {
@@ -676,7 +1081,214 @@ static void studio_bounds_add(const void* object, const void* model, const rende
         }
     }
 }
+/* Keep the entire projection stream, including vertices no face references. */
+static int photo_model_vertices(const void* object, const void* model, int bones,
+    photo_model_vertex out[768])
+{
+    const unsigned char* header = model;
+    unsigned group_count = ((const unsigned char*)object)[1];
+    const unsigned* groups = (const unsigned*)(header + *(const unsigned*)(header + 0x34));
+    const short* vertices = (const short*)(header + *(const unsigned*)(header + 0x38));
+    unsigned cursor = 0;
+    for (unsigned g = 0; g < group_count; ++g) {
+        unsigned end = groups[g] >> 16, bone = groups[g] & 0xffff;
+        if (end < cursor || end > 768 || bone >= (unsigned)bones)
+            return 0;
+        for (; cursor < end; ++cursor) {
+            const short* vertex = vertices + cursor * 4;
+            out[cursor] = (photo_model_vertex){{vertex[0], vertex[1], vertex[2]}, bone};
+        }
+    }
+    return (int)cursor;
+}
 /* Returns the list the model went into (0: it stays packets). */
+static int model_blend(int kind, const void* object)
+{
+    int blend = 0;
+    if (GROUPS(kind)) {
+        unsigned mode = ((const unsigned char*)object)[9] & 0xf;
+        blend = !mode ? 0 : mode < 7 ? RENDER_BLEND(2) : RENDER_BLEND(1);
+    }
+    return blend;
+}
+
+static void actor_material(render_instance* instance, const model_mesh* c, const void* object,
+    const render_transform* palette, const render_transform* previous, int kind, int blend, unsigned color,
+    unsigned texture)
+{
+    instance->mesh = c->mesh;
+    instance->palette = palette;
+    instance->previous = previous;
+    instance->bones = c->bones;
+    /* Flat models take the model's colour; a blended coloured model takes
+     * the tint on every vertex. */
+    int flat = !COLORED(kind) || blend;
+    instance->override = RENDER_OVERRIDE_TEXTURE | (flat ? RENDER_OVERRIDE_COLOR : 0);
+    instance->color[0] = color & 0xff;
+    instance->color[1] = (color >> 8) & 0xff;
+    instance->color[2] = (color >> 16) & 0xff;
+    instance->tpage = (uint16_t)(texture & 0xffff);
+    instance->clut = (uint16_t)(texture >> 16);
+    instance->blend = blend;
+    instance->owner = (uint32_t)(uintptr_t)object;
+}
+
+static void add_actor_pose(uint32_t list, const render_instance* instance, int shift, const void* object, const void* model)
+{
+    int bones = instance->bones;
+    uint32_t serial = render_frame_serial();
+    photo_projection projection = {
+        .camera = *(const gte_matrix*)PC_VIEW_MATRIX,
+        .screen = vs_gte_screen_current(),
+        .narrowing = pc_gte_anchored > 0 && pc_widescreen_layout != 0 ? 0 : pc_view_n(),
+    };
+    projection.centre_x = pc_widescreen_layout == 0 ? projection.screen.ofx : (PC_VIEW_BASE_W / 2) * 65536;
+    photo_model_vertex vertices[768];
+    int vertex_count = photo_model_vertices(object, model, bones, vertices);
+    const photo_bone_pose* pose = NULL;
+    int inherited = 0, base_bone = 0;
+    const staged_photo_pose* stage = serial == photo_pose_serial ? find_photo_pose(last_matrices, &base_bone) : NULL;
+    if (stage && base_bone == 0 && stage->bones >= bones) {
+        pose = photo_bones + stage->first;
+        inherited = stage->inherited;
+        if (pc_photo_actor_view) {
+            pc_photo_actor_view(projection.eye, projection.angles);
+            projection.has_pose_view = 1;
+        }
+    }
+    int slot = pc_dev_actor_body_of ? pc_dev_actor_body_of(object) : -1;
+    int attachment = slot < 0 && pc_dev_actor_gear_of;
+    if (attachment)
+        slot = pc_dev_actor_gear_of(object);
+    render_list_add_actor(list, instance, shift, &projection, last_matrices, vertices, vertex_count,
+        pose, inherited, slot, attachment);
+}
+
+void pc_photo_actor_rejected(int kind, const void* object, const void* model, const void* color,
+    unsigned texture)
+{
+    if (!pc_hw_active || object != last_object || model != last_model || !last_matrices)
+        return;
+    uint32_t serial = render_frame_serial();
+    model_mesh* mesh = mesh_for(object, model, kind, serial);
+    if (!mesh || !mesh->mesh || !mesh->bones || !read_camera(serial))
+        return;
+    uint32_t list = render_list_rejected_actors(&camera);
+    if (!list)
+        return;
+    render_transform palette[RENDER_MAX_BONES];
+    for (int i = 0; i < mesh->bones; ++i)
+        world_transform(&draw_matrices[i], &palette[i]);
+    float_bone_chain(object, model, mesh->bones, palette);
+    weapon_fraction(object, mesh->bones, palette);
+
+    unsigned rgb = 0x808080;
+    if (color && kind != PHOTO_ACTOR_COLORED)
+        memcpy(&rgb, color, 3);
+    render_instance instance = {0};
+    actor_material(&instance, mesh, object, palette, NULL, kind, model_blend(kind, object), rgb, texture);
+    add_actor_pose(list, &instance, 0, object, model);
+}
+
+void pc_photo_actor_rejected_flat(int overrides, const void* object, const void* model, const void* color,
+    unsigned texture)
+{
+    pc_photo_actor_rejected(overrides ? PHOTO_ACTOR_FLAT_OVERRIDES : PHOTO_ACTOR_FLAT, object, model, color, texture);
+}
+
+void pc_photo_actor_rejected_colored(int overrides, const void* object, const void* model, const void* color,
+    unsigned texture)
+{
+    pc_photo_actor_rejected(overrides ? PHOTO_ACTOR_COLORED_OVERRIDES : PHOTO_ACTOR_COLORED, object, model, color, texture);
+}
+
+/* ---- each actor's body as last drawn (dev_state.h pc_dev_actor_body: the depth of field's focus on a character) ---- */
+#define BODY_SLOTS 17
+typedef struct {
+    const void* model; /* the skeleton its head was chosen on */
+    int bones, points;
+    unsigned long long head_mask;
+    uint32_t serial; /* render_frame_serial of the draw */
+    float head[3], point[PC_DEV_BODY_POINTS][3];
+} body_record;
+static body_record bodies[BODY_SLOTS];
+static uint32_t body_latest;
+static volatile int body_writing; /* odd while a record is written (the present may read from another thread) */
+
+static void body_note(int slot, const void* model, const model_mesh* c, const render_transform* palette, uint32_t serial)
+{
+    struct pc_dev_actor actors[BODY_SLOTS];
+    int n = pc_dev_actors ? pc_dev_actors(actors, BODY_SLOTS) : 0;
+    const float* feet = NULL;
+    for (int i = 0; i < n; i++)
+        if (actors[i].slot == slot)
+            feet = actors[i].pos;
+    if (!feet || c->bones < 2)
+        return;
+    int count = c->bones < PC_DEV_BODY_POINTS ? c->bones : PC_DEV_BODY_POINTS;
+    float mid[PC_DEV_BODY_POINTS][3];
+    int top = -1;
+    for (int b = 0; b < count; b++) {
+        for (int k = 0; k < 3; k++)
+            mid[b][k] = !c->has[b] ? NAN
+                : palette[b].rotation[k][0] * c->centre[b][0] + palette[b].rotation[k][1] * c->centre[b][1]
+                    + palette[b].rotation[k][2] * c->centre[b][2] + palette[b].translation[k] - feet[k];
+        if (c->has[b] && (top < 0 || mid[b][1] < mid[top][1]))
+            top = b;
+    }
+    if (top < 0)
+        return;
+    __atomic_add_fetch(&body_writing, 1, __ATOMIC_ACQ_REL);
+    body_record* r = &bodies[slot];
+    if (r->model != model || r->bones != count || !r->head_mask) {
+        r->head_mask = 0;
+        for (int b = 0; b < count; b++)
+            if (c->has[b] && mid[b][1] <= mid[top][1] + PC_DEV_BODY_HEAD)
+                r->head_mask |= 1ull << b;
+        r->model = model, r->bones = count;
+    }
+    float head[3] = { 0, 0, 0 };
+    int in_head = 0;
+    r->points = 0;
+    for (int b = 0; b < count; b++) {
+        if (!c->has[b])
+            continue;
+        memcpy(r->point[r->points++], mid[b], sizeof mid[b]);
+        if (r->head_mask >> b & 1) {
+            for (int k = 0; k < 3; k++)
+                head[k] += mid[b][k];
+            in_head++;
+        }
+    }
+    for (int k = 0; k < 3; k++)
+        r->head[k] = in_head ? head[k] / (float)in_head : mid[top][k];
+    r->serial = serial;
+    body_latest = serial;
+    __atomic_add_fetch(&body_writing, 1, __ATOMIC_ACQ_REL);
+}
+
+int pc_dev_actor_body(int slot, struct pc_dev_body* out)
+{
+    if (slot < 0 || slot >= BODY_SLOTS)
+        return 0;
+    for (int tries = 0; tries < 4; tries++) {
+        int before = __atomic_load_n(&body_writing, __ATOMIC_ACQUIRE);
+        if (before & 1)
+            continue;
+        const body_record* r = &bodies[slot];
+        /* drawn lately: within a few frames of the newest body drawn (a held photo keeps them all) */
+        int ok = r->points > 0 && (uint32_t)(body_latest - r->serial) <= 4;
+        if (ok) {
+            out->points = r->points;
+            memcpy(out->head, r->head, sizeof out->head);
+            memcpy(out->point, r->point, (size_t)r->points * sizeof out->point[0]);
+        }
+        if (__atomic_load_n(&body_writing, __ATOMIC_ACQUIRE) == before)
+            return ok;
+    }
+    return 0;
+}
+
 static uint32_t submit(int kind, const void* object, const void* model, unsigned color, unsigned texture,
     const unsigned* xy, const unsigned* depths, const unsigned* ot)
 {
@@ -690,11 +1302,7 @@ static uint32_t submit(int kind, const void* object, const void* model, unsigned
     draw_bucket = -1;
     /* The grouped builders blend the whole model when object byte 9 selects
      * a mode (1-6 B-F, 7 and up B+F). */
-    int blend = 0;
-    if (GROUPS(kind)) {
-        unsigned mode = ((const unsigned char*)object)[9] & 0xf;
-        blend = !mode ? 0 : mode < 7 ? RENDER_BLEND(2) : RENDER_BLEND(1);
-    }
+    int blend = model_blend(kind, object);
     model_mesh* c = mesh_for(object, model, kind, serial);
     if (!c || !c->mesh || !c->bones)
         return 0;
@@ -724,6 +1332,14 @@ static uint32_t submit(int kind, const void* object, const void* model, unsigned
         list = render_list_begin(&camera, &rules);
         if (!list)
             return 0;
+        if (texture_steps.frame == serial && texture_steps.count) {
+            render_texture_motion parts[RENDER_ACTOR_TEXTURE_PARTS];
+            int count = 0;
+            for (int i = 0; i < texture_steps.count && count < RENDER_ACTOR_TEXTURE_PARTS; i++)
+                if (texture_steps.actor[i] == object)
+                    parts[count++] = texture_steps.motion[i];
+            render_list_texture_motion(list, parts, count);
+        }
         group.object = object, group.matrices = last_matrices;
         group.serial = serial, group.list = list, group.ot = ot;
         group.instances = group.count = 0;
@@ -731,6 +1347,30 @@ static uint32_t submit(int kind, const void* object, const void* model, unsigned
     render_transform palette[RENDER_MAX_BONES];
     for (int b = 0; b < c->bones; b++)
         world_transform(&draw_matrices[b], &palette[b]);
+    float_bone_chain(object, model, c->bones, palette);
+    weapon_fraction(object, c->bones, palette);
+    /* Each actor's body as drawn (before a hidden head collapses): the depth of field's focus on a character. */
+    if (pc_dev_actor_body_of) {
+        int slot = pc_dev_actor_body_of(object);
+        if (slot >= 0 && slot < BODY_SLOTS)
+            body_note(slot, model, c, palette, serial);
+    }
+    /* The eye view (camera_stick.c): the middle of each of Ashley's body's bones' vertices each game frame (his head's
+     * place; a bone with none: NAN), and his head hidden from the view drawn while it is (collapsed to its joint). */
+    if (pc_camera_eye_pose && pc_dev_actor_of && c->bones >= 8 && pc_dev_actor_of(object) == 0) {
+        float middles[RENDER_MAX_BONES * 3];
+        for (int b = 0; b < c->bones; b++)
+            for (int k = 0; k < 3; k++) {
+                const render_transform* x = &palette[b];
+                middles[b * 3 + k] = !c->has[b] ? NAN
+                    : x->rotation[k][0] * c->centre[b][0] + x->rotation[k][1] * c->centre[b][1]
+                        + x->rotation[k][2] * c->centre[b][2] + x->translation[k];
+            }
+        unsigned long long hide = pc_camera_eye_pose(middles, c->bones);
+        for (int b = 0; b < c->bones && hide; b++)
+            if (hide >> b & 1)
+                memset(palette[b].rotation, 0, sizeof palette[b].rotation);
+    }
     if (studio_bounds.on)
     {
         studio_bounds_add(object, model, palette, c->bones);
@@ -759,8 +1399,11 @@ static uint32_t submit(int kind, const void* object, const void* model, unsigned
     render_instance instance;
     memset(&instance, 0, sizeof instance);
     int has_previous = rec && rec->serial == serial - 1 && rec->bones == c->bones;
-    if (has_previous)
+    if (has_previous) {
         hold_segment(rec, palette, c->bones, previous, &instance);
+        if (rec->topology == c->topology && rec->mesh != c->mesh)
+            instance.previous_mesh = rec->mesh;
+    }
     if (!rec) {
         if (record_count < PALETTE_RECORDS)
             rec = &records[record_count++];
@@ -777,31 +1420,20 @@ static uint32_t submit(int kind, const void* object, const void* model, unsigned
     rec->occurrence = occurrence;
     rec->serial = serial;
     rec->bones = c->bones;
+    rec->mesh = c->mesh;
+    rec->topology = c->topology;
     memcpy(rec->palette, palette, (size_t)c->bones * sizeof *palette);
 
-    instance.mesh = c->mesh;
-    instance.palette = palette;
-    instance.previous = has_previous ? previous : NULL;
-    instance.bones = c->bones;
-    /* Flat models take the model's colour; a blended coloured model takes
-     * the tint on every vertex. */
-    int flat = !COLORED(kind) || blend;
-    instance.override = RENDER_OVERRIDE_TEXTURE | (flat ? RENDER_OVERRIDE_COLOR : 0);
-    instance.color[0] = color & 0xff;
-    instance.color[1] = (color >> 8) & 0xff;
-    instance.color[2] = (color >> 16) & 0xff;
-    instance.tpage = (uint16_t)(texture & 0xffff);
-    instance.clut = (uint16_t)(texture >> 16);
-    instance.blend = blend;
-    instance.owner = (uint32_t)(uintptr_t)object;
-    render_list_add(list, &instance);
+    actor_material(&instance, c, object, palette, has_previous ? previous : NULL, kind, blend, color, texture);
+    pc_actor_rim_take(instance.rim, instance.rim_offset); /* the game's rim light on this body (actor_rim.h) */
+    int shift = (int)(ot - group.ot);
+    add_actor_pose(list, &instance, shift, object, model);
     int index = group.instances++;
 
     /* Every polygon's ordering-table index from the depths vs_render_projectModelVertices
      * just computed: the PS1's paint order (opaque polygons, PS1 order
      * within the list: plus the table pointer's shift since the group's
      * first draw) and the buckets of the translucent ones. */
-    int shift = (int)(ot - group.ot);
     int zsf3 = vs_gte_screen_current().zsf3;
     int translucent = blend || c->semi;
     for (int p = 0; c->sort && p < c->polygons; p++) {
@@ -845,7 +1477,7 @@ static uint32_t submit(int kind, const void* object, const void* model, unsigned
     submitted_index = index;
     return list;
 }
-/* The model builders (vs_render_drawModelFlatPolygons, vs_render_drawModelGouraudPolygons, func_800B516C, vs_render_drawModelGouraudPolygonsWithOverrides) draw one model through here: no packets are
+/* The model builders (vs_render_drawModelFlatPolygons, vs_render_drawModelGouraudPolygons, vs_render_drawModelFlatPolygonsWithOverrides, vs_render_drawModelGouraudPolygonsWithOverrides) draw one model through here: no packets are
  * built. `projected` is vs_render_projectModelVertices's output (screen positions, then the depths at + 0xc00). `kind`: the builder (KIND_*).
  * Returns 1 when the model is drawn (or hidden by the photo mode's actor hiding), 0 when nothing could (no hardware path, no
  * matrices for this object, no mesh): it is then not drawn. */
@@ -855,8 +1487,8 @@ int pc_object_native_take(int kind, const void* projected, const void* object, c
     unsigned* end = start;
     uint32_t list = 0;
     unsigned texture = PC_XFORM_TEXTURE;
-    if (kind < KIND_FLAT || kind > KIND_COLORED_GROUPS)
-        kind = KIND_FLAT;
+    if (kind < PHOTO_ACTOR_FLAT || kind > PHOTO_ACTOR_COLORED_OVERRIDES)
+        kind = PHOTO_ACTOR_FLAT;
     if (&pc_photo_hide_actors && pc_photo_hide_actors && pc_dev_actor_of && pc_hw_active) {
         int slot = pc_dev_actor_of(object);
         if (slot >= 0 && (pc_photo_hide_actors & (slot == 0 ? 1 : 2))) {
@@ -873,7 +1505,7 @@ int pc_object_native_take(int kind, const void* projected, const void* object, c
         const unsigned* depths = (const unsigned*)((const char*)projected + 0xc00);
         unsigned* ot = PC_OT_BASE;
         /* vs_render_drawModelGouraudPolygons takes no colour (per-vertex records). */
-        unsigned rgb = color && kind != KIND_COLORED ? *(const unsigned*)color & 0xffffff : 0x808080;
+        unsigned rgb = color && kind != PHOTO_ACTOR_COLORED ? *(const unsigned*)color & 0xffffff : 0x808080;
         list = submit(kind, object, model, rgb, texture, xy, depths, ot);
         if (list) {
             /* The translucent polygons: one marker per bucket, in front of

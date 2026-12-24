@@ -1,15 +1,15 @@
 //! Whether an actor may step between two tiles (D2: 70D4C.s; oracle pc/src/battle_movement.c).
 const ai = @import("views_71618");
 const c = @import("c_battle_movement");
+const nav_grid = @import("../nav_grid.zig");
 const v = @import("views_battle_movement");
 const psx = @import("common").psx;
 const pad = @import("common").pad;
 
 /// orig: nav_cell (pc/src/battle_movement.c)
 /// The navigation cell of tile (x, z) in the grid cached at scratchpad 0x3C0.
-fn navCell(x: c_int, z: c_int) *align(1) u16 {
-    const cells: usize = @intFromPtr(pad.nav.cells.?);
-    return @ptrFromInt(cells +% @as(usize, @bitCast(@as(isize, z *% 64 +% x *% 2))));
+fn navCell(x: c_int, z: c_int) *u16 {
+    return nav_grid.cell(pad.nav.cells.?, x, z);
 }
 
 /// orig: vs_battle_aiCanTraverseTileEdge (pc/src/battle_movement.c)
@@ -49,13 +49,14 @@ pub fn stepAllowed(state: *ai.vs_battle_aiState, from: c_uint, to: c_uint, dir: 
         if (rise < -%limit) return 0;
     }
     if (state.flags4.b[1] == 0) return 1;
-    if (state.unk89 == 1) {
-        // The array's own address plus id * 4 (not * 8 on 64-bit): kept.
-        const entry: usize = @intFromPtr(v.g.vs_actors_actorRecords()) +% @as(usize, state.actorId) *% 4;
+    if (state.requestedMovementMode == 1) {
+        // The original reads position from the pointer table itself, using a four-byte slot stride.
+        const recordWords: [*]const u32 = @ptrCast(v.g.vs_actors_actorRecords());
+        const approach: *align(1) const v.vs_actors_ModelInstance = @ptrCast(psx.at(recordWords, state.actorId));
         const radius: c_int = state.range -% 0x60;
         const distance = c.vs_core_mathSquaredVectorLength(
-            x *% 128 +% 64 -% @as(c_int, psx.byteAt(u16, @as([*]u8, @ptrFromInt(entry)), 0x1c).*),
-            z *% 128 +% 64 -% @as(c_int, psx.byteAt(u16, @as([*]u8, @ptrFromInt(entry)), 0x20).*),
+            x *% 128 +% 64 -% @as(c_int, psx.conv(u16, approach.position.vx)),
+            z *% 128 +% 64 -% @as(c_int, psx.conv(u16, approach.position.vz)),
             @bitCast(to),
         );
         if (distance < @as(c_int, @bitCast(@as(c_uint, @bitCast(radius)) *% @as(c_uint, @bitCast(radius))))) return -1;

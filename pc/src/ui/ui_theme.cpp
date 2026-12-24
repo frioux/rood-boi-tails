@@ -144,6 +144,38 @@ bool score_key_set(ScoreTheme& s, const char* key, int index, float value)
     return false;
 }
 
+// "model": per kind ("ashley", "bestiary") its framing (model_host.h); missing keys keep their values,
+// numbers clamped to what the draw copes with.
+static bool model_parse(const prefab::Json& g, ModelFraming& out, std::string* error)
+{
+    static const char* const KINDS[PC_UI_MODEL_KINDS] = {"ashley", "bestiary"};
+    for (int k = 0; k < PC_UI_MODEL_KINDS; ++k) {
+        const prefab::Json* o = g.get(KINDS[k]);
+        if (!o)
+            continue;
+        pc_ui_model_framing& f = out.kind[k];
+        struct { const char* key; float* f; int* i; double lo, hi; } nums[] = {
+            {"fill", &f.fill, nullptr, 0.05, 1.5}, {"reference_height", &f.reference_height, nullptr, 4, 4000},
+            {"look_up", &f.look_up, nullptr, -1, 1}, {"yaw_start", nullptr, &f.yaw_start, 0, 4095},
+            {"pitch_max", nullptr, &f.pitch_max, 0, 1024}, {"distance_min", nullptr, &f.distance_min, 0, 65535},
+            {"distance_max", nullptr, &f.distance_max, 0, 65535}};
+        for (auto& n : nums)
+            if (const prefab::Json* v = o->get(n.key)) {
+                if (v->type != prefab::Json::Number || !std::isfinite(v->number)) {
+                    if (error)
+                        *error = std::string("model.") + KINDS[k] + "." + n.key + ": expected a number";
+                    return false;
+                }
+                double x = std::fmin(std::fmax(v->number, n.lo), n.hi);
+                if (n.f)
+                    *n.f = (float)x;
+                else
+                    *n.i = (int)std::lround(x);
+            }
+    }
+    return true;
+}
+
 bool theme_parse(const char* text, Theme& t, std::string* error)
 {
     prefab::Json root;
@@ -171,13 +203,29 @@ bool theme_parse(const char* text, Theme& t, std::string* error)
         {"tab", &t.tab_size, 4, 96}, {"label", &t.label_size, 4, 96}, {"name", &t.name_size, 4, 96},
         {"body", &t.body_size, 4, 96}, {"hint", &t.hint_size, 4, 96}, {"margin_x", &t.margin_x, 0, 2000},
         {"top", &t.top, 0, 2000}, {"tab_height", &t.tab_height, 0, 2000}, {"row_height", &t.row_height, 16, 2000},
-        {"rail_width", &t.rail_width, 0, 2000},
+        {"rail_width", &t.rail_width, 0, 2000}, {"layout_min_w", &t.layout_min_w, 320, 2000},
+        {"layout_min_h", &t.layout_min_h, 240, 720}, {"page_max_h", &t.page_max_h, 720, 20000},
     };
     const Num times[] = {
-        {"tab_slide", &t.tab_slide, 0, 5}, {"focus_grow", &t.focus_grow, 0, 5}};
+        {"tab_slide", &t.tab_slide, 0, 5}, {"focus_grow", &t.focus_grow, 0, 5},
+        {"confirm_fade", &t.confirm_fade, 0, 5}, {"map_chrome_fade", &t.map_chrome_fade, 0, 5},
+        {"data_load_fade", &t.data_load_fade, 0, 5},
+        {"manual_edge_fade", &t.manual_edge_fade, 0, 5}};
+    MapLook& ml = t.map;
+    const Num map[] = {
+        {"grid_step", &ml.grid_step, 8, 2000}, {"grid_alpha", &ml.grid_alpha, 0, 1},
+        {"glow_width", &ml.glow_width, 0, 64}, {"glow_alpha", &ml.glow_alpha, 0, 1},
+        {"outline_width", &ml.outline_width, 0, 64}, {"line_width", &ml.line_width, 0, 64},
+        {"line_alpha", &ml.line_alpha, 0, 1}, {"cross_size", &ml.cross_size, 0, 64},
+        {"cross_width", &ml.cross_width, 0, 64}, {"lock_dot", &ml.lock_dot, 0, 64},
+        {"ring_size", &ml.ring_size, 0, 64}, {"ring_grow", &ml.ring_grow, 0, 64},
+        {"ring_width", &ml.ring_width, 0, 64}, {"tag_size", &ml.tag_size, 4, 96},
+        {"label_size", &ml.label_size, 4, 96}, {"plate_alpha", &ml.plate_alpha, 0, 1},
+        {"label_plate_alpha", &ml.label_plate_alpha, 0, 1}};
     struct Group { const char* name; const Num* nums; size_t count; const char* expected; };
     const Group groups[] = {{"sizes", nums, sizeof nums / sizeof nums[0], "a number"},
-        {"motion", times, sizeof times / sizeof times[0], "seconds"}};
+        {"motion", times, sizeof times / sizeof times[0], "seconds"},
+        {"map", map, sizeof map / sizeof map[0], "a number"}};
     for (const Group& g : groups)
         if (const prefab::Json* obj = root.get(g.name))
             for (size_t i = 0; i < g.count; ++i)
@@ -206,6 +254,9 @@ bool theme_parse(const char* text, Theme& t, std::string* error)
             }
     if (const prefab::Json* m = root.get("menu_model_light"))
         if (!menu_light_parse(*m, t.menu_light, error))
+            return false;
+    if (const prefab::Json* m = root.get("model"))
+        if (!model_parse(*m, t.model, error))
             return false;
     return true;
 }
@@ -497,7 +548,32 @@ void theme_json(std::string& j)
     hex("rule2", t.rule2, false);
     hex("dim", t.dim, false);
     hex("ash", t.ash, false);
-    j += "}";
+    const MapLook& ml = t.map;
+    char mb[512];
+    std::snprintf(mb, sizeof mb,
+        ",\"map\":{\"grid_step\":%g,\"grid_alpha\":%g,\"glow_width\":%g,\"glow_alpha\":%g,\"outline_width\":%g,"
+        "\"line_width\":%g,\"line_alpha\":%g,\"cross_size\":%g,\"cross_width\":%g,\"lock_dot\":%g,\"ring_size\":%g,"
+        "\"ring_grow\":%g,\"ring_width\":%g,\"tag_size\":%g,\"label_size\":%g,\"plate_alpha\":%g,"
+        "\"label_plate_alpha\":%g}",
+        (double)ml.grid_step, (double)ml.grid_alpha, (double)ml.glow_width, (double)ml.glow_alpha,
+        (double)ml.outline_width, (double)ml.line_width, (double)ml.line_alpha, (double)ml.cross_size,
+        (double)ml.cross_width, (double)ml.lock_dot, (double)ml.ring_size, (double)ml.ring_grow,
+        (double)ml.ring_width, (double)ml.tag_size, (double)ml.label_size, (double)ml.plate_alpha,
+        (double)ml.label_plate_alpha);
+    j += mb;
+    static const char* const KINDS[PC_UI_MODEL_KINDS] = {"ashley", "bestiary"};
+    j += ",\"model\":{";
+    for (int k = 0; k < PC_UI_MODEL_KINDS; ++k) {
+        const pc_ui_model_framing& f = t.model.kind[k];
+        char m[256];
+        std::snprintf(m, sizeof m,
+            "%s\"%s\":{\"fill\":%g,\"reference_height\":%g,\"look_up\":%g,\"yaw_start\":%d,\"pitch_max\":%d,"
+            "\"distance_min\":%d,\"distance_max\":%d}",
+            k ? "," : "", KINDS[k], (double)f.fill, (double)f.reference_height, (double)f.look_up, f.yaw_start,
+            f.pitch_max, f.distance_min, f.distance_max);
+        j += m;
+    }
+    j += "}}";
 }
 
 void score_json(std::string& j)
@@ -555,6 +631,14 @@ extern "C" void pc_ui_theme_file_ground_rgb(int* r, int* g, int* b)
 
 // The ground colour's red, green and blue (0..255) for C (ashley_bridge.c
 // paints the model column's ground in it).
+// The live models' framing (model_host.h; theme.json "model"), for the game side's hosts.
+extern "C" void pc_ui_theme_model_framing(int kind, pc_ui_model_framing* out)
+{
+    if (kind < 0 || kind >= PC_UI_MODEL_KINDS)
+        kind = PC_UI_MODEL_KIND_ASHLEY;
+    *out = ui::theme().model.kind[kind];
+}
+
 extern "C" void pc_ui_theme_ground_rgb(int* r, int* g, int* b)
 {
     unsigned c = ui::theme().ground; // 0xAABBGGRR

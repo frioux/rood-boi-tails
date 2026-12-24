@@ -5,15 +5,15 @@ const psx = common.psx;
 const v = @import("views_40564");
 const c = @import("c_40564");
 
-/// The first slot's key row `row`: rows of 28 two-byte keys from D_800E909C (row 0 is not a key row).
+/// The first slot's key row `row`: rows of 28 two-byte keys from vs_actors_sheathedWeaponAnimationBases (row 0 is not a key row).
 fn keyRow(row: anytype) [*]v.vs_actors_TextureAnimationKey {
-    return @ptrCast(@as([*]u8, @ptrCast(v.g.D_800E909C())) + @as(usize, row) * 56);
+    return @ptrCast(@as([*]u8, @ptrCast(v.g.vs_actors_sheathedWeaponAnimationBases())) + @as(usize, row) * 56);
 }
 
 /// orig: vs_actors_stepTextureAnimations (pc/src/game/BATTLE/BATTLE.PRG/40564.c)
 /// Advances the texture animation slots of `actor` (frame timers, table wrap) and draws each slot's frame.
 pub fn vs_actors_stepTextureAnimations(actor: ?*v.D_800F4538_t) callconv(.c) c_int {
-    if (v.g.D_800F2450()[v.g.vs_actors_sharedSequenceBankIndex().*] == 0) {
+    if (v.g.vs_actors_sharedSequenceBankTexturePages()[v.g.vs_actors_sharedSequenceBankIndex().*] == 0) {
         return 0;
     }
     // The C's bare `return;` and its end return nothing; the 64-bit object
@@ -21,20 +21,20 @@ pub fn vs_actors_stepTextureAnimations(actor: ?*v.D_800F4538_t) callconv(.c) c_i
     // caller declares the function void.
     var i: c_int = 0;
     while (i < 2) : (i += 1) { // i < 2: no overflow
-        const slot = &actor.?.unk180C[@intCast(i)];
-        if (psx.getBits(slot, "unk0_0") == 0) continue;
-        const mode = psx.getBits(slot, "unk0_4");
+        const slot = &actor.?.textureAnimationSlots[@intCast(i)];
+        if (psx.getBits(slot, "timeline") == 0) continue;
+        const mode = psx.getBits(slot, "mode");
         if (mode == 2) continue;
         if (mode == 0 and slot.currentFrame == 1) {
-            psx.setBits(slot, "unk0_0", 0);
+            psx.setBits(slot, "timeline", 0);
             continue;
         }
         if (mode == 0 or mode == 1) {
-            const row: c_uint = psx.getBits(slot, "unk0_0");
+            const row: c_uint = psx.getBits(slot, "timeline");
             var p: *v.vs_actors_TextureAnimationKey = if (i == 0)
                 psx.at(keyRow(row), slot.keyIndex)
             else
-                psx.at(@as([*]v.vs_actors_TextureAnimationKey, @ptrCast(psx.at(v.g.D_800E916C(), row))), slot.keyIndex);
+                psx.at(@as([*]v.vs_actors_TextureAnimationKey, @ptrCast(psx.at(v.g.vs_actors_secondarySlotSequences(), row))), slot.keyIndex);
 
             slot.ticks +%= 1;
 
@@ -46,9 +46,9 @@ pub fn vs_actors_stepTextureAnimations(actor: ?*v.D_800F4538_t) callconv(.c) c_i
                 if (p.frame == 0) {
                     slot.keyIndex = 0;
                     p = if (i == 0)
-                        &keyRow(psx.getBits(slot, "unk0_0"))[0]
+                        &keyRow(psx.getBits(slot, "timeline"))[0]
                     else
-                        &psx.at(v.g.D_800E916C(), psx.getBits(slot, "unk0_0"))[0];
+                        &psx.at(v.g.vs_actors_secondarySlotSequences(), psx.getBits(slot, "timeline"))[0];
                 }
             }
 

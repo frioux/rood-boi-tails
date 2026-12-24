@@ -18,9 +18,9 @@ candidate, Circle; Square takes off), Triangle closes. After every change the
 menu is closed, loads settle, and these are compared byte for byte:
   vs_main_inventory (weapons, shields, blades, grips, armor, gems, misc) and
   vs_main_inventoryIndices; Ashley's battle record (vs_battle_actor2 behind
-  vs_battle_characterState->unk3C); the character state record
+  vs_battle_characterState->stats); the character state record
   (vs_battle_actor: weaponDrawn, equippedWeaponCategory, ...); actor 0's
-  object (vs_actors_actorRecords[0], unk5B1 the model category among them); the weapon and
+  object (vs_actors_actorRecords[0], sequenceModelId the model category among them); the weapon and
   shield model headers (vs_battle_wepModels[0], [1]).
 Masked (volatile, not equipment): see MASKS below, each with its reason.
 What this comparison found (fixed in the bridge): the Items menu rebuilds
@@ -33,8 +33,8 @@ restart (vs_actors_playActorAnimation: its script state differed).
 Shell-only checks (process b, after the parity list):
   - the snapshot: eight slots; the weapon's name is the inventory record's
     name decoded; DP/STR as Ashley's record holds them; Ashley's STR/INT/AGL
-    are her record's (equipment is not summed into them: the equip page's
-    values are attack/defense values on top of hers)
+    are his record's (equipment is not summed into them: the equip page's
+    values are attack/defense values on top of his)
   - Quick swap: slot 2 = a bag weapon (not equipped), no shield: the mod's
     bytes (weapons[i].gems[3] == 2, the shield's slot bit clear); closed and
     with qol_weapon_slots on, L2 + R2 + Triangle swaps to it in the field;
@@ -89,13 +89,13 @@ MASKS = [
     for k in range(6)
 ] + [
     ("object0", ("bones",), ("bones_end",), "bones[42]: the pose matrices, recomputed from the animation every frame"),
-    ("object0", ("unk6FC",), ("blendPose",), "unk6FC: already differs between two processes before any menu (pose sway)"),
-    ("object0", ("blendPose",), ("unk11A4",), "blendPose, pose: the animation frame buffers (func_800AFA28); "
+    ("object0", ("soundPosition",), ("blendPose",), "soundPosition: already differs between two processes before any menu (pose sway)"),
+    ("object0", ("blendPose",), ("palettes",), "blendPose, pose: the animation frame buffers (vs_actors_advanceSkeletalAnimation); "
                                "their phase follows the frame count, " + FRAMES),
 ] + [
     ("models", ("model", i), ("model", i, 1),
      "texSlot: the first free weapon texture slot; the original loads while the menu's Ashley "
-     "(actor 1) holds her own model slots, so it gets another free slot (same texture, other place)")
+     "(actor 1) holds his own model slots, so it gets another free slot (same texture, other place)")
     for i in range(WEP_MODELS)
 ]
 
@@ -451,7 +451,7 @@ def set_offsets(g):
     def at(record, member=""):
         return g.field(record + member, length=0).address - g.field(record, length=0).address
     obj, stats = "vs_actors_actorRecords[0][0]", ACTOR2 + "[0]"
-    for key in ("bones", "unk6FC", "blendPose", "unk11A4"):
+    for key in ("bones", "soundPosition", "blendPose", "palettes"):
         OFFSETS[(key,)] = at(obj, "." + key)
     OFFSETS[("bones_end",)] = OFFSETS[("bones",)] + g.field(obj + ".bones", length=0).size
     OFFSETS[("currentHP",)], OFFSETS[("currentMP",)] = at(stats, ".currentHP"), at(stats, ".currentMP")

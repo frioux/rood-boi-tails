@@ -791,7 +791,7 @@ static void test_harness()
         "t.case('passes', function() t.eq({ 1, { 2 } }, { 1, { 2 } }) end)\n"
         "t.case('fails', function() t.eq(1, 2, 'one') end)\n"
         "t.case('skips', function() t.skip('not here') end)\n"
-        "t.case('waits', function() local before = ticks t.wait(3) t.eq(ticks, before + 3) end)\n"
+        "t.case('waits', function() t.wait(1) local before = ticks t.wait(3) t.eq(ticks, before + 3) end)\n"
         "t.case('raises', function() t.raises(function() error('x marks') end, 'marks') end)\n");
     int run = rl::start_tests("probe.alpha", "");
     std::string json = rl::test_run_json(run);
@@ -1183,6 +1183,9 @@ static void classic_claims()
     CHECK(contains(eval_error(p, "rood.hud.claim('travel', function() end, { flavour = 'classic' })"),
         "no classic flavour"));
     CHECK(contains(eval_error(p, "rood.hud.claim('status', function() end, { flavour = 'retro' })"), "invalid option"));
+    // (an older plugin's `at` is accepted, whatever it holds, and not used)
+    CHECK(eval_error(p, "rood.hud.claim('buff', function(e, d) end, { flavour = 'classic', at = function() error('never') end })").empty());
+    CHECK(eval_error(p, "rood.hud.claim('buff', function(e, d) end, { flavour = 'classic', at = 3 })").empty());
     pc_ui_menus = 0;
     pc_hud_classic_override = 0;
     CHECK(pc_hud_honoured(PC_HUD_STATUS) && hud::claimed_classic(PC_HUD_STATUS)); // on by default (status)
@@ -1537,9 +1540,9 @@ extern "C" {
 /* The game's glyph advances (BATTLE.PRG; rood.classic's d.font_width in lua_api_hud.cpp): none in this probe. */
 char vs_battle_characterWidths[512];
 /* classic_parity.c's immediate-draw uploads and MENUF record (lua_api_hud.cpp's d.image_load, the menuf kinds):
- * none in this probe (by name only: the probe sees neither header). */
+ * none in this probe (the probe sees classic_parity.h through draw_items.h). */
 const void* pc_classic_immediate_upload(int, int*, int*, int*, int*) { return nullptr; }
-void* pc_classic_menuf_calls(void) { return nullptr; }
+pc_classic_menuf* pc_classic_menuf_calls(void) { return nullptr; }
 int pc_photo_pause(const char* owner, char* why, int size)
 {
     if (!fake_photo::refuse.empty()) {

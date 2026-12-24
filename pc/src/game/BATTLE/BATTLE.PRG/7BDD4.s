@@ -125,7 +125,7 @@ glabel vs_battle_aiIsAdjacentTileStepBlocked
     addu    $ra, $a3, $zero
 endlabel vs_battle_aiIsAdjacentTileStepBlocked
 
-glabel func_800E4764
+glabel vs_battle_aiPickArmedReaction
     lw      $t1, 0x224($a0)
     addiu   $v0, $zero, 0xA
     lbu     $t0, 0x1($a0)
@@ -162,9 +162,9 @@ glabel func_800E4764
 .L800E47DC:
     jr      $ra
     nop
-endlabel func_800E4764
+endlabel vs_battle_aiPickArmedReaction
 
-glabel func_800E47E4
+glabel vs_battle_aiIsTileBehindActorTarget
     lbu     $a2, 0xC($a0)
     addu    $t6, $ra, $zero
     bnez    $a2, .L800E4BB4
@@ -216,9 +216,9 @@ glabel func_800E47E4
     add     $v0, $t9, $t8 /* handwritten instruction */
     jr      $ra
     slt     $v0, $v0, $zero
-endlabel func_800E47E4
+endlabel vs_battle_aiIsTileBehindActorTarget
 
-glabel func_800E48A8
+glabel vs_battle_aiRequestCommandWithCooldown
     addu    $t3, $a0, $zero
     addu    $t4, $a1, $zero
     addu    $t5, $ra, $zero
@@ -239,13 +239,13 @@ glabel func_800E48A8
     or      $t1, $t1, $t4
     jr      $ra
     sb      $t4, 0xB($a1)
-endlabel func_800E48A8
+endlabel vs_battle_aiRequestCommandWithCooldown
 
-glabel func_800E48F8
+glabel vs_battle_aiRefreshAiTargetTileWhenTracking
     lbu     $v0, 0x89($a0)
     addiu   $v1, $zero, 0x1
     bne     $v1, $v0, .L800E4BB4
-endlabel func_800E48F8
+endlabel vs_battle_aiRefreshAiTargetTileWhenTracking
 
 glabel vs_battle_aiRefreshAiTargetTile
     lui     $a1, (0x1F80037C >> 16)
@@ -307,7 +307,7 @@ glabel vs_battle_aiRefreshAiTargetTile
     bgez    $zero, .L800E4AFC
 endlabel vs_battle_aiRefreshAiTargetTile
 
-glabel func_800E49D8
+glabel vs_battle_aiFindClimbTarget
     lui     $t0, (0x1F8003F4 >> 16)
     addiu   $sp, $sp, -0x20
     sw      $ra, 0x10($sp)
@@ -391,21 +391,21 @@ glabel func_800E49D8
     lw      $s1, 0x18($sp)
     jr      $ra
     addiu   $sp, $sp, 0x20
-endlabel func_800E49D8
+endlabel vs_battle_aiFindClimbTarget
 
-glabel func_800E4B10
+glabel vs_battle_aiBeginTerrainMovement
     bgez    $zero, .L800E4B1C
     addi    $a1, $zero, 0xB /* handwritten instruction */
-endlabel func_800E4B10
+endlabel vs_battle_aiBeginTerrainMovement
 
-glabel func_800E4B18
+glabel vs_battle_aiBeginAlternateTerrainMovement
     addi    $a1, $zero, 0xC /* handwritten instruction */
 .L800E4B1C:
     sw      $zero, 0x228($a0)
     lw      $a2, 0x34($a0)
     j       vs_battle_aiIssueActorCommand
     sw      $a2, 0x170($a0)
-endlabel func_800E4B18
+endlabel vs_battle_aiBeginAlternateTerrainMovement
 
 glabel vs_battle_aiMoveActorTowardDestinationTile
     lbu     $t0, 0x19B($a0)
@@ -427,7 +427,7 @@ glabel vs_battle_aiMoveActorTowardDestinationTile
     sw      $v1, 0x180($a0)
 endlabel vs_battle_aiMoveActorTowardDestinationTile
 
-glabel func_800E4B70
+glabel vs_battle_aiBeginAiGroundMovement
     lbu     $v0, 0x1A($a0)
     addiu   $sp, $sp, -0x20
     sw      $ra, 0x10($sp)
@@ -448,9 +448,9 @@ glabel func_800E4B70
     addiu   $sp, $sp, 0x20
 .L800E4BB4:
     jr      $ra
-endlabel func_800E4B70
+endlabel vs_battle_aiBeginAiGroundMovement
 
-glabel func_800E4BB8
+glabel vs_battle_aiRebuildMovementFlags
     addi    $a3, $zero, -0xFE2 /* handwritten instruction */
     lb      $a2, 0x23($a0)
     lw      $a1, 0x190($a0)
@@ -460,7 +460,7 @@ glabel func_800E4BB8
 .L800E4BD0:
     jr      $ra
     sw      $a1, 0x190($a0)
-endlabel func_800E4BB8
+endlabel vs_battle_aiRebuildMovementFlags
 
 glabel vs_battle_aiClearAiContactOccupancy
     bgez    $zero, .L800E4BE4
@@ -498,8 +498,8 @@ glabel vs_battle_aiReleaseAiDestinationTile
     addu    $a3, $zero, $zero
     ori     $a2, $zero, 0xFF7F
 .L800E4C30:
-    lui     $t0, %hi(D_800F58B8)
-    lw      $t0, %lo(D_800F58B8)($t0)
+    lui     $t0, %hi(vs_battle_aiTileFlagMap)
+    lw      $t0, %lo(vs_battle_aiTileFlagMap)($t0)
     sll     $a1, $a1, 6
     beqz    $t0, .L800E4BB4
     sll     $a0, $a0, 1
@@ -514,7 +514,7 @@ glabel vs_battle_aiReleaseAiDestinationTile
     sh      $t2, 0x0($t0)
 endlabel vs_battle_aiReleaseAiDestinationTile
 
-glabel func_800E4C64
+glabel vs_battle_aiAlertActor
     beqz    $a0, .L800E4BB4
     lui     $a1, %hi(vs_battle_aiActorAiStates)
     addiu   $a1, $a1, %lo(vs_battle_aiActorAiStates)
@@ -525,7 +525,7 @@ glabel func_800E4C64
     beqz    $a0, .L800E4BB4
     addiu   $a1, $zero, 0x1E
     sb      $a1, 0x13F($a0)
-endlabel func_800E4C64
+endlabel vs_battle_aiAlertActor
 
 glabel vs_battle_aiRememberAiActionTarget
     lui     $a1, %hi(vs_actors_actorRecords)

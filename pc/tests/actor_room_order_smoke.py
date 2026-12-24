@@ -25,8 +25,8 @@ further behind, depth decides.
    - MSAA 4x: as the single-sampled default (the multisampled key images).
 2. A character genuinely behind a wall (with a card; occlusion_smoke's
    scene: zone 51 room 1, Ashley moved behind the dark beam, camera yaw
-   0x400, occlusion off): the beam hides her knees with the default window
-   as with window 0 (depth alone).
+   0x400, occlusion off): on the same game frame, the beam hides his knees
+   with the default window as with window 0 (depth alone).
 No crash, shader error or validation message. --shots saves pictures (game
 imagery: keep them local).
 """
@@ -59,7 +59,7 @@ LEG = (325, 555, 380, 650)
 CLOSE = 24  # colour distance (sum over RGB) still "the same"
 BASE = {"room_slack_units": 2, "aa": "off"}
 # The beam (occlusion_smoke): Ashley behind it at zone 51 room 1's save point.
-POSITION = 28  # D_800F4538_t unk0.position
+POSITION = 28  # D_800F4538_t instance.position
 SPOT = (704, 0, 960)
 YAW = "vs_view.camera.angles.vy"
 
@@ -75,7 +75,7 @@ def check(ok, message):
 def settings_file(out):
     path = out / "settings.txt"
     path.write_text("ui_menus 0\nwidescreen 0\ninterpolate 0\nqol_skip_charging 0\ncamera_stick 0\n"
-                    "gameplay_walls original\naa off\n")
+                    "aa off\n")
     return path
 
 
@@ -203,7 +203,7 @@ def beam(card, out, env, socket, save):
                 break
         state = game.state()
         check((state["zone"], state["room"]) == (51, 1), f"zone 51 room 1 (at {state['zone']}/{state['room']})")
-        game.store_data("vs_actors_actorRecords[0]->unk0.position", struct.pack("<3h", *SPOT))
+        game.store_data("vs_actors_actorRecords[0]->instance.position", struct.pack("<3h", *SPOT))
         game.run(60)
         for _ in range(8):
             if abs(yaw(game) - 0x400) < 8:
@@ -213,15 +213,20 @@ def beam(card, out, env, socket, save):
         check(abs(yaw(game) - 0x400) < 8, f"the camera at yaw 0x400 ({yaw(game):#05x})")
         game.call("occlusion", occlusion="off")
         game.run(30)
+        # Ashley's idle pose and the save-point light can change between
+        # frames. As in the doorway case, compare the same game frame at
+        # each setting.
+        game.mark()
         images = {}
         for name, graphics in (("default", {}), ("window0", {"actor_window_units": 0})):
+            game.rewind()
             game.call("graphics", **dict(BASE, **graphics))
-            game.run(4)  # the same still frame (she stands; the game keeps drawing it)
+            game.run(4)
             images[name] = grab(game, out / f"beam-{name}")
             save(f"beam-{name}", images[name])
         game.call("graphics", **BASE)
         cx, cy, depth, k = screen(game, (SPOT[0], SPOT[1] - 30, SPOT[2]), images["default"].shape)
-        half = 30 * k / depth  # her knees and shins, behind the beam
+        half = 30 * k / depth  # his knees and shins, behind the beam
         knees = (int(cx - half), int(cy - half), int(cx + half), int(cy + half))
         area = (knees[2] - knees[0]) * (knees[3] - knees[1])
         on = off_reference(images["default"], images["window0"], knees)

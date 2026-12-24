@@ -3,6 +3,7 @@ const common = @import("common");
 const psx = common.psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
+extern fn pc_texture_copy(sx: c_int, sy: c_int, dx: c_int, dy: c_int, width: c_int, height: c_int) void;
 
 /// orig: vs_field_drawRoomTriggerMarkers (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Advances each room section-9 timer and shows its effect while the timer runs.
@@ -18,23 +19,23 @@ pub fn vs_field_drawRoomTriggerMarkers() callconv(.c) void {
             i +%= 1;
             s3 = psx.at(s3, 1);
         }) {
-            if (v.g.vs_main_stateFlags().unk20 == 0 and v.g.vs_main_stateFlags().unk40 == 0 and s3.unkA != 0) {
+            if (v.g.vs_main_stateFlags().floorTrapsDisabled20 == 0 and v.g.vs_main_stateFlags().floorTrapsDisabled40 == 0 and s3.parameter.activation != 0) {
                 var j: c_int = 0;
                 while (j < (v.g.vs_gametime_tickspeed().* *% 2)) : (j +%= 1) {
-                    if (@as(i8, @bitCast(s3.unkB)) >= 0) {
-                        s3.unkB +%= 1;
+                    if (@as(i8, @bitCast(s3.markerFade)) >= 0) {
+                        s3.markerFade +%= 1;
                     }
                 }
             } else {
                 var j: c_int = 0;
                 while (j < v.g.vs_gametime_tickspeed().*) : (j +%= 1) {
-                    if (s3.unkB != 0) {
-                        s3.unkB -%= 1;
+                    if (s3.markerFade != 0) {
+                        s3.markerFade -%= 1;
                     }
                 }
             }
 
-            if (s3.unkB != 0 and s3.unk6 < 0x10) {
+            if (s3.markerFade != 0 and s3.kind < 0x10) {
                 if (s2 != 0) {
                     c.vs_main_memcpy(&marker.matrix, common.view.at(anyopaque, common.view.matrix_offset), @sizeOf(v.MATRIX));
                     v.g.vs_field_triggerMarkerFrameTicks().* = psx.conv(u16, @as(c_int, v.g.vs_field_triggerMarkerFrameTicks().*) +% v.g.vs_gametime_tickspeed().*);
@@ -42,9 +43,11 @@ pub fn vs_field_drawRoomTriggerMarkers() callconv(.c) void {
                         v.g.vs_field_triggerMarkerFrameTicks().* = psx.conv(u16, @as(c_int, v.g.vs_field_triggerMarkerFrameTicks().*) -% 8);
                         s2 = @rem(@as(c_int, v.g.vs_field_roomAnimationTicks().*) >> 3, 5);
                         marker.textureSource.x = psx.conv(i16, (s2 *% 8) +% 0x48);
-                        v.g.D_800E85C4().x = psx.conv(i16, (s2 *% 4) +% 4);
-                        _ = c.MoveImage(psx.cptr(c.RECT, &marker.textureSource), 0x40, 0x180);
-                        _ = c.MoveImage(psx.cptr(c.RECT, v.g.D_800E85C4()), 0, 0x140);
+                        const palette = v.g.vs_field_triggerMarkerPaletteSource();
+                        palette.x = psx.conv(i16, (s2 *% 4) +% 4);
+                        const texture = &marker.textureSource;
+                        pc_texture_copy(texture.x, texture.y, 0x40, 0x180, texture.w, texture.h);
+                        pc_texture_copy(palette.x, palette.y, 0, 0x140, palette.w, palette.h);
                     }
                     s2 = 0;
                 }
@@ -54,7 +57,7 @@ pub fn vs_field_drawRoomTriggerMarkers() callconv(.c) void {
                     @as(c_int, s3.tileX) << 7,
                     @as(c_int, s3.tileZ) << 7,
                     psx.conv(c_short, j >> 17),
-                    @as(c_uint, s3.unkB),
+                    @as(c_uint, s3.markerFade),
                 );
             }
         }

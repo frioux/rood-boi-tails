@@ -2,7 +2,8 @@
 -- others). The pages against the settings catalog (rood.settings.list: every row the catalog
 -- shows now, with its home page), what each screen shows, and values read through a page.
 local t = rood.test
-local ids = { "gameplay", "display", "graphics", "audio", "interface", "controls", "bindings" }
+local ids = { "gameplay", "walls_cut", "walls_fade", "see_player", "walls_circle", "display", "graphics", "audio",
+  "interface", "controls", "bindings" }
 
 local function setting_rows(page, where)
   local out = {}
@@ -12,17 +13,22 @@ local function setting_rows(page, where)
   return out
 end
 
-t.case("the pages: stable ids, the Option screen's order, Bindings under Controls", function()
+t.case("the pages: stable ids, the Option screen's order, the Walls choices' pages under Gameplay, Bindings under Controls", function()
   local core = {}
   for _, p in ipairs(rood.menu.pages()) do
     if p.source == "rood.options" then core[#core + 1] = p end
   end
-  t.eq(#core, #ids)
+  t.eq(#core, #ids + 1) -- and the Plugins page after them
+  t.eq(core[#ids + 1].id, "rood.options/plugins")
   for i, id in ipairs(ids) do
     t.eq(core[i].id, "rood.options/" .. id)
   end
-  t.eq(core[7].parent, "rood.options/controls")
-  t.eq(core[7].depth, 1)
+  for i = 2, 5 do
+    t.eq(core[i].parent, "rood.options/gameplay")
+    t.eq(core[i].depth, 1)
+  end
+  t.eq(core[11].parent, "rood.options/controls")
+  t.eq(core[11].depth, 1)
   t.eq(core[1].group, "system")
 end)
 
@@ -51,6 +57,12 @@ t.case("the classic screen: no game options, Bindings by a link", function()
   local gameplay = table.concat(setting_rows("gameplay", "classic"), ",")
   t.ok(not gameplay:find("puzzle_mode") and not gameplay:find("map"), "game options left out: " .. gameplay)
   t.ok(table.concat(setting_rows("gameplay", "modern"), ","):find("puzzle_mode"), "the modern screen shows them")
+  local links = {}
+  for _, r in ipairs(rood.menu.rows("rood.options/gameplay", "classic")) do
+    if r.kind == "link" then links[#links + 1] = r.page end
+  end
+  t.eq(table.concat(links, ","), "rood.options/walls_cut,rood.options/walls_fade,rood.options/see_player,"
+    .. "rood.options/walls_circle", "Gameplay links to each Walls choice's page")
   local controls = rood.menu.rows("rood.options/controls", "classic")
   local last = controls[#controls]
   t.eq(last.kind, "link")
@@ -71,4 +83,19 @@ t.case("values read through a page follow the setting", function()
   t.eq(text(), before and "Off" or "On")
   rood.settings.set("qol_map_invert", before)
   t.eq(text(), before and "On" or "Off")
+end)
+
+t.case("the Plugins page lists the optional plugins only, one switch each", function()
+  local want = {}
+  for _, p in ipairs(rood.plugins.list()) do
+    if p.optional then want[#want + 1] = "plugin:rood.options/on_" .. p.id:gsub("[^%w]", "_") end
+  end
+  local got = {}
+  for _, r in ipairs(rood.menu.rows("rood.options/plugins", "all") or {}) do
+    if r.form == "setting" then got[#got + 1] = r.id end
+  end
+  t.eq(table.concat(got, ","), table.concat(want, ","))
+  for _, id in ipairs(got) do
+    t.ok(not id:find("rood_options") and not id:find("rood_classic"), id)
+  end
 end)

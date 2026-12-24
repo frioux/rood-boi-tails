@@ -11,18 +11,18 @@ pub fn vs_battle_aiUnlinkEngagedActor(entry: ?*v.vs_battle_aiState) callconv(.c)
     const hub = v.g.vs_battle_aiRoomAiState().*.?;
 
     self.phase12F = 0;
-    data.unkB = (data.unkB & 0xf3) | (2 << 2);
+    data.commandFlags = (data.commandFlags & 0xf3) | (2 << 2);
 
-    if (psx.get(hub.unk20) == self) {
-        data.unkB = (data.unkB & 0xf3) | (2 << 2);
-        const next = psx.get(psx.get(hub.unk20).?.next1A0);
-        psx.put(&hub.unk20, if (next != null) next else psx.get(hub.unk1C));
+    if (psx.get(hub.engagedCursor) == self) {
+        data.commandFlags = (data.commandFlags & 0xf3) | (2 << 2);
+        const next = psx.get(psx.get(hub.engagedCursor).?.next1A0);
+        psx.put(&hub.engagedCursor, if (next != null) next else psx.get(hub.engagedHead));
     }
 
-    if (psx.get(hub.unk1C) == self) {
-        psx.put(&hub.unk1C, psx.get(self.next1A0));
+    if (psx.get(hub.engagedHead) == self) {
+        psx.put(&hub.engagedHead, psx.get(self.next1A0));
     } else {
-        var node = psx.get(hub.unk1C);
+        var node = psx.get(hub.engagedHead);
         while (node != null) : (node = psx.get(node.?.next1A0)) {
             if (psx.get(node.?.next1A0) == self) {
                 psx.put(&node.?.next1A0, psx.get(self.next1A0));
@@ -31,7 +31,7 @@ pub fn vs_battle_aiUnlinkEngagedActor(entry: ?*v.vs_battle_aiState) callconv(.c)
         }
     }
 
-    if (psx.get(hub.unk1C) == null) {
-        psx.put(&hub.unk20, null);
+    if (psx.get(hub.engagedHead) == null) {
+        psx.put(&hub.engagedCursor, null);
     }
 }

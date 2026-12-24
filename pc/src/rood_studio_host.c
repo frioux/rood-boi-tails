@@ -1,8 +1,9 @@
 /* The host-only link (rood-studio as its own executable, no game units): what the host's units still name from the game, answered here.
  * Nothing of the game runs in this executable: its main hands straight to rood_studio.c. These are the 'no game' answers:
- *   - the room the studio shows (the same words the game's studio holds for it, studio.c pc_studio_app_room) for the scene capture and ray tracing;
+ *   - the room the studio shows (the native stage geometry) for the scene capture and ray tracing;
  *   - a vsync is the host's tick (the frame is presented); the game's functions that the host's units reach but the studio never calls do nothing;
  *   - the few game tables the host reads are empty (a game that is not loaded: zeros, as the game's own are before it loads anything). */
+#include "sound_stream.h"
 #include <stdint.h>
 #include <string.h>
 
@@ -34,18 +35,13 @@ const unsigned* pc_room_light_table(int* enabled)
 }
 
 /* ---- the vsync ---- */
-int VSync(int mode)
-{
-    if (mode >= 0)
-        pc_tick();
-    return 0;
-}
+int vs_main_frameCount(void) { return 0; }
 void pc_vblank_wait(void) { pc_tick(); }
 
 /* ---- game functions the host's units reach and the studio does not call ---- */
-void* RotMatrixYXZ_gte(void* vector, void* matrix) { (void)vector; return matrix; }
-void pc_deliver_event(unsigned long event, long spec) { (void)event; (void)spec; }
-void pc_sound_lfo_quirk_load(const unsigned char* bytes) { (void)bytes; }
+void* vs_core_mathRotationYXZ(void* vector, void* matrix) { (void)vector; return matrix; }
+void vs_audio_cutsceneSetRepeatAddresses(unsigned left, unsigned right) { (void)left; (void)right; }
+void vs_audio_cutsceneStopStream(void) {}
 void vs_main_exec(void) {}
 int pc_weather_raining(void) { return 0; }
 void pc_ui_ashley_backdrop_built(int* kept, int* need) { *kept = *need = 0; }
@@ -70,10 +66,14 @@ int vs_battle_spriteItem(unsigned* ot, int brightness, int xy, int wh, int mode,
 /* ---- game data the host reads ---- */
 const uint32_t rood_game_abi = 1;
 uint16_t pc_spu_regs[0x100];
-const int pc_overlay_statics_count;
-const char pc_overlay_statics[1];
-static unsigned char overlay_zero[0x90000]; /* BATTLE.PRG's slot: nothing loaded */
+const int pc_overlay_modules_count;
+const char pc_overlay_modules[1];
+int pc_battle_overlay_loaded; /* no overlay is loaded in the studio */
+static unsigned char overlay_zero[16];
 void* const vs_overlay_slots[5] = {overlay_zero};
 void* vs_scratch[4];
 unsigned char vs_view[0x58];
 unsigned char vs_xform[0xA4];
+
+/* ---- event scripts (event_scripts.cpp): no room is loaded ---- */
+void pc_event_loaded_room(int* zone, int* room) { *zone = *room = -1; }

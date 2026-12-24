@@ -11,27 +11,19 @@
  *               a weapon or shield not equipped is computed with
  *               vs_battle_applyWeapon / Shield, the equipped one is read from
  *               Ashley's battle record); what is equipped where as the
- *               Equipment screen finds it (equip_bridge.c). The container's
- *               records are not here: they live in MENUD's storage, filled
- *               only while the Container screen runs.
- *   workshop    vs_battle_inWorkshop and MENUC's _workshopMaterials
- *               (pc_menuC_workshop_materials, pc/src/game/MENU/MENUC.PRG/168.c).
- *   combine     MENUC's own _combineBlades / _combineShields / _combineArmor
- *               (pc_menuC_combine, 168.c) on copies of the two records, into
- *               a buffer prepared as _setCombineBladeUi / _initCombineShields
- *               / _selectShields prepare theirs (the records copied as the
- *               menus see them), with the SYD file read from
- *               the disc into host memory (as workshop_bridge.c reads it).
- *               Those functions write only the result and the overlay's own
- *               table pointers, which pc_menuC_combine puts back. Nothing of
- *               the game changes (player_state_smoke.py: RPC snapshot hash
- *               before and after).
+ *               Equipment screen finds it (equip_bridge.c).
+ *   storage     the resident container's blades, shields and armour
+ *               (container_resident.h: the store the game holds for the
+ *               journey, readable anywhere), decoded as a combine's result is.
+ *   workshop    vs_battle_inWorkshop and the material catalog.
+ *   combine     Workshop recipes applied by MENUC on copies of the two
+ *               records. The result is returned without changing the bag.
  *
  * Read-only. vs_battle_applyWeapon / Shield / Armor / Accessory (through the
  * Items screen's description) take a scratch block from the game's heap and
  * give it back, which leaves their scratch bytes in its free space: the heap
- * (0x8010C000, 0xF2000 bytes, as vs_main_initHeap sets it up) and its head
- * are copied before and put back after, so a query leaves the game's memory
+ * (its current capacity) and its head are copied before and put back after
+ * (the capacity too), so a query leaves the game's memory
  * byte for byte as it was. This unit's own statics are host state
  * (.data.rood_host): a query changes no save state either. */
 #include "../game_pointer.h"
@@ -43,12 +35,17 @@
 #include "build/assets/MENU/ITEMHELP.BIN.h"
 #include "build/assets/MENU/ITEMNAME.BIN.h"
 #include "build/assets/MENU/MENU12.BIN.h"
+#include "../ui/container_caps.h"
+#include "../ui/container_resident.h"
 #include "../ui/item_names.h"
 #include "../ui/ui_model.h"
 #include "game_query.h"
 #include "player_query.h"
+#include "pc/src/material_catalog.h"
+#include "pc/src/workshop_catalog.h"
 #include <stdlib.h>
 #include <string.h>
+#include "pc/src/disc_text.h"
 
 #define HOST __attribute__((section(".data.rood_host")))
 
@@ -56,10 +53,6 @@ int pc_ui_text_decode(const unsigned char* text, int max_bytes, char* out, int o
 void pc_ui_items_describe(int c, int index, pc_ui_item_details* d);                       /* items_bridge.c */
 int pc_ui_item_record_id(int category, int i);                                            /* equip_bridge.c */
 int pc_weapon_slots_get(int weapon_index);                                                /* weapon_slots.c */
-/* pc/src/game/MENU/MENUC.PRG/168.c (ROOD_PC) */
-void* pc_menuC_combine(int kind, void* first, void* second, void* result, void* sydData);
-int pc_menuC_workshop_materials(int w);
-
 extern _mpdRoomDoorSection_t vs_field_pendingDestinationDoor; /* the live room (dev_state.c) */
 extern vs_main_HeapHeader heapA;
 
@@ -67,9 +60,10 @@ extern vs_main_HeapHeader heapA;
 static u_short menu12_text[] = {
 #include "build/assets/MENU/MENU12.BIN.vsString"
 };
+PC_DISC_TEXT(menu12_text, "MENU/MENU12.BIN");
 
 #define HEAP_START ((__UINTPTR_TYPE__)ROOD_HEAP_BASE)
-#define HEAP_SIZE ((u_int)VS_MAIN_HEAP_SIZE)
+#define HEAP_SIZE vs_main_heapCapacity
 #define ACCESSORY_LIMB 7
 
 /* MAINMENU vs_mainMenu_inventoryItemCapacities (2D10.c:1595) */
@@ -83,7 +77,7 @@ static vs_battle_actor2* ashley(void)
     vs_battle_actor2* a;
     if (!vs_battle_characterState || !pc_game_pointer_ok(vs_battle_characterState, sizeof *vs_battle_characterState))
         return NULL;
-    a = vs_battle_characterState->unk3C;
+    a = vs_battle_characterState->stats;
     return a && pc_game_pointer_ok(a, sizeof *a) ? a : NULL;
 }
 
@@ -112,22 +106,30 @@ static unsigned hash_bytes(unsigned h, const void* data, unsigned size)
 /* ---- the heap guard ---- */
 
 static unsigned char* heap_copy HOST = NULL;
+static u_int heap_copy_size HOST, heap_capacity HOST;
 static vs_main_HeapHeader heap_head HOST;
 
+/* The heap as it is (its current capacity: a query can grow it, main.c _growHeap). */
 static int guard_begin(void)
 {
-    if (!heap_copy)
-        heap_copy = malloc(HEAP_SIZE);
-    if (!heap_copy)
-        return 0;
-    memcpy(heap_copy, (void*)(__UINTPTR_TYPE__)HEAP_START, HEAP_SIZE);
+    if (heap_copy_size < HEAP_SIZE) {
+        unsigned char* grown = realloc(heap_copy, HEAP_SIZE);
+        if (!grown)
+            return 0;
+        heap_copy = grown;
+        heap_copy_size = HEAP_SIZE;
+    }
+    heap_capacity = HEAP_SIZE;
+    memcpy(heap_copy, (void*)(__UINTPTR_TYPE__)HEAP_START, heap_capacity);
     heap_head = heapA;
     return 1;
 }
 
+/* Put back the heap, its head and its capacity (what a growth added lies past it again, unused). */
 static void guard_end(void)
 {
-    memcpy((void*)(__UINTPTR_TYPE__)HEAP_START, heap_copy, HEAP_SIZE);
+    memcpy((void*)(__UINTPTR_TYPE__)HEAP_START, heap_copy, heap_capacity);
+    vs_main_heapCapacity = heap_capacity;
     heapA = heap_head;
 }
 
@@ -182,6 +184,7 @@ static void blank(pc_pq_part* p, int kind, int record)
     p->record = record;
     p->damage_type = -1;
     p->slot = -1;
+    p->container = -1;
 }
 
 /* The Items screen's card of record i (0-based) of bag category c. */
@@ -232,6 +235,8 @@ static void blade_part(pc_pq_part* p, int i)
     from_details(p, 1, i);
     blade_word(p, (u_char)b->category);
     p->weapon = (u_char)b->assembledWeaponIndex;
+    p->raw_size = (int)sizeof *b;
+    memcpy(p->raw, b, sizeof *b);
 }
 
 static void grip_part(pc_pq_part* p, int i)
@@ -266,6 +271,8 @@ static void armor_part(pc_pq_part* p, int i)
     blank(p, a->category == 7 ? PC_PQ_ACCESSORY : PC_PQ_ARMOR, i + 1);
     p->id = a->id;
     from_details(p, 4, i);
+    p->raw_size = (int)sizeof *a;
+    memcpy(p->raw, a, sizeof *a);
     if (a->category != 7) /* an accessory's row names no body part (MENU3's "Accessory" is the port's word) */
         armor_word(p, (u_char)a->category);
     if (a->category == 7) {
@@ -325,6 +332,8 @@ static void shield_set(pc_pq_set* s, int i)
     s->whole.id = sh->base.id;
     from_details(&s->whole, 3, i);
     armor_word(&s->whole, (u_char)sh->base.category);
+    s->whole.raw_size = (int)sizeof *sh;
+    memcpy(s->whole.raw, sh, sizeof *sh);
     s->whole.gem_slots = sh->base.gemSlots;
     s->whole.equipped = sh->isEquipped != 0;
     s->whole.slot = sh->isEquipped ? PC_PQ_SLOT_SHIELD : -1;
@@ -479,7 +488,7 @@ const pc_pq_bag* pc_player_bag(void)
 {
     vs_battle_actor2* a = ashley();
     unsigned key;
-    if (!a || vs_battle_roomData.unk0 != 1)
+    if (!a || vs_battle_roomData.isLoaded != 1)
         return NULL;
     key = bag_key(a);
     if (!bag_valid || bag.key != key) {
@@ -499,7 +508,7 @@ const pc_pq_bag* pc_player_bag(void)
 
 static int workshop_now(void)
 {
-    if (vs_battle_roomData.unk0 != 1 || vs_battle_roomData.sectionB == NULL)
+    if (vs_battle_roomData.isLoaded != 1 || vs_battle_roomData.sectionB == NULL)
         return 0;
     return vs_battle_inWorkshop();
 }
@@ -513,7 +522,7 @@ int pc_player_workshop(pc_pq_workshop* out)
     out->workshop = workshop_now();
     if (!out->workshop)
         return 0;
-    out->materials = (unsigned)pc_menuC_workshop_materials(out->workshop);
+    out->materials = pc_workshop_material_mask(out->workshop);
     location = vs_field_pendingDestinationDoor.zndId ? &vs_field_pendingDestinationDoor : &vs_state_savedEntryDoor;
     if (pc_game_query_room_names)
         pc_game_query_room_names(location->zndId, location->mpdId, area, sizeof area, out->name, sizeof out->name);
@@ -525,41 +534,6 @@ int pc_player_workshop(pc_pq_workshop* out)
 }
 
 /* ---- the combine ---- */
-
-static unsigned char* syd_data[3] HOST = { NULL, NULL, NULL };
-static unsigned syd_size[3] HOST = { 0, 0, 0 };
-static int syd_state[3] HOST = { 0, 0, 0 }; /* 0 not read, 1 read, -1 failed */
-
-static const unsigned char* syd(int kind)
-{
-    static const char* const paths[3] = { "MENU/BLADE.SYD", "MENU/SHIELD.SYD", "MENU/ARMOR.SYD" };
-    if (!syd_state[kind]) {
-        syd_state[kind] = pc_ui_disc_read(paths[kind], &syd_data[kind], &syd_size[kind]) && syd_size[kind] >= 12 ? 1 : -1;
-    }
-    return syd_state[kind] > 0 ? syd_data[kind] : NULL;
-}
-
-static u_int syd_word(const unsigned char* p, int i)
-{
-    p += i * 4;
-    return p[0] | p[1] << 8 | p[2] << 16 | (u_int)p[3] << 24;
-}
-
-/* The table entries the game's combine will read lie in the file, and give a
- * material its modifiers table has (the game indexes them unchecked; a
- * corrupt save must not make us read past them). Only bounds: the combine
- * itself is the game's. */
-static int syd_ok(int kind, long material_at, long combination_at, int record_size)
-{
-    const unsigned char* p = syd_data[kind];
-    u_int size = syd_size[kind], init = syd_word(p, 2);
-    int material, record;
-    if (material_at < 0 || combination_at < 0 || (u_long)material_at >= size || (u_long)combination_at >= size)
-        return 0;
-    material = (char)p[material_at];
-    record = (u_char)p[combination_at];
-    return material >= 0 && material < 8 && init <= size && (size - init) / record_size > (u_int)record;
-}
 
 static void result_words(pc_pq_part* p)
 {
@@ -620,18 +594,6 @@ static void armor_result(pc_pq_part* p, const vs_main_inventoryArmor* a, int kin
         p->types[k] = a->types[k + 1];
 }
 
-static int material_of(int kind, int r)
-{
-    switch (kind) {
-    case PC_PQ_BLADE:
-        return vs_main_inventory.blades[r].material;
-    case PC_PQ_SHIELD:
-        return vs_main_inventory.shields[r].base.material;
-    default:
-        return vs_main_inventory.armor[r].material;
-    }
-}
-
 static void say(char* why, int size, const char* text)
 {
     if (why && size > 0)
@@ -643,12 +605,44 @@ static void game_line(char* out, int size, int offset)
     pc_ui_text_decode((const unsigned char*)&menu12_text[offset], 512, out, size);
 }
 
-int pc_player_combine(int kind, int a, int b, pc_pq_combine* out, char* why, int why_size)
+static int record_size(int kind)
 {
-    int cap, w, k;
-    const unsigned char* data;
+    return kind == PC_PQ_BLADE ? (int)sizeof(vs_main_inventoryBlade)
+        : kind == PC_PQ_SHIELD ? (int)sizeof(vs_main_inventoryShield)
+                               : (int)sizeof(vs_main_inventoryArmor);
+}
+
+static int record_cap(int kind)
+{
+    return kind == PC_PQ_BLADE ? 16 : kind == PC_PQ_SHIELD ? 8 : 16;
+}
+
+int pc_player_record(int kind, int record, unsigned char* out)
+{
+    const void* src;
+    int size;
+    if (!ashley() || vs_battle_roomData.isLoaded != 1 || !out)
+        return 0;
+    if (kind != PC_PQ_BLADE && kind != PC_PQ_SHIELD && kind != PC_PQ_ARMOR)
+        return 0;
+    if (record < 1 || record > record_cap(kind))
+        return 0;
+    size = record_size(kind);
+    sync_begin();
+    src = kind == PC_PQ_BLADE ? (const void*)&vs_main_inventory.blades[record - 1]
+        : kind == PC_PQ_SHIELD ? (const void*)&vs_main_inventory.shields[record - 1]
+                               : (const void*)&vs_main_inventory.armor[record - 1];
+    memcpy(out, src, size);
+    sync_end();
+    return size;
+}
+
+int pc_player_combine_raw(int kind, const unsigned char* first_raw, const unsigned char* second_raw,
+    int first_record, pc_pq_combine* out, char* why, int why_size)
+{
+    int w;
     say(why, why_size, "");
-    if (!ashley() || vs_battle_roomData.unk0 != 1) {
+    if (!ashley() || vs_battle_roomData.isLoaded != 1) {
         say(why, why_size, "no player");
         return 0;
     }
@@ -656,82 +650,60 @@ int pc_player_combine(int kind, int a, int b, pc_pq_combine* out, char* why, int
         say(why, why_size, "the game combines blades, shields or armor");
         return 0;
     }
-    cap = kind == PC_PQ_BLADE ? 16 : kind == PC_PQ_SHIELD ? 8 : 16;
-    if (a < 1 || b < 1 || a > cap || b > cap) {
+    if (first_record < 1 || first_record > record_cap(kind)) {
         say(why, why_size, "no such record");
-        return 0;
-    }
-    if (a == b) {
-        say(why, why_size, "the same record twice");
-        return 0;
-    }
-    k = kind == PC_PQ_BLADE ? 0 : kind == PC_PQ_SHIELD ? 1 : 2;
-    data = syd(k);
-    if (!data) {
-        say(why, why_size, "the combination tables cannot be read");
         return 0;
     }
     memset(out, 0, sizeof *out);
     out->kind = kind;
-    out->a = a;
-    out->b = b;
+    out->a = first_record;
+    int first_material, second_material;
     if (kind == PC_PQ_BLADE) {
-        vs_main_inventoryBlade first, second;
-        sync_begin();
-        first = vs_main_inventory.blades[a - 1];
-        second = vs_main_inventory.blades[b - 1];
-        sync_end();
-        vs_main_inventoryBlade buf;
+        vs_main_inventoryBlade first, second, buf;
+        memcpy(&first, first_raw, sizeof first);
+        memcpy(&second, second_raw, sizeof second);
         if (!first.id || !second.id) {
             say(why, why_size, "no such blade");
             return 0;
         }
-        if (!syd_ok(0,
-                (long)syd_word(data, 1) + ((int)first.material - 3) * 500 + (u_char)first.category * 50
-                    + ((int)second.material - 3) * 10 + (u_char)second.category,
-                (long)syd_word(data, 0) + first.id * 96 + second.id, 16)) {
+        /* _setCombineBladeUi, both set (2585) */
+        vs_battle_rMemzero(&buf, sizeof buf);
+        if (!pc_workshop_combine(PC_WORKSHOP_BLADE, &first, &second, &buf)) {
             say(why, why_size, "not in the combination tables");
             return 0;
         }
-        /* _setCombineBladeUi, both set (2585) */
-        vs_battle_rMemzero(&buf, sizeof buf);
-        pc_menuC_combine(0, &first, &second, &buf, (void*)data);
         buf.assembledWeaponIndex = 0;
-        buf.index = a; /* the commit (3097): the first's record */
-        blade_result(&out->result, &buf, a);
+        buf.index = first_record; /* the commit (3097): the first's record */
+        blade_result(&out->result, &buf, first_record);
         memcpy(out->raw, &buf, sizeof buf);
         out->raw_size = sizeof buf;
+        first_material = first.material;
+        second_material = second.material;
     } else if (kind == PC_PQ_SHIELD) {
-        vs_main_inventoryShield first, second;
-        sync_begin();
-        first = vs_main_inventory.shields[a - 1];
-        second = vs_main_inventory.shields[b - 1];
-        sync_end();
-        vs_main_inventoryShield buf;
+        vs_main_inventoryShield first, second, buf;
+        memcpy(&first, first_raw, sizeof first);
+        memcpy(&second, second_raw, sizeof second);
         if (!first.base.id || !second.base.id) {
             say(why, why_size, "no such shield");
             return 0;
         }
-        if (!syd_ok(1, (long)syd_word(data, 1) + first.base.material * 8 + second.base.material,
-                (long)syd_word(data, 0) + first.base.subId * 17 + second.base.subId, 8)) {
+        /* _initCombineShields, both set (3180) */
+        vs_battle_rMemzero(&buf, sizeof buf);
+        if (!pc_workshop_combine(PC_WORKSHOP_SHIELD, &first.base, &second.base, &buf.base)) {
             say(why, why_size, "not in the combination tables");
             return 0;
         }
-        /* _initCombineShields, both set (3180) */
-        vs_battle_rMemzero(&buf, sizeof buf);
-        pc_menuC_combine(1, &first.base, &second.base, &buf.base, (void*)data);
         buf.isEquipped = 0;
-        buf.index = a; /* the commit (3688) */
-        armor_result(&out->result, &buf.base, PC_PQ_SHIELD, a);
+        buf.index = first_record; /* the commit (3688) */
+        armor_result(&out->result, &buf.base, PC_PQ_SHIELD, first_record);
         memcpy(out->raw, &buf, sizeof buf);
         out->raw_size = sizeof buf;
+        first_material = first.base.material;
+        second_material = second.base.material;
     } else {
-        vs_main_inventoryArmor first, second;
-        sync_begin();
-        first = vs_main_inventory.armor[a - 1];
-        second = vs_main_inventory.armor[b - 1];
-        sync_end();
-        vs_main_inventoryArmor buf;
+        vs_main_inventoryArmor first, second, buf;
+        memcpy(&first, first_raw, sizeof first);
+        memcpy(&second, second_raw, sizeof second);
         if (!first.id || !second.id) {
             say(why, why_size, "no such armor");
             return 0;
@@ -740,21 +712,19 @@ int pc_player_combine(int kind, int a, int b, pc_pq_combine* out, char* why, int
             say(why, why_size, "accessories are not combined");
             return 0;
         }
-        if (!syd_ok(2,
-                (long)syd_word(data, 1) + first.material * 128 + ((int)(u_char)first.category - 2) * 32
-                    + second.material * 4 + ((int)(u_char)second.category - 2),
-                (long)syd_word(data, 0) + ((int)first.subId - 16) * 65 + ((int)second.subId - 16), 8)) {
+        /* _selectShields (the armor's), both set (3751) */
+        vs_battle_rMemzero(&buf, sizeof buf);
+        if (!pc_workshop_combine(PC_WORKSHOP_ARMOR, &first, &second, &buf)) {
             say(why, why_size, "not in the combination tables");
             return 0;
         }
-        /* _selectShields (the armor's), both set (3751) */
-        vs_battle_rMemzero(&buf, sizeof buf);
-        pc_menuC_combine(2, &first, &second, &buf, (void*)data);
         buf.limb = 0;
-        buf.index = a; /* the commit (4171) */
-        armor_result(&out->result, &buf, PC_PQ_ARMOR, a);
+        buf.index = first_record; /* the commit (4171) */
+        armor_result(&out->result, &buf, PC_PQ_ARMOR, first_record);
         memcpy(out->raw, &buf, sizeof buf);
         out->raw_size = sizeof buf;
+        first_material = first.material;
+        second_material = second.material;
     }
     /* MENUC's greying: outside a workshop no Combine (notInWorkshop); a material the
      * workshop does not work (invalid*Material) */
@@ -764,14 +734,184 @@ int pc_player_combine(int kind, int a, int b, pc_pq_combine* out, char* why, int
         out->allowed = 0;
         game_line(out->why, sizeof out->why, VS_MENU12_BIN_OFFSET_notInWorkshop);
     } else {
-        int works = pc_menuC_workshop_materials(w);
-        if (!((works >> material_of(kind, a - 1)) & 1) || !((works >> material_of(kind, b - 1)) & 1)) {
+        unsigned works = pc_workshop_material_mask(w);
+        if (first_material < 0 || second_material < 0 || first_material >= 8 || second_material >= 8
+            || !((works >> first_material) & 1) || !((works >> second_material) & 1)) {
             out->allowed = 0;
             game_line(out->why, sizeof out->why,
                 kind == PC_PQ_BLADE        ? VS_MENU12_BIN_OFFSET_invalidBladeMaterial
                     : kind == PC_PQ_SHIELD ? VS_MENU12_BIN_OFFSET_invalidShieldMaterial
                                            : VS_MENU12_BIN_OFFSET_invalidArmorMaterial);
         }
+    }
+    return 1;
+}
+
+int pc_player_combine(int kind, int a, int b, pc_pq_combine* out, char* why, int why_size)
+{
+    unsigned char first[64], second[64];
+    say(why, why_size, "");
+    if (!ashley() || vs_battle_roomData.isLoaded != 1) {
+        say(why, why_size, "no player");
+        return 0;
+    }
+    if (kind != PC_PQ_BLADE && kind != PC_PQ_SHIELD && kind != PC_PQ_ARMOR) {
+        say(why, why_size, "the game combines blades, shields or armor");
+        return 0;
+    }
+    if (a < 1 || b < 1 || a > record_cap(kind) || b > record_cap(kind)) {
+        say(why, why_size, "no such record");
+        return 0;
+    }
+    if (a == b) {
+        say(why, why_size, "the same record twice");
+        return 0;
+    }
+    if (!pc_player_record(kind, a, first) || !pc_player_record(kind, b, second)) {
+        say(why, why_size, "no such record");
+        return 0;
+    }
+    if (!pc_player_combine_raw(kind, first, second, a, out, why, why_size))
+        return 0;
+    out->b = b;
+    return 1;
+}
+
+int pc_player_storage(pc_pq_part* out, int max)
+{
+    static const int categories[3] = { 1, 3, 4 }; /* the store's blades, shields, armour */
+    const pc_store* s = pc_resident_get();
+    int n = 0, k, i;
+    if (!s)
+        return -1;
+    for (k = 0; k < 3; ++k) {
+        int c = categories[k];
+        for (i = 0; i < s->count[c] && n < max; ++i) {
+            const pc_store_item* it = &s->item[c][i];
+            pc_pq_part* p = &out[n++];
+            if (c == 1) {
+                vs_main_inventoryBlade blade;
+                memcpy(&blade, it->rec, sizeof blade);
+                blade_result(p, &blade, i + 1);
+            } else if (c == 3) {
+                vs_main_inventoryShield shield;
+                memcpy(&shield, it->rec, sizeof shield);
+                armor_result(p, &shield.base, PC_PQ_SHIELD, i + 1);
+            } else {
+                vs_main_inventoryArmor armor;
+                memcpy(&armor, it->rec, sizeof armor);
+                armor_result(p, &armor, armor.category == 7 ? PC_PQ_ACCESSORY : PC_PQ_ARMOR, i + 1);
+            }
+            p->storage = 1;
+            memset(p->raw, 0, sizeof p->raw);
+            p->raw_size = c == 1 ? (int)sizeof(vs_main_inventoryBlade)
+                : c == 3 ? (int)sizeof(vs_main_inventoryShield) : (int)sizeof(vs_main_inventoryArmor);
+            memcpy(p->raw, it->rec, p->raw_size);
+            p->container = c;
+            p->weapon = c == 1 ? it->parent : 0;
+            if (c == 3) { /* a shield brings its gems */
+                int f;
+                for (f = 0; f < 3; ++f)
+                    p->stored_gems += it->ref[f] != 0;
+            } else if (c == 1 && it->parent >= 1 && it->parent <= s->count[0]) { /* a stored weapon's grip and gems */
+                const pc_store_item* w = &s->item[0][it->parent - 1];
+                int f;
+                for (f = 2; f < 5; ++f)
+                    p->stored_gems += w->ref[f] != 0;
+                if (w->ref[1] >= 1 && w->ref[1] <= s->count[2]) {
+                    const vs_main_inventoryGrip* gr = (const vs_main_inventoryGrip*)s->item[2][w->ref[1] - 1].rec;
+                    p->grip_raw_size = (int)sizeof *gr;
+                    memcpy(p->grip_raw, gr, sizeof *gr);
+                    p->grip_slots = gr->gemSlots;
+                }
+            }
+        }
+    }
+    return n;
+}
+
+int pc_player_storage_counts(int count[PC_PQ_BAG_CATEGORIES], int capacity[PC_PQ_BAG_CATEGORIES])
+{
+    const pc_store* s = pc_resident_get();
+    int c;
+    if (!s)
+        return -1;
+    for (c = 0; c < PC_PQ_BAG_CATEGORIES; ++c) { /* (the store's categories are the bag's: container_store.h) */
+        count[c] = pc_store_count(s, c);
+        capacity[c] = pc_ctr_cap(c);
+    }
+    return 0;
+}
+
+int pc_workshop_valid_grip(const vs_main_inventoryBlade* blade, const vs_main_inventoryGrip* grip); /* workshop_bridge.c */
+
+int pc_player_grip_fits(int grip, const unsigned char* raw, int size)
+{
+    vs_main_inventoryBlade blade;
+    if (!ashley() || vs_battle_roomData.isLoaded != 1 || !raw || size != (int)sizeof blade)
+        return -1;
+    if (grip < 1 || grip > (int)(sizeof vs_main_inventory.grips / sizeof vs_main_inventory.grips[0]))
+        return -1;
+    memcpy(&blade, raw, sizeof blade);
+    return pc_workshop_valid_grip(&blade, &vs_main_inventory.grips[grip - 1]);
+}
+
+int pc_player_grip_raw_fits(const unsigned char* grip, int grip_size, const unsigned char* raw, int size)
+{
+    vs_main_inventoryBlade blade;
+    vs_main_inventoryGrip g;
+    if (!grip || !raw || size != (int)sizeof blade || grip_size != (int)sizeof g)
+        return -1;
+    memcpy(&blade, raw, sizeof blade);
+    memcpy(&g, grip, sizeof g);
+    return pc_workshop_valid_grip(&blade, &g);
+}
+
+int pc_player_template(int kind, int id, int material, pc_pq_part* out)
+{
+    const pc_workshop_result* info;
+    if (id < 1 || material < 1 || material > 7)
+        return 0;
+    if (kind == PC_PQ_BLADE) {
+        vs_main_inventoryBlade blade;
+        if (!(info = pc_workshop_template(PC_WORKSHOP_BLADE, (unsigned)id)))
+            return 0;
+        memset(&blade, 0, sizeof blade);
+        blade.id = blade.subId = id;
+        blade.category = info->category;
+        blade.material = material;
+        blade_result(out, &blade, 0);
+        out->raw_size = (int)sizeof blade;
+        memset(out->raw, 0, sizeof out->raw);
+        memcpy(out->raw, &blade, sizeof blade);
+    } else if (kind == PC_PQ_SHIELD) {
+        vs_main_inventoryShield shield;
+        if (!(info = pc_workshop_template(PC_WORKSHOP_SHIELD, (unsigned)id)))
+            return 0;
+        memset(&shield, 0, sizeof shield);
+        shield.base.subId = id;
+        shield.base.id = id + 126;
+        shield.base.category = info->category;
+        shield.base.material = material;
+        armor_result(out, &shield.base, PC_PQ_SHIELD, 0);
+        out->raw_size = (int)sizeof shield;
+        memset(out->raw, 0, sizeof out->raw);
+        memcpy(out->raw, &shield, sizeof shield);
+    } else if (kind == PC_PQ_ARMOR) {
+        vs_main_inventoryArmor armor;
+        if (!(info = pc_workshop_template(PC_WORKSHOP_ARMOR, (unsigned)id)))
+            return 0;
+        memset(&armor, 0, sizeof armor);
+        armor.subId = id;
+        armor.id = id + 126;
+        armor.category = info->category;
+        armor.material = material;
+        armor_result(out, &armor, PC_PQ_ARMOR, 0);
+        out->raw_size = (int)sizeof armor;
+        memset(out->raw, 0, sizeof out->raw);
+        memcpy(out->raw, &armor, sizeof armor);
+    } else {
+        return 0;
     }
     return 1;
 }

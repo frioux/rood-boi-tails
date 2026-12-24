@@ -1,14 +1,15 @@
 //! Actor relation update: distance, range and height gates, view, line-of-sight blocking and the kind timer toward actor `id` (pc/src/game/BATTLE/BATTLE.PRG/6FC00.c).
+const fixed_angle = @import("common").fixed_angle;
 const common = @import("common");
 const pad = @import("common").pad;
 const psx = common.psx;
 const v = @import("views_6FC00");
 const c = @import("c_6FC00");
 
-/// vs_battle_actors[id]->unk44 as an actorObject (psx_get, then the cast).
+/// vs_battle_actors[id]->model as an actorObject (psx_get, then the cast).
 fn objectOf(id: c_int) *v.actorObject {
     const actor = psx.at(v.g.vs_battle_actors(), id).*.?;
-    const model = psx.get(actor.unk44).?;
+    const model = psx.get(actor.model).?;
     return @ptrCast(@alignCast(model));
 }
 
@@ -101,7 +102,7 @@ pub fn vs_battle_aiUpdateTargetPerception(state: ?*v.vs_battle_aiState, id: c_in
         const view = c.vs_battle_aiTargetFacingCosine(
             @ptrCast(&s.position.v),
             @ptrCast(&objectOf(id).position),
-            @as(c_int, own.facing) +% @as(c_int, own.unk14),
+            @as(c_int, own.facing) +% @as(c_int, own.facingOffset),
             psx.at(&s.tbl.t.distances, id).*,
         );
         psx.setBits(&rel.bits, "inView", @intFromBool(view >= psx.conv(c_int, s.angleLimit)));
@@ -117,7 +118,7 @@ pub fn vs_battle_aiUpdateTargetPerception(state: ?*v.vs_battle_aiState, id: c_in
         if (psx.at(&s.tbl.t.distances, id).* <= s.rangeSquared and
             psx.getBits(&relation.bits, "inView") != 0 and
             id != @as(c_int, s.id) and
-            (s.unk25 != 0 or psx.getBits(&relation.bits, "outOfReach") != 0))
+            (s.ignorePerceptionReach != 0 or psx.getBits(&relation.bits, "outOfReach") != 0))
         {
             active = 1;
         }
@@ -169,7 +170,7 @@ pub fn vs_battle_aiUpdateTargetPerception(state: ?*v.vs_battle_aiState, id: c_in
     const owner: c_int = @as(c_int, s.id);
     const targetDistance: c_uint = psx.at(&s.tbl.t.distances, id).*;
     const target_obj = objectOf(id);
-    const heading: c_int = c.ratan2(
+    const heading: c_int = fixed_angle.atan2Angle(
         @as(c_int, target_obj.position.vx) -% x,
         @as(c_int, target_obj.position.vz) -% z,
     );
@@ -187,14 +188,14 @@ pub fn vs_battle_aiUpdateTargetPerception(state: ?*v.vs_battle_aiState, id: c_in
             continue;
         }
         const cand_obj = modelObject(candidate);
-        const angle: c_int = c.ratan2(
+        const angle: c_int = fixed_angle.atan2Angle(
             @as(c_int, cand_obj.position.vx) -% x,
             @as(c_int, cand_obj.position.vz) -% z,
         ) -% heading;
-        if (c.rcos(angle) < 0) continue;
+        if (fixed_angle.cosineQ12(angle) < 0) continue;
         // vs_gte_rsqrt takes and returns int: the u32 distance goes in as C converts it, the result is stored as u_int.
         const root: c_uint = psx.conv(c_uint, c.vs_gte_rsqrt(psx.conv(c_int, psx.at(&s.tbl.t.distances, candidate).*)));
-        var distance: c_int = psx.conv(c_int, root *% psx.conv(c_uint, c.rsin(angle))) >> 12;
+        var distance: c_int = psx.conv(c_int, root *% psx.conv(c_uint, fixed_angle.sineQ12(angle))) >> 12;
         if (distance < 0) distance = -%distance;
         if (psx.conv(c_uint, distance) < @as(c_uint, radius)) {
             blocked = 1;
@@ -215,7 +216,7 @@ pub fn vs_battle_aiUpdateTargetPerception(state: ?*v.vs_battle_aiState, id: c_in
                 psx.setBits(&result.bits, "kind", psx.getBits(&result.bits, "previousKind"));
             }
         }
-        if (s.unk22 != 0 and psx.getBits(&result.bits, "kind") == 3) {
+        if (s.ageInactiveHostileTargets != 0 and psx.getBits(&result.bits, "kind") == 3) {
             if (psx.getBits(&result.bits, "active") != 0) {
                 psx.setBits(&result.bits, "counter", 0);
             } else {

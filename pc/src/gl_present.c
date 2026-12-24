@@ -2,6 +2,8 @@
  * context draws the PS1 display area from a VRAM texture, aspect-correct,
  * into a resizable window. SDL loads libGL/libEGL at run time. */
 #define _POSIX_C_SOURCE 200809L
+#include "hw_calls.h"
+#include "present_service.h"
 #include "platform.h" /* pc_replace_file */
 #include "gl_api.h"
 #include "dev_state.h"
@@ -15,6 +17,7 @@
 #include "emissive.h"
 #include "particles.h"
 #include "ui/menu_light.h" /* the model view's studio light */
+#include "actor_rim.h" /* a character's rim light: its slots */
 #include <SDL3/SDL.h>
 #include <math.h> /* powf: brightness */
 #include <stdint.h>
@@ -22,6 +25,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "render_thread.h"
 #include "present_guard.h" /* PC_PRESENT_GUARD (T1 R4a) */
 
 /* ---- GL entry points (gl_api.h), resolved through SDL_GL_GetProcAddress ---- */
@@ -34,10 +38,11 @@ static char renderer_name[160]; /* GL_RENDERER (pc_gl_renderer) */
 
 static SDL_Window* window;
 static SDL_GLContext context;
-static GLuint program, vram_texture, vertex_array;
-static GLint u_rect, u_vram, u_rgb24;
+static GLuint program, movie_texture, vertex_array;
+static GLint u_rgb24, u_movie, u_movie_crop;
 extern int pc_display_masked __attribute__((weak)); /* boot_sdk.c SetDispMask */
-extern int pc_display_rgb24;
+extern int pc_display_movie, pc_movie_filter, pc_movie_scale;
+const unsigned char* pc_movie_picture(void); /* movie.c */
 static int window_w, window_h;
 int pc_gl_active;
 
@@ -129,31 +134,16 @@ static const char* vertex_source =
     "    uv = vec2(p.x, 1.0 - p.y);\n" /* 0..1 across the view (p reaches 2 off-screen), top row first */
     "    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
     "}\n";
-/* VRAM is BGR555 with the mask bit on top, stored as one 16-bit integer.
- * In 24-bit display mode (the intro movie) pixels are R, G, B bytes packed
- * across those halfwords, starting at the display's left edge. */
+/* No target: the intro movie's picture (rgb24: pc_display_movie), the RGB texture `movie`, 320 x 224, cropped for fill; else black. */
 static const char* fragment_source =
     "#version 330 core\n"
     "in vec2 uv;\n"
     "out vec4 color;\n"
-    "uniform usampler2D vram;\n"
-    "uniform ivec4 rect;\n" /* display x, y, width, height in VRAM pixels */
     "uniform int rgb24;\n"
+    "uniform sampler2D movie;\n"
+    "uniform vec2 movie_crop;\n"
     "void main() {\n"
-    "    ivec2 p = ivec2(floor(uv * vec2(rect.zw)));\n"
-    "    p = clamp(p, ivec2(0), rect.zw - 1);\n"
-    "    if (rgb24 != 0) {\n"
-    "        int row = (rect.y + p.y) & 511, byte = rect.x * 2 + p.x * 3;\n"
-    "        vec3 c;\n"
-    "        for (int i = 0; i < 3; i++, byte++) {\n"
-    "            uint v = texelFetch(vram, ivec2((byte >> 1) & 1023, row), 0).r;\n"
-    "            c[i] = float((byte & 1) != 0 ? v >> 8 : v & 255u) / 255.0;\n"
-    "        }\n"
-    "        color = vec4(c, 1.0);\n"
-    "        return;\n"
-    "    }\n"
-    "    uint v = texelFetch(vram, ivec2((rect.x + p.x) & 1023, (rect.y + p.y) & 511), 0).r;\n"
-    "    color = vec4(float(v & 31u), float((v >> 5) & 31u), float((v >> 10) & 31u), 31.0) / 31.0;\n"
+    "    color = rgb24 != 0 ? vec4(texture(movie, uv * movie_crop + (1.0 - movie_crop) * 0.5).rgb, 1.0) : vec4(0.0, 0.0, 0.0, 1.0);\n"
     "}\n";
 
 /* Present from the hardware rasterizer's scaled VRAM target, with optional
@@ -165,13 +155,14 @@ static const char* scaled_fragment_source =
     "out vec4 color;\n"
     "uniform sampler2D target;\n"
     "uniform ivec4 rect;\n"
-    "uniform int scale;\n"
+    "#define scale (textureSize(target, 0) / ivec2(1024, 512))\n"
     "uniform int filtered;\n" /* 0 nearest, 1 bilinear, 2 supersample (box) */
     "uniform vec2 view;\n" /* viewport size in window pixels */
     "uniform int show_depth;\n"
     "uniform sampler2D depth_tex;\n"
     "uniform int post;\n" /* bit 0 depth of field, 1 tilt-shift, 2 fog, 3 HDR out (the grade pass tone maps) */
     "uniform float focus_sz;\n" /* 0 = auto (screen centre) */
+    "uniform float focus_far;\n" /* the focus range's far edge (post.h; 0: the single plane) */
     "uniform float dof_radius;\n" /* maximum blur radius in window pixels */
     "uniform float aperture;\n" /* blur growth away from the focal plane */
     "uniform float near_blur;\n" /* the share of it in front of the focal plane */
@@ -187,6 +178,9 @@ static const char* scaled_fragment_source =
     "uniform int menu_studio_on;\n" /* the model view's studio light (menu_studio.glsl) */
     "uniform vec4 menu_studio_rig[9];\n" /* its rig (ui/menu_light.h pc_menu_light_pack) */
     "#define MENU_STUDIO(i) menu_studio_rig[i]\n"
+    /* A character's rim light (actor_rim.h pc_actor_rim_slots): per slot (tag 1..8) [2 tag - 2] the colour, w 1 in
+     * use, [2 tag - 1] the copy's offset in view space; [16] strength, softness, width (times the copy's). */
+    "uniform vec4 rim_[17];\n"
     "uniform sampler2D normal_tex;\n" /* G-buffer: view normal (a = lit 3D surface) */
     "uniform sampler2D albedo_tex;\n"
     "uniform sampler2D shade_tex;\n" /* vertex colour; a: 1 textured, 0.5 untextured */
@@ -273,7 +267,7 @@ static const char* scaled_fragment_source =
     "vec3 smooth_normal(ivec2 q, vec3 n, float z) {\n"
     "    if (normal_smoothing <= 0.0) return n;\n"
     "    vec3 sum = n;\n"
-    "    float r = normal_smoothing * float(scale);\n"
+    "    vec2 r = normal_smoothing * vec2(scale);\n"
     "    for (int k = 0; k < 12; k++) {\n"
     "        float a = float(k) * 0.5236, f = (k & 1) != 0 ? 1.0 : 0.55;\n"
     "        ivec2 o = q + ivec2(vec2(cos(a), sin(a)) * r * f);\n"
@@ -330,11 +324,11 @@ static const char* scaled_fragment_source =
     "    }\n"
     "    return lit / 16.0;\n"
     "}\n"
-    "vec2 full() { return vec2(1024.0, 512.0) * float(scale); }\n"
+    "vec2 full() { return vec2(1024.0, 512.0) * vec2(scale); }\n"
     "ivec2 texel(vec2 u) {\n"
     "    vec2 size = vec2(rect.zw * scale);\n"
     "    ivec2 p = clamp(ivec2(floor(u * size)), ivec2(0), ivec2(size) - 1);\n"
-    "    return ivec2((rect.x * scale + p.x) % (1024 * scale), (rect.y * scale + p.y) % (512 * scale));\n"
+    "    return ((rect.xy * scale + p) % (ivec2(1024, 512) * scale));\n"
     "}\n"
     "float depth_at(vec2 u) { return texelFetch(depth_tex, texel(u), 0).r; }\n"
     /* Screen-space AO (lighting quality, no ray tracing): hemisphere points
@@ -352,8 +346,8 @@ static const char* scaled_fragment_source =
     "        if (v.z < 1.0) continue;\n"
     "        vec2 s = v.xy * projection.xy / v.z + screen_offset;\n"
     "        if (any(lessThan(s, vec2(0.0))) || any(greaterThanEqual(s, vec2(rect.zw)))) continue;\n"
-    "        ivec2 q = ivec2((s + vec2(rect.xy)) * float(scale));\n"
-    "        q = ivec2(q.x % (1024 * scale), q.y % (512 * scale));\n"
+    "        ivec2 q = ivec2((s + vec2(rect.xy)) * vec2(scale));\n"
+    "        q = (q % (ivec2(1024, 512) * scale));\n"
     "        float sz = texelFetch(depth_tex, q, 0).r * 65536.0;\n"
     "        if (sz < 0.5) continue;\n"
     "        float behind = v.z - sz;\n"
@@ -410,7 +404,7 @@ static const char* scaled_fragment_source =
     "    return medium_limit_transmittance(exp(-depth));\n"
     "}\n"
     "vec3 world_at(ivec2 q, float z) {\n"
-    "    vec2 s = (vec2(q) + 0.5) / float(scale) - vec2(rect.xy) - screen_offset;\n"
+    "    vec2 s = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;\n"
     "    return inverse_rotation * (vec3(s.x * z / projection.x, s.y * z / projection.y, z) - camera_translation);\n"
     "}\n"
     /* A void pixel's haze (medium.glsl medium_void_pixel; scaled.frag the same): the room's medium marched
@@ -473,7 +467,7 @@ static const char* scaled_fragment_source =
     "        for (int j = 0; j < n.y; j++)\n"
     "            for (int i = 0; i < n.x; i++) {\n"
     "                ivec2 p = clamp(ivec2(origin + (vec2(i, j) + 0.5) * per / vec2(n)), ivec2(0), ivec2(size) - 1);\n"
-    "                sum += texelFetch(target, ivec2((rect.x * scale + p.x) % (1024 * scale), (rect.y * scale + p.y) % (512 * scale)), 0).rgb;\n"
+    "                sum += texelFetch(target, ((rect.xy * scale + p) % (ivec2(1024, 512) * scale)), 0).rgb;\n"
     "            }\n"
     "        return sum / float(n.x * n.y);\n"
     "    }\n"
@@ -534,6 +528,47 @@ static const char* scaled_fragment_source =
     "    extra_out = vec4(weight > 1e-5 ? extra.r / weight : 1.0, haze);\n"
     "    return weight > 1e-5 ? sum / weight : vec4(0.0, 0.0, 0.0, 1.0);\n"
     "}\n"
+    /* A character's rim light (actor_rim.h; Vulkan's scaled.frag actor_rim, which explains it): a pixel of a body with a
+     * rim (its slot's tag in the albedo's alpha) takes the copy's colour where the copy, moved from it, would have
+     * shown. Returns the colour (rgb) and its share (a; 0 none). */
+    "bool rim_body(ivec2 q2, int tag) {\n"
+    "    float d2 = texelFetch(depth_tex, q2, 0).r;\n"
+    "    return d2 * 65536.0 >= 0.5 && d2 < 1.0 && int(round(texelFetch(albedo_tex, q2, 0).a * 255.0)) == tag;\n"
+    "}\n"
+    "vec4 actor_rim(ivec2 q, float d) {\n"
+    "    if (rim_[16].x <= 0.0 || projection.x <= 0.0 || projection.y <= 0.0) return vec4(0.0);\n"
+    "    vec4 albedo = texelFetch(albedo_tex, q, 0);\n"
+    "    int tag = int(round(albedo.a * 255.0));\n"
+    "    if (tag < 1 || tag > 8) return vec4(0.0);\n"
+    "    vec4 slot = rim_[tag * 2 - 2];\n"
+    "    vec3 o = rim_[tag * 2 - 1].xyz;\n"
+    "    float z = d * 65536.0;\n"
+    "    if (slot.w <= 0.0 || d >= 1.0 || z < 0.5 || z + o.z < 1.0) return vec4(0.0);\n"
+    "    vec2 sp = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;\n"
+    "    vec3 p = vec3(sp.x * z / projection.x, sp.y * z / projection.y, z);\n"
+    "    vec2 step_ = projection.xy * (p.xy + o.xy) / (z + o.z) - sp;\n" /* the copy's shift on screen (game pixels) */
+    "    float len = length(step_);\n"
+    "    if (len < 1e-4) return vec4(0.0);\n"
+    "    float coverage = min(len, 1.0);\n" /* under a game pixel: a pixel's band at that share */
+    "    step_ *= max(len, 1.0) * rim_[16].z / len;\n"
+    "    float soft = clamp(rim_[16].y, 0.0, 1.0), lit = 0.0, copy_z = z + o.z;\n"
+    "    vec2 lo = vec2(rect.xy * scale), hi = vec2((rect.xy + rect.zw) * scale);\n"
+    "    for (int k = 0; k < 6; k++) {\n"
+    "        float t = 1.0 - soft * (float(k) + 0.5) / 6.0;\n"
+    "        vec2 at = (sp + step_ * t + screen_offset + vec2(rect.xy)) * vec2(scale);\n"
+    "        if (any(lessThan(at, lo)) || any(greaterThanEqual(at, hi))) { lit += 1.0; continue; }\n" /* past the picture's edge */
+    "        ivec2 q2 = ivec2(floor(at));\n"
+    "        if (rim_body(q2, tag)) continue;\n"
+    /* something drawn over the body (a menu's lines): the body goes on past it */
+    "        vec2 past = (sp + step_ * (t + 1.0) + screen_offset + vec2(rect.xy)) * vec2(scale);\n"
+    "        if (all(greaterThanEqual(past, lo)) && all(lessThan(past, hi)) && rim_body(ivec2(floor(past)), tag)) continue;\n"
+    "        float d2 = texelFetch(depth_tex, q2, 0).r * 65536.0;\n"
+    "        if (d2 < 0.5 || d2 >= 65535.5 || d2 >= copy_z - 0.5) lit += 1.0;\n" /* 2D under it, nothing, or farther than the copy */
+    "    }\n"
+    "    float share = coverage * lit / 6.0;\n"
+    "    return share > 0.0 ? vec4(albedo.rgb * slot.rgb * rim_[16].x, share) : vec4(0.0);\n"
+    "}\n"
+    "vec3 rim_over(vec3 c, vec4 rim) { return rim.a > 0.0 ? mix(c, max(c, rim.rgb), rim.a) : c; }\n"
     "void main() {\n"
     "    float d = depth_at(uv);\n"
     "    bool void_px = medium_void_pixel(d, texelFetch(shade_tex, texel(uv), 0));\n" /* the void: the room's air only up to its reach (medium.glsl) */
@@ -561,7 +596,7 @@ static const char* scaled_fragment_source =
     "        }\n"
     "        if (!ui_ && void_px) hz = void_haze(vec3(0.0), texel(uv), min(d, 1.0), reach);\n"
     "        else if (!ui_ && (gi_on & 128) != 0 && fog_density > 0.0) {\n" /* traced (ptgi.c): its GI pixel */
-    "            vec2 display = (vec2(texel(uv)) + 0.5) / float(scale) - vec2(rect.xy);\n"
+    "            vec2 display = (vec2(texel(uv)) + 0.5) / vec2(scale) - vec2(rect.xy);\n"
     "            hz = max(texelFetch(gi_extra, clamp(ivec2(display / vec2(rect.zw) * vec2(gi_size)), ivec2(0), gi_size - 1), 0).gba, vec3(0.0));\n"
     "        } else if (!ui_ && quality0.x > 0.0) hz = low_haze(vec3(0.0), world_at(texel(uv), min(d, 0.999) * 65536.0));\n"
     "        if (!ui_ && fogvol_on.x != 0) hz += fogvol_apply(vec3(0.0), texel(uv), d);\n"
@@ -575,6 +610,7 @@ static const char* scaled_fragment_source =
      * result (never darkened), above 1 for bloom when the grade pass runs
      * (post bit 32). */
     "    bool em_px = false; vec3 em = vec3(0.0);\n"
+    "    vec4 rim = actor_rim(texel(uv), d);\n" /* a character's rim light (above): over the lit surface, never darkened */
     "    if ((post & 16) != 0 && view_mode != 1) {\n"
     "        vec4 es = texelFetch(shade_tex, texel(uv), 0);\n"
     "        if (abs(es.a - 0.25) < 0.05 && d > 0.0) { em_px = true; em = es.rgb * 2.0; }\n"
@@ -585,12 +621,13 @@ static const char* scaled_fragment_source =
     "        vec4 n = texelFetch(normal_tex, q, 0);\n"
     "        if (n.a > 0.5 && d > 0.0) {\n"
     "            float z = texelFetch(depth_tex, q, 0).r * 65536.0;\n"
-    "            vec2 s = (vec2(q) + 0.5) / float(scale) - vec2(rect.xy) - screen_offset;\n"
+    "            vec2 s = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;\n"
     "            vec3 p = vec3(s.x * z / projection.x, s.y * z / projection.y, z);\n"
     "            c = menu_studio(texelFetch(albedo_tex, q, 0).rgb, smooth_normal(q, normalize(n.xyz * 2.0 - 1.0), z), p);\n"
     "            if (em_px) c = max(c, em);\n"
-    "            else if ((post & 8) == 0) c = mix(c, 1.0 - look.y * exp(-(c - look.x) / look.y), step(look.x, c));\n"
+    "            else if ((post & 8) == 0 && rim.a <= 0.0) c = mix(c, 1.0 - look.y * exp(-(c - look.x) / look.y), step(look.x, c));\n"
     "            if (any(isnan(c)) || any(isinf(c))) c = base(uv);\n"
+    "            c = rim_over(c, rim);\n"
     "            lit_done = haze_done = fogvol_done = particles_done = true;\n"
     "        }\n"
     "    }\n"
@@ -599,7 +636,7 @@ static const char* scaled_fragment_source =
     "        vec4 n = texelFetch(normal_tex, q, 0);\n"
     "        if (n.a > 0.5 && d > 0.0) {\n" /* lit 3D surface (not under UI): reconstruct its view-space position */
     "            float z = texelFetch(depth_tex, q, 0).r * 65536.0;\n"
-    "            vec2 s = (vec2(q) + 0.5) / float(scale) - vec2(rect.xy) - screen_offset;\n"
+    "            vec2 s = (vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy) - screen_offset;\n"
     "            vec3 p = vec3(s.x * z / projection.x, s.y * z / projection.y, z);\n"
     "            vec3 normal = smooth_normal(q, normalize(n.xyz * 2.0 - 1.0), z);\n"
     "            vec3 albedo = texelFetch(albedo_tex, q, 0).rgb;\n"
@@ -611,7 +648,7 @@ static const char* scaled_fragment_source =
     "            vec3 world = inverse_rotation * (p - camera_translation);\n"
     "            vec3 world_normal = normalize(normal_to_world * normal);\n"
     "            vec4 extra = vec4(1.0, 0.0, 0.0, 0.0);\n"
-    "            vec4 gi = (gi_on & 128) != 0 ? gi_at((vec2(q) + 0.5) / float(scale) - vec2(rect.xy), world, world_normal, extra) : vec4(0.0, 0.0, 0.0, 1.0);\n"
+    "            vec4 gi = (gi_on & 128) != 0 ? gi_at((vec2(q) + 0.5) / vec2(scale) - vec2(rect.xy), world, world_normal, extra) : vec4(0.0, 0.0, 0.0, 1.0);\n"
     /* gi_on 64: indirect light from the probe field (in place of the path-traced gi.rgb). */
     "            if ((gi_on & 64) != 0) gi.rgb += probe_irradiance_at(world, world_normal, normalize(world - inverse_rotation * -camera_translation));\n"
     "            float baked_vis = (gi_on & 16) != 0 ? extra.r : 1.0;\n"
@@ -657,6 +694,7 @@ static const char* scaled_fragment_source =
     "            if (view_mode == 2) { c = vertex_light * 0.5; albedo = vec3(0.5); }\n"
     "            c = c * baked * baked_vis * ao + albedo * sum;\n"
     "            if (em_px) c = max(c, em);\n"
+    "            c = rim_over(c, rim);\n"
     "            lit_done = true;\n"
     "            if (particles_on.x != 0 && view_mode == 0) {\n" /* the motes in front of it, before the fog and haze */
     "                c += particles_at(particle_keys, particle_colours, particles_on.yz, uv, d);\n"
@@ -673,12 +711,13 @@ static const char* scaled_fragment_source =
     "                haze_done = true;\n"
     "            }\n"
     /* Soft shoulder above 0.8 (post shoulder_start, _width) instead of clipping at white (lit pixels only). */
-    "            if ((post & 8) == 0 && !em_px) c = mix(c, 1.0 - look.y * exp(-(c - look.x) / look.y), step(look.x, c));\n"
+    "            if ((post & 8) == 0 && !em_px && rim.a <= 0.0) c = mix(c, 1.0 - look.y * exp(-(c - look.x) / look.y), step(look.x, c));\n"
     "            if (any(isnan(c)) || any(isinf(c))) c = base(uv);\n" /* never a black hole */
     "        }\n"
     "    }\n"
     "    bool ui = d * 65536.0 < 0.5;\n"
     "    if (em_px && !lit_done) c = max(c, em);\n" /* unlit: the raster's colour has it up to 1 */
+    "    if (!lit_done) c = rim_over(c, rim);\n"
     "    bool over = (post & 8) != 0 || (em_px && (post & 32) != 0);\n"
     "    if (ui && backdrop_mode != 0)\n" /* the menu's model view: the world behind, under the ground */
     "        c = mix(backdrop_mode == 2 ? texture(backdrop_tex, vec2(uv.x, 1.0 - uv.y)).rgb : backdrop_color.rgb,\n"
@@ -709,7 +748,8 @@ static const char* scaled_fragment_source =
     "            }\n"
     "            focus = n > 0.0 ? exp2(sum / n) : 1024.0;\n"
     "        }\n"
-    "        coc = dof_radius * clamp(aperture * (1.0 - focus / sz), -1.0, 1.0);\n"
+    "        float focus_edge = sz > focus ? max(focus, focus_far) : focus;\n"
+    "        coc = sz > focus && sz <= focus_edge ? 0.0 : dof_radius * clamp(aperture * (1.0 - focus_edge / sz), -1.0, 1.0);\n"
     "        if (coc < 0.0) coc *= near_blur;\n"
     "    }\n"
     "    if ((post & 2) != 0) {\n"
@@ -719,7 +759,7 @@ static const char* scaled_fragment_source =
     "    color = vec4(over ? max(c, vec3(0.0)) : min(c, vec3(1.0)), coc);\n"
     "}\n";
 static GLuint scaled_program;
-static GLint u_scaled_rect, u_scaled_scale, u_scaled_target, u_scaled_filtered, u_scaled_view;
+static GLint u_scaled_rect, u_scaled_target, u_scaled_filtered, u_scaled_view;
 static GLint u_gi_tex, u_gi_on, u_gi_strength, u_gi_position, u_gi_normal, u_gi_size, u_gi_extra, u_fog_density,
     u_room_lo, u_room_hi;
 extern void pc_gi_room_bounds(float lo[3], float hi[3]);
@@ -750,8 +790,7 @@ int pc_gl_view_mode; /* editor view mode (see the present shader's view_mode) */
 static GLint u_normal_tex, u_albedo_tex, u_light_count, u_light_pos, u_light_col, u_light_dir,
     u_baked, u_baked_shadow, u_baked_shadow_lights, u_projection, u_screen_offset;
 void pc_baked_shadow_params(float out[5]); /* lights.cpp */
-extern void pc_hw_gbuffer(GLuint*, GLuint*);
-extern GLuint pc_hw_shade_texture(void);
+extern void pc_hw_present_attachments(GLuint, GLuint*, GLuint*, GLuint*, GLuint*);
 #define GL_LIGHTS 64 /* the present shader's light arrays */
 extern void pc_lights_shadow_pick(int count, int* wants, int slots);
 extern int pc_lights_view(float (*)[4], float (*)[4], float (*)[4], float (*)[4], int*, float (*)[4],
@@ -912,7 +951,6 @@ static const char* smaa_edges_source = SMAA_GL_HEADER
     "uniform ivec4 rect;\n" /* the display area (VRAM pixels) */
     "uniform ivec4 info;\n" /* scale, geometric edges only */
     "#define AA_RECT rect\n"
-    "#define AA_SCALE info.x\n"
     "vec2 aa_picture(vec2 st) { return vec2(st.x, 1.0 - st.y); }\n" PC_GLSL_AA_GEOMETRY
     "void main() {\n"
     "    vec2 st = vec2(uv.x, 1.0 - uv.y);\n"
@@ -967,34 +1005,35 @@ typedef struct {
     int w, h;
 } view_target;
 static view_target chain[2], smaa_edges, smaa_weights;
+static GLint u_focus_far;
 static GLint u_scaled_show_depth, u_scaled_depth, u_post, u_focus, u_dof_radius, u_tilt, u_look, u_fog, u_fog_range;
-static GLint u_backdrop_tex, u_backdrop_color, u_backdrop_mode, u_menu_studio_on, u_menu_studio_rig;
+static GLint u_backdrop_tex, u_backdrop_color, u_backdrop_mode, u_menu_studio_on, u_menu_studio_rig, u_rim;
 /* Post effects: this present's resolved profile (post.h, post_profile.cpp). */
 static pc_post_frame post_frame;
 static GLint u_near_blur;
 extern GLuint pc_hw_depth_texture(void);
 int pc_gl_show_depth;
+int pc_studio_edges; /* the model studio is up: the supersampled picture keeps a surface's edge against the backdrop apart (scaled.frag filtered 3) */
 /* Presentation settings: filter 0 nearest, 1 bilinear, 2 supersample (default:
  * box-filters the scaled target down to the window, i.e. SSAA); aspect 0
  * native, 1 stretch, 2 integer scale. */
 int pc_gl_filter = 2, pc_gl_aspect;
-extern void pc_hw_text_overlay(int view_x, int view_y, int view_w, int view_h, int to_view);
+extern void pc_hw_text_overlay(int view_x, int view_y, int view_w, int view_h, int to_view, int depth_view);
 /* Where the game image was last drawn (window pixels, top-left origin) and
  * the native display area it shows, for the lights editor's projection. */
-int pc_gl_view[4], pc_gl_display[4];
-extern int pc_gte_widescreen;
+int pc_gl_view[4], pc_gl_display[4], pc_present_view_n;
 extern int pc_hw_perspective;
 extern void pc_overlay_init(SDL_Window*, SDL_GLContext);
 extern void pc_settings_env_override(const char* key) __attribute__((weak)); /* project_settings.cpp */
 extern void pc_overlay_frame(int, int);
 extern int pc_editor_separate(void) __attribute__((weak));
 extern void pc_editor_render(int, int) __attribute__((weak));
-extern int pc_hw_active, pc_hw_scale;
+extern int pc_hw_active, pc_hw_scale_x, pc_hw_scale;
 extern void pc_hw_init(void);
 extern GLuint pc_hw_target(void);
+extern int pc_hw_restore_held(void); /* gpu_hw.c: after a restore, until the display shows what the game drew since */
 extern void pc_hw_present_done(void);
-extern void pc_hw_supersample(int view_h, int display_h);
-extern void pc_hw_set_display(int x, int y, int w, int h);
+extern void pc_hw_set_display(const pc_present_display* display);
 extern void pc_hw_present_origin(int* x, int* y);
 
 extern SDL_Window* pc_window_create(SDL_PropertiesID props);
@@ -1010,6 +1049,17 @@ void pc_gl_shutdown(void)
     SDL_GL_DestroyContext(context);
     context = NULL;
     pc_gl_active = 0;
+}
+/* The context goes with the game to its thread (host_thread.c): released on the thread that made it, current on the one that draws. */
+void pc_gl_thread_release(void)
+{
+    if (context)
+        SDL_GL_MakeCurrent(window, NULL);
+}
+void pc_gl_thread_acquire(void)
+{
+    if (context && !SDL_GL_MakeCurrent(window, context))
+        fprintf(stderr, "[gl] the context cannot be made current on the game's thread: %s\n", SDL_GetError());
 }
 /* A window (and its context) that could not be used: no GL presentation. */
 static SDL_Window* abandon(SDL_Window* win)
@@ -1097,7 +1147,6 @@ SDL_Window* pc_gl_create_window(const char* title, int width, int height)
     if (!program || !scaled_program || !fxaa_program)
         return abandon(win);
     u_scaled_rect = gl_GetUniformLocation(scaled_program, "rect");
-    u_scaled_scale = gl_GetUniformLocation(scaled_program, "scale");
     u_scaled_target = gl_GetUniformLocation(scaled_program, "target");
     u_scaled_filtered = gl_GetUniformLocation(scaled_program, "filtered");
     u_scaled_view = gl_GetUniformLocation(scaled_program, "view");
@@ -1158,6 +1207,7 @@ SDL_Window* pc_gl_create_window(const char* title, int width, int height)
         u_shadow[i] = gl_GetUniformLocation(scaled_program, name);
     }
     u_focus = gl_GetUniformLocation(scaled_program, "focus_sz");
+    u_focus_far = gl_GetUniformLocation(scaled_program, "focus_far");
     u_dof_radius = gl_GetUniformLocation(scaled_program, "dof_radius");
     u_aperture = gl_GetUniformLocation(scaled_program, "aperture");
     u_near_blur = gl_GetUniformLocation(scaled_program, "near_blur");
@@ -1172,18 +1222,20 @@ SDL_Window* pc_gl_create_window(const char* title, int width, int height)
     u_backdrop_mode = gl_GetUniformLocation(scaled_program, "backdrop_mode");
     u_menu_studio_on = gl_GetUniformLocation(scaled_program, "menu_studio_on");
     u_menu_studio_rig = gl_GetUniformLocation(scaled_program, "menu_studio_rig");
-    u_rect = gl_GetUniformLocation(program, "rect");
-    u_vram = gl_GetUniformLocation(program, "vram");
+    u_rim = gl_GetUniformLocation(scaled_program, "rim_");
     u_rgb24 = gl_GetUniformLocation(program, "rgb24");
-    gl_GenTextures(1, &vram_texture);
-    gl_BindTexture(GL_TEXTURE_2D, vram_texture);
+    u_movie = gl_GetUniformLocation(program, "movie");
+    u_movie_crop = gl_GetUniformLocation(program, "movie_crop");
+    gl_GenTextures(1, &movie_texture);
+    gl_BindTexture(GL_TEXTURE_2D, movie_texture);
+    gl_TexImage2D(GL_TEXTURE_2D, 0, GL_RGB8, 320, 224, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
     gl_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     gl_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    gl_TexImage2D(GL_TEXTURE_2D, 0, GL_R16UI, 1024, 512, 0, GL_RED_INTEGER, GL_UNSIGNED_SHORT, NULL);
     gl_GenVertexArrays(1, &vertex_array);
     SDL_GL_SetSwapInterval(0); /* the frame loop paces to 59.94 Hz itself */
     window = win;
     SDL_GetWindowSizeInPixels(win, &window_w, &window_h);
+    pc_view_window(window_w, window_h);
     pc_gl_active = 1;
     snprintf(renderer_name, sizeof renderer_name, "%s", (const char*)gl_GetString(GL_RENDERER));
     fprintf(stderr, "[gl] %s, OpenGL %s%s\n", gl_GetString(GL_RENDERER), gl_GetString(GL_VERSION),
@@ -1196,9 +1248,9 @@ SDL_Window* pc_gl_create_window(const char* title, int width, int height)
      * pc_overlay_init) keep their widescreen / perspective_textures. */
     const char* widescreen = getenv("ROOD_WIDESCREEN");
     if (widescreen && *widescreen) {
-        pc_gte_widescreen = *widescreen == '1';
+        pc_view_set_env(widescreen);
         if (pc_settings_env_override)
-            pc_settings_env_override("widescreen"); /* not saved as the user's (project_settings.cpp) */
+            pc_settings_env_override("view_aspect"); /* not saved as the user's (project_settings.cpp) */
     }
     const char* perspective = getenv("ROOD_PERSPECTIVE");
     if (perspective && *perspective) {
@@ -1468,6 +1520,26 @@ static void brightness_draw(int view_x, int view_y)
  * consecutive images go to <path>.0000.ppm, <path>.0001.ppm, ... */
 char pc_present_capture[400];
 int pc_present_burst;
+/* The last single image's scene (RPC present_dump_scene): the recording its picture was drawn again from (0: none) and the newest one. */
+unsigned pc_present_capture_scene[2];
+extern void pc_hw_presented_scene(unsigned*, unsigned*) __attribute__((weak));
+struct present_dump_request {
+    const char* path;
+    int has_count, count;
+};
+static void present_dump_request(void* arg)
+{
+    const struct present_dump_request* request = arg;
+    if (request->has_count)
+        pc_present_burst = request->count;
+    snprintf(pc_present_capture, sizeof pc_present_capture, "%s", request->path);
+}
+void pc_present_dump_request(const char* path, int has_count, int count)
+{
+    struct present_dump_request request = { path, has_count, count };
+    pc_rt_call(present_dump_request, &request);
+}
+
 static int burst_index;
 /* Presented images so far (RPC status "presents": tests wait for a redraw
  * with it instead of sleeping). */
@@ -1591,6 +1663,8 @@ static void capture_present(void)
         unsigned char* pixels = malloc((size_t)window_w * window_h * 3);
         if (pixels) {
             gl_ReadPixels(0, 0, window_w, window_h, GL_RGB, GL_UNSIGNED_BYTE, pixels);
+            if (pc_hw_presented_scene)
+                pc_hw_presented_scene(&pc_present_capture_scene[0], &pc_present_capture_scene[1]);
             write_capture(pc_present_capture, pixels, window_w, window_h);
             free(pixels);
         }
@@ -1654,39 +1728,6 @@ static void finish_frame(void)
 /* Window margins (left, top, right, bottom, in pixels) the game image keeps
  * clear: the editor docks its panels there. */
 int pc_gl_inset[4];
-static void update_view(int* out_w, int* out_h)
-{
-    int area_x = pc_gl_inset[0], area_y = pc_gl_inset[1];
-    int area_w = window_w - pc_gl_inset[0] - pc_gl_inset[2], area_h = window_h - pc_gl_inset[1] - pc_gl_inset[3];
-    if (area_w < 64 || area_h < 48)
-        area_x = area_y = 0, area_w = window_w, area_h = window_h;
-    int view_w = area_w, view_h = area_h;
-    /* Stretch fills the window, not the editor's Game panel: a panel is any shape the user drags it to (the picture was stretched into a
-     * strip a tenth of its height), so inside one the picture keeps its aspect. */
-    int in_panel = (pc_gl_inset[0] | pc_gl_inset[1] | pc_gl_inset[2] | pc_gl_inset[3]) != 0;
-    if (pc_gl_aspect == 0 || pc_gl_aspect == 2 || in_panel) {
-        /* 4:3, or 16:9 when the GTE projects widescreen (Hor+); movie frames
-         * (24-bit display) are 4:3 pictures: pillarboxed in widescreen. */
-        int wide = pc_gte_widescreen && !pc_display_rgb24;
-        int aw = wide ? 16 : 4, ah = wide ? 9 : 3;
-        view_h = area_w * ah / aw;
-        if (view_h > area_h) {
-            view_h = area_h;
-            view_w = area_h * aw / ah;
-        }
-        int base_w = wide ? 427 : 320;
-        if (pc_gl_aspect == 2 && view_w >= base_w && view_h >= 240) {
-            int n = view_w / base_w < view_h / 240 ? view_w / base_w : view_h / 240;
-            view_w = base_w * n;
-            view_h = 240 * n;
-        }
-    }
-    pc_gl_view[0] = area_x + (area_w - view_w) / 2;
-    pc_gl_view[1] = area_y + (area_h - view_h) / 2; /* top-left origin */
-    pc_gl_view[2] = view_w;
-    pc_gl_view[3] = view_h;
-    *out_w = view_w, *out_h = view_h;
-}
 
 /* Draw the display area (x, y, w, h in VRAM) letterboxed at 4:3. */
 /* The GL_RENDERER string (lighting quality: integrated GPU detection). */
@@ -1802,9 +1843,19 @@ static void gpu_timer(int begin)
     next = (next + 1) & 3;
 }
 
-void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
+
+void pc_gl_present(const pc_present_display* display)
 {
+    int at[4]; /* (where the display lies in the target) */
+    pc_present_display_place(display, at);
+    int x = at[0], y = at[1], w = at[2], h = at[3];
     static int last[4];
+    int area[4];
+    pc_view_area(window_w, window_h, pc_gl_inset, area);
+    pc_view_window(area[2], area[3]);
+    const pc_view_picture picture = pc_view_picture_for(pc_display_movie, pc_movie_scale);
+    const int view_n = pc_view_n();
+    float crop[2];
     pc_lighting_sync(); /* lighting quality: first-run preset, Custom on changes */
     if (getenv("ROOD_GL_DEBUG") && (last[0] != x || last[1] != y || last[2] != w || last[3] != h)) {
         fprintf(stderr, "[gl] display %d,%d %dx%d\n", x, y, w, h);
@@ -1812,8 +1863,7 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
     }
     /* Editor view (F2): our own render of the captured room replaces the game's. */
     if (pc_editor_separate && pc_editor_separate()) {
-        int view_w, view_h;
-        update_view(&view_w, &view_h); /* the window may have been resized meanwhile */
+        pc_present_view_n = pc_view_place_picture(area, pc_gl_inset, pc_gl_aspect, view_n, picture, pc_gl_view, crop);
         if (pc_hw_active)
             pc_hw_target();
         pc_hw_present_done();
@@ -1825,20 +1875,26 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
         return;
     }
     if (pc_hw_active && w > 0 && h > 0) { /* supersampling: the internal resolution the view needs */
-        int view_w, view_h;
-        update_view(&view_w, &view_h);
-        pc_hw_supersample(view_h, h);
+        pc_present_view_n = pc_view_place_picture(area, pc_gl_inset, pc_gl_aspect, view_n, picture, pc_gl_view, crop);
+        const int view_w = pc_gl_view[2], view_h = pc_gl_view[3];
+        pc_hw_supersample((pc_view_sampling){ view_w, view_h, w, h, pc_view_square, pc_aa_ssaa });
     }
     /* Finish the hardware target first: its flush sets its own viewport. */
     if (pc_hw_active)
-        pc_hw_set_display(x, y, w, h);
+        pc_hw_set_display(display);
     GLuint target = pc_hw_active ? pc_hw_target() : 0;
+    if (pc_hw_active && pc_hw_restore_held()) { /* after a restore: no swap, the window keeps the image it presented last */
+        pc_hw_present_done();
+        return;
+    }
+    GLuint depth = 0, normal = 0, albedo = 0, shade = 0;
+    if (target)
+        pc_hw_present_attachments(target, &depth, &normal, &albedo, &shade);
     pc_post_frame_get(&post_frame); /* the post profile for this present */
     /* The grade pass's programs, made now (not between the present shader's uniforms). */
     int grade_ready = post_frame.grade && pc_hw_active && post_ready();
-    /* 24-bit display (movie frames from the MDEC): the scaled target only
-     * holds 15-bit pixels, so present native VRAM. */
-    if (pc_display_rgb24)
+    /* The intro movie's picture is its own texture: the scaled target does not hold it, so present the native path. */
+    if (picture != PC_VIEW_GAME)
         target = 0;
     /* An interpolated frame may come from another area of the target (the
      * off-screen buffer the game shows next). */
@@ -1848,14 +1904,14 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
     gl_ClearColor(0, 0, 0, 1);
     gl_Clear(GL_COLOR_BUFFER_BIT);
     if (w > 0 && h > 0 && !(&pc_display_masked && pc_display_masked)) { /* SetDispMask(0): black */
-        int view_w, view_h;
-        update_view(&view_w, &view_h);
+        pc_present_view_n = pc_view_place_picture(area, pc_gl_inset, pc_gl_aspect, view_n, picture, pc_gl_view, crop);
+        const int view_w = pc_gl_view[2], view_h = pc_gl_view[3];
         gl_Viewport(pc_gl_view[0], window_h - pc_gl_view[1] - view_h, view_w, view_h);
         pc_gl_display[0] = x, pc_gl_display[1] = y, pc_gl_display[2] = w, pc_gl_display[3] = h;
         /* The lit image: view-sized, or with supersampling the display area at the internal resolution. */
         int lit_w = view_w, lit_h = view_h, ssaa = 0;
-        if (target && pc_aa_ssaa > 1.0f && w * pc_hw_scale > view_w && h * pc_hw_scale > view_h && downsample_ready())
-            ssaa = 1, lit_w = w * pc_hw_scale, lit_h = h * pc_hw_scale;
+        if (target && pc_aa_ssaa > 1.0f && w * pc_hw_scale_x > view_w && h * pc_hw_scale > view_h && downsample_ready())
+            ssaa = 1, lit_w = w * pc_hw_scale_x, lit_h = h * pc_hw_scale;
         /* Settings brightness: one more stage (below); set up before this frame binds its programs and textures. */
         brightness_stage = brightness_on(view_w, view_h);
         gl_ActiveTexture(GL_TEXTURE0);
@@ -1879,15 +1935,19 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
             gl_UseProgram(scaled_program);
             gl_Uniform1i(u_scaled_target, 0);
             gl_Uniform4i(u_scaled_rect, x, y, w, h);
-            gl_Uniform1i(u_scaled_scale, pc_hw_scale);
             gl_Uniform1i(u_scaled_filtered, pc_gl_filter);
             gl_Uniform2f(u_scaled_view, (float)lit_w, (float)lit_h);
             gl_Uniform1i(u_scaled_show_depth, pc_gl_show_depth);
+            float rim[PC_ACTOR_RIM_SLOTS * 2 + 1][4] = { { 0 } }; /* the rims drawn into the target (actor_rim.c) */
+            if (!pc_gl_show_depth)
+                pc_actor_rim_slots((float(*)[2][4])rim, rim[PC_ACTOR_RIM_SLOTS * 2]);
+            gl_Uniform4fv(u_rim, PC_ACTOR_RIM_SLOTS * 2 + 1, &rim[0][0]);
             const pc_post_frame* pf = &post_frame;
             /* 8: HDR out, when the grade pass (below) runs and tone maps (post.h hdr). */
             gl_Uniform1i(u_post, pf->flags | (pf->hdr && !pc_gl_show_depth && grade_ready ? 8 : 0)
                     | (pc_emissive_active() ? 16 : 0) | (!pc_gl_show_depth && grade_ready ? 32 : 0));
             gl_Uniform1f(u_focus, pf->focus_sz);
+            gl_Uniform1f(u_focus_far, pf->focus_far);
             gl_Uniform1f(u_dof_radius, pf->dof_radius * lit_h / 720.0f);
             gl_Uniform1f(u_aperture, pf->aperture);
             gl_Uniform1f(u_near_blur, pf->near_blur);
@@ -1936,7 +1996,7 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
                         gl_UniformMatrix3fv(u_normal_to_world, 1, GL_FALSE, transpose);
                         gl_Uniform3f(u_camera_translation, t[0], t[1], t[2]);
                     }
-                    gl_Uniform3f(u_projection, h * (pc_gte_widescreen ? 0.75f : 1.0f), h, 0);
+                    gl_Uniform3f(u_projection, h * pc_view_k(pc_view_n()), h, 0);
                     gl_Uniform2f(u_screen_offset, ox, oy);
                 }
                 gl_Uniform1i(u_light_count, count);
@@ -2059,8 +2119,6 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
                     gl_Uniform3f(u_room_hi, hi[0], hi[1], hi[2]);
                 }
                 gl_Uniform1f(u_gi_strength, pc_gi_strength);
-                GLuint normal, albedo;
-                pc_hw_gbuffer(&normal, &albedo);
                 gl_ActiveTexture(GL_TEXTURE2);
                 gl_BindTexture(GL_TEXTURE_2D, normal);
                 gl_Uniform1i(u_normal_tex, 2);
@@ -2068,13 +2126,13 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
                 gl_BindTexture(GL_TEXTURE_2D, albedo);
                 gl_Uniform1i(u_albedo_tex, 3);
                 gl_ActiveTexture(GL_TEXTURE12);
-                gl_BindTexture(GL_TEXTURE_2D, pc_hw_shade_texture());
+                gl_BindTexture(GL_TEXTURE_2D, shade);
                 gl_Uniform1i(u_shade_tex, 12);
                 gl_Uniform1i(u_view_mode, pc_gl_view_mode);
                 gl_ActiveTexture(GL_TEXTURE0);
             }
             gl_ActiveTexture(GL_TEXTURE1);
-            gl_BindTexture(GL_TEXTURE_2D, pc_hw_depth_texture());
+            gl_BindTexture(GL_TEXTURE_2D, depth);
             gl_Uniform1i(u_scaled_depth, 1);
             if (particles_units) {
                 particles_bind(particles_on, particle_keys, w, h, particle_colours, particle_count);
@@ -2084,17 +2142,25 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
             gl_Uniform4i(u_particles_on, particles_on, w, h, 0);
             /* The shade target also marks emissive texels (post bit 16), lit or not. */
             gl_ActiveTexture(GL_TEXTURE12);
-            gl_BindTexture(GL_TEXTURE_2D, pc_hw_shade_texture());
+            gl_BindTexture(GL_TEXTURE_2D, shade);
             gl_Uniform1i(u_shade_tex, 12);
             gl_ActiveTexture(GL_TEXTURE0);
         } else {
-            gl_BindTexture(GL_TEXTURE_2D, vram_texture);
-            gl_PixelStorei(GL_UNPACK_ALIGNMENT, 2);
-            gl_TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, 512, GL_RED_INTEGER, GL_UNSIGNED_SHORT, vram);
+            const unsigned char* movie_picture = picture != PC_VIEW_GAME ? pc_movie_picture() : NULL;
             gl_UseProgram(program);
-            gl_Uniform1i(u_vram, 0);
-            gl_Uniform4i(u_rect, x, y, w, h);
-            gl_Uniform1i(u_rgb24, pc_display_rgb24);
+            gl_Uniform1i(u_rgb24, movie_picture != NULL);
+            if (movie_picture) {
+                gl_ActiveTexture(GL_TEXTURE1);
+                gl_BindTexture(GL_TEXTURE_2D, movie_texture);
+                gl_PixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                gl_TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 320, 224, GL_RGB, GL_UNSIGNED_BYTE, movie_picture);
+                GLint filter = pc_movie_filter ? GL_LINEAR : GL_NEAREST;
+                gl_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+                gl_TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+                gl_Uniform1i(u_movie, 1);
+                gl_Uniform2f(u_movie_crop, crop[0], crop[1]);
+                gl_ActiveTexture(GL_TEXTURE0);
+            }
         }
         /* The post chain (antialias.h): the lit image -> [FXAA | SMAA] -> [depth of field blur] ->
          * [supersampling's downsample] -> the window. */
@@ -2144,9 +2210,7 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
             gl_Uniform4fv(u_smaa_metrics[0], 1, metrics);
             gl_Uniform4i(u_smaa_rect, x, y, w, h);
             gl_Uniform4i(u_smaa_info, pc_hw_scale, pc_aa_geometry_edges && !pc_gl_show_depth, 0, 0);
-            GLuint normal, albedo;
-            pc_hw_gbuffer(&normal, &albedo);
-            GLuint inputs[3] = { source, pc_hw_depth_texture(), normal };
+            GLuint inputs[3] = { source, depth, normal };
             for (int i = 2; i >= 0; i--) {
                 gl_ActiveTexture(GL_TEXTURE0 + i);
                 gl_BindTexture(GL_TEXTURE_2D, inputs[i]);
@@ -2206,7 +2270,8 @@ void pc_gl_present(const uint16_t* vram, int x, int y, int w, int h)
                 gl_Viewport(0, 0, view_w, view_h);
             else
                 gl_Viewport(view_x, view_y, view_w, view_h);
-            pc_hw_text_overlay(view_x, view_y, view_w, view_h, brightness_stage);
+            if (pc_gl_show_depth || !pc_fog_volume_debug) /* (the fog volumes' debug view: the held text is 2D, nothing there, as vk_present.c) */
+                pc_hw_text_overlay(view_x, view_y, view_w, view_h, brightness_stage, pc_gl_show_depth);
         }
         if (brightness_stage) { /* settings brightness (above) */
             stage_begin(++stage, stages, lit_w, lit_h, view_x, view_y, view_w, view_h);

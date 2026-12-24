@@ -10,12 +10,12 @@
  *      toward the aim over 10 or 20 vsyncs, the cast sound, the event flags
  *      0xB7 / 0xB9, the effect's request, an art's weapon or armour data, the HUD
  *      out, the name window if the Information option is on) and sets 5;
- *   5  func_80078748 holds: until the name window has been up for its 120
- *      ticks (func_800CB45C, 2 s), the cast animation's loop boundary, the
- *      object data queue (slot 0) and the effect's files (func_800CEEBC),
- *      then func_800704B0 sets 6;
- *   6  vs_battle_startReadyActionAnimation waits for the cast flash (D_800F1868 & 2), then
- *      vs_battle_startActionAnimation releases (7): the name window closed (func_800CB50C),
+ *   5  vs_battle_waitForActionEffectReady holds: until the name window has been up for its 120
+ *      ticks (vs_menu_pollSceneMessage, 2 s), the cast animation's loop boundary, the
+ *      object data queue (slot 0) and the effect's files (vs_effects_canStartTrack),
+ *      then vs_battle_advanceActionEffectPhase sets 6;
+ *   6  vs_battle_startReadyActionAnimation waits for the cast flash (vs_effects_effectBusyFlags & 2), then
+ *      vs_battle_startActionAnimation releases (7): the name window closed (vs_menu_closeSceneMessage),
  *      and vs_effects_startEffectTrack spawns the effect, whose script applies the hits.
  * Skip (pc_charge_skip, called where the game runs phase 5) takes out the
  * hold and only that: phase 4 runs as it is (the camera moves to the caster
@@ -28,7 +28,7 @@
  * at that release, a flash: it is kept up past it instead (pc_charge_skip_hold
  * at the release, pc_charge_skip_name every frame) until it has been shown for
  * qol_skip_charging_name seconds, never longer than the original's own 120
- * ticks, and closed the game's way (func_800CB50C). Whether a vsync skips is
+ * ticks, and closed the game's way (vs_menu_closeSceneMessage). Whether a vsync skips is
  * decided from the game's state every time (pc_charge_skip_state); only the
  * held window and the hold's start are kept between vsyncs.
  *
@@ -65,25 +65,22 @@ static unsigned charge_skip_from __attribute__((used));
 /* The effect's files loaded now (RPC skip_charging pump, on by default).
  * The loader (5BF94.c vs_effects_updatePrimaryEffects: states 6 purge, 2 textures, 8 code,
  * 3 data, then 5 ready) takes one step a game frame, and each file it asks
- * for comes from the CD queue over the next two vertical blanks: about 20
- * frames, though the host reads the disc at once. Here its steps run back
- * to back, each file read when asked for (main.c pc_cd_queue_load, its own
- * queue slot vs_effects_resourceReadSlot only), until it is ready: the same steps in the
- * same order, without the frames between. */
+ * for is read when asked for (main.c vs_main_cdEnqueue). Here its steps run
+ * back to back until it is ready: the same steps in the same order, without
+ * the frames between. */
 int pc_charge_skip_pump = 1;
 int pc_charge_skip_pumped; /* loader steps run so last time (RPC diagnostics) */
 extern u_int vs_effects_primaryPhase;
 extern vs_main_CdQueueSlot* vs_effects_resourceReadSlot;
 int vs_effects_updatePrimaryEffects(void);
 void vs_effects_selectEffectResourceContext(int);
-int pc_cd_queue_load(vs_main_CdQueueSlot* slot); /* main.c */
 /* Called where the game runs _cameraMode `phase` of the action state; 1:
  * done here (the game's own step is not run). Phase 4, the camera's move
  * to the caster and the cast's start, is the game's own. */
 /* The name window kept up past a skipped wind-up's release (settings
  * qol_skip_charging_name, seconds shown at least; 0: closed at the release
  * as the original does). vs_menu_sceneNotificationBuffer is its text (vs_battle_displaySceneMessage
- * allocates it, func_800CB50C dismisses text box 7 and frees it). */
+ * allocates it, vs_menu_closeSceneMessage dismisses text box 7 and frees it). */
 extern float pc_qol_skip_charging_name; /* project_settings.cpp */
 extern int* vs_menu_sceneNotificationBuffer;
 extern char vs_menu_sceneNotificationTimer;
@@ -103,14 +100,14 @@ static int charge_skip_held_vsyncs __attribute__((used));   /* how long it stays
 /* Test aids (RPC skip_charging; charge_skip.c). The view and the caster's
  * facing at the release's first vsync: lookAt xyz, position xyz, the
  * camera's distance and yaw, the facing. */
-/* BATTLE's state (D_800F196C), its camera mode and in the action state the
+/* BATTLE's state (vs_battle_execMode), its camera mode and in the action state the
  * actor and action, for the random number pin and the actions' log. */
 /* The random numbers (main.c vs_main_getRand) from `seed`, as _initRand
  * seeds them at boot. */
 extern int randArr[97];
 extern int randIndex;
 /* Diagnostics (RPC skip_charging trace): this vsync's _cameraMode, the effect
- * loader's state, object slot 0 in use, D_800F1868 and the background
+ * loader's state, object slot 0 in use, vs_effects_effectBusyFlags and the background
  * effects' ids and kinds. */
 extern u_int vs_effects_primaryPhase;
 extern vs_effects_EffectInstance* vs_effects_secondaryInstances;

@@ -1,20 +1,27 @@
+#include "D4.h"
+#include "pc/src/fixed_angle.h"
 #include "common.h"
 #include "pc/src/game/SLUS_010.40/main.h"
 #include "pc/src/game/SLUS_010.40/31724.h"
 #include "pc/src/game/SLUS_010.40/32154.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
 #include "gpu.h"
 #include "texture_t.h"
 #include "scratch.h"
 #define PC_LEAF_TABLE 0 /* (the frame is items alone: the leaves' items are placed in no table: menufLeaf.h) */
 #include "pc/src/draw_items.h"
+#include "pc/src/hud/ui_damage.h"
 #include "pc/src/widescreen.h"
 #include "pc/src/gte_value.h"
-#include <libapi.h>
 #include <libetc.h>
 #include <memory.h>
 #include <stdio.h>
 #include <abs.h>
+
+extern void pc_unimplemented(const char*) __attribute__((noreturn));
+extern int vs_main_beginGametimeFieldWait(int);
+extern void vs_main_endGametimeFieldWait(void);
 
 typedef struct _creditsElement {
     void (*renderer)(struct _creditsElement*);
@@ -25,44 +32,44 @@ typedef struct _creditsElement {
     u_short width;
     int x;
     int y;
-    int unk18;
-    int unk1C;
-    int unk20;
-    int unk24;
-    int unk28;
-    int unk2C;
+    int reserved18;
+    int reserved1C;
+    int reserved20;
+    int reserved24;
+    int reserved28;
+    int reserved2C;
 } _creditsElement;
 
 typedef struct {
-    int unk0;
+    int dmaTag;
     u_char vertexZeroRed;
     u_char vertexZeroGreen;
     u_char vertexZeroBlue;
-    u_char unk7;
+    u_char command;
     short vertexZeroX;
     short vertexZeroY;
-    short unkC;
-    short unkE;
+    short vertexZeroUv;
+    short palette;
     u_char vertexOneRed;
     u_char vertexOneGreen;
     u_char vertexOneBlue;
-    u_char unk13;
+    u_char pad13;
     short vertexOneX;
     short vertexOneY;
-    short unk18;
-    short unk1A;
+    short vertexOneUv;
+    short texturePage;
     u_char vertexTwoRed;
     u_char vertexTwoGreen;
     u_char vertexTwoBlue;
-    u_char unk1F;
+    u_char pad1F;
     short vertexTwoX;
     short vertexTwoY;
-    short unk24;
-    short unk26;
+    short vertexTwoUv;
+    short pad26;
     u_char vertexThreeRed;
     u_char vertexThreeGreen;
     u_char vertexThreeBlue;
-    u_char unk2B;
+    u_char pad2B;
     short vertexThreeX;
     short vertexThreeY;
 } vs_ending_CreditsTexturedGradientQuadView;
@@ -74,10 +81,10 @@ typedef struct {
 } vs_ending_CreditsTimImageBlockHeader;
 
 typedef struct {
-    u_char unk0;
-    u_char unk1;
-    u_char unk2;
-    u_char unk3;
+    u_char identifier;
+    u_char reserved01;
+    u_char reserved02;
+    u_char reserved03;
     int mode;
     vs_ending_CreditsTimImageBlockHeader firstBlock;
 } vs_ending_CreditsTimHeader;
@@ -93,8 +100,7 @@ void _renderPhantomPain(_creditsElement* arg0);
 void _renderVagrantStory(_creditsElement* arg0);
 void _renderText(_creditsElement* arg0);
 static void vs_ending_creditsStartMusic(void);
-static void _setDrawEnv(DRAWENV*);
-static void vs_ending_creditsRunFrames(void);
+static void _renderCreditsFrame(void);
 static void vs_ending_creditsUploadTexture(vs_ending_CreditsTimHeader*);
 static void _resetElements(void);
 static int _renderElements(void);
@@ -102,13 +108,12 @@ static _creditsElement* _addRenderer(void (*arg0)(_creditsElement*));
 static void _parseCreditsScript(void);
 static void vs_ending_creditsQueueIllustrationDecode(vs_ending_CreditsTimHeader* arg0, void* arg1);
 int vs_ending_creditsDecodeIllustrationStep(void);
-static int _drawScreen(void);
+static void _showDrawnFrame(void);
 static void vs_ending_creditsAllocateRenderBuffers(void);
 static int _ease(short mode, short currentStep, short totalSteps);
 static void _updateClearGameStats(void);
 static void _beginFrame(void);
 static void _checkStreamXaEnd(void);
-static void vs_ending_showClearResults(void);
 static int vs_ending_loadClearResultsStep(void);
 static int _renderCongratulationsScreen(void);
 void vs_ending_drawRankBackground(int);
@@ -155,23 +160,23 @@ static inline unsigned pc_phantom_pain_ripple(int i, int j)
 #endif
 extern u_char vs_ending_creditsScriptBytes[];
 extern u_char _glyphWidths[];
-extern vs_ending_CreditsTimHeader D_8007005C;
-extern vs_ending_CreditsTimHeader D_8007709C;
-extern vs_ending_CreditsTimHeader D_80088ABC;
-extern vs_ending_CreditsTimHeader D_8009A4DC;
-extern vs_ending_CreditsTimHeader D_800ABEFC;
-extern vs_ending_CreditsTimHeader D_800BD91C;
-extern vs_ending_CreditsTimHeader D_800CF33C;
-extern vs_ending_CreditsTimHeader D_800D7F7C;
-extern vs_ending_CreditsTimHeader D_800D837C;
-extern vs_ending_CreditsTimHeader D_800D975C;
-extern vs_ending_CreditsTimHeader D_800DB09C;
-extern vs_ending_CreditsTimHeader D_800DB26C;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture01;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture08;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture09;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture10;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture11;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture12;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture02;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture03;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture05;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture04;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture06;
+extern vs_ending_CreditsTimHeader vs_ending_creditsStartupTexture07;
 extern int _countableRooms[];
 extern u_char vs_ending_creditsIllustrationDecodePhase;
 extern vs_ending_CreditsTimHeader* vs_ending_creditsIllustrationTimWorkspace;
 extern u_short _illustrationTimers[];
-extern int _illustLbas[];
+extern int _illustAssets[];
 extern int _illustSizes[];
 extern _texture_t _disMap[];
 extern u_char vs_ending_rankHeadingWidth;
@@ -284,7 +289,7 @@ extern u_char vs_ending_creditsDecodeFillByteOne;
 extern u_short vs_ending_creditsDecodeRunLength;
 extern u_short vs_ending_creditsDecodeBackreferenceOffset;
 
-int func_800688D4(int angle)
+int vs_ending_creditsRippleSin(int angle)
 {
     const u_char* value = (const u_char*)_trig_table;
     int quadrant, test, index;
@@ -382,7 +387,7 @@ void _renderPhantomPain(_creditsElement* element)
     vs_ending_creditsRipplePhaseAngle += 200;
     scale = (_ease(3, 90 - vs_ending_creditsRippleScaleFrame, 90) * 65) >> 10;
 
-    RotMatrix_gte(&rot, &matrix);
+    vs_core_mathRotationXYZ(&rot, &matrix);
     matrix.t[0] = matrix.t[1] = 0;
     matrix.t[2] = 512;
     view = vs_gte_view_of(&matrix, vs_gte_screen_current());
@@ -394,15 +399,15 @@ void _renderPhantomPain(_creditsElement* element)
             vertices[0].vy = vertices[1].vy = i * 4 - 8;
             vertices[2].vy = vertices[3].vy = (i + 1) * 4 - 8;
             vertices[0].vz =
-                (func_800688D4(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i, j) * 400) * scale) >> 12;
+                (vs_ending_creditsRippleSin(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i, j) * 400) * scale) >> 12;
             vertices[1].vz =
-                (func_800688D4(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i, j + 1) * 400) * scale)
+                (vs_ending_creditsRippleSin(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i, j + 1) * 400) * scale)
                 >> 12;
             vertices[2].vz =
-                (func_800688D4(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i + 1, j) * 400) * scale)
+                (vs_ending_creditsRippleSin(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i + 1, j) * 400) * scale)
                 >> 12;
             vertices[3].vz =
-                (func_800688D4(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i + 1, j + 1) * 400)
+                (vs_ending_creditsRippleSin(vs_ending_creditsRipplePhaseAngle + _phantomPainRsqrt(i + 1, j + 1) * 400)
                     * scale)
                 >> 12;
 
@@ -697,14 +702,13 @@ static void _renderllustration(_creditsElement* element)
         break;
     }
 
-    /* The picture is the 4:3 screen's: centred in 16:9 at its own proportions (placed by this anchor, not left to
-     * pc_hw_set_bounds' guess of a full-screen picture: it spread the two halves over the view and the 4:3 box cropped them). */
+    /* Both halves share the same centered placement and keep their source proportions. */
     int pcPicture = pc_frame_count();
     pc_frame_sprite(4, 0, 0, 0xA0, 0xE0, 0, 0, PC_GREY(vs_ending_creditsIllustrationBrightness),
         getClut(0, vs_ending_creditsIllustrationPaletteY), PC_ITEM_MODE(getTPage(1, 2, vs_ending_creditsIllustrationTexturePageX, 256)), PC_ITEM_SEMI);
     pc_frame_sprite(4, 0xA0, 0, 0xA0, 0xE0, 0x20, 0, PC_GREY(vs_ending_creditsIllustrationBrightness),
         getClut(0, vs_ending_creditsIllustrationPaletteY), PC_ITEM_MODE(getTPage(1, 2, vs_ending_creditsIllustrationTexturePageX + 64, 256)), PC_ITEM_SEMI);
-    pc_frame_anchor(pcPicture, pc_frame_count(), PC_ANCHOR_CENTRE | PC_ANCHOR_EXACT);
+    pc_frame_view_layer(pcPicture, PC_LAYER_CENTERED_IMAGE);
 }
 
 static int _creditsStrWidth(u_char* str)
@@ -869,11 +873,21 @@ static void _renderBackground(_creditsElement* arg0 __attribute__((unused)))
     int subtract = PC_ITEM_MODE(getTPage(clut8Bit, semiTransparencySubtract, 0, 0));
     pc_item* poly;
 
+    int first = pc_frame_count();
     pc_frame_sprite(0x7FF, 0, 10, 256, 204, 0, 10, PC_GREY(vs_ending_creditsBackgroundBrightness),
         getClut(780, 255), PC_ITEM_MODE(getTPage(clut4Bit, semiTransparencyFull, 768, 0)), 0);
     pc_frame_sprite(0x7FF, 256, 10, 64, 204, 0, 10, PC_GREY(vs_ending_creditsBackgroundBrightness),
         getClut(780, 255), PC_ITEM_MODE(getTPage(clut4Bit, semiTransparencyFull, 832, 0)), 0);
 
+    pc_frame_screen_art(first, pc_frame_count(), PC_UI_ART_CREDITS_BACKGROUND,
+        vs_ending_creditsBackgroundBrightness, 0, 0);
+#ifdef ROOD_PC
+    if (pc_view_n()) {
+        pc_item* matte = pc_frame_add(PC_ITEM_BACKGROUND, 0x7FF);
+        if (matte != NULL)
+            matte->verts = PC_VIEW_BACKGROUND_SIDE_MATTE;
+    }
+#endif
     poly = pc_frame_add(PC_ITEM_POLY, 2);
     if (poly != NULL) {
         poly->verts = 4;
@@ -950,59 +964,63 @@ static void vs_ending_creditsFadeOutForSkip(_creditsElement* element)
     }
 
     level = (_ease(easeModeEaseOut, element->currentStep, 128) * 255) >> 0xC;
+    int first = pc_frame_count();
     pc_frame_tile(0, 0, 0, 320, 240, PC_GREY(level),
         PC_ITEM_MODE(getTPage(clut4Bit, semiTransparencySubtract, 0, 0)), PC_ITEM_SEMI);
+    pc_screen_fade(first, level, 0, 1); /* (the layer: the renderer draws it at each image's own level) */
 }
 
-void vs_ending_exec(void)
+enum endingPhase {
+    endingBegin,
+    endingQueueIllustration,
+    endingReadIllustration,
+    endingCredits,
+    endingShowCredits,
+    endingLoadResults,
+    endingShowLoadingResults,
+    endingRenderResults,
+    endingPrepareResults,
+    endingShowResults
+};
+
+static enum endingPhase _endingPhase;
+static short _illustration;
+static vs_main_CdQueueSlot* _illustrationSlot;
+static int _endingFieldsRemaining;
+static int _resultsStepComplete;
+
+static void _startEnding(void)
 {
-    vs_main_CdFile file;
-    short i;
-    vs_main_CdQueueSlot* slot;
-
     vs_ending_creditsAllocateRenderBuffers();
-    SetGeomOffset(0xA0, 0x70);
-    SetGeomScreen(0x200);
-    _setDrawEnv(vs_main_drawEnv);
-    _setDrawEnv(&vs_main_drawEnv[1]);
+    vs_gte_set_projection_origin(0xA0, 0x70);
+    vs_gte_set_projection_distance(0x200);
+    vs_main_frames[0].tpage = 0x20; /* (the credits draw into another page than the frame buffers' default) */
+    vs_main_frames[1].tpage = 0x20;
 
-    vs_main_dispEnv[1].isinter = 0;
-    vs_main_dispEnv[0].isinter = 0;
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture01);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture02);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture03);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture04);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture05);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture06);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture07);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture08);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture09);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture10);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture11);
+    vs_ending_creditsUploadTexture(&vs_ending_creditsStartupTexture12);
+    _illustration = 5;
+    _endingPhase = endingQueueIllustration;
+}
 
-    vs_ending_creditsUploadTexture(&D_8007005C);
-    vs_ending_creditsUploadTexture(&D_800CF33C);
-    vs_ending_creditsUploadTexture(&D_800D7F7C);
-    vs_ending_creditsUploadTexture(&D_800D975C);
-    vs_ending_creditsUploadTexture(&D_800D837C);
-    vs_ending_creditsUploadTexture(&D_800DB09C);
-    vs_ending_creditsUploadTexture(&D_800DB26C);
-    vs_ending_creditsUploadTexture(&D_8007709C);
-    vs_ending_creditsUploadTexture(&D_80088ABC);
-    vs_ending_creditsUploadTexture(&D_8009A4DC);
-    vs_ending_creditsUploadTexture(&D_800ABEFC);
-    vs_ending_creditsUploadTexture(&D_800BD91C);
-
-    for (i = 5; i < 16; ++i) {
-        file.lba = _illustLbas[i - 5];
-        file.size = _illustSizes[i - 5];
-        vs_ending_creditsIllustrationResources[i] = vs_main_allocHeapR(file.size);
-        slot = vs_main_allocateCdQueueSlot(&file);
-        vs_main_cdEnqueuePriority(slot, vs_ending_creditsIllustrationResources[i]);
-
-        do {
-            vs_main_gametimeUpdate(0);
-        } while (slot->state != 4);
-
-        vs_main_freeCdQueueSlot(slot);
-    }
-
+static void _startCredits(void)
+{
     vs_ending_creditsBackgroundBrightness = 0;
     _skipInvoked = 0;
 
     _resetElements();
     _addRenderer(_renderBackground);
-    DrawSync(0);
-    SetDispMask(1);
+    vs_main_setDisplayOn(1);
 
     _creditsBytestreamHead = vs_ending_creditsScriptBytes;
     _scrollSpeed = -128;
@@ -1012,49 +1030,118 @@ void vs_ending_exec(void)
     vs_ending_creditsIsBackgroundFading = 1;
 
     vs_ending_creditsStartMusic();
-    vs_ending_creditsRunFrames();
-    vs_main_checkStreamXaEnd();
-    SetDispMask(0);
+    _endingPhase = endingCredits;
+}
 
-    for (i = 5; i < 16; ++i) {
+static void _finishCredits(void)
+{
+    vs_main_checkStreamXaEnd();
+    vs_main_setDisplayOn(0);
+    for (short i = 5; i < 16; ++i) {
         vs_main_freeHeapR(vs_ending_creditsIllustrationResources[i]);
     }
-
     _checkStreamXaEnd();
     _updateClearGameStats();
-    vs_ending_showClearResults();
+    _submenuState = 0;
+    vs_main_setDisplayOn(1);
+    _endingPhase = endingLoadResults;
 }
 
-static void _setDrawEnv(DRAWENV* drawenv)
+static void _finishFrameAfter(enum endingPhase next)
 {
-    drawenv->isbg = 1;
-    drawenv->dtd = 0;
-    drawenv->dfe = 0;
-    drawenv->b0 = 0;
-    drawenv->g0 = 0;
-    drawenv->r0 = 0;
-    drawenv->tpage = 0x20;
+    vs_main_frameBuf = vs_main_frameBuf == 0;
+    _endingFieldsRemaining = vs_main_beginGametimeFieldWait(0);
+    _endingPhase = next;
 }
 
-static void vs_ending_creditsRunFrames(void)
+int vs_ending_exec(void)
 {
-    while (vs_ending_creditsHasFinished == 0) {
-
-        vs_ending_creditsDecodeBudgetStartTick = VSync(1);
-
-        _beginFrame();
-        _parseCreditsScript();
-        _renderElements();
-        vs_ending_creditsDecodeIllustrationStep();
-
-        if ((vs_main_buttonsPressed.all & PADstart) && (_skipInvoked == 0)) {
-            _addRenderer(vs_ending_creditsFadeOutForSkip);
-            _skipInvoked = 1;
+    for (;;) {
+        if (_endingFieldsRemaining > 0) {
+            --_endingFieldsRemaining;
+            return 1;
         }
 
-        _drawScreen();
+        switch (_endingPhase) {
+        case endingBegin:
+            _startEnding();
+            break;
+        case endingQueueIllustration:
+            vs_ending_creditsIllustrationResources[_illustration] = vs_main_allocHeapR(_illustSizes[_illustration - 5]);
+            _illustrationSlot = vs_main_allocateAssetSlot(_illustAssets[_illustration - 5], _illustSizes[_illustration - 5]);
+            vs_main_cdEnqueuePriority(_illustrationSlot, vs_ending_creditsIllustrationResources[_illustration]);
+            _endingFieldsRemaining = vs_main_beginGametimeFieldWait(0);
+            _endingPhase = endingReadIllustration;
+            break;
+        case endingReadIllustration:
+            vs_main_endGametimeFieldWait();
+            if (_illustrationSlot->state != 4) {
+                _endingFieldsRemaining = vs_main_beginGametimeFieldWait(0);
+                break;
+            }
+            vs_main_freeCdQueueSlot(_illustrationSlot);
+            if (++_illustration < 16) {
+                _endingPhase = endingQueueIllustration;
+            } else {
+                _startCredits();
+            }
+            break;
+        case endingCredits:
+            _renderCreditsFrame();
+            _finishFrameAfter(endingShowCredits);
+            break;
+        case endingShowCredits:
+            _showDrawnFrame();
+            ++vs_ending_creditsElapsedFrames;
+            if (vs_ending_creditsHasFinished) {
+                _finishCredits();
+            } else {
+                _endingPhase = endingCredits;
+            }
+            break;
+        case endingLoadResults:
+            _beginFrame();
+            _resultsStepComplete = vs_ending_loadClearResultsStep();
+            _finishFrameAfter(endingShowLoadingResults);
+            break;
+        case endingShowLoadingResults:
+            _showDrawnFrame();
+            _endingPhase = _resultsStepComplete ? endingRenderResults : endingLoadResults;
+            break;
+        case endingRenderResults:
+            _beginFrame();
+            _resultsStepComplete = _renderCongratulationsScreen();
+            vs_main_elapsedTicks();
+            _endingFieldsRemaining = 1;
+            _endingPhase = endingPrepareResults;
+            break;
+        case endingPrepareResults:
+            _finishFrameAfter(endingShowResults);
+            break;
+        case endingShowResults:
+            _showDrawnFrame();
+            if (_resultsStepComplete) {
+                _endingPhase = endingBegin;
+                return 0;
+            }
+            _endingPhase = endingRenderResults;
+            break;
+        }
+    }
+}
 
-        ++vs_ending_creditsElapsedFrames;
+static void _renderCreditsFrame(void)
+{
+    vs_ending_creditsDecodeBudgetStartTick = vs_main_elapsedTicks();
+
+    _beginFrame();
+    _parseCreditsScript();
+    _renderElements();
+    vs_ending_creditsDecodeIllustrationStep();
+
+    if ((vs_main_buttonsPressed.all & PADstart) && (_skipInvoked == 0)) {
+        _addRenderer(vs_ending_creditsFadeOutForSkip);
+        _skipInvoked = 1;
     }
 }
 
@@ -1068,7 +1155,7 @@ static void vs_ending_creditsUploadTexture(vs_ending_CreditsTimHeader* arg0)
         rect.y = p->rect.y;
         rect.w = p->rect.w;
         rect.h = p->rect.h;
-        LoadImage(&rect, (void*)p->data);
+        pc_palette_upload(&rect, (void*)p->data, "ending.credits_palette");
         p = (vs_ending_CreditsTimImageBlockHeader*)((void*)arg0 + (p->size + 8));
     }
 
@@ -1077,7 +1164,7 @@ static void vs_ending_creditsUploadTexture(vs_ending_CreditsTimHeader* arg0)
     rect.w = p->rect.w;
     rect.h = p->rect.h;
 
-    LoadImage(&rect, (void*)p->data);
+    pc_texture_upload(&rect, (void*)p->data, "ending.credits");
 }
 
 static void _resetElements(void)
@@ -1121,7 +1208,7 @@ _creditsElement* _addRenderer(void (*renderer)(_creditsElement*))
         }
     }
 
-    SystemError('M', 100);
+    pc_unimplemented("ending credits element pool exhausted");
 }
 
 _creditsElement* _replaceMainRenderer(void (*renderer)(_creditsElement*))
@@ -1242,11 +1329,11 @@ static int _ease(short mode, short currentStep, short totalSteps)
     case 0:
         return (currentStep * ONE) / totalSteps;
     case 1:
-        return rsin((currentStep * (ONE / 4)) / totalSteps);
+        return vs_core_mathSineQ12((currentStep * (ONE / 4)) / totalSteps);
     case 2:
-        return (rcos(((currentStep * (ONE / 2)) / totalSteps) + (ONE / 2)) + ONE) >> 1;
+        return (vs_core_mathCosineQ12(((currentStep * (ONE / 2)) / totalSteps) + (ONE / 2)) + ONE) >> 1;
     case 3:
-        return rsin(((currentStep * (ONE / 4)) / totalSteps) - (ONE / 4)) + ONE;
+        return vs_core_mathSineQ12(((currentStep * (ONE / 4)) / totalSteps) - (ONE / 4)) + ONE;
     }
 }
 
@@ -1276,7 +1363,7 @@ int vs_ending_creditsDecodeIllustrationStep(void)
     }
 
     while (1) {
-        if ((VSync(1) - vs_ending_creditsDecodeBudgetStartTick) > 200) {
+        if ((vs_main_elapsedTicks() - vs_ending_creditsDecodeBudgetStartTick) > 200) {
             return 0;
         }
 
@@ -1340,60 +1427,33 @@ static void vs_ending_creditsInitializeDisplay(int arg0, int arg1, int arg2, int
 
     rect = (RECT) { 0, 0, 1024, 512 };
 
-    SetDispMask(0);
-    SetGeomOffset(arg0 / 2, (arg1 + (int)((u_int)arg1 >> 0x1F)) >> 1);
-    SetGeomScreen(arg2);
+    vs_main_setDisplayOn(0);
+    vs_gte_set_projection_origin(arg0 / 2, (arg1 + (int)((u_int)arg1 >> 0x1F)) >> 1);
+    vs_gte_set_projection_distance(arg2);
 
     temp_s1 = arg1 - 0x10;
 
-    SetDefDrawEnv(vs_main_drawEnv, 0, 0, arg0, temp_s1);
-    SetDefDispEnv(vs_main_dispEnv, arg0, 0, arg0, temp_s1);
-    SetDefDrawEnv(&vs_main_drawEnv[1], arg0, 0, arg0, temp_s1);
-    SetDefDispEnv(&vs_main_dispEnv[1], 0, 0, arg0, temp_s1);
+    vs_main_setFrames(arg0, arg1, 1, arg3, arg4, arg5);
 
-    setRECT(&vs_main_dispEnv[0].screen, 0, 8, 256, 224);
-    setRECT(&vs_main_dispEnv[1].screen, 0, 8, 256, 224);
-
-    D_8005DFD4 = 0;
-    D_8005DFD8 = 0;
+    vs_render_legacyViewportLeft = 0;
+    vs_render_legacyViewportTop = 0;
     vs_render_viewportWidth = arg0;
     vs_render_viewportHeight = temp_s1;
-    vs_main_drawEnv[1].dtd = 0;
-    vs_main_drawEnv[0].dtd = 0;
-    vs_main_drawEnv[1].isbg = 1;
-    vs_main_drawEnv[0].isbg = 1;
-    setRGB0(&vs_main_drawEnv[0], arg3, arg4, arg5);
-    setRGB0(&vs_main_drawEnv[1], arg3, arg4, arg5);
 
-    ClearImage(&rect, 0, 0, 0);
-    DrawSync(0);
-    FntLoad(0x3C0, 0);
-    SetDumpFnt(FntOpen(0x28, 0x10, 0x200, 0x100, 0, 0x200));
-    PutDispEnv(&vs_main_dispEnv[vs_main_frameBuf]);
-    PutDrawEnv(&vs_main_drawEnv[vs_main_frameBuf]);
+    pc_surface_clear(&rect, 0, 0, 0);
+    vs_main_showFrame(vs_main_frameBuf);
 
     vs_main_frameDuration = 0;
 }
 
 /* Every frame here is the frame's items alone: no ordering table, no packets. */
-static int _drawScreen(void)
+static void _showDrawnFrame(void)
 {
-    int _[2];
-    int temp_s1;
-
-    vs_main_frameBuf = vs_main_frameBuf == 0;
-
-    DrawSync(0);
-
-    temp_s1 = vs_main_gametimeUpdate(0);
-
-    PutDispEnv(&vs_main_dispEnv[vs_main_frameBuf]);
-    PutDrawEnv(&vs_main_drawEnv[vs_main_frameBuf]);
+    vs_main_endGametimeFieldWait();
+    vs_main_showFrame(vs_main_frameBuf);
     pc_frame_draw();
-
+    pc_frame_ui_submit(); /* (the frame's published records: the skip's fade layer) */
     ++vs_main_frameDuration;
-
-    return temp_s1;
 }
 
 static void _updateTitles(void);
@@ -1438,7 +1498,7 @@ static void _do_updateClearGameStats(void)
 static void vs_ending_creditsAllocateRenderBuffers(void)
 {
     vs_ending_creditsInitializeDisplay(0x140, 0xF0, 0x200, 0, 0, 0);
-    vs_main_initHeap((vs_main_HeapHeader*)ROOD_HEAP_BASE, VS_MAIN_HEAP_SIZE);
+    vs_main_initHeap();
 }
 
 static void _updateClearGameStats(void) { _do_updateClearGameStats(); }
@@ -1451,7 +1511,7 @@ static void _beginFrame(void)
 
 static void vs_ending_creditsStartMusic(void)
 {
-    vs_main_streamXa(VS_ENDING_XA_LBA, 0x7FFF); // Partial playback?
+    vs_main_streamXa(VS_ENDING_XA_ASSET, 0x7FFF);
 }
 
 static void _checkStreamXaEnd(void) { vs_main_checkStreamXaEnd(); }
@@ -1563,27 +1623,6 @@ static void _updateTitles(void)
     }
 }
 
-static void vs_ending_showClearResults(void)
-{
-    int temp_s0;
-
-    _submenuState = 0;
-    SetDispMask(1);
-
-    do {
-        _beginFrame();
-        temp_s0 = vs_ending_loadClearResultsStep();
-        _drawScreen();
-    } while (temp_s0 == 0);
-
-    do {
-        _beginFrame();
-        temp_s0 = _renderCongratulationsScreen();
-        VSync(0);
-        _drawScreen();
-    } while (temp_s0 == 0);
-}
-
 #ifdef ROOD_PC
 /* Also at file scope: build_boot.py --arch 64 reads import types from the
  * globals' DWARF, and these pointers must move natively there. */
@@ -1593,24 +1632,24 @@ extern void* timData;
 
 static int vs_ending_loadClearResultsStep(void)
 {
-    static const vs_main_CdFile endScrDisFiles[] = {
-        { VS_END_DIS_LBA, VS_END_DIS_SIZE },
-        { VS_ENDSCR00_DIS_LBA, VS_ENDSCR00_DIS_SIZE },
-        { VS_ENDSCR01_DIS_LBA, VS_ENDSCR01_DIS_SIZE },
-        { VS_ENDSCR02_DIS_LBA, VS_ENDSCR02_DIS_SIZE },
-        { VS_ENDSCR03_DIS_LBA, VS_ENDSCR03_DIS_SIZE },
-        { VS_ENDSCR04_DIS_LBA, VS_ENDSCR04_DIS_SIZE },
-        { VS_ENDSCR05_DIS_LBA, VS_ENDSCR05_DIS_SIZE },
-        { VS_ENDSCR06_DIS_LBA, VS_ENDSCR06_DIS_SIZE },
-        { VS_ENDSCR07_DIS_LBA, VS_ENDSCR07_DIS_SIZE },
-        { VS_ENDSCR08_DIS_LBA, VS_ENDSCR08_DIS_SIZE },
-        { VS_ENDSCR09_DIS_LBA, VS_ENDSCR09_DIS_SIZE },
-        { VS_ENDSCR10_DIS_LBA, VS_ENDSCR10_DIS_SIZE },
-        { VS_ENDSCR11_DIS_LBA, VS_ENDSCR11_DIS_SIZE },
-        { VS_ENDSCR12_DIS_LBA, VS_ENDSCR12_DIS_SIZE },
-        { VS_ENDSCR13_DIS_LBA, VS_ENDSCR13_DIS_SIZE },
-        { VS_ENDSCR14_DIS_LBA, VS_ENDSCR14_DIS_SIZE },
-        { VS_ENDSCR15_DIS_LBA, VS_ENDSCR15_DIS_SIZE },
+    static const vs_main_AssetFile endScrDisFiles[] = {
+        { VS_END_DIS_ASSET, VS_END_DIS_SIZE },
+        { VS_ENDSCR00_DIS_ASSET, VS_ENDSCR00_DIS_SIZE },
+        { VS_ENDSCR01_DIS_ASSET, VS_ENDSCR01_DIS_SIZE },
+        { VS_ENDSCR02_DIS_ASSET, VS_ENDSCR02_DIS_SIZE },
+        { VS_ENDSCR03_DIS_ASSET, VS_ENDSCR03_DIS_SIZE },
+        { VS_ENDSCR04_DIS_ASSET, VS_ENDSCR04_DIS_SIZE },
+        { VS_ENDSCR05_DIS_ASSET, VS_ENDSCR05_DIS_SIZE },
+        { VS_ENDSCR06_DIS_ASSET, VS_ENDSCR06_DIS_SIZE },
+        { VS_ENDSCR07_DIS_ASSET, VS_ENDSCR07_DIS_SIZE },
+        { VS_ENDSCR08_DIS_ASSET, VS_ENDSCR08_DIS_SIZE },
+        { VS_ENDSCR09_DIS_ASSET, VS_ENDSCR09_DIS_SIZE },
+        { VS_ENDSCR10_DIS_ASSET, VS_ENDSCR10_DIS_SIZE },
+        { VS_ENDSCR11_DIS_ASSET, VS_ENDSCR11_DIS_SIZE },
+        { VS_ENDSCR12_DIS_ASSET, VS_ENDSCR12_DIS_SIZE },
+        { VS_ENDSCR13_DIS_ASSET, VS_ENDSCR13_DIS_SIZE },
+        { VS_ENDSCR14_DIS_ASSET, VS_ENDSCR14_DIS_SIZE },
+        { VS_ENDSCR15_DIS_ASSET, VS_ENDSCR15_DIS_SIZE },
     };
 
     extern vs_main_CdQueueSlot* cdSlot;
@@ -1624,7 +1663,7 @@ static int vs_ending_loadClearResultsStep(void)
     if (_submenuState == 0) {
 
         timData = vs_main_allocHeapR(endScrDisFiles->size);
-        cdSlot = vs_main_allocateCdQueueSlot(endScrDisFiles);
+        cdSlot = vs_main_allocateAssetFileSlot(endScrDisFiles);
 
         vs_main_cdEnqueue(cdSlot, timData);
 
@@ -1632,7 +1671,7 @@ static int vs_ending_loadClearResultsStep(void)
 
     } else if (_submenuState == 1) {
 
-        if (cdSlot->state != vs_main_CdQueueStateLoaded) {
+        if (!vs_main_cdSlotLoaded(cdSlot)) {
             return 0;
         }
 
@@ -1644,7 +1683,7 @@ static int vs_ending_loadClearResultsStep(void)
                 sp10.prect->x = 832 + i * 64;
                 sp10.prect->y = 0x100;
                 sp10.prect->h = 0xFF;
-                LoadImage(sp10.prect, sp10.paddr);
+                pc_texture_upload(sp10.prect, sp10.paddr, "ending.picture_strip");
             }
 
             if (i == 0) {
@@ -1654,7 +1693,7 @@ static int vs_ending_loadClearResultsStep(void)
                     sp10.crect->w = 0x80;
                     sp10.crect->h = 1;
                     *sp10.caddr = 0;
-                    LoadImage(sp10.crect, sp10.caddr);
+                    pc_palette_upload(sp10.crect, sp10.caddr, "ending.picture_palette");
                 }
             }
         }
@@ -1705,7 +1744,7 @@ static int vs_ending_loadClearResultsStep(void)
         _determineRank();
 
         timData = vs_main_allocHeapR(endScrDisFiles[_rank + 1].size);
-        cdSlot = vs_main_allocateCdQueueSlot(&endScrDisFiles[_rank + 1]);
+        cdSlot = vs_main_allocateAssetFileSlot(&endScrDisFiles[_rank + 1]);
         vs_main_cdEnqueue(cdSlot, timData);
         ++_submenuState;
 
@@ -1720,7 +1759,7 @@ static int vs_ending_loadClearResultsStep(void)
         if (sp10.paddr != NULL) {
             sp10.prect->x = 0;
             sp10.prect->y = 0x100;
-            LoadImage(sp10.prect, sp10.paddr);
+            pc_texture_upload(sp10.prect, sp10.paddr, "ending.picture");
         }
 
         vs_main_freeCdQueueSlot(cdSlot);

@@ -4,13 +4,13 @@ const psx = common.psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
 
-/// orig: func_8008D5FC (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
+/// orig: vs_field_operateRoomLock (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Operates an idle lock: a locked one (state 0) is queued as event 2 with a 20-tick delay, an open one toggles now.
 pub fn operateLock(lock: ?*v._mpdRoomSectionA) callconv(.c) void {
-    if (psx.conv(i8, lock.?.trigger.unkB) == 0) {
-        lock.?.trigger.unkB = 1;
-        if (lock.?.trigger.unk8.s16 == 0) {
-            lock.?.trigger.unkA = 0x14;
+    if (psx.conv(i8, lock.?.trigger.markerFade) == 0) {
+        lock.?.trigger.markerFade = 1;
+        if (lock.?.trigger.lockState.s16 == 0) {
+            lock.?.trigger.parameter.lockDelayFrames = 0x14;
             c.vs_field_queueGimmickAnimation(2, psx.cptr(c._mpdRoomSectionA, lock.?));
             return;
         }

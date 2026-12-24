@@ -5,23 +5,33 @@ const psx = common.psx;
 const v = @import("views_40564");
 const c = @import("c_40564");
 
+const TextureAnimationFrames = extern struct {
+    paletteFadeState: [2]u8,
+    frames: [2]v.func_800AB098_t,
+};
+
+comptime {
+    const std = @import("std");
+    const type_size = @sizeOf(@FieldType(v.D_800F4538_t, "textureAnimationFrames"));
+    std.debug.assert(@sizeOf(TextureAnimationFrames) == type_size);
+}
+
 /// orig: vs_actors_textureFrameMove (pc/src/game/BATTLE/BATTLE.PRG/40564.c)
 /// Draws animation frame `frame` of `index` from the actor's texture-map overlay as a move packet.
 pub fn vs_actors_textureFrameMove(actor: ?*v.D_800F4538_t, index: c_int, frame: c_int) callconv(.c) void {
     const a = actor.?;
     const sel: c_int = v.g.vs_actors_sharedSequenceBankIndex().*;
-    if (psx.at(&a.unk183E, sel).* == 0xFF) return;
+    if (psx.at(&a.textureRowOffsets, sel).* == 0xFF) return;
 
-    // &actor->unk1802[2] + index: 4-byte steps from the third byte of unk1802.
-    const anim_off: c_int = 2 +% index *% 4;
-    var anim: *v.func_800AB098_t = psx.fieldAt(v.func_800AB098_t, &a.unk1802, @as(isize, anim_off));
+    const animation: *TextureAnimationFrames = @ptrCast(&a.textureAnimationFrames);
+    var anim = psx.at(&animation.frames, index);
     var fallback: v.func_800AB098_t = undefined;
     if (anim.columns == 0) {
         fallback.overlay = if (index != 0) 7 else 5;
         const offset: c_int = index *% 4;
-        fallback.x = psx.at(&a.unk614, offset).*;
-        fallback.y = psx.at(&a.unk614, offset +% 1).*;
-        fallback.columns = psx.at(&a.unk614, offset +% 2).*;
+        fallback.x = psx.at(&a.textureCellOrigins, offset).*;
+        fallback.y = psx.at(&a.textureCellOrigins, offset +% 1).*;
+        fallback.columns = psx.at(&a.textureCellOrigins, offset +% 2).*;
         if (fallback.columns == 0) return;
         anim = &fallback;
     }
@@ -34,7 +44,7 @@ pub fn vs_actors_textureFrameMove(actor: ?*v.D_800F4538_t, index: c_int, frame: 
     var width: c_int = overlay.w;
     const height: c_int = overlay.h;
 
-    if ((psx.bitsAt(c_int, &a._bits_unk5AC_0, 0).* & 0x0800_0000) == 0) {
+    if ((psx.bitsAt(c_int, &a._bits_routePhase, 0).* & 0x0800_0000) == 0) {
         srcX = @divTrunc(srcX, 4);
         width = @divTrunc(width, 4);
         dstX = @divTrunc(dstX, 4);
@@ -48,17 +58,17 @@ pub fn vs_actors_textureFrameMove(actor: ?*v.D_800F4538_t, index: c_int, frame: 
     const cols: c_int = anim.columns;
     srcX +%= @rem(frame, cols) *% width;
     srcY +%= @divTrunc(frame, cols) *% height;
-    srcY +%= @as(c_int, psx.at(&a.unk183E, sel).*);
+    srcY +%= @as(c_int, psx.at(&a.textureRowOffsets, sel).*);
 
     // vs_battlePacketBegin
-    const packet: *v.DR_MOVE = @ptrCast(@alignCast(common.scratch.get().unk0));
+    const packet: *v.DR_MOVE = @ptrCast(@alignCast(common.scratch.get().nextPrim));
 
-    const slot: c_int = a.unk5BB;
+    const slot: c_int = a.textureSlot;
     if (c.pc_table_index_ok("actor texture slots", slot, 24, "actor texture slot", @intCast(slot), 0) == 0) return;
     var place: c.pc_nm_texture_slot = undefined;
     if (c.pc_nm_actor_texture_slot(slot, &place) == 0) return;
     const py: c_int = overlay.y;
-    const f: c_int = @as(c_int, psx.at(v.g.D_800F2450(), sel).*) & 15;
+    const f: c_int = @as(c_int, psx.at(v.g.vs_actors_sharedSequenceBankTexturePages(), sel).*) & 15;
 
     var rect: v.RECT = undefined;
     rect.x = psx.conv(i16, (f << 6) +% srcX);
@@ -70,5 +80,5 @@ pub fn vs_actors_textureFrameMove(actor: ?*v.D_800F4538_t, index: c_int, frame: 
     c.pc_frame_move(@ptrCast(packet), @ptrCast(&rect), dstX +% place.x, srcY);
 
     // vs_battlePacketEnd: the cursor advances by one DR_MOVE.
-    common.scratch.get().unk0 = psx.at(packet, 1);
+    common.scratch.get().nextPrim = psx.at(packet, 1);
 }

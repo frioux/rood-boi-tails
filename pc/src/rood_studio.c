@@ -2,9 +2,17 @@
  * renderer are up, instead of the game: no title, no save, no room, no overlays, no game loop. A model is read from the disc by the native
  * decoders (native_model/), its texture and palette go into the emulated VRAM the way the loader's LoadImage puts them, and every frame is the
  * frame's items alone (draw_items.h, as the ending's are): one native list, drawn by the renderer. */
+#include "view.h"
+#include "frames.h"
+#include "asset_catalog.h"
+#include "item_catalog.h"
 #include "draw_items.h"
+#include "gte_value_core.h"
 #include "native_model/native_model.h"
 #include "render.h"
+#include "image_table.h"
+#include "photo_view.h"
+#include "scene_capture.h"
 #include "studio.h"
 #include "studio_stage.h"
 #include "ui/item_names.h"
@@ -16,24 +24,23 @@
 #include <unistd.h>
 
 extern int pc_vsync_wait_frames(void) __attribute__((weak));
-extern int VSync(int);
-extern char pc_present_capture[400] __attribute__((weak));
+extern void pc_vblank_wait(void);
+extern void pc_rt_finish(void) __attribute__((weak)); /* render_thread.c */
+extern void pc_present_dump_request(const char*, int, int) __attribute__((weak));
 extern void pc_log(const char*);
 extern void pc_emissive_model_mesh(uint32_t mesh, uint32_t model, uint64_t key) __attribute__((weak));
 extern int pc_live_camera_active(void) __attribute__((weak));
 extern unsigned pc_presents __attribute__((weak)); /* gl_present.c: images presented */
-extern int pc_gte_widescreen;
 extern void pc_scene_room(const void* data);
 extern void pc_scene_camera(const void* view);
 extern void pc_studio_app_room(unsigned char* block, unsigned length);
 extern int pc_studio_app_look(const char* name);
-extern void pc_studio_app_stage(float*, float*, float*, int*, float*, float*, float*, int*);
-extern void SetGeomOffset(int, int);
-extern void SetGeomScreen(int);
-/* boot_sdk.c's own: what LoadImage, PutDrawEnv and PutDispEnv hand the renderer */
+extern void pc_studio_app_stage(pc_stage_cfg*, int*);
+extern int pc_studio_app_sky(int*);
+/* boot_sdk.c's own: what LoadImage, vs_main_setDrawArea and vs_main_setDisplay hand the renderer */
 extern void pc_vram_clear(int x, int y, int w, int h, int r, int g, int b);
-extern void pc_draw_env(int x, int y, int w, int h, int ofs_x, int ofs_y, int tpage);
-extern void pc_display_env(int x, int y, int w, int h);
+extern void pc_draw_env(int frame, const int local[4], const int offset[2], int tpage);
+extern void pc_display_env(int frame, const int area[4]);
 
 typedef struct {
     pc_nm_model model;
@@ -76,15 +83,34 @@ static int enemy_file(int id, char* out, size_t size)
 
 static int disc(const char* path, unsigned char** data, unsigned* size)
 {
-    if (pc_ui_disc_read(path, data, size))
+    if (pc_asset_source_present() && (*data = pc_asset_load(path, size)))
         return 1;
-    fprintf(stderr, "[rood-studio] cannot read %s from the disc image (ROOD_DISC, else disks/SLUS-01040.bin)\n", path);
+    fprintf(stderr, "[rood-studio] cannot read %s from the disc (the image: ROOD_DISC, else disks/SLUS-01040.bin; the extracted tree: ROOD_ASSETS=files)\n", path);
     return 0;
 }
 
 /* GetTPage / GetClut as libgpu has them. */
 static unsigned tpage_word(int depth, int x, int y) { return (unsigned)(((depth & 3) << 7) | ((y & 0x100) >> 4) | ((x & 0x3ff) >> 6)); }
 static unsigned clut_word(int x, int y) { return (unsigned)((y << 6) | ((x >> 4) & 0x3f)); }
+
+static int held_uploads;
+
+static void studio_texture_upload(const pc_nm_texture* texture, const void* texels)
+{
+    if (held_uploads)
+        pc_vram_upload_held(texture->place.x, texture->place.y, texture->words, texture->rows, texels, PC_IMAGE_TEXTURE,
+            texture->kind == PC_NM_TEXTURE_WEAPON ? "weapon.texture" : "model.texture");
+    else
+        pc_nm_texture_upload(texture, texels);
+}
+
+static void studio_palette_upload(int x, int y, int words, const void* colors)
+{
+    if (held_uploads)
+        pc_vram_upload_held(x, y, words, 1, colors, PC_IMAGE_PALETTE, "model.palette");
+    else
+        pc_nm_palette_upload(x, y, words, colors);
+}
 
 /* The texture and palette of `texture_from` (the model itself, or the model whose texture it shares) into the slot: the same texture object and uploads the game's loaders use. */
 static void put_texture(loaded_model* lm, const pc_nm_model* texture_from)
@@ -94,10 +120,10 @@ static void put_texture(loaded_model* lm, const pc_nm_model* texture_from)
     pc_nm_texture texture;
     if (!pc_nm_texture_at(&texture, PC_NM_TEXTURE_ACTOR, lm->texture_slot, texture_from->texture_width, texture_from->texture_height))
         return;
-    pc_nm_texture_upload(&texture, texture_from->texels);
+    studio_texture_upload(&texture, texture_from->texels);
     /* the palette, at the actor slot's two CLUT rows (the loader's vs_main_loadClut slots index + 4 and index + 0x16) */
-    pc_nm_palette_upload(768, pc_nm_actor_palette_row(lm->actor_slot, 0), texture_from->colours, texture_from->palette);
-    pc_nm_palette_upload(768, pc_nm_actor_palette_row(lm->actor_slot, 1), texture_from->colours, texture_from->palette);
+    studio_palette_upload(768, pc_nm_actor_palette_row(lm->actor_slot, 0), texture_from->colours, texture_from->palette);
+    studio_palette_upload(768, pc_nm_actor_palette_row(lm->actor_slot, 1), texture_from->colours, texture_from->palette);
     lm->tpage = tpage_word(texture_from->eight_bit ? 1 : 0, texture.place.x, texture.place.y);
     lm->clut = clut_word(768, pc_nm_actor_palette_row(lm->actor_slot, 0));
 }
@@ -117,6 +143,18 @@ static int make_mesh(loaded_model* lm, const char* what)
     lm->mesh = render_mesh_create(polygons, count);
     free(polygons);
     lm->key = pc_nm_content_key(&lm->model, lm->u_add, lm->v_add);
+    if (lm->mesh && !lm->model.wep && lm->model.bones > 1 && lm->model.bones <= RENDER_MAX_BONES) { /* the bind pose: material detail's one object frame across the bone seams */
+        pc_nm_pose pose;
+        render_transform rest[RENDER_MAX_BONES];
+        pc_nm_pose_zero(&lm->model, &pose);
+        if (pc_nm_pose_transforms(&lm->model, &pose, rest) >= 0 && pose.actor_scale > 0) {
+            float offset[RENDER_MAX_BONES][3];
+            for (int b = 0; b < lm->model.bones; b++)
+                for (int k = 0; k < 3; k++)
+                    offset[b][k] = rest[b].translation[k] / pose.actor_scale;
+            render_mesh_rest(lm->mesh, offset, lm->model.bones);
+        }
+    }
     if (lm->mesh && pc_emissive_model_mesh)
         pc_emissive_model_mesh(lm->mesh, pc_nm_mesh_hash(&lm->model, lm->u_add, lm->v_add), lm->key);
     int most = 0;
@@ -143,7 +181,7 @@ static int load_wep_part(loaded_model* lm, const unsigned char* data, unsigned s
     if (!pc_nm_texture_at(&texture, PC_NM_TEXTURE_WEAPON, wep_slot, w->texture_width, 32))
         return -1;
     lm->v_add = texture.place.v_add, lm->u_add = texture.place.u_add; /* the loader's fix-up: the page row 0xE0, the page column the slot's parity */
-    pc_nm_texture_upload(&texture, w->texels);
+    studio_texture_upload(&texture, w->texels);
     lm->tpage = tpage_word(1, texture.place.page_x, texture.place.page_y);
     /* the CLUT slot: unk11 + 2 * actor slot + 16, its row and column from it (the first palette, then the material's after it) */
     int c = (unk11 + 2 * lm->actor_slot + 16) & 255;
@@ -156,11 +194,13 @@ static int load_wep_part(loaded_model* lm, const unsigned char* data, unsigned s
     memcpy(clut + first, w->wep_palettes + (size_t)palette * second, second);
     int x, y;
     pc_nm_weapon_palette_at(c, &x, &y);
-    pc_nm_palette_upload(x, y, (int)(first + second) / 2, clut);
+    studio_palette_upload(x, y, (int)(first + second) / 2, clut);
     free(clut);
     lm->clut = clut_word(x, y);
     return make_mesh(lm, "weapon");
 }
+
+static int standalone_weapon_material; /* a weapon shown alone: its material (studio_view.weapon_material) */
 
 static int load_model(loaded_model* lm, const char* kind, int id, int texture_slot)
 {
@@ -176,7 +216,7 @@ static int load_model(loaded_model* lm, const char* kind, int id, int texture_sl
         snprintf(path, sizeof path, "OBJ/%02X.WEP", id);
         if (!disc(path, &file, &size))
             return -1;
-        int r = load_wep_part(lm, file, size, 2, 0xF0, 0); /* the in-game studio's weapon slot (an even one) */
+        int r = load_wep_part(lm, file, size, 2, 0xF0, standalone_weapon_material); /* the in-game studio's weapon slot (an even one) */
         free(file);
         return r;
     }
@@ -199,7 +239,25 @@ static int load_model(loaded_model* lm, const char* kind, int id, int texture_sl
         lm->zud_size = size;
     } else {
         snprintf(path, sizeof path, "OBJ/%02X.SHP", id);
-        if (!disc(path, &file, &size))
+        const char* own = getenv("ROOD_STUDIO_MODELS"); /* a folder of the user's own character files (NN.SHP, NN in hex): looked at before the disc (a model made for the game, a test's stand-in) */
+        FILE* mine = NULL;
+        if (own && *own) {
+            char at[512];
+            snprintf(at, sizeof at, "%s/%02X.SHP", own, id);
+            mine = fopen(at, "rb");
+        }
+        if (mine) {
+            fseek(mine, 0, SEEK_END);
+            size = (unsigned)ftell(mine);
+            fseek(mine, 0, SEEK_SET);
+            file = malloc(size ? size : 1);
+            if (!file || fread(file, 1, size, mine) != size) {
+                fclose(mine);
+                free(file);
+                return -1;
+            }
+            fclose(mine);
+        } else if (!disc(path, &file, &size))
             return -1;
         shp = file, shp_size = size;
     }
@@ -266,22 +324,23 @@ static void make_camera(const view_t* v, render_camera* cam)
         cam->translation[a] = -(cam->rotation[a][0] * eye[0] + cam->rotation[a][1] * eye[1] + cam->rotation[a][2] * eye[2]);
     cam->h = 312.0f * tanf(20.0f * pi / 180) / tanf(v->fov * 0.5f * pi / 180);
     cam->ofx = 160, cam->ofy = 112;
-    cam->widescreen = pc_gte_widescreen;
+    cam->view_n = pc_view_n();
 }
 
 /* The field's two frame buffers (vs_render_configureFieldDisplay 320 x 240): draw into one, show the other. */
 static int background = 30;
 static void screen_init(void)
 {
-    SetGeomOffset(160, 112);
-    SetGeomScreen(312);
+    vs_gte_set_projection_origin(160, 112);
+    vs_gte_set_projection_distance(312);
 }
 static void put_frame(int buffer)
 {
-    int x = buffer ? 320 : 0;
-    pc_display_env(x, 0, 320, 224);
-    pc_draw_env(x, 0, 320, 224, x, 0, 10);
-    pc_vram_clear(x, 0, 320, 224, background, background, background);
+    int r[4];
+    pc_frames_place(buffer ? PC_FRAME_1 : PC_FRAME_0, (const int[4]) { 0, 0, 320, 224 }, r);
+    pc_display_env(buffer ? PC_FRAME_1 : PC_FRAME_0, (const int[4]) { 0, 0, 320, 224 });
+    pc_draw_env(buffer ? PC_FRAME_1 : PC_FRAME_0, (const int[4]) { 0, 0, 320, 224 }, (const int[2]) { 0, 0 }, 10);
+    pc_vram_clear(r[0], r[1], r[2], r[3], background, background, background);
 }
 
 /* ---- the in-game studio's dump (render_mesh_reference, RPC studio dump_model): what the renderer was given for a model the game loaded ---- */
@@ -1277,8 +1336,9 @@ static int run_fixed(int argc, char** argv)
     /* the stage (the in-game studio's: the lathe grows with the camera's reach), the room the renderer's scene capture takes it for */
     pc_stage_cfg stage;
     int actor_light;
-    pc_studio_app_stage(&stage.radius, &stage.fillet, &stage.height, &stage.grey, &stage.facet, &stage.floor_step, &stage.wall_step, &actor_light);
-    {
+    pc_studio_app_look(look); /* (the plane's rim takes the look's horizon colour) */
+    pc_studio_app_stage(&stage, &actor_light);
+    if (stage.shape == PC_STAGE_CYCLORAMA) {
         float reach = view.distance * 1.15f, scale = reach / (stage.radius + stage.fillet);
         scale = scale < 1 ? 1 : scale > 12 ? 12 : scale;
         stage.radius *= scale, stage.fillet *= scale, stage.height *= scale;
@@ -1303,6 +1363,11 @@ static int run_fixed(int argc, char** argv)
     for (int frame = 0; frames <= 0 || frame < frames + 40; frame++) {
         buffer ^= 1;
         pc_frame_begin();
+        int sky_rgb = 0;
+        if (pc_studio_app_sky(&sky_rgb)) { /* the plane's background, as the app and the game's studio draw it */
+            pc_frame_tile(3, 0, 0, 320, 224, sky_rgb & 0xffffff, PC_ITEM_INHERIT, 0);
+            background = ((sky_rgb & 0xff) + (sky_rgb >> 8 & 0xff) + (sky_rgb >> 16 & 0xff)) / 3;
+        }
         render_camera cam;
         if (have_ref)
             cam = ref.camera;
@@ -1376,9 +1441,9 @@ static int run_fixed(int argc, char** argv)
         }
         put_frame(buffer);
         pc_frame_draw();
-        VSync(0);
-        if (dump && frame == frames && pc_present_capture)
-            snprintf(pc_present_capture, 400, "%s", dump);
+        pc_vblank_wait();
+        if (dump && frame == frames && pc_present_dump_request)
+            pc_present_dump_request(dump, 0, 0);
     }
     return status;
 }
@@ -1414,12 +1479,9 @@ static void unload(shown_t* sh)
         pc_nm_anim_close(sh->anim);
     if (sh->body.mesh || sh->body.model.vertices)
         free_model(&sh->body);
-    if (sh->has_weapon)
-        free_model(&sh->weapon);
-    if (sh->has_shield)
-        free_model(&sh->shield);
-    if (sh->has_rig)
-        free_model(&sh->rig);
+    free_model(&sh->weapon);
+    free_model(&sh->shield);
+    free_model(&sh->rig);
     memset(sh, 0, sizeof *sh);
 }
 
@@ -1431,6 +1493,7 @@ static int load_shown(shown_t* sh, const pc_studio_app_view* v)
         return 0;
     if (!strcmp(v->kind, "weapon")) {
         sh->kind_weapon = 1;
+        standalone_weapon_material = v->weapon_material;
         if (load_model(&sh->weapon, "weapon", v->id, 8))
             return -1;
         sh->has_weapon = 1;
@@ -1492,6 +1555,50 @@ static int load_shown(shown_t* sh, const pc_studio_app_view* v)
         }
     }
     return 0;
+}
+
+/* The bones of every part shown at the pose's facing (which parts and their palettes: NULL where a part is not shown); 1, 0 when nothing is shown, -1 when it cannot be posed. */
+static int build_palettes(shown_t* sh, const loaded_model* parts[3], render_transform* palettes[3])
+{
+    for (int p = 0; p < 3; p++)
+        parts[p] = NULL, palettes[p] = NULL;
+    if (sh->kind_weapon) {
+        if (pc_nm_pose_transforms(&sh->rig.model, &sh->pose, sh->body_palette) < 0)
+            return -1;
+        int hand = pc_nm_find_bone(&sh->rig.model, 0xF0);
+        if (hand < 0 || weapon_chain(&sh->weapon.model, &sh->body_palette[hand], sh->weapon_palette) < 0)
+            return -1;
+        parts[0] = &sh->weapon, palettes[0] = sh->weapon_palette;
+    } else if (sh->body.mesh) {
+        if (pc_nm_pose_transforms(&sh->body.model, &sh->pose, sh->body_palette) < 0)
+            return -1;
+        parts[0] = &sh->body, palettes[0] = sh->body_palette;
+        int hand = pc_nm_find_bone(&sh->body.model, 0xF0);
+        if (sh->has_weapon && hand >= 0 && weapon_chain(&sh->weapon.model, &sh->body_palette[hand], sh->weapon_palette) >= 0)
+            parts[1] = &sh->weapon, palettes[1] = sh->weapon_palette;
+        int off = pc_nm_find_bone(&sh->body.model, 0xF1);
+        if (sh->has_shield && off >= 0 && weapon_chain(&sh->shield.model, &sh->body_palette[off], sh->shield_palette) >= 0)
+            parts[2] = &sh->shield, palettes[2] = sh->shield_palette;
+    } else
+        return 0;
+    return 1;
+}
+/* The world box of the parts in their palettes. */
+static void measure_parts(const loaded_model* parts[3], render_transform* palettes[3], float lo[3], float hi[3])
+{
+    lo[0] = lo[1] = lo[2] = 1e30f, hi[0] = hi[1] = hi[2] = -1e30f;
+    for (int p = 0; p < 3; p++) {
+        if (!parts[p])
+            continue;
+        const pc_nm_model* m = &parts[p]->model;
+        for (int i = 0; i < m->vertices; i++) {
+            const render_transform* t = &palettes[p][m->bone_of[i]];
+            for (int a = 0; a < 3; a++) {
+                float w = t->translation[a] + t->rotation[a][0] * m->vertex[i][0] + t->rotation[a][1] * m->vertex[i][1] + t->rotation[a][2] * m->vertex[i][2];
+                lo[a] = w < lo[a] ? w : lo[a], hi[a] = w > hi[a] ? w : hi[a];
+            }
+        }
+    }
 }
 
 /* This frame's bones of every part (the facing the turntable turns), and the world box of what is shown. */
@@ -1574,39 +1681,87 @@ static int pose_shown(shown_t* sh, const pc_studio_app_view* v, float lo[3], flo
         sh->pose.facing = facing;
     }
     sh->pose.facing = v->scene.facing;
-    lo[0] = lo[1] = lo[2] = 1e30f, hi[0] = hi[1] = hi[2] = -1e30f;
-    const loaded_model* parts[3] = { NULL, NULL, NULL };
-    render_transform* palettes[3] = { NULL, NULL, NULL };
-    if (sh->kind_weapon) {
-        if (pc_nm_pose_transforms(&sh->rig.model, &sh->pose, sh->body_palette) < 0)
-            return -1;
-        int hand = pc_nm_find_bone(&sh->rig.model, 0xF0);
-        if (hand < 0 || weapon_chain(&sh->weapon.model, &sh->body_palette[hand], sh->weapon_palette) < 0)
-            return -1;
-        parts[0] = &sh->weapon, palettes[0] = sh->weapon_palette;
-    } else if (sh->body.mesh) {
-        if (pc_nm_pose_transforms(&sh->body.model, &sh->pose, sh->body_palette) < 0)
-            return -1;
-        parts[0] = &sh->body, palettes[0] = sh->body_palette;
-        int hand = pc_nm_find_bone(&sh->body.model, 0xF0);
-        if (sh->has_weapon && hand >= 0 && weapon_chain(&sh->weapon.model, &sh->body_palette[hand], sh->weapon_palette) >= 0)
-            parts[1] = &sh->weapon, palettes[1] = sh->weapon_palette;
-        int off = pc_nm_find_bone(&sh->body.model, 0xF1);
-        if (sh->has_shield && off >= 0 && weapon_chain(&sh->shield.model, &sh->body_palette[off], sh->shield_palette) >= 0)
-            parts[2] = &sh->shield, palettes[2] = sh->shield_palette;
-    } else
-        return 0;
-    for (int p = 0; p < 3; p++) {
-        if (!parts[p])
-            continue;
-        const pc_nm_model* m = &parts[p]->model;
-        for (int i = 0; i < m->vertices; i++) {
-            const render_transform* t = &palettes[p][m->bone_of[i]];
-            for (int a = 0; a < 3; a++) {
-                float w = t->translation[a] + t->rotation[a][0] * m->vertex[i][0] + t->rotation[a][1] * m->vertex[i][1] + t->rotation[a][2] * m->vertex[i][2];
-                lo[a] = w < lo[a] ? w : lo[a], hi[a] = w > hi[a] ? w : hi[a];
+    const loaded_model* parts[3];
+    render_transform* palettes[3];
+    int built = build_palettes(sh, parts, palettes);
+    if (built <= 0)
+        return built;
+    measure_parts(parts, palettes, lo, hi);
+    if (v->orient[0] != 0 || v->orient[1] != 0 || v->orient[2] != 0) {
+        const render_transform root_facing = sh->body_palette[0]; /* the root as the facing turns it: the turn the facing makes of the model is this over the root without it */
+        /* The model's orientation (display only): the whole model turned about the centre of its box as it stands before the turntable (facing 0), the lowest point
+         * kept where it was, then the facing turns it, so the turntable still spins it about the vertical */
+        sh->pose.facing = 0;
+        if (build_palettes(sh, parts, palettes) > 0) {
+            measure_parts(parts, palettes, lo, hi);
+            const float hi_before_y = hi[1];
+            float c[3], pitch = v->orient[0] * 3.14159265f / 180, yaw = v->orient[1] * 3.14159265f / 180, roll = v->orient[2] * 3.14159265f / 180;
+            for (int a = 0; a < 3; a++)
+                c[a] = (lo[a] + hi[a]) * 0.5f;
+            const float cx = cosf(pitch), sx = sinf(pitch), cy = cosf(yaw), sy = sinf(yaw), cz = cosf(roll), sz = sinf(roll);
+            const float rx[3][3] = { { 1, 0, 0 }, { 0, cx, -sx }, { 0, sx, cx } }, ry[3][3] = { { cy, 0, sy }, { 0, 1, 0 }, { -sy, 0, cy } },
+                        rz[3][3] = { { cz, -sz, 0 }, { sz, cz, 0 }, { 0, 0, 1 } };
+            float t1[3][3], o[3][3], m[3][3];
+            for (int a = 0; a < 3; a++)
+                for (int b = 0; b < 3; b++)
+                    t1[a][b] = rx[a][0] * rz[0][b] + rx[a][1] * rz[1][b] + rx[a][2] * rz[2][b];
+            for (int a = 0; a < 3; a++)
+                for (int b = 0; b < 3; b++)
+                    o[a][b] = ry[a][0] * t1[0][b] + ry[a][1] * t1[1][b] + ry[a][2] * t1[2][b]; /* yaw after pitch after roll */
+            const render_transform* r0 = &sh->body_palette[0];
+            float inv[3][3], det;
+            {
+                const float(*q)[3] = r0->rotation;
+                inv[0][0] = q[1][1] * q[2][2] - q[1][2] * q[2][1], inv[0][1] = q[0][2] * q[2][1] - q[0][1] * q[2][2], inv[0][2] = q[0][1] * q[1][2] - q[0][2] * q[1][1];
+                inv[1][0] = q[1][2] * q[2][0] - q[1][0] * q[2][2], inv[1][1] = q[0][0] * q[2][2] - q[0][2] * q[2][0], inv[1][2] = q[0][2] * q[1][0] - q[0][0] * q[1][2];
+                inv[2][0] = q[1][0] * q[2][1] - q[1][1] * q[2][0], inv[2][1] = q[0][1] * q[2][0] - q[0][0] * q[2][1], inv[2][2] = q[0][0] * q[1][1] - q[0][1] * q[1][0];
+                det = q[0][0] * inv[0][0] + q[0][1] * inv[1][0] + q[0][2] * inv[2][0];
+                for (int a = 0; a < 3; a++)
+                    for (int b = 0; b < 3; b++)
+                        inv[a][b] /= fabsf(det) > 1e-12f ? det : 1.0f;
             }
+            for (int a = 0; a < 3; a++) /* m: the facing's turn as an affine map, root_facing = m (root without facing) */
+                for (int b = 0; b < 3; b++)
+                    m[a][b] = root_facing.rotation[a][0] * inv[0][b] + root_facing.rotation[a][1] * inv[1][b] + root_facing.rotation[a][2] * inv[2][b];
+            float mt[3];
+            for (int a = 0; a < 3; a++)
+                mt[a] = root_facing.translation[a] - (m[a][0] * r0->translation[0] + m[a][1] * r0->translation[1] + m[a][2] * r0->translation[2]);
+            for (int pass = 0; pass < 2; pass++) { /* pass 0: turn about the centre; pass 1: put the lowest point back (the stage's floor), then the facing */
+                float shift[3] = { 0, 0, 0 };
+                if (pass == 1)
+                    shift[1] = hi_before_y - hi[1];
+                for (int p = 0; p < 3; p++) {
+                    if (!palettes[p])
+                        continue;
+                    for (int i = 0; i < RENDER_MAX_BONES; i++) {
+                        render_transform* t = &palettes[p][i];
+                        float rot[3][3], tr[3], d[3];
+                        if (pass == 0) {
+                            for (int a = 0; a < 3; a++)
+                                d[a] = t->translation[a] - c[a];
+                            for (int a = 0; a < 3; a++) {
+                                tr[a] = c[a] + o[a][0] * d[0] + o[a][1] * d[1] + o[a][2] * d[2];
+                                for (int b = 0; b < 3; b++)
+                                    rot[a][b] = o[a][0] * t->rotation[0][b] + o[a][1] * t->rotation[1][b] + o[a][2] * t->rotation[2][b];
+                            }
+                        } else {
+                            for (int a = 0; a < 3; a++)
+                                d[a] = t->translation[a] + shift[a];
+                            for (int a = 0; a < 3; a++) {
+                                tr[a] = m[a][0] * d[0] + m[a][1] * d[1] + m[a][2] * d[2] + mt[a];
+                                for (int b = 0; b < 3; b++)
+                                    rot[a][b] = m[a][0] * t->rotation[0][b] + m[a][1] * t->rotation[1][b] + m[a][2] * t->rotation[2][b];
+                            }
+                        }
+                        memcpy(t->rotation, rot, sizeof rot), memcpy(t->translation, tr, sizeof tr);
+                    }
+                }
+                if (pass == 0)
+                    measure_parts(parts, palettes, lo, hi);
+            }
+            measure_parts(parts, palettes, lo, hi);
         }
+        sh->pose.facing = v->scene.facing;
     }
     return 1;
 }
@@ -1623,24 +1778,27 @@ typedef struct {
 static int build_stage_for(stage_t* st, const pc_studio_app_view* v)
 {
     pc_stage_cfg cfg;
+    memset(&cfg, 0, sizeof cfg);
     cfg.radius = v->scene.radius, cfg.fillet = v->scene.fillet, cfg.height = v->scene.height;
     cfg.grey = v->scene.grey, cfg.facet = v->scene.facet, cfg.floor_step = v->scene.floor_step, cfg.wall_step = v->scene.wall_step;
+    cfg.shape = v->scene.shape, cfg.ring_max = v->scene.ring_max, cfg.ring_growth = v->scene.ring_growth, cfg.facet_growth = v->scene.facet_growth;
     int hidden = v->scene.backdrop;
     if (st->mesh && st->hidden == hidden && !memcmp(&st->cfg, &cfg, sizeof cfg))
         return 0;
     if (st->mesh)
         render_mesh_destroy(st->mesh);
+    st->mesh = 0;
     free(st->block);
     char why[160], info[96];
     unsigned need = 0;
     if (hidden) {
         need = 4 + 0x40 + 8 + 32;
         st->block = calloc(need, 1);
-        st->length = pc_stage_build_hidden(0, 0, 0, st->block, need, why, sizeof why, info, sizeof info);
+        st->length = st->block ? pc_stage_build_hidden(0, 0, 0, st->block, need, why, sizeof why, info, sizeof info) : 0;
     } else {
         pc_stage_build(&cfg, 0, 0, 0, NULL, 0, &need, why, sizeof why, info, sizeof info);
         st->block = calloc(need, 1);
-        st->length = pc_stage_build(&cfg, 0, 0, 0, st->block, need, &need, why, sizeof why, info, sizeof info);
+        st->length = st->block ? pc_stage_build(&cfg, 0, 0, 0, st->block, need, &need, why, sizeof why, info, sizeof info) : 0;
     }
     render_polygon* polygons = NULL;
     int count = st->length ? pc_stage_polygons(st->block, st->length, (void**)&polygons) : -1;
@@ -1649,28 +1807,25 @@ static int build_stage_for(stage_t* st, const pc_studio_app_view* v)
     st->mesh = render_mesh_create(polygons, count);
     free(polygons);
     st->cfg = cfg, st->hidden = hidden;
-    pc_studio_app_room(st->block, st->length);
-    return 0;
+    return st->mesh ? 0 : -1;
 }
 
 static void camera_from(const pc_studio_app_view* v, render_camera* cam)
 {
-    float f[3] = { cosf(v->pitch) * sinf(v->yaw), -sinf(v->pitch), cosf(v->pitch) * cosf(v->yaw) };
     view_t view = { 0, 0, v->distance, v->fov, { v->target[0], v->target[1], v->target[2] } };
-    (void)f;
     /* (make_camera takes degrees: the studio's yaw already has the model's facing in it) */
     view.yaw = v->yaw * 180.0f / 3.14159265f, view.elevation = -v->pitch * 180.0f / 3.14159265f;
     make_camera(&view, cam);
 }
 
-static void draw_part(const loaded_model* lm, const render_transform* palette, const render_camera* cam, unsigned colour)
+static uint32_t part_list(const loaded_model* lm, const render_transform* palette, const render_camera* cam, unsigned colour, int studio_slot)
 {
     render_rules rules;
     memset(&rules, 0, sizeof rules);
     rules.far_bucket = 1 << 20, rules.lod_bucket = 0x7fffffff, rules.objects = 1, rules.zsf3 = 0x155;
-    uint32_t list = render_list_begin(cam, &rules);
+    uint32_t list = studio_slot < 0 ? render_list_begin(cam, &rules) : render_list_studio_begin(studio_slot, cam, &rules);
     if (!list)
-        return;
+        return 0;
     render_instance in;
     memset(&in, 0, sizeof in);
     in.mesh = lm->mesh;
@@ -1680,15 +1835,117 @@ static void draw_part(const loaded_model* lm, const render_transform* palette, c
     in.color[0] = colour & 0xff, in.color[1] = colour >> 8 & 0xff, in.color[2] = colour >> 16 & 0xff;
     in.tpage = (uint16_t)lm->tpage, in.clut = (uint16_t)lm->clut;
     render_list_add(list, &in);
-    pc_item* it = pc_frame_add(PC_ITEM_NATIVE, 0);
-    if (it)
-        it->mode = PC_ITEM_INHERIT, it->native_list = list & 0xffffff;
+    return list;
 }
 
+static uint32_t stage_list(render_mesh mesh, const render_camera* cam, int studio_slot)
+{
+    const render_rules rules = { .far_bucket = 1 << 20, .lod_bucket = 1 << 20 };
+    uint32_t list = studio_slot < 0 ? render_list_begin(cam, &rules) : render_list_studio_begin(studio_slot, cam, &rules);
+    if (list) {
+        render_instance instance = { .mesh = mesh };
+        for (int k = 0; k < 3; ++k)
+            instance.rotation[k][k] = 1;
+        render_list_add(list, &instance);
+    }
+    return list;
+}
+
+static void frame_list(uint32_t list, int room)
+{
+    if (list) {
+        pc_item* item = pc_frame_add(PC_ITEM_NATIVE, room);
+        if (item)
+            item->mode = PC_ITEM_INHERIT, item->native_list = list & 0xffffff;
+    }
+}
+
+static int shown_parts(shown_t* shown, const pc_studio_app_view* view,
+    const loaded_model* parts[3], const render_transform* palettes[3])
+{
+    float lo[3], hi[3];
+    if (pose_shown(shown, view, lo, hi) <= 0)
+        return 0;
+    parts[0] = shown->kind_weapon ? &shown->weapon : &shown->body;
+    parts[1] = shown->has_weapon && !shown->kind_weapon ? &shown->weapon : NULL;
+    parts[2] = shown->has_shield ? &shown->shield : NULL;
+    palettes[0] = shown->kind_weapon ? shown->weapon_palette : shown->body_palette;
+    palettes[1] = shown->weapon_palette;
+    palettes[2] = shown->shield_palette;
+    unsigned meshes[3];
+    unsigned long long keys[3];
+    int count = 0;
+    for (int i = 0; i < 3; ++i)
+        if (parts[i])
+            meshes[count] = parts[i]->mesh, keys[count++] = parts[i]->key;
+    pc_studio_app_measured(lo, hi, meshes, keys, count);
+    return 1;
+}
+
+static shown_t held_model;
+static stage_t held_stage;
+static int held_serial = -1;
+static int held_rig, held_material, held_equipment;
+
+int pc_studio_held_present(void)
+{
+    pc_studio_app_view view;
+    int serial = pc_studio_app_frame(&view);
+    if (serial < 0)
+        return 0;
+    if (serial != held_serial || view.rig != held_rig || view.weapon_material != held_material
+        || view.scene.equipment != held_equipment) {
+        unload(&held_model);
+        if (view.has_item && !pc_hw_photo_studio_textures())
+            return 0;
+        held_uploads = 1;
+        int status = load_shown(&held_model, &view);
+        held_uploads = 0;
+        if (status) {
+            unload(&held_model);
+            return 0;
+        }
+        held_serial = serial;
+        held_rig = view.rig;
+        held_material = view.weapon_material;
+        held_equipment = view.scene.equipment;
+    }
+    if (build_stage_for(&held_stage, &view))
+        return 0;
+    pc_scene_studio_room(held_stage.block, held_stage.length);
+    render_camera camera;
+    camera_from(&view, &camera);
+    uint32_t lists[4] = { stage_list(held_stage.mesh, &camera, 0) };
+    const loaded_model* parts[3];
+    const render_transform* palettes[3];
+    if (shown_parts(&held_model, &view, parts, palettes))
+        for (int i = 0; i < 3; ++i)
+            if (parts[i])
+                lists[i + 1] = part_list(parts[i], palettes[i], &camera, view.scene.actor_light, i + 1);
+    unsigned background = view.scene.backdrop || view.scene.sky ? (unsigned)view.scene.backdrop_rgb : 0x1e1e1e;
+    if (!pc_hw_photo_studio(&camera, lists, background))
+        return 0;
+    pc_studio_app_landed();
+    return 1;
+}
+
+void pc_studio_held_drop(void)
+{
+    render_list_studio_clear();
+    pc_scene_studio_room(NULL, 0);
+    if (held_stage.mesh)
+        render_mesh_destroy(held_stage.mesh);
+    free(held_stage.block);
+    memset(&held_stage, 0, sizeof held_stage);
+    unload(&held_model);
+    held_serial = -1;
+
+}
 
 static int run_app(int argc, char** argv)
 {
-    const char *kind = NULL, *dump = NULL, *look = NULL;
+    const char *kind = NULL, *dump = NULL, *look = NULL, *model_key = NULL;
+    char found_kind[16];
     int id = 0, frames = 0, ui = -1;
     for (int i = 0; i < argc; i++) {
         if (!strcmp(argv[i], "--character") && i + 1 < argc)
@@ -1697,6 +1954,8 @@ static int run_app(int argc, char** argv)
             kind = "enemy", id = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--weapon") && i + 1 < argc)
             kind = "weapon", id = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--model") && i + 1 < argc) /* a content key (the game's Details page shows it): the file it was made from, whichever kind */
+            model_key = argv[++i];
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc)
             frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump") && i + 1 < argc)
@@ -1715,6 +1974,13 @@ static int run_app(int argc, char** argv)
     pc_studio_app_ui(ui);
     if (look)
         pc_studio_app_set_look(look);
+    if (model_key) {
+        if (!pc_studio_app_find_key(model_key, found_kind, sizeof found_kind, &id)) {
+            fprintf(stderr, "[rood-studio] no model of the disc has the content key %s\n", model_key);
+            return 1;
+        }
+        kind = found_kind;
+    }
     if (kind) {
         char why[160];
         if (pc_studio_app_summon(kind, id, why, sizeof why)) {
@@ -1737,26 +2003,18 @@ static int run_app(int argc, char** argv)
             if (load_shown(&shown, &v))
                 fprintf(stderr, "[rood-studio] cannot show %s %d\n", v.kind, v.id);
             else if (v.has_item)
-                fprintf(stderr, "[rood-studio] %s %d shown\n", v.kind, v.id);
+                fprintf(stderr, "[rood-studio] %s %d shown, key %010llx\n", v.kind, v.id, (unsigned long long)(shown.kind_weapon ? shown.weapon.key : shown.body.key));
         }
-        float lo[3], hi[3];
-        unsigned meshes[3];
-        unsigned long long keys[3];
-        int measured = pose_shown(&shown, &v, lo, hi) > 0, count = 0;
-        const loaded_model* drawn[3] = { shown.kind_weapon ? &shown.weapon : shown.body.mesh ? &shown.body : NULL, shown.has_weapon && !shown.kind_weapon ? &shown.weapon : NULL,
-            shown.has_shield ? &shown.shield : NULL };
-        const render_transform* palettes[3] = { shown.kind_weapon ? shown.weapon_palette : shown.body_palette, shown.weapon_palette, shown.shield_palette };
-        for (int p = 0; p < 3; p++)
-            if (drawn[p])
-                meshes[count] = drawn[p]->mesh, keys[count++] = drawn[p]->key;
-        if (measured)
-            pc_studio_app_measured(lo, hi, meshes, keys, count);
+        const loaded_model* drawn[3];
+        const render_transform* palettes[3];
+        int measured = shown_parts(&shown, &v, drawn, palettes);
         if (build_stage_for(&stage, &v)) {
             fprintf(stderr, "[rood-studio] no stage\n");
             return 1;
         }
+        pc_studio_app_room(stage.block, stage.length);
         pc_frame_begin();
-        if (v.scene.backdrop) /* a solid backdrop: a tile of the colour, drawn first (the frame's VRAM holds 5 bits a channel, the tile's colour is the level) */
+        if (v.scene.backdrop || v.scene.sky) /* a solid backdrop: a tile of the colour, drawn first (the frame's VRAM holds 5 bits a channel, the tile's colour is the level) */
             pc_frame_tile(3, 0, 0, 320, 224, v.scene.backdrop_rgb & 0xffffff, PC_ITEM_INHERIT, 0);
         render_camera cam;
         camera_from(&v, &cam);
@@ -1775,48 +2033,42 @@ static int run_app(int argc, char** argv)
             pc_scene_camera(&view_matrix);
         }
         pc_scene_room(stage.block);
-        {
-            render_rules room_rules;
-            memset(&room_rules, 0, sizeof room_rules);
-            room_rules.near_bucket = 0, room_rules.far_bucket = 1 << 20, room_rules.lod_bucket = 1 << 20;
-            uint32_t room = render_list_begin(&cam, &room_rules);
-            if (room) {
-                render_instance ri;
-                memset(&ri, 0, sizeof ri);
-                ri.mesh = stage.mesh;
-                for (int k = 0; k < 3; k++)
-                    ri.rotation[k][k] = 1;
-                render_list_add(room, &ri);
-                pc_item* it = pc_frame_add(PC_ITEM_NATIVE, 1);
-                if (it)
-                    it->mode = PC_ITEM_INHERIT, it->native_list = room & 0xffffff;
-            }
-        }
+        frame_list(stage_list(stage.mesh, &cam, -1), 1);
         if (measured)
             for (int p = 0; p < 3; p++)
                 if (drawn[p])
-                    draw_part(drawn[p], palettes[p], &cam, (unsigned)v.scene.actor_light & 0xffffff);
-        background = v.scene.backdrop ? ((v.scene.backdrop_rgb & 0xff) + (v.scene.backdrop_rgb >> 8 & 0xff) + (v.scene.backdrop_rgb >> 16 & 0xff)) / 3 : 30;
+                    frame_list(part_list(drawn[p], palettes[p], &cam, (unsigned)v.scene.actor_light & 0xffffff, -1), 0);
+        background = v.scene.backdrop || v.scene.sky ? ((v.scene.backdrop_rgb & 0xff) + (v.scene.backdrop_rgb >> 8 & 0xff) + (v.scene.backdrop_rgb >> 16 & 0xff)) / 3 : 30;
         put_frame(buffer);
         unsigned presented = &pc_presents ? pc_presents : 0;
         pc_frame_draw();
-        VSync(0);
+        pc_vblank_wait();
         /* A picture asked for does not depend on the machine: every frame is shown before the next is made (the lighting's history, the temporal filters
          * and the exposure follow the frames, not how many images a busy machine got to show). */
         if (dump && &pc_presents)
             for (int spins = 0; pc_presents == presented && spins < 20000; spins++)
                 usleep(250);
         pc_studio_app_landed();
-        if (dump && frame == frames && pc_present_capture)
-            snprintf(pc_present_capture, 400, "%s", dump);
+        if (dump && frame == frames && pc_present_dump_request)
+            pc_present_dump_request(dump, 0, 0);
     }
     return 0;
 }
 
+/* The run is over and main returns into the process's exit: the frames posted to the renderer thread are finished (and the thread ended) before the exit
+ * handlers and static destructors tear down what it draws with. */
+static int pc_studio_ended(int status)
+{
+    if (pc_rt_finish)
+        pc_rt_finish();
+    return status;
+}
+
 int pc_rood_studio_run(int argc, char** argv)
 {
+    pc_item_catalog_load();
     for (int i = 0; i < argc; i++)
         if (!strcmp(argv[i], "--reference") || !strcmp(argv[i], "--check-catalog") || !strcmp(argv[i], "--scan-events") || !strcmp(argv[i], "--scan-handovers") || !strcmp(argv[i], "--scan-handovers-characters") || !strcmp(argv[i], "--bench-play") || !strcmp(argv[i], "--check-smooth") || !strcmp(argv[i], "--check-slots"))
-            return run_fixed(argc, argv);
-    return run_app(argc, argv);
+            return pc_studio_ended(run_fixed(argc, argv));
+    return pc_studio_ended(run_app(argc, argv));
 }

@@ -1,6 +1,9 @@
+#include "pc/src/fixed_angle.h"
 #include "4D8.h"
 #ifdef ROOD_PC
 #include "pc/src/psx_types.h"
+#include "pc/src/snapshot.h"
+#include "pc/src/draw_items.h"
 #include "pc/src/widescreen.h"
 #include "pc/src/gte_value.h"
 #include "pc/src/ui/map_frame.h"
@@ -20,11 +23,15 @@
 #include "build/assets/MENU/MENU5.PRG/doors.h"
 #include "build/assets/MENU/MENU5.PRG/paling.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
 #include "gpu.h"
 #include "pc/src/game/menuItem.h"
 #include "pc/src/game/spriteItem.h"
 #include <libetc.h>
 #include <abs.h>
+#ifdef ROOD_PC
+#include "pc/src/classic/classic_hook.h"
+#endif
 
 /* Map panning on both axes, inverted by the PC port's setting qol_map_invert
  * (project_settings.cpp); the original's directions in the PS1 build. */
@@ -63,6 +70,9 @@ static void _applyPalingScreenEffect(void);
  * latched at the start of a run (state 3) and is 0 on the original path,
  * where every hook below falls through to the original statements. */
 static int _pcFramed;
+/* The map's presenter (classic_hook.h pc_classic_map_rooms): how many times the room vertices jumped (a snap to a room, the scale): a host
+ * count, not the game's state. */
+static int _pcEpoch __attribute__((section(".data.rood_host")));
 static int _pcRun;
 /* the bridge lost the frame with the list open: MENU5's own list starts */
 static int _pcListLost;
@@ -70,6 +80,7 @@ static int _pcFramedNow(void);
 static int _pcMapSelection(void);
 static u_short* _pcPalingText; /* _renderScreen's _paling, for the frame's header */
 static void _pcPublish(void);
+static void _pcPublishMap(vs_battle_scene* scene);
 static int _pcApply(int phase, int padActive);
 static void _pcListOpen(void);
 static void _pcSetRoom(int roomIndex);
@@ -83,7 +94,7 @@ static void _drawUIControls(void);
 /**
  * Unclear special rendering.
  */
-static void func_80107630(int x, int y, int arg2);
+static void vs_menu_mapDrawDoorStateMarker(int x, int y, int arg2);
 
 /**
  * Prepends a line to the ot at the top of the scratch memory.
@@ -113,9 +124,9 @@ static void _addMapLabel(int x, int y, int type, int doorId);
 static void renderMapLabels(void);
 
 /**
- * Some sort of flag retrieval, related to func_80107630.
+ * Some sort of flag retrieval, related to vs_menu_mapDrawDoorStateMarker.
  */
-static int func_8010839C(int arg0, int arg1, int arg2);
+static int vs_menu_mapShouldDrawDoorStateMarker(int arg0, int arg1, int arg2);
 
 /**
  * Renders icons that require size control, unlike _renderDefaultIcon.
@@ -242,12 +253,10 @@ static int _loadMapBackground(int arg0)
     static vs_main_CdQueueSlot* slot;
     static u_short* buf;
     static int state;
+    PC_SNAPSHOT_POINTERS(buf, 1);
 
     if (arg0 != 0) {
-        vs_main_CdFile cdFile;
-        cdFile.lba = VS_MAPBG_BIN_LBA;
-        cdFile.size = VS_MAPBG_BIN_SIZE;
-        slot = vs_main_allocateCdQueueSlot(&cdFile);
+        slot = vs_main_allocateAssetSlot(VS_MAPBG_BIN_ASSET, VS_MAPBG_BIN_SIZE);
         buf = vs_main_allocHeapR(VS_MAPBG_BIN_SIZE);
         vs_main_cdEnqueue(slot, buf);
         state = 0;
@@ -255,16 +264,17 @@ static int _loadMapBackground(int arg0)
     }
     switch (state) {
     case 0:
-        if (slot->state == 4) {
+        if (vs_main_cdSlotLoaded(slot)) {
             vs_main_freeCdQueueSlot(slot);
             vs_main_loadClut(buf, 3, 0, 256);
-            vs_battle_renderImage(vs_getXY(640, 256), buf + 256, vs_getWH(160, 240));
+            vs_battle_renderImage(vs_getXY(640, 256), buf + 256, vs_getWH(160, 240), PC_IMAGE_TEXTURE, "menu.background");
             vs_mainMenu_setBackgroundRenderPriority(-4, 128);
             state = 1;
         }
         return 0;
     case 1:
         vs_main_freeHeapR(buf);
+        buf = NULL;
         return 1;
     default:
         return 0;
@@ -277,8 +287,9 @@ int vs_menu5_exec(u_char* state)
 
     static int armfileLoadDelay;
     static int armFileLoaded;
-    static int D_80108D38;
+    static int vs_menu_mapMenuResult;
     static u_long* menuBgBackup;
+    PC_SNAPSHOT_POINTERS(menuBgBackup, 1);
     static int _ __attribute__((unused));
     static RECT menuBgBackRects[2];
 
@@ -304,7 +315,7 @@ int vs_menu5_exec(u_char* state)
         (&menuBgBackRects[1])->h = 240;
 
         pc_vram_read(&menuBgBackRects[0], menuBgBackup);
-        pc_frame_read(&menuBgBackRects[1], menuBgBackup + 128);
+        pc_vram_read(&menuBgBackRects[1], menuBgBackup + 128); /* (the main menu's background texture: MAINMENU renders it there) */
         _loadMapBackground(1);
 
         *state = 4;
@@ -348,9 +359,9 @@ int vs_menu5_exec(u_char* state)
         break;
 
     case 7:
-        D_80108D38 = _menuManager();
+        vs_menu_mapMenuResult = _menuManager();
 
-        if (D_80108D38 != 0) {
+        if (vs_menu_mapMenuResult != 0) {
             vs_mainMenu_setBackgroundRenderPriority(-4, 128);
             vs_battle_setHudHidden(0);
 
@@ -384,10 +395,10 @@ int vs_menu5_exec(u_char* state)
             (&menuBgBackRects[1])->w = 32;
             (&menuBgBackRects[1])->h = 240;
 
-            ClearImage(menuBgBackRects, 0, 0, 0);
-            ClearImage(&menuBgBackRects[1], 0, 0, 0);
+            pc_surface_clear(menuBgBackRects, 0, 0, 0);
+            pc_surface_clear(&menuBgBackRects[1], 0, 0, 0);
             vs_main_loadClut((u_short*)menuBgBackup, 3, 0, 0x100);
-            vs_battle_renderImage(0x010002A0, menuBgBackup + 0x80, 0xF00060);
+            vs_battle_renderImage(0x010002A0, menuBgBackup + 0x80, 0xF00060, PC_IMAGE_TEXTURE, "menu.background");
 
             *state = 10;
         }
@@ -396,15 +407,16 @@ int vs_menu5_exec(u_char* state)
     case 10:
 #ifdef ROOD_PC
         if (_pcFramed) {
-            pc_ui_map_frame_finish(D_80108D38);
+            pc_ui_map_frame_finish(vs_menu_mapMenuResult);
         }
         _pcFramed = 0;
 #endif
-        if (D_80108D38 == 2) {
+        if (vs_menu_mapMenuResult == 2) {
             vs_battle_menuState.currentMenu = 6;
         }
 
         vs_main_freeHeapR(menuBgBackup);
+        menuBgBackup = NULL;
 
         vs_mainMenu_hideMenu = 0;
         *state = 0;
@@ -414,39 +426,40 @@ int vs_menu5_exec(u_char* state)
 }
 
 #include "pc/src/game/MENU/unused_vertices.h"
+#include "pc/src/disc_text.h"
 
-static vs_main_CdFile const _sceneArmFiles[] = { { VS_DUMMY_ARM_LBA, VS_DUMMY_ARM_SIZE },
-    { VS_SCEN001_ARM_LBA, VS_SCEN001_ARM_SIZE },
-    { VS_SCEN002_ARM_LBA, VS_SCEN002_ARM_SIZE },
-    { VS_SCEN003_ARM_LBA, VS_SCEN003_ARM_SIZE },
-    { VS_SCEN004_ARM_LBA, VS_SCEN004_ARM_SIZE },
-    { VS_SCEN005_ARM_LBA, VS_SCEN005_ARM_SIZE },
-    { VS_SCEN006_ARM_LBA, VS_SCEN006_ARM_SIZE },
-    { VS_SCEN007_ARM_LBA, VS_SCEN007_ARM_SIZE },
-    { VS_SCEN008_ARM_LBA, VS_SCEN008_ARM_SIZE },
-    { VS_SCEN009_ARM_LBA, VS_SCEN009_ARM_SIZE },
-    { VS_SCEN010_ARM_LBA, VS_SCEN010_ARM_SIZE },
-    { VS_SCEN011_ARM_LBA, VS_SCEN011_ARM_SIZE },
-    { VS_SCEN012_ARM_LBA, VS_SCEN012_ARM_SIZE },
-    { VS_SCEN013_ARM_LBA, VS_SCEN013_ARM_SIZE },
-    { VS_SCEN014_ARM_LBA, VS_SCEN014_ARM_SIZE },
-    { VS_SCEN015_ARM_LBA, VS_SCEN015_ARM_SIZE },
-    { VS_SCEN016_ARM_LBA, VS_SCEN016_ARM_SIZE },
-    { VS_SCEN017_ARM_LBA, VS_SCEN017_ARM_SIZE },
-    { VS_SCEN018_ARM_LBA, VS_SCEN018_ARM_SIZE },
-    { VS_SCEN019_ARM_LBA, VS_SCEN019_ARM_SIZE },
-    { VS_SCEN020_ARM_LBA, VS_SCEN020_ARM_SIZE },
-    { VS_SCEN021_ARM_LBA, VS_SCEN021_ARM_SIZE },
-    { VS_SCEN022_ARM_LBA, VS_SCEN022_ARM_SIZE },
-    { VS_SCEN023_ARM_LBA, VS_SCEN023_ARM_SIZE },
-    { VS_SCEN024_ARM_LBA, VS_SCEN024_ARM_SIZE },
-    { VS_SCEN025_ARM_LBA, VS_SCEN025_ARM_SIZE },
-    { VS_SCEN026_ARM_LBA, VS_SCEN026_ARM_SIZE },
-    { VS_SCEN027_ARM_LBA, VS_SCEN027_ARM_SIZE },
-    { VS_SCEN028_ARM_LBA, VS_SCEN028_ARM_SIZE },
-    { VS_SCEN029_ARM_LBA, VS_SCEN029_ARM_SIZE },
-    { VS_SCEN030_ARM_LBA, VS_SCEN030_ARM_SIZE },
-    { VS_SCEN031_ARM_LBA, VS_SCEN031_ARM_SIZE } };
+static vs_main_AssetFile const _sceneArmFiles[] = { { VS_DUMMY_ARM_ASSET, VS_DUMMY_ARM_SIZE },
+    { VS_SCEN001_ARM_ASSET, VS_SCEN001_ARM_SIZE },
+    { VS_SCEN002_ARM_ASSET, VS_SCEN002_ARM_SIZE },
+    { VS_SCEN003_ARM_ASSET, VS_SCEN003_ARM_SIZE },
+    { VS_SCEN004_ARM_ASSET, VS_SCEN004_ARM_SIZE },
+    { VS_SCEN005_ARM_ASSET, VS_SCEN005_ARM_SIZE },
+    { VS_SCEN006_ARM_ASSET, VS_SCEN006_ARM_SIZE },
+    { VS_SCEN007_ARM_ASSET, VS_SCEN007_ARM_SIZE },
+    { VS_SCEN008_ARM_ASSET, VS_SCEN008_ARM_SIZE },
+    { VS_SCEN009_ARM_ASSET, VS_SCEN009_ARM_SIZE },
+    { VS_SCEN010_ARM_ASSET, VS_SCEN010_ARM_SIZE },
+    { VS_SCEN011_ARM_ASSET, VS_SCEN011_ARM_SIZE },
+    { VS_SCEN012_ARM_ASSET, VS_SCEN012_ARM_SIZE },
+    { VS_SCEN013_ARM_ASSET, VS_SCEN013_ARM_SIZE },
+    { VS_SCEN014_ARM_ASSET, VS_SCEN014_ARM_SIZE },
+    { VS_SCEN015_ARM_ASSET, VS_SCEN015_ARM_SIZE },
+    { VS_SCEN016_ARM_ASSET, VS_SCEN016_ARM_SIZE },
+    { VS_SCEN017_ARM_ASSET, VS_SCEN017_ARM_SIZE },
+    { VS_SCEN018_ARM_ASSET, VS_SCEN018_ARM_SIZE },
+    { VS_SCEN019_ARM_ASSET, VS_SCEN019_ARM_SIZE },
+    { VS_SCEN020_ARM_ASSET, VS_SCEN020_ARM_SIZE },
+    { VS_SCEN021_ARM_ASSET, VS_SCEN021_ARM_SIZE },
+    { VS_SCEN022_ARM_ASSET, VS_SCEN022_ARM_SIZE },
+    { VS_SCEN023_ARM_ASSET, VS_SCEN023_ARM_SIZE },
+    { VS_SCEN024_ARM_ASSET, VS_SCEN024_ARM_SIZE },
+    { VS_SCEN025_ARM_ASSET, VS_SCEN025_ARM_SIZE },
+    { VS_SCEN026_ARM_ASSET, VS_SCEN026_ARM_SIZE },
+    { VS_SCEN027_ARM_ASSET, VS_SCEN027_ARM_SIZE },
+    { VS_SCEN028_ARM_ASSET, VS_SCEN028_ARM_SIZE },
+    { VS_SCEN029_ARM_ASSET, VS_SCEN029_ARM_SIZE },
+    { VS_SCEN030_ARM_ASSET, VS_SCEN030_ARM_SIZE },
+    { VS_SCEN031_ARM_ASSET, VS_SCEN031_ARM_SIZE } };
 
 static int const _ashleyIconBrightness[] = { 0x00404040, 0x00505050, 0x00606060,
     0x00707070, 0x00808080, 0x00808080, 0x00808080, 0x00808080, 0x00808080, 0x00808080,
@@ -459,6 +472,7 @@ static int const vs_menu_mapUnusedGlobal1[] __attribute__((unused)) = { 0x006B41
 u_short _mapNames[] = {
 #include "build/assets/MENU/MENU5.PRG/mapNames.vsString"
 };
+PC_DISC_TEXT(_mapNames, "MENU/MENU5.PRG/mapNames");
 
 static int _menuState;
 static int _currentRoomIndex;
@@ -475,6 +489,10 @@ static int _triggerHideUi;
 static int _currentSceneRow;
 static int _hideUi;
 static vs_battle_roomName* _roomNamesTable;
+/* The map's heap pointers: the scene's file (BATTLE's vs_battle_sceneBuffer, which this menu allocates and frees), its
+ * room names, which lie in it, and the arm file read before it is copied there. Each is cleared where it is freed. */
+PC_SNAPSHOT_POINTERS(_roomNamesTable, 1);
+PC_SNAPSHOT_POINTERS(vs_battle_sceneBuffer, 1);
 static short _menuCommandsState;
 static short _uiAnimationState;
 static short _1[2] __attribute__((unused));
@@ -483,6 +501,7 @@ static SVECTOR _cameraPos;
 static SVECTOR _centerPoint;
 static vs_main_CdQueueSlot* _sceneCdQueueSlot;
 static void* _armFileBuff;
+PC_SNAPSHOT_POINTERS(_armFileBuff, 1);
 static int _sceneRowIdMap[32];
 static int _quitState;
 static int _mapLabelY;
@@ -536,13 +555,13 @@ static int _loadArmFile(void)
         _isPaling = paling;
 
         vs_battle_sceneBuffer = vs_main_allocHeapR(_sceneArmFiles[_currentScene].size);
-        _sceneCdQueueSlot = vs_main_allocateCdQueueSlot(&_sceneArmFiles[_currentScene]);
+        _sceneCdQueueSlot = vs_main_allocateAssetFileSlot(&_sceneArmFiles[_currentScene]);
         vs_main_cdEnqueue(_sceneCdQueueSlot, vs_battle_sceneBuffer);
 
         return 0;
     }
 
-    if (_sceneCdQueueSlot->state != vs_main_CdQueueStateLoaded) {
+    if (!vs_main_cdSlotLoaded(_sceneCdQueueSlot)) {
         return 0;
     }
 
@@ -556,7 +575,7 @@ static int _loadArmFile(void)
     _currentRoomIndex = _getCurrentRoomIndex(vs_battle_sceneBuffer);
 
     _snapMapToRoom(vs_battle_sceneBuffer, _currentRoomIndex);
-    SetFogNear(768, vs_main_projectionDistance);
+    vs_gte_set_near_depth_cue(768, vs_main_projectionDistance);
     _setMenuItemMapName((char*)&_mapNames[_mapNames[_currentScene]], 1);
 
     return 1;
@@ -911,7 +930,7 @@ static int _menuManager(void)
 
             _armFileBuff = vs_main_allocHeapR(_sceneArmFiles[_currentScene].size);
             _sceneCdQueueSlot =
-                vs_main_allocateCdQueueSlot(&_sceneArmFiles[_currentScene]);
+                vs_main_allocateAssetFileSlot(&_sceneArmFiles[_currentScene]);
             vs_main_cdEnqueue(_sceneCdQueueSlot, _armFileBuff);
         }
         break;
@@ -923,6 +942,7 @@ static int _menuManager(void)
             vs_main_freeHeapR(vs_battle_sceneBuffer);
 
             vs_battle_sceneBuffer = NULL;
+            _roomNamesTable = NULL;
             return _quitState;
         }
 
@@ -935,13 +955,14 @@ static int _menuManager(void)
     case initNewMap:
         _geomOffsetX += 64;
 
-        if ((_sceneCdQueueSlot->state == vs_main_CdQueueStateLoaded)
+        if ((vs_main_cdSlotLoaded(_sceneCdQueueSlot))
             && (_geomOffsetX >= 384)) {
 
             _isPaling = 0;
 
             vs_main_freeCdQueueSlot(_sceneCdQueueSlot);
             vs_main_freeHeapR(vs_battle_sceneBuffer);
+            _roomNamesTable = NULL; /* (in the scene file: set again once the next one is read) */
 
             vs_battle_sceneBuffer =
                 vs_main_allocHeapR(_sceneArmFiles[_currentScene].size);
@@ -949,6 +970,7 @@ static int _menuManager(void)
             vs_main_memcpy(
                 vs_battle_sceneBuffer, _armFileBuff, _sceneArmFiles[_currentScene].size);
             vs_main_freeHeapR(_armFileBuff);
+            _armFileBuff = NULL;
 
             _roomNamesTable = vs_battle_initSceneAndGetRoomNames(vs_battle_sceneBuffer);
 
@@ -995,19 +1017,22 @@ static int _menuManager(void)
 static u_short _connectingMaps[] = {
 #include "build/assets/MENU/MENU5.PRG/connectingMaps.vsString"
 };
+PC_DISC_TEXT(_connectingMaps, "MENU/MENU5.PRG/connectingMaps");
 static u_short _doors[] = {
 #include "build/assets/MENU/MENU5.PRG/doors.vsString"
 };
+PC_DISC_TEXT(_doors, "MENU/MENU5.PRG/doors");
+
+static u_short _paling[] = { /* (file scope: its text is registered to be filled from the disc at start-up) */
+#include "build/assets/MENU/MENU5.PRG/paling.vsString"
+};
+PC_DISC_TEXT(_paling, "MENU/MENU5.PRG/paling");
 
 /**
  * Updates the whole screen.
  */
 static void _renderScreen(void)
 {
-    static u_short _paling[] = {
-#include "build/assets/MENU/MENU5.PRG/paling.vsString"
-    };
-
     vs_main_flags_t* flags;
     int scene;
 
@@ -1018,7 +1043,9 @@ static void _renderScreen(void)
      * and leaves text box 0 where it was created (under its footer). */
     if (!_pcFramedNow()) {
         pc_ui_map_note_controls();
-        PC_ANCHOR_PACKETS(PC_ANCHOR_LEFT_EDGE, _drawUIControls());
+        int first = pc_frame_count();
+        _drawUIControls();
+        pc_frame_view_layer(first, PC_LAYER_MENU_LEFT);
     }
 #else
     _drawUIControls();
@@ -1048,37 +1075,47 @@ static void _renderScreen(void)
 
 /* _setCamera's rotation and translation; _renderRoom adds the projection (the geometry offset _renderMap has set). */
 static vs_gte_view _cameraView;
+#ifdef ROOD_PC
+static short _pcCamera[3]; /* (the yaw, pitch and distance _cameraView was built from: the shapes' camera, ui_shapes.c) */
+#endif
 
 /**
  * Applies the current camera values.
  */
-static void _setCamera(void)
+static void _buildCamera(short yaw, short pitch, int distance, SVECTOR* pos, vs_gte_view* view)
 {
     vs_gte_view rotation;
     SVECTOR sp10;
     MATRIX sp18;
     MATRIX sp38;
 
-    _cameraPos.vx =
-        (((rsin(_cameraAngles.vy) * _cameraDistance) / ONE) * rcos(_cameraAngles.vx))
-        / ONE;
-    _cameraPos.vz =
-        (((rcos(_cameraAngles.vy) * -_cameraDistance) / ONE) * rcos(_cameraAngles.vx))
-        / ONE;
-    _cameraPos.vy = (rsin(_cameraAngles.vx) * -_cameraDistance) / ONE;
+    pos->vx = (((vs_core_mathSineQ12(yaw) * distance) / ONE) * vs_core_mathCosineQ12(pitch)) / ONE;
+    pos->vz = (((vs_core_mathCosineQ12(yaw) * -distance) / ONE) * vs_core_mathCosineQ12(pitch)) / ONE;
+    pos->vy = (vs_core_mathSineQ12(pitch) * -distance) / ONE;
 
-    _buildYawMatrix(&sp18, _cameraAngles.vy);
-    _buildPitchMatrix(&sp38, _cameraAngles.vx);
+    _buildYawMatrix(&sp18, yaw);
+    _buildPitchMatrix(&sp38, pitch);
     vs_core_mathMultiplyMatrixIntoRight(&sp38, &sp18);
 
-    applyVector(&sp10, _cameraPos.vx, _cameraPos.vy, _cameraPos.vz, = -);
+    applyVector(&sp10, pos->vx, pos->vy, pos->vz, = -);
 
     rotation = vs_gte_view_rotation(&sp18, VS_GTE_NO_SCREEN);
     vs_gte_rotate_to((VECTOR*)sp38.t, &rotation, &sp10);
-    _cameraView = vs_gte_view_of(&sp18, VS_GTE_NO_SCREEN);
-    _cameraView.t[0] = sp38.t[0];
-    _cameraView.t[1] = sp38.t[1];
-    _cameraView.t[2] = sp38.t[2];
+    /* The game camera lives in overlay memory. Leave its alignment bytes
+     * alone when publishing the rotation, translation and projection. */
+    __builtin_memcpy(view->rot, rotation.rot, sizeof view->rot);
+    view->screen = VS_GTE_NO_SCREEN;
+    view->t[0] = sp38.t[0];
+    view->t[1] = sp38.t[1];
+    view->t[2] = sp38.t[2];
+}
+
+static void _setCamera(void)
+{
+    _buildCamera(_cameraAngles.vy, _cameraAngles.vx, _cameraDistance, &_cameraPos, &_cameraView);
+#ifdef ROOD_PC
+    _pcCamera[0] = _cameraAngles.vy, _pcCamera[1] = _cameraAngles.vx, _pcCamera[2] = (short)_cameraDistance;
+#endif
 }
 
 /**
@@ -1156,8 +1193,8 @@ static int _mapSelectionMenu(int initialize)
 /**
  * Unused, purpose unclear.
  */
-static void func_8010467C(int* data) __attribute__((unused));
-static void func_8010467C(int* data)
+static void vs_menu_mapMarkAllRoomsVisited(int* data) __attribute__((unused));
+static void vs_menu_mapMarkAllRoomsVisited(int* data)
 {
     int count;
     int i;
@@ -1189,12 +1226,21 @@ static int _mapLabelCount;
 /**
  * Enumerates and renders visited rooms.
  */
+static void _renderRooms(vs_battle_scene* scene)
+{
+    int roomCount = scene->roomCount;
+    int i;
+    vs_battle_room* room = scene->rooms;
+
+    for (i = 0; i < roomCount; ++i, ++room) {
+        if (room->visited != 0) {
+            _renderRoom(i, vs_battle_roomDataOf(scene, room), room->zoneId, room->mapId);
+        }
+    }
+}
+
 static void _renderMap(vs_battle_scene* scene)
 {
-    int roomCount;
-    int i;
-    vs_battle_room* room;
-    int* new_var;
     vs_battle_geomOffset prevOffset;
     vs_battle_geomOffset tmpOffset;
 
@@ -1205,20 +1251,64 @@ static void _renderMap(vs_battle_scene* scene)
     vs_battle_setGeomOffset(&tmpOffset);
 
     _mapLabelCount = 0;
-    new_var = &scene->roomCount;
-    roomCount = *new_var;
-    room = (vs_battle_room*)scene;
-    room = scene->rooms;
 
-    for (i = 0; i < roomCount; ++i, ++room) {
-        if (room->visited != 0) {
-            _renderRoom(i, vs_battle_roomDataOf(scene, room), room->zoneId, room->mapId);
-        }
+#ifdef ROOD_PC
+    if (_pcFramedNow()) {
+        _pcPublishMap(scene); /* the Map frame's native render (reads only) */
     }
+    {
+        /* PC_CLASSIC (classic_hook.h): the rooms, with the camera they were projected from (a presenter draws them again from another). */
+        pc_classic_map_rooms pcRooms = { _cameraAngles.vy, _cameraAngles.vx, _cameraDistance, _geomOffsetX, _geomOffsetY,
+            _pcEpoch };
+        PC_CLASSIC(PC_CLASSIC_SITE_MAP_ROOMS, &pcRooms, 0, 0, _renderRooms(scene));
+    }
+#else
+    _renderRooms(scene);
+#endif
 
     renderMapLabels();
     vs_battle_setGeomOffset(&prevOffset);
 }
+
+#ifdef ROOD_PC
+/* The rooms again from a camera of the caller's (the classic look's claim: hud_bridge.c PC_HUD_CMD_MAP_ROOMS, at the game frame's own camera):
+ * the yaw, pitch and distance and the screen pan. What the game's draw keeps is put back after: the labels it collects, the camera's view and
+ * the geometry offset. */
+void pc_menu5_map_rooms(int yaw, int pitch, int distance, int gx, int gy)
+{
+    vs_battle_scene* scene = vs_battle_sceneBuffer;
+    vs_gte_view saved;
+    vs_gte_view view;
+    SVECTOR pos;
+    vs_battle_geomOffset prevOffset;
+    vs_battle_geomOffset offset;
+    int keptCount = _mapLabelCount;
+    typeof(_mapLabels) keptLabels;
+    int i;
+
+    __builtin_memcpy(&saved, &_cameraView, sizeof saved);
+    for (i = 0; i < 8; ++i) {
+        keptLabels[i] = _mapLabels[i];
+    }
+    _buildCamera((short)yaw, (short)pitch, distance, &pos, &view);
+    _cameraView = view;
+    short keptCamera[3] = { _pcCamera[0], _pcCamera[1], _pcCamera[2] };
+    _pcCamera[0] = (short)yaw, _pcCamera[1] = (short)pitch, _pcCamera[2] = (short)distance;
+    offset.x = gx + 0x90;
+    offset.y = gy + 0x88;
+    vs_battle_getGeomOffset(&prevOffset);
+    vs_battle_setGeomOffset(&offset);
+    _mapLabelCount = 0;
+    _renderRooms(scene);
+    vs_battle_setGeomOffset(&prevOffset);
+    __builtin_memcpy(&_cameraView, &saved, sizeof _cameraView);
+    _pcCamera[0] = keptCamera[0], _pcCamera[1] = keptCamera[1], _pcCamera[2] = keptCamera[2];
+    _mapLabelCount = keptCount;
+    for (i = 0; i < 8; ++i) {
+        _mapLabels[i] = keptLabels[i];
+    }
+}
+#endif
 
 /* DpqColor with the far colour black (the map set it to 0, 0, 0): the colour faded toward black by `p` (GTE DPCS). */
 static void _dpqColor(CVECTOR* in, int p, CVECTOR* out)
@@ -1239,8 +1329,12 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
     int j;
     int const* new_var;
 
-    short (*var_s1)[4] = (short(*)[4])VS_PAD_AT(char, 0x100);
+    struct {
+        short x, y, depth, fog;
+    } projected_vertices[256]; /* Room faces index vertices with bytes. */
     int elementCount = *(int*)roomData;
+    if (elementCount > (int)(sizeof projected_vertices / sizeof projected_vertices[0]))
+        return 0;
     vs_gte_view view = _cameraView;
 #ifdef ROOD_PC
     int pc_vertex_count = elementCount;
@@ -1248,13 +1342,18 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
     roomData += 4;
 
     view.screen = vs_gte_screen_current();
+#ifdef ROOD_PC
+    const void* pc_vertices = roomData; /* (the corners' vertices: ui_shapes.c projects them again between game frames) */
+    pc_ui_shapes_camera(_pcCamera[0], _pcCamera[1], _pcCamera[2], view.screen.ofx, view.screen.ofy, view.screen.h);
+#endif
     for (i = 0; i < elementCount; ++i) {
         vs_gte_result projected = vs_gte_project(&view, (SVECTOR*)roomData);
         u_int v0 = projected.otz;
-        *(int*)var_s1[i] = projected.sxy;
-        var_s1[i][2] = v0;
+        projected_vertices[i].x = (short)projected.sxy;
+        projected_vertices[i].y = (short)((unsigned)projected.sxy >> 16);
+        projected_vertices[i].depth = v0;
         v0 -= 0x40;
-        var_s1[i][3] = projected.ir0;
+        projected_vertices[i].fog = projected.ir0;
 
         if (v0 >= 0x7BF) {
             return 0;
@@ -1263,6 +1362,9 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
         roomData += 8;
     }
 
+#ifdef ROOD_PC
+    pc_ui_shapes_group(roomIndex << 10); /* (the room's faces and lines: drawn at the display's rate, ui_shapes.c) */
+#endif
     if (roomIndex == _currentRoomIndex) {
         colorIn.r = 0;
         colorIn.g = 0x80;
@@ -1282,28 +1384,31 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
         unsigned c1;
         unsigned c2;
 
-        sp38 = var_s1[var_s3[0]][2];
+        sp38 = projected_vertices[var_s3[0]].depth;
 
-        if (sp38 < var_s1[var_s3[1]][2]) {
-            sp38 = var_s1[var_s3[1]][2];
+        if (sp38 < projected_vertices[var_s3[1]].depth) {
+            sp38 = projected_vertices[var_s3[1]].depth;
         }
 
-        if (sp38 < var_s1[var_s3[2]][2]) {
-            sp38 = var_s1[var_s3[2]][2];
+        if (sp38 < projected_vertices[var_s3[2]].depth) {
+            sp38 = projected_vertices[var_s3[2]].depth;
         }
 
-        _dpqColor(&colorIn, var_s1[var_s3[0]][3], &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[0]].fog, &colorOut0);
         c0 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
 
-        _dpqColor(&colorIn, var_s1[var_s3[1]][3], &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[1]].fog, &colorOut0);
         c1 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
 
-        _dpqColor(&colorIn, var_s1[var_s3[2]][3], &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[2]].fog, &colorOut0);
         c2 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
 
-        vs_menu_g3(sp38, 0, 0, c0, vs_getXY(var_s1[var_s3[0]][0], var_s1[var_s3[0]][1]), c1,
-            vs_getXY(var_s1[var_s3[1]][0], var_s1[var_s3[1]][1]), c2,
-            vs_getXY(var_s1[var_s3[2]][0], var_s1[var_s3[2]][1]));
+        vs_menu_g3(sp38, 0, 0, c0, vs_getXY(projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y), c1,
+            vs_getXY(projected_vertices[var_s3[1]].x, projected_vertices[var_s3[1]].y), c2,
+            vs_getXY(projected_vertices[var_s3[2]].x, projected_vertices[var_s3[2]].y));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], var_s3[2], -1);
+#endif
 
         var_s3 += 4;
     }
@@ -1317,37 +1422,40 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
         unsigned c2;
         unsigned c3;
 
-        sp38 = var_s1[var_s3[0]][2];
+        sp38 = projected_vertices[var_s3[0]].depth;
 
-        if (sp38 < var_s1[var_s3[1]][2]) {
-            sp38 = var_s1[var_s3[1]][2];
+        if (sp38 < projected_vertices[var_s3[1]].depth) {
+            sp38 = projected_vertices[var_s3[1]].depth;
         }
 
-        if (sp38 < var_s1[var_s3[2]][2]) {
-            sp38 = var_s1[var_s3[2]][2];
+        if (sp38 < projected_vertices[var_s3[2]].depth) {
+            sp38 = projected_vertices[var_s3[2]].depth;
         }
 
-        if (sp38 < var_s1[var_s3[3]][2]) {
-            sp38 = var_s1[var_s3[3]][2];
+        if (sp38 < projected_vertices[var_s3[3]].depth) {
+            sp38 = projected_vertices[var_s3[3]].depth;
         }
 
         /* (the corners in the packet's order: the third and fourth swapped) */
-        _dpqColor(&colorIn, var_s1[var_s3[0]][3], &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[0]].fog, &colorOut0);
         c0 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
 
-        _dpqColor(&colorIn, var_s1[var_s3[1]][3], &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[1]].fog, &colorOut0);
         c1 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
 
-        _dpqColor(&colorIn, var_s1[var_s3[3]][3], &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[3]].fog, &colorOut0);
         c2 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
 
-        _dpqColor(&colorIn, var_s1[var_s3[2]][3], &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[2]].fog, &colorOut0);
         c3 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
 
-        vs_menu_g4(sp38, 0, 0, c0, vs_getXY(var_s1[var_s3[0]][0], var_s1[var_s3[0]][1]), c1,
-            vs_getXY(var_s1[var_s3[1]][0], var_s1[var_s3[1]][1]), c2,
-            vs_getXY(var_s1[var_s3[3]][0], var_s1[var_s3[3]][1]), c3,
-            vs_getXY(var_s1[var_s3[2]][0], var_s1[var_s3[2]][1]));
+        vs_menu_g4(sp38, 0, 0, c0, vs_getXY(projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y), c1,
+            vs_getXY(projected_vertices[var_s3[1]].x, projected_vertices[var_s3[1]].y), c2,
+            vs_getXY(projected_vertices[var_s3[3]].x, projected_vertices[var_s3[3]].y), c3,
+            vs_getXY(projected_vertices[var_s3[2]].x, projected_vertices[var_s3[2]].y));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], var_s3[3], var_s3[2]);
+#endif
 
         var_s3 += 4;
     }
@@ -1364,43 +1472,58 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
         unsigned c0;
         unsigned c1;
 
-        sp38 = var_s1[var_s3[0]][2] - 1;
+        sp38 = projected_vertices[var_s3[0]].depth - 1;
 
-        if (sp38 < var_s1[var_s3[1]][2]) {
-            sp38 = var_s1[var_s3[1]][2] - 1;
+        if (sp38 < projected_vertices[var_s3[1]].depth) {
+            sp38 = projected_vertices[var_s3[1]].depth - 1;
         }
 
         colorIn.g = 0x80;
         colorIn.r = 0;
         colorIn.b = 0xFF;
 
-        _dpqColor(&colorIn, var_s1[var_s3[0]][3], &colorOut0);
-        _dpqColor(&colorIn, var_s1[var_s3[1]][3], &colorOut1);
+        _dpqColor(&colorIn, projected_vertices[var_s3[0]].fog, &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[1]].fog, &colorOut1);
         c0 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
         c1 = vs_getRGB888(colorOut1.r, colorOut1.g, colorOut1.b);
 
-        x0 = var_s1[var_s3[0]][0];
-        x1 = var_s1[var_s3[1]][0];
-        y0 = var_s1[var_s3[0]][1];
-        y1 = var_s1[var_s3[1]][1];
+        x0 = projected_vertices[var_s3[0]].x;
+        x1 = projected_vertices[var_s3[1]].x;
+        y0 = projected_vertices[var_s3[0]].y;
+        y1 = projected_vertices[var_s3[1]].y;
 
         /* (the line's four neighbours, a pixel left, up, right and down, then the line itself) */
         vs_menu_line_g(sp38, 0, 0, 1, c0, vs_getXY(x0 - 1, y0), c1, vs_getXY(x1 - 1, y1));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], -1, -1);
+#endif
         vs_menu_line_g(sp38, 0, 0, 1, c0, vs_getXY(x0, y0 - 1), c1, vs_getXY(x1, y1 - 1));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], -1, -1);
+#endif
         vs_menu_line_g(sp38, 0, 0, 1, c0, vs_getXY(x0 + 1, y0), c1, vs_getXY(x1 + 1, y1));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], -1, -1);
+#endif
         vs_menu_line_g(sp38, 0, 0, 1, c0, vs_getXY(x0, y0 + 1), c1, vs_getXY(x1, y1 + 1));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], -1, -1);
+#endif
 
         if (roomIndex == _currentRoomIndex) {
             colorIn.g = 0xFF;
             colorIn.r = 0;
             colorIn.b = 0x80;
-            _dpqColor(&colorIn, var_s1[var_s3[0]][3], &colorOut0);
-            _dpqColor(&colorIn, var_s1[var_s3[1]][3], &colorOut1);
+            _dpqColor(&colorIn, projected_vertices[var_s3[0]].fog, &colorOut0);
+            _dpqColor(&colorIn, projected_vertices[var_s3[1]].fog, &colorOut1);
             c0 = vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b);
             c1 = vs_getRGB888(colorOut1.r, colorOut1.g, colorOut1.b);
         }
 
         vs_menu_line_g(sp38, 0, 0, 0, c0, vs_getXY(x0, y0), c1, vs_getXY(x1, y1));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], -1, -1);
+#endif
 
         var_s3 += 4;
     }
@@ -1410,10 +1533,10 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
 
     for (i = 0; i < elementCount; ++i, var_s3 += 4) {
 
-        sp38 = var_s1[var_s3[0]][2] - 1;
+        sp38 = projected_vertices[var_s3[0]].depth - 1;
 
-        if (sp38 < var_s1[var_s3[1]][2]) {
-            sp38 = var_s1[var_s3[1]][2] - 1;
+        if (sp38 < projected_vertices[var_s3[1]].depth) {
+            sp38 = projected_vertices[var_s3[1]].depth - 1;
         }
 
         if (roomIndex == _currentRoomIndex) {
@@ -1425,31 +1548,36 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
         colorIn.r = 0;
         colorIn.b = 0x80;
 
-        _dpqColor(&colorIn, var_s1[var_s3[0]][3], &colorOut0);
-        _dpqColor(&colorIn, var_s1[var_s3[1]][3], &colorOut1);
+        _dpqColor(&colorIn, projected_vertices[var_s3[0]].fog, &colorOut0);
+        _dpqColor(&colorIn, projected_vertices[var_s3[1]].fog, &colorOut1);
 
         vs_menu_line_g(sp38, 0, 0, 1, vs_getRGB888(colorOut0.r, colorOut0.g, colorOut0.b),
-            vs_getXY(var_s1[var_s3[0]][0], var_s1[var_s3[0]][1]), vs_getRGB888(colorOut1.r, colorOut1.g, colorOut1.b),
-            vs_getXY(var_s1[var_s3[1]][0], var_s1[var_s3[1]][1]));
+            vs_getXY(projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y), vs_getRGB888(colorOut1.r, colorOut1.g, colorOut1.b),
+            vs_getXY(projected_vertices[var_s3[1]].x, projected_vertices[var_s3[1]].y));
+#ifdef ROOD_PC
+        pc_ui_shapes_refs(pc_vertices, var_s3[0], var_s3[1], -1, -1);
+#endif
     }
 
 #ifdef ROOD_PC
-    /* Widescreen: the markers, icons and labels below are 2D at the
-     * projected points; they take the 4:3 positions (pc/src/widescreen.h). */
+    /* Place the markers, icons and labels in the centered 2D layer. */
     for (i = 0; i < pc_vertex_count; ++i) {
-        var_s1[i][0] = pc_gte_unnarrow_x(var_s1[i][0]);
+        projected_vertices[i].x = pc_view_overlay_x(projected_vertices[i].x);
     }
 #endif
     elementCount = *(int*)var_s3;
     var_s3 += 4;
 
     for (i = 0; i < elementCount; ++i, var_s3 += 4) {
+#ifdef ROOD_PC
+        pc_ui_shapes_group(roomIndex << 10 | ((i + 1) & 0x3FF)); /* (each marker's own: one that blinks leaves the others' keys) */
+#endif
 
         sp3C = 0;
-        if ((var_s3[3] != 0) && (func_8010839C(var_s3[3], arg2, arg3) != 0)
+        if ((var_s3[3] != 0) && (vs_menu_mapShouldDrawDoorStateMarker(var_s3[3], arg2, arg3) != 0)
             && (roomIndex == _currentRoomIndex)) {
 
-            func_80107630(var_s1[var_s3[0]][0], var_s1[var_s3[0]][1] - 0xE, var_s3[3]);
+            vs_menu_mapDrawDoorStateMarker(projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y - 0xE, var_s3[3]);
 
             sp3C = 1;
         }
@@ -1457,8 +1585,8 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
         if (sp3C == 0) {
             if ((var_s3[2] & 4) && (roomIndex == _currentRoomIndex)) {
 
-                _renderIcon(0, var_s1[var_s3[0]][0], var_s1[var_s3[0]][1] - 0xE);
-                _addMapLabel(var_s1[var_s3[0]][0], var_s1[var_s3[0]][1], 1, var_s3[1]);
+                _renderIcon(0, projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y - 0xE);
+                _addMapLabel(projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y, 1, var_s3[1]);
 
                 if ((roomIndex == _isCurrentScene) && (i == vs_battle_doorEntered)) {
                     if (_menuFramesCounter & 0x10) {
@@ -1521,34 +1649,40 @@ static int _renderRoom(int roomIndex, void* roomData, int arg2, int arg3)
                 switch (sp28[(_menuFramesCounter >> 5) % j]) {
                 case 0:
                     _renderDefaultIcon(0,
-                        ((var_s1[var_s3[0]][0] - 8) & 0xFFFF)
-                            | ((var_s1[var_s3[0]][1] << 16) + 0xFFF80000),
+                        ((projected_vertices[var_s3[0]].x - 8) & 0xFFFF)
+                            | ((projected_vertices[var_s3[0]].y << 16) + 0xFFF80000),
                         *((_menuFramesCounter & 0xF) + (new_var = _ashleyIconBrightness)),
-                        vs_scratch.unk4 + 32);
+                        vs_scratch_menu()->orderingTable + 32);
                     break;
 
                 case 1:
-                    _renderIcon(2, var_s1[var_s3[0]][0], var_s1[var_s3[0]][1] - 0xE);
+                    _renderIcon(2, projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y - 0xE);
                     break;
 
                 case 2:
-                    _renderIcon(1, var_s1[var_s3[0]][0], var_s1[var_s3[0]][1] - 0xE);
+                    _renderIcon(1, projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y - 0xE);
                     break;
 
                 case 3:
-                    _renderIcon(3, var_s1[var_s3[0]][0], var_s1[var_s3[0]][1] - 0xE);
+                    _renderIcon(3, projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y - 0xE);
                     break;
                 }
             }
 
             if (sp3C != 0) {
-                sp38 = var_s1[var_s3[0]][2] - 1;
+                sp38 = projected_vertices[var_s3[0]].depth - 1;
 
                 /* (the marker's two bars: its cross, one pixel thick) */
                 vs_menu_tile(sp38, 0, 0, vs_getRGB888(colorIn.r, colorIn.g, colorIn.b),
-                    vs_getXY(var_s1[var_s3[0]][0] - 1, var_s1[var_s3[0]][1]), vs_getWH(3, 1));
+                    vs_getXY(projected_vertices[var_s3[0]].x - 1, projected_vertices[var_s3[0]].y), vs_getWH(3, 1));
+#ifdef ROOD_PC
+                pc_ui_shapes_refs(pc_vertices, var_s3[0], -1, -1, -1);
+#endif
                 vs_menu_tile(sp38, 0, 0, vs_getRGB888(colorIn.r, colorIn.g, colorIn.b),
-                    vs_getXY(var_s1[var_s3[0]][0], var_s1[var_s3[0]][1] - 1), vs_getWH(1, 3));
+                    vs_getXY(projected_vertices[var_s3[0]].x, projected_vertices[var_s3[0]].y - 1), vs_getWH(1, 3));
+#ifdef ROOD_PC
+                pc_ui_shapes_refs(pc_vertices, var_s3[0], -1, -1, -1);
+#endif
             }
         }
     }
@@ -1576,6 +1710,9 @@ static void _snapMapToRoom(vs_battle_scene* scene, int roomId)
     minCorner.vx = -0x8000;
     minCorner.vy = -0x8000;
     minCorner.vz = -0x8000;
+#ifdef ROOD_PC
+    ++_pcEpoch; /* (the vertices jump: no in-between across it) */
+#endif
 
     roomVertices = vs_battle_roomDataOf(scene, &room[roomId]);
     roomCount = scene->roomCount;
@@ -1786,6 +1923,9 @@ static void _scaleRoomVertices(vs_battle_scene* scene, int factor)
 
     room = scene->rooms;
     roomCount = scene->roomCount;
+#ifdef ROOD_PC
+    ++_pcEpoch;
+#endif
 
     for (i = 0; i < roomCount; ++i) {
         roomVertices = vs_battle_roomDataOf(scene, room);
@@ -1804,8 +1944,8 @@ static void _scaleRoomVertices(vs_battle_scene* scene, int factor)
 
 static void _buildYawMatrix(MATRIX* arg0, short arg1)
 {
-    int temp_s0 = rsin(-arg1);
-    int temp_v0 = rcos(-arg1);
+    int temp_s0 = vs_core_mathSineQ12(-arg1);
+    int temp_v0 = vs_core_mathCosineQ12(-arg1);
 
     arg0->m[0][0] = temp_v0;
     arg0->m[0][1] = 0;
@@ -1820,8 +1960,8 @@ static void _buildYawMatrix(MATRIX* arg0, short arg1)
 
 static void _buildPitchMatrix(MATRIX* arg0, short arg1)
 {
-    int temp_s0 = rsin(arg1);
-    int temp_v0 = rcos(arg1);
+    int temp_s0 = vs_core_mathSineQ12(arg1);
+    int temp_v0 = vs_core_mathCosineQ12(arg1);
 
     arg0->m[0][0] = 0x1000;
     arg0->m[0][1] = 0;
@@ -1838,7 +1978,7 @@ static void _darkenBackground(void)
 {
     /* The packets were linked with a draw mode in between; the chain drew the second sprite in the page the last one
      * named, the first in the one before it, and left the first mode (semi-transparency 3) set after them. */
-    vs_menu_sprite(0x7FE, PC_ITEM_MODE(getTPage(2, 0, vs_main_frameBuf != 0 ? 320 : 0, 0)), 1, 1, 0, 0, 0, 192, 240, 0, 0, 0);
+    vs_menu_sprite(0x7FE, PC_ITEM_MODE(pc_frames_page(vs_main_frameBuf != 0 ? PC_FRAME_1 : PC_FRAME_0, 0, 0, 0)), 1, 1, 0, 0, 0, 192, 240, 0, 0, 0);
     {
         pc_item* first = pc_frame_item(pc_frame_count() - 1);
         if (first) {
@@ -1846,7 +1986,7 @@ static void _darkenBackground(void)
             first->after = (unsigned short)(PC_ITEM_MODE(getTPage(0, 3, 0, 0)) & 0x3fff);
         }
     }
-    vs_menu_sprite(0x7FE, PC_ITEM_MODE(getTPage(2, 0, vs_main_frameBuf != 0 ? 512 : 192, 0)), 1, 1, 0, 192, 0, 128, 240, 0, 0, 0);
+    vs_menu_sprite(0x7FE, PC_ITEM_MODE(pc_frames_page(vs_main_frameBuf != 0 ? PC_FRAME_1 : PC_FRAME_0, 192, 0, 0)), 1, 1, 0, 192, 0, 128, 240, 0, 0, 0);
 }
 
 static int _getCurrentRoomIndex(vs_battle_scene* scene)
@@ -1905,7 +2045,7 @@ static void _applyPalingScreenEffect(void)
     for (y = 0; y < 239; ++y) {
         int x;
 
-        x = rsin((_menuFramesCounter + y) << 6);
+        x = vs_core_mathSineQ12((_menuFramesCounter + y) << 6);
         if (y & 1) {
             if (x < 0) {
                 x += 127;
@@ -1919,10 +2059,10 @@ static void _applyPalingScreenEffect(void)
         }
 
         /* (each sprite draws in the page the mode inserted after it names) */
-        vs_menu_sprite(8, PC_ITEM_MODE(getTPage(2, 0, vs_main_frameBuf != 0 ? 320 : 0, 0)), 1, 0, 0x808080, x, y, 192, 1, 0, y,
+        vs_menu_sprite(8, PC_ITEM_MODE(pc_frames_page(vs_main_frameBuf != 0 ? PC_FRAME_1 : PC_FRAME_0, 0, 0, 0)), 1, 0, 0x808080, x, y, 192, 1, 0, y,
             getClut(0, 0));
 
-        x = rsin((_menuFramesCounter + y) << 6);
+        x = vs_core_mathSineQ12((_menuFramesCounter + y) << 6);
         if (y & 1) {
             if (x < 0) {
                 x += 127;
@@ -1937,7 +2077,7 @@ static void _applyPalingScreenEffect(void)
             x = 192 - offset;
         }
 
-        vs_menu_sprite(8, PC_ITEM_MODE(getTPage(2, 0, vs_main_frameBuf != 0 ? 512 : 192, 0)), 1, 0, 0x808080, x, y, 128, 1, 0, y,
+        vs_menu_sprite(8, PC_ITEM_MODE(pc_frames_page(vs_main_frameBuf != 0 ? PC_FRAME_1 : PC_FRAME_0, 192, 0, 0)), 1, 0, 0x808080, x, y, 128, 1, 0, y,
             0);
     }
 }
@@ -1958,9 +2098,21 @@ static void _drawUIControlsBackground(int x, int y, int w, int h)
     vs_menu_f4(7, mode, 0, 0, vs_getXY(x, y), vs_getXY(x + w - 1, y), vs_getXY(x, y + h - 1), vs_getXY(x + w - h, y + h - 1));
 }
 
+#ifdef ROOD_PC
+static char _legendControlsKey, _legendCompassKey; /* (the windows' keys: hud_bridge.c pc_ui_window_moved) */
+#endif
+
 static void _drawUIControls(void)
 {
     static int uiXOffset;
+#ifdef ROOD_PC
+    static int visibleCommandsState;
+    static int legendShift;
+    if (_uiAnimationState == 0)
+        legendShift = 0;
+    int previousShift = legendShift;
+    int previousX = _uiAnimationState == 0 ? -128 : uiXOffset;
+#endif
 
     vs_battle_textBox* textBox = vs_battle_getTextBox(0);
 
@@ -1991,139 +2143,177 @@ static void _drawUIControls(void)
         }
     }
 
-    if (_triggerHideUi != 0) {
+#ifdef ROOD_PC
+    enum { legendHidden = -144, legendStep = 16 };
+    if (_triggerHideUi && legendShift > legendHidden)
+        legendShift -= legendStep;
+    else if (!_triggerHideUi && legendShift < 0)
+        legendShift += legendStep;
+    if (legendShift == legendHidden && previousShift == legendHidden)
         return;
+#else
+    if (_triggerHideUi != 0)
+        return;
+#endif
+
+    int displayX = uiXOffset;
+    int commandsState = _menuCommandsState;
+#ifdef ROOD_PC
+    int controlsFirst = pc_frame_count();
+    if (_uiAnimationState == 2) {
+        /* Carry the last active legend off the screen with the background
+         * transition. Its 130-pixel extent has six steps in which to clear. */
+        enum { legendWidth = 130, closeSteps = (128 - 32) / 16 };
+        int closeSpeed = (legendWidth + closeSteps - 1) / closeSteps;
+        displayX = (displayX / 16) * closeSpeed;
+        previousX = (previousX / 16) * closeSpeed;
+        commandsState = visibleCommandsState;
+    } else {
+        visibleCommandsState = commandsState;
     }
-
+    displayX += legendShift;
+    previousX += previousShift;
+#endif
     if (vs_main_stateFlags.mapPaling[_currentScene] == 0) {
-        int index = uiXOffset;
+        int index = displayX;
 
         vs_mainmenu_renderButton(
-            buttonIdL1, index + 8, 15, vs_scratch.unk4 + 24);
+            buttonIdL1, index + 8, 15, vs_scratch_menu()->orderingTable + 24);
         vs_mainmenu_renderButton(
-            buttonIdR1, uiXOffset + 64, 15, vs_scratch.unk4 + 24);
+            buttonIdR1, displayX + 64, 15, vs_scratch_menu()->orderingTable + 24);
         vs_mainmenu_renderButton(
-            buttonIdL2, uiXOffset + 8, 33, vs_scratch.unk4 + 24);
+            buttonIdL2, displayX + 8, 33, vs_scratch_menu()->orderingTable + 24);
         vs_mainmenu_renderButton(
-            buttonIdR2, uiXOffset + 8, 52, vs_scratch.unk4 + 24);
+            buttonIdR2, displayX + 8, 52, vs_scratch_menu()->orderingTable + 24);
         vs_mainmenu_renderButton(
-            buttonIdCircle, uiXOffset + 8, 70, vs_scratch.unk4 + 24);
+            buttonIdCircle, displayX + 8, 70, vs_scratch_menu()->orderingTable + 24);
 
-        switch (_menuCommandsState) {
+        switch (commandsState) {
         case 0: {
-            int v = ((uiXOffset + 28) & 0xFFFF) | 0x120000;
+            int v = ((displayX + 28) & 0xFFFF) | 0x120000;
 
             vs_battle_renderTextRawColor(
-                "BACK", v, vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("NEXT", vs_getXY(uiXOffset + 84, 18),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ROTATION", vs_getXY(uiXOffset + 28, 36),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ZOOM", vs_getXY(uiXOffset + 28, 54),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("MENU", vs_getXY(uiXOffset + 28, 72),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
+                "BACK", v, vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("NEXT", vs_getXY(displayX + 84, 18),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ROTATION", vs_getXY(displayX + 28, 36),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ZOOM", vs_getXY(displayX + 28, 54),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("MENU", vs_getXY(displayX + 28, 72),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
             break;
         }
 
         case 1: {
-            int v = ((uiXOffset + 28) & 0xFFFF) | 0x120000;
+            int v = ((displayX + 28) & 0xFFFF) | 0x120000;
 
             vs_battle_renderTextRawColor(
-                "BACK", v, vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("NEXT", vs_getXY(uiXOffset + 84, 18),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ROTATION", vs_getXY(uiXOffset + 28, 36),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ZOOM", vs_getXY(uiXOffset + 28, 54),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("MENU", vs_getXY(uiXOffset + 28, 72),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
+                "BACK", v, vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("NEXT", vs_getXY(displayX + 84, 18),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ROTATION", vs_getXY(displayX + 28, 36),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ZOOM", vs_getXY(displayX + 28, 54),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("MENU", vs_getXY(displayX + 28, 72),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
             break;
         }
 
         case 2: {
-            int v = ((uiXOffset + 28) & 0xFFFF) | 0x120000;
+            int v = ((displayX + 28) & 0xFFFF) | 0x120000;
 
             vs_battle_renderTextRawColor(
-                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("NEXT", vs_getXY(uiXOffset + 84, 18),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ROTATION", vs_getXY(uiXOffset + 28, 36),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ZOOM", vs_getXY(uiXOffset + 28, 54),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("MENU", vs_getXY(uiXOffset + 28, 72),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
+                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("NEXT", vs_getXY(displayX + 84, 18),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ROTATION", vs_getXY(displayX + 28, 36),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ZOOM", vs_getXY(displayX + 28, 54),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("MENU", vs_getXY(displayX + 28, 72),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
             break;
         }
 
         case 3: {
-            int v = ((uiXOffset + 28) & 0xFFFF) | 0x120000;
+            int v = ((displayX + 28) & 0xFFFF) | 0x120000;
 
             vs_battle_renderTextRawColor(
-                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("NEXT", vs_getXY(uiXOffset + 84, 18),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ROTATION", vs_getXY(uiXOffset + 28, 36),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ZOOM", vs_getXY(uiXOffset + 28, 54),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("MENU", vs_getXY(uiXOffset + 28, 72),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
+                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("NEXT", vs_getXY(displayX + 84, 18),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ROTATION", vs_getXY(displayX + 28, 36),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ZOOM", vs_getXY(displayX + 28, 54),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("MENU", vs_getXY(displayX + 28, 72),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
             break;
         }
 
         case 4: {
-            int v = ((uiXOffset + 28) & 0xFFFF) | 0x120000;
+            int v = ((displayX + 28) & 0xFFFF) | 0x120000;
 
             vs_battle_renderTextRawColor(
-                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("NEXT", vs_getXY(uiXOffset + 84, 18),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ROTATION", vs_getXY(uiXOffset + 28, 36),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ZOOM", vs_getXY(uiXOffset + 28, 54),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("MENU", vs_getXY(uiXOffset + 28, 72),
-                vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
+                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("NEXT", vs_getXY(displayX + 84, 18),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ROTATION", vs_getXY(displayX + 28, 36),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ZOOM", vs_getXY(displayX + 28, 54),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("MENU", vs_getXY(displayX + 28, 72),
+                vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
             break;
         }
 
         case 5: {
-            int v = ((uiXOffset + 28) & 0xFFFF) | 0x120000;
+            int v = ((displayX + 28) & 0xFFFF) | 0x120000;
 
             vs_battle_renderTextRawColor(
-                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("NEXT", vs_getXY(uiXOffset + 84, 18),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ROTATION", vs_getXY(uiXOffset + 28, 36),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("ZOOM", vs_getXY(uiXOffset + 28, 54),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
-            vs_battle_renderTextRawColor("MENU", vs_getXY(uiXOffset + 28, 72),
-                vs_getRGB888(32, 32, 32), vs_scratch.unk4 + 24);
+                "BACK", v, vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("NEXT", vs_getXY(displayX + 84, 18),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ROTATION", vs_getXY(displayX + 28, 36),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("ZOOM", vs_getXY(displayX + 28, 54),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
+            vs_battle_renderTextRawColor("MENU", vs_getXY(displayX + 28, 72),
+                vs_getRGB888(32, 32, 32), vs_scratch_menu()->orderingTable + 24);
             break;
         }
         }
 
-        _drawUIControlsBackground(uiXOffset + 16, 18, 114, 12);
-        _drawUIControlsBackground(uiXOffset + 16, 36, 96, 12);
-        _drawUIControlsBackground(uiXOffset + 16, 54, 78, 12);
-        _drawUIControlsBackground(uiXOffset + 16, 72, 60, 12);
+        _drawUIControlsBackground(displayX + 16, 18, 114, 12);
+        _drawUIControlsBackground(displayX + 16, 36, 96, 12);
+        _drawUIControlsBackground(displayX + 16, 54, 78, 12);
+        _drawUIControlsBackground(displayX + 16, 72, 60, 12);
 
+#ifdef ROOD_PC
+        /* (the controls and the compass slide in and out as windows: drawn each image where they are between the game frames) */
+        pc_ui_window_moved(&_legendControlsKey, controlsFirst, pc_frame_count(), displayX - previousX, 0);
+        int compassFirst = pc_frame_count();
+        _renderCompass(62 + legendShift, 184, _cameraAngles.vy);
+        pc_ui_window_moved(&_legendCompassKey, compassFirst, pc_frame_count(), legendShift - previousShift, 0);
+#else
         _renderCompass(62, 184, _cameraAngles.vy);
+#endif
 
     } else {
-        vs_battle_renderTextRawColor("JAMMING", vs_getXY(uiXOffset + 28, 18),
-            vs_getRGB888(128, 128, 128), vs_scratch.unk4 + 24);
+        vs_battle_renderTextRawColor("JAMMING", vs_getXY(displayX + 28, 18),
+            vs_getRGB888(128, 128, 128), vs_scratch_menu()->orderingTable + 24);
+#ifdef ROOD_PC
+        pc_ui_window_moved(&_legendControlsKey, controlsFirst, pc_frame_count(), displayX - previousX, 0);
+#endif
     }
 }
 
 static RECT _iconRects[] = { { 104, 144, 18, 8 }, { 144, 216, 44, 7 }, { 128, 56, 22, 8 },
     { 218, 144, 36, 8 } };
-static RECT D_80108D04[] = { { 160, 144, 16, 16 }, { 176, 144, 16, 16 } };
-static RECT D_80108D14[] = { { 192, 144, 26, 8 }, { 216, 160, 39, 8 } };
+static RECT vs_menu_mapDoorMarkerUpperRects[] = { { 160, 144, 16, 16 }, { 176, 144, 16, 16 } };
+static RECT vs_menu_mapDoorMarkerLowerRects[] = { { 192, 144, 26, 8 }, { 216, 160, 39, 8 } };
 
 static void _renderIcon(int id, int x, int y)
 {
@@ -2135,15 +2325,15 @@ static void _renderIcon(int id, int x, int y)
         (icon->x + icon->w) | ((icon->y + 8) << 8));
 }
 
-static void func_80107630(int x, int y, int id)
+static void vs_menu_mapDrawDoorStateMarker(int x, int y, int id)
 {
     RECT* rect0;
     RECT* rect1;
     int temp;
     int s6 = (id - 1);
 
-    id = vs_main_stateFlags.unk33F[id] & 1;
-    rect0 = &D_80108D04[id];
+    id = vs_main_stateFlags.doorLockStates[id] & 1;
+    rect0 = &vs_menu_mapDoorMarkerUpperRects[id];
 
     temp = s6 & 0x7F;
 
@@ -2154,7 +2344,7 @@ static void func_80107630(int x, int y, int id)
         (rect0->x + rect0->w) | ((rect0->y + rect0->h) << 8));
 
     y += rect0->h;
-    rect1 = &D_80108D14[id];
+    rect1 = &vs_menu_mapDoorMarkerLowerRects[id];
 
     vs_menu_ft4(7, 0, getTPage(0, 0, 768, 0), getClut(864, 223), 0, 1, 0, vs_getXY(x - (rect1->w / 2), y),
         vs_getXY(rect1->w + (x - rect1->w / 2), y), vs_getXY(x - (rect1->w / 2), rect1->h + y),
@@ -2257,8 +2447,8 @@ static void _renderCompass(int x, int y, int angle)
 static void _computeRotatedRect(int arg0, int arg1, int arg2, int arg3, int arg4)
 {
     int i;
-    int temp_s1 = rsin(arg4);
-    int temp_v0 = rcos(arg4);
+    int temp_s1 = vs_core_mathSineQ12(arg4);
+    int temp_v0 = vs_core_mathCosineQ12(arg4);
 
     _compassBounds[0].x = (-arg2 * temp_v0) + (arg3 * temp_s1);
     _compassBounds[0].y = (-arg3 * temp_v0) - (arg2 * temp_s1);
@@ -2348,14 +2538,14 @@ static void renderMapLabels(void)
     }
 }
 
-static int func_8010839C(int arg0, int arg1, int arg2)
+static int vs_menu_mapShouldDrawDoorStateMarker(int arg0, int arg1, int arg2)
 {
     u_int temp_a2 = arg0 - 0x41;
 
     if ((temp_a2 < 7) && ((vs_field_roomSigilDoorUnlockByte(arg1, arg2, temp_a2) != 0))) {
         return 0;
     }
-    return vs_main_stateFlags.unk33F[arg0] < 2;
+    return vs_main_stateFlags.doorLockStates[arg0] < 2;
 }
 
 #ifdef ROOD_PC
@@ -2417,6 +2607,92 @@ static void _pcPublish(void)
     g.room_names = _roomNamesTable;
     g.paling_text = _pcPalingText;
     pc_ui_map_frame_publish(&g);
+}
+
+/* The rooms for the frame's native render (map_frame.h pc_ui_map_frame_view):
+ * the view _renderRoom projects with (the geometry offset _renderMap has just
+ * set is in the screen), each visited room's data, and its points as
+ * _renderRoom decides them (1526-1634; reads only): a locked door (the
+ * padlock, the door's name), an exit (its tag and the other area's name), a
+ * door, the door Ashley came by (blinking), a marked spot's tags (cycled by
+ * the game, listed here). */
+static void _pcPublishMap(vs_battle_scene* scene)
+{
+    vs_gte_screen screen = vs_gte_screen_current();
+    vs_battle_room* room = scene->rooms;
+    int i;
+    int k;
+
+    pc_ui_map_frame_view((const short(*)[3])_cameraView.rot, _cameraView.t, screen.ofx, screen.ofy, screen.h,
+        screen.dqa, screen.dqb, _currentRoomIndex, _isCurrentScene, _pcEpoch);
+    for (i = 0; i < scene->roomCount; ++i, ++room) {
+        u_char* p;
+        int n;
+        int list;
+        int current = i == _currentRoomIndex;
+        int ashley = i == _isCurrentScene;
+
+        if (room->visited == 0) {
+            continue;
+        }
+        p = vs_battle_roomDataOf(scene, room);
+        pc_ui_map_frame_room(i, p);
+        n = *(int*)p;
+        p += 4 + n * 8;
+        for (list = 0; list < 4; ++list) { /* triangles, quads, edges, lines */
+            n = *(int*)p;
+            p += 4 + n * 4;
+        }
+        n = *(int*)p;
+        p += 4;
+        for (k = 0; k < n; ++k, p += 4) {
+            int kind = 0;
+            int tags[5];
+            int tagCount = 0;
+            int entered = ashley && k == vs_battle_doorEntered;
+            int mapId;
+
+            if (p[3] != 0 && current && vs_menu_mapShouldDrawDoorStateMarker(p[3], room->zoneId, room->mapId) != 0) {
+                pc_ui_map_frame_mark(i, p[0], PC_UI_MAP_MARK_LOCK, tags, 0, vs_main_stateFlags.doorLockStates[p[3]] & 1,
+                    &_doors[_doors[(p[3] - 1) & 0x7F]]);
+                continue;
+            }
+            if ((p[2] & 4) && current) {
+                kind |= PC_UI_MAP_MARK_EXIT | (entered ? PC_UI_MAP_MARK_ENTERED : 0);
+            }
+            if (current && p[2] == 0) {
+                kind |= PC_UI_MAP_MARK_DOOR | (entered ? PC_UI_MAP_MARK_ENTERED : 0);
+            }
+            if ((p[2] & 0xB) && ashley) {
+                tags[tagCount++] = PC_UI_MAP_TAG_ASHLEY;
+            }
+            if ((p[2] & 2) && current) {
+                tags[tagCount++] = PC_UI_MAP_TAG_ICON2;
+            }
+            if ((p[2] & 8) && current) {
+                tags[tagCount++] = PC_UI_MAP_TAG_ICON1;
+                tags[tagCount++] = PC_UI_MAP_TAG_ICON2;
+                tags[tagCount++] = PC_UI_MAP_TAG_ICON3;
+            }
+            if ((p[2] & 0x10) && current) {
+                tags[tagCount++] = PC_UI_MAP_TAG_ICON3;
+            }
+            if (tagCount > 0) {
+                kind |= PC_UI_MAP_MARK_SPOT;
+            }
+            if (kind == 0) {
+                continue;
+            }
+            mapId = p[1];
+            if ((kind & PC_UI_MAP_MARK_EXIT)
+                && !(vs_main_mapStatus.areaFlags[mapId >> 5] & (1 << (mapId & 0x1F)))) {
+                mapId = VS_connectingMaps_INDEX_notVisited; /* _renderConnectingMapName */
+            }
+            pc_ui_map_frame_mark(i, p[0], kind, tags, tagCount, 0,
+                (kind & PC_UI_MAP_MARK_EXIT) ? &_connectingMaps[_connectingMaps[mapId]] : NULL);
+        }
+    }
+    pc_ui_map_frame_view_end();
 }
 
 /* A visited room of the shown area (room rows, the frame's < >): as R1 / L1

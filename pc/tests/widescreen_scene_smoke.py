@@ -11,13 +11,13 @@ where the sides show black or sky, the modelled set ends there). Some of the
 3D view is 2D, though, and was drawn compressed into the 4:3 middle and
 clipped there:
 
-- the sky panorama (BATTLE 2842C.c vs_field_drawRoomBackgroundTiles: 32x32 tiles of a 1024-wide
+- the sky panorama (pc_sky_panorama, pc/src/sky_native.inc, once BATTLE 2842C.c vs_field_drawRoomBackgroundTiles: 32x32 tiles of a 1024-wide
   picture, scrolled with the camera's yaw and pitch) of outdoor scenes such
   as the opening's view of the manor: its tiles now fill the view's sides
   (PC_ANCHOR_SCENE: compressed like the narrowed 3D, clipped to the whole
   view), and the game draws them as far past the 4:3 sides as the view
   reaches (SKY_LEFT/SKY_RIGHT);
-- weather particles (146C.c func_8008F440..func_80090434): Snowfly Forest's
+- weather particles (146C.c vs_effects_drawRainParticles..vs_effects_drawScreenWeatherParticles): Snowfly Forest's
   floating motes are screen-space 2D over the whole screen (PC_ANCHOR_COVER:
   drawn over the whole view); snow and falling glints are 2D at un-narrowed
   projections accepted over the 16:9 view's X range (WEATHER_LEFT/RIGHT).
@@ -50,7 +50,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pc/tools"))
 from rood_rpc import OUT, Game  # noqa: E402
 
-GRAPHICS = {"widescreen": True, "interpolate": False, "aa": False, "gi": False}
+GRAPHICS = {"interpolate": False, "aa": False, "gi": False}
 OPENING_LIMIT = 12000  # vsyncs after New Game (the manor's exterior is near 6000)
 
 
@@ -64,12 +64,16 @@ def default_card():
     return path
 
 
+ASPECT = "16:9"
+
+
 class Session:
     def __init__(self, out, name, card=None):
         self.out = out / name
         self.out.mkdir(parents=True, exist_ok=True)
-        env = {"ROOD_WINDOW": "960x540", "ROOD_SCALE": "1", "ROOD_GI": "0", "ROOD_LIGHTS": str(self.out / "lights"),
-               "ROOD_SETTINGS": str(self.out / "settings.cfg"), "ROOD_WIDESCREEN": "1"}
+        ratio = float(ASPECT.split(":")[0]) / float(ASPECT.split(":")[1])
+        env = {"ROOD_WINDOW": f"{round(540 * ratio)}x540", "ROOD_SCALE": "1", "ROOD_GI": "0", "ROOD_LIGHTS": str(self.out / "lights"),
+               "ROOD_SETTINGS": str(self.out / "settings.cfg"), "ROOD_WIDESCREEN": ASPECT}
         if card:
             shutil.copyfile(card, self.out / "card1.mcd")
             card = str(self.out / "card1.mcd")
@@ -148,7 +152,7 @@ def forest(out, card, check):
     try:
         g.wait_title()
         g.press("start", vsyncs=4, settle=90)
-        for _ in range(3):  # Continue, the card, its first save
+        for _ in range(2):  # Continue, the newest save (the list comes straight up)
             g.press("circle", vsyncs=3, settle=90)
         g.run(400)
         g.call("graphics", **GRAPHICS)
@@ -187,7 +191,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--card", default=str(default_card()))
     ap.add_argument("--out")
+    ap.add_argument("--aspect", default="16:9", help="the picture's shape (view_aspect: 16:9, 21:9, ...); the window is 540 high and as wide")
     args = ap.parse_args()
+    global ASPECT
+    ASPECT = args.aspect
+    GRAPHICS["view_aspect"] = args.aspect
     out = pathlib.Path(args.out) if args.out else OUT / "widescreen_scene"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)

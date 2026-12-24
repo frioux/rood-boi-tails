@@ -1,8 +1,12 @@
 //! The camera's step toward a target point (pc/src/game/BATTLE/BATTLE.PRG/146C.c).
+const native_math = @import("c_boot_sdk");
 const psx = @import("common").psx;
 const gte = @import("common").gte;
 const v = @import("views_146C");
 const c = @import("c_146C");
+
+/// ROOD_PC: the game's own view matrix while the right stick's free view is drawn (pc/src/camera_stick.c), null otherwise.
+const GameView = *const fn () callconv(.c) ?*const anyopaque;
 
 /// orig: _computeStepAndDisplacement (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// The target (clamped to the zone when asked) less the camera's look-at is the displacement; its direction
@@ -28,7 +32,12 @@ pub fn computeStepAndDisplacement(targetPos: ?*v.SVECTOR, outStep: ?*v.VECTOR, o
     scaled.vz = psx.conv(i16, @divTrunc(fixed.vz, 4096));
     scaled.vy = psx.conv(i16, @divTrunc(fixed.vy, 4096));
     const view = v.g.vs_view();
-    const gteView = gte.viewOf(&view.viewMatrix, gte.screenCurrent());
+    // ROOD_PC: whether the target is centred is the game's camera's question: its own matrix and lens, not the view drawn.
+    var matrix: *const v.MATRIX = &view.viewMatrix;
+    if (psx.weak(GameView, "pc_camera_stick_game_view")) |game| {
+        if (game()) |own| matrix = @ptrCast(@alignCast(own));
+    }
+    const gteView = gte.viewOf(matrix, gte.screenGame());
     const projected = gte.project(&gteView, &scaled);
     sxy = projected.sxy;
     p = projected.ir0;
@@ -55,7 +64,7 @@ pub fn computeStepAndDisplacement(targetPos: ?*v.SVECTOR, outStep: ?*v.VECTOR, o
     fixed.vz = @divTrunc(out.vz, 4096);
     out.vy = @as(c_int, scaled.vy) *% 4096 -% lookAt.vy;
     fixed.vy = @divTrunc(out.vy, 4096);
-    _ = c.VectorNormal(@ptrCast(&fixed), @ptrCast(&direction));
+    _ = native_math.vs_core_mathNormalizeVectorQ12(@ptrCast(&fixed), @ptrCast(&direction));
     const camera = v.g.vs_battle_cameraCurrentSpherical();
     if (notCentered != 0) {
         var distance: c_int = undefined;

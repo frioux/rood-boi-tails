@@ -50,12 +50,12 @@ broad = ["rpc_smoke", "golden_frames", "opening_smoke", "scene_smoke", "title_fa
          "ctest"]
 # What every frame goes through (the scaled VRAM target, native meshes, 2D,
 # post, presentation): the suites that compare pictures of each kind.
-render = ["golden_frames", "opening_smoke", "scene_smoke", "title_fade_smoke", "transition_fade_smoke",
+render = ["golden_frames", "opening_smoke", "scene_smoke", "title_fade_smoke", "new_game_hud_smoke", "transition_fade_smoke",
           "widescreen_smoke", "widescreen_scene_smoke", "interpolation_smoke", "coplanar_order_smoke",
           "present_pacing_smoke", "present_canary_smoke", "stack_selftest_smoke",
-          "flipped_sprite_smoke", "ui_text_smoke", "ui_lines_smoke", "ui_upscale_smoke", "text_fade_smoke",
+          "flipped_sprite_smoke", "ui_text_smoke", "menu_list_end_fade_smoke", "ui_lines_smoke", "ui_upscale_smoke", "text_fade_smoke",
           "hud_label_solid_smoke", "aa_smoke", "post_smoke", "gi_smoke", "emissive_smoke", "material_smoke",
-          "texture_animation_smoke", "photo_full_room_smoke", "rpc_smoke"]
+          "texture_animation_smoke", "photo_full_room_smoke", "rpc_smoke", "hud_figure_smoke"]
 # The test harness itself: the selector, verify.sh's argv, checkpoints and
 # save states, and a few game suites run through it end to end.
 harness = ["affected_test", "verify_args_test", "checkpoints_test", "snapshot_equivalence", "rpc_smoke",
@@ -79,14 +79,16 @@ paths = [
     "pc/tools/rood_rpc.py", "pc/tests/checkpoints.py", "pc/tests/snapshot_diff.py",
     # what generates parts of the game binary (types, shaders): every suite runs that binary
     "pc/tools/build_boot.py", "pc/tools/import_types.py", "pc/tools/gl_shaders.py", "pc/tools/vk_shaders.py",
-    # the decomp's shared build inputs: the main executable's splat config, SDK and game headers
-    "Makefile", "config/splat.config.yaml", "config/SLUS_010.40/*", "include/*", "pc/include/*",
+    # the decomp's shared build inputs: SDK and game headers, and the tools that make the string tables and the extracted tree
+    "include/*", "pc/include/*", "pc/tools/string_assets.py", "pc/tools/extract_disc.py", "tools/etc/*", "tools/libdata/*", "assets/*",
     # vendored libraries every run links (SDL, the PS1 library reimplementations)
     "pc/third_party/SDL3/*", "pc/third_party/psycross/*", "pc/third_party/psycross-audio/*",
     # the runtime: guest memory, the boot path, the SDK shims, the disc, the window, save states
     "pc/src/boot_runtime.c", "pc/src/boot_sdk.c", "pc/src/boot_window.c", "pc/src/boot_*.inc",
-    "pc/src/snapshot.*", "pc/src/memory.*", "pc/src/overlay_statics.c", "pc/src/psx_*", "pc/src/platform.h",
-    "pc/src/win_compat.h", "pc/src/pc_paths.h", "pc/src/cd_drive.c",
+    "pc/src/fixed_angle.*", "pc/src/game_random.h",
+    "pc/src/snapshot.*", "pc/src/memory.*", "pc/src/overlay_module*", "pc/src/psx_*", "pc/src/platform.h",
+    "pc/src/win_compat.h", "pc/src/pc_paths.h", "pc/src/xa_audio.c",
+    "pc/src/cd_drive.c", # deleted 2026-12-05: a change since an older base still names it
     # the game's main executable and headers, shared by every scene
     "pc/src/game/SLUS_010.40/*", "pc/src/game/include/*", "pc/src/game/GIM/*", "pc/src/game/renderTextures.h", "pc/src/game/menufLeaf.h",
 ]
@@ -128,7 +130,8 @@ paths = []
 [[long]]
 # 180 s: every room's emissive glows and generated window lights
 suites = ["emissive_catalog"]
-paths = ["pc/assets/emissive/*", "pc/tools/generate_lighting.py", "lighting/default/generated/*"]
+paths = ["pc/assets/emissive/*", "pc/tools/generate_lighting.py", "pc/tools/fixture_lib.py", "pc/tools/outdoor.py",
+         "lighting/default/generated/*"]
 
 [[long]]
 # the story viewer: every chapter's scenes (900 s budget)
@@ -139,13 +142,44 @@ paths = ["pc/src/cutscene*", "pc/src/story_boot.c", "pc/assets/cutscenes/*", "pc
 [[long]]
 # 126 s: the data menu five times, then a walk
 suites = ["input:data-menu-five-times-then-walk"]
-paths = ["pc/src/memory_card.c", "pc/src/game/MENU/*"]
+paths = ["pc/src/memory_card.*", "pc/src/game/MENU/*"]
+
+[[long]]
+# The PS1 input census reruns the Linux build body.
+suites = ["ps1_inputs"]
+paths = ["pc/tools/build_boot.py", "pc/tools/ps1_tables.py", "pc/tools/export_ps1_symbols.py", "pc/names/**"]
+
+[[rule]]
+# Eureka and the other environment-targeted actions (traps, moving platforms)
+paths = ["game/battle/vs_battle_collectEnvironmentActionTargets.zig", "game/battle/vs_field_activeRoomTriggers.zig"]
+suites = ["eureka_smoke"]
+
+[[rule]]
+paths = ["pc/tools/build_boot.py", "pc/tools/ps1_tables.py", "pc/tools/export_ps1_symbols.py", "pc/names/**"]
+suites = ["ps1_inputs"]
+
+[[rule]]
+paths = ["pc/tools/build_boot.py", "pc/names/**"]
+suites = ["function_tables_check", "string_headers_check"]
+
+[[rule]]
+paths = ["pc/tools/build_boot.py", "pc/tools/import_tables.py", "pc/names/import_*.tsv", "pc/tests/import_tables_check.py"]
+suites = ["import_tables_check"]
+
+[[rule]]
+paths = ["pc/names/proposed_*.tsv", "pc/names/symbols.tsv", "pc/names/fields.tsv", "pc/tools/apply_names.py", "pc/tools/name_table.py", "pc/tools/import_names.py", "pc/tools/import_fields.py", "pc/tests/name_table_check.py"]
+suites = ["name_table_check"]
+
+# the data imports' starting values come from the disc at start-up, not from the built program (T11 P4)
+[[rule]]
+paths = ["pc/tools/build_boot.py", "pc/src/import_data.*", "pc/src/disc_text.h", "pc/tests/import_data_absent_check.py"]
+suites = ["import_data_absent_check", "snapshot_equivalence", "snapshot_resume_smoke", "engine_rewind_smoke", "audio_golden_smoke"]
 
 # ---- documentation and repository chores: nothing to run ----
 [[rule]]
 paths = ["*.md", "docs/*", "pc/docs/*", "LICENSE", "THIRD_PARTY.md", ".github/*", ".vscode/*",
-         ".gitignore", "Dockerfile", "pc/tools/publish.sh", "pc/tools/where.sh", "pc/tools/dev_loop.sh", "pc/tools/memcap",
-         "pc/tools/new_worktree.sh", "pc/tools/remove_worktree.sh", "pc/tools/clean_build.py",
+         ".gitignore", "pc/tools/publish.sh", "pc/tools/where.sh", "pc/tools/dev_loop.sh", "pc/tools/memcap",
+         "pc/tools/new_worktree.sh", "pc/tools/remove_worktree.sh", "pc/tools/clean_build.py", "pc/tools/check_disc.py",
          "pc/tests/profile_report.py", "pc/tests/enemy_soak_report.py", "pc/run-game.sh", "pc/run-boot.sh",
          "pc/tools/steam-launch.sh", "assets/*"]
 suites = []
@@ -173,37 +207,53 @@ suites = ["build_cache", "build_noop_test", "verify_args_test"]
 paths = ["pc/CMakeLists.txt"]
 suites = ["ctest"]
 
-# ---- the decomp's own tooling and Python deps (splat outputs feed the PC build) ----
+# ---- the string tools the build runs and the Python deps ----
 [[rule]]
-paths = ["tools/*", "requirements.txt", ".gitmodules"]
+paths = ["tools/*", "requirements.txt"]
 suites = ["@default"]
 
 # ---- save states and the engine boundary ----
 [[rule]]
-paths = ["pc/tools/snapshot_layout.py", "pc/src/snapshot.*", "pc/src/snapshot_context.h", "pc/src/savestate_*"]
-suites = ["snapshot_equivalence", "snapshot_resume_smoke", "engine_saved_state_test", "engine_reload_smoke",
-          "engine_rewind_smoke", "ownership_smoke"]
+paths = ["pc/tools/snapshot_layout.py", "pc/src/snapshot.*", "pc/src/snapshot_*.h", "pc/src/snapshot_audio_layout.c",
+         "pc/src/snapshot_effect_layout.c",
+         "pc/src/field_continuation.h", "pc/src/savestate_*",
+         "pc/src/game_heap.h", "pc/src/game_cd_queue.h", "pc/tests/snapshot_allocator_relocation.c"]
+suites = ["snapshot_equivalence", "snapshot_census_smoke", "snapshot_route_census_smoke", "snapshot_stale_slots_smoke", "snapshot_resume_smoke",
+          "engine_saved_state_test", "engine_reload_smoke", "engine_rewind_smoke", "ownership_smoke", "picture_state_smoke"]
 
 # ---- the renderer every frame goes through (both renderers; GL's own files
 # also run on GL in the quick lane: [quick] gl_paths) ----
 [[rule]]
-paths = ["pc/src/gpu_hw.c", "pc/src/render.*", "pc/src/render_gl.h", "pc/src/gl_api.h", "pc/src/gl_present.c",
+paths = ["pc/src/gpu_hw.c", "pc/src/blend_style.h", "pc/src/render.*", "pc/src/render_gl.h", "pc/src/gl_api.h", "pc/src/gl_present.c",
          "pc/src/post_gl.inc", "pc/src/scene_submit.inc", "pc/src/room_native.c", "pc/src/room_render.c",
          "pc/src/room_geometry.c", "pc/src/room_callbacks.inc", "pc/src/room_editor.h",
          "pc/src/vk_core.*", "pc/src/vk_hw.*", "pc/src/vk_hooks.h", "pc/src/vk_present.c", "pc/src/vk_render.inc",
          "pc/src/vk_overlay.cpp", "pc/src/materials.*", "pc/src/render_state.*", "pc/shaders/vulkan/vram_from_target.comp",
-         "pc/shaders/vulkan/hw*", "pc/shaders/vulkan/native*", "pc/shaders/vulkan/vram.glsl",
-         "pc/shaders/vulkan/upload.*", "pc/shaders/vulkan/present_vram.frag", "pc/shaders/vulkan/fullscreen.vert",
+         "pc/shaders/vulkan/hw*", "pc/shaders/vulkan/native*", "pc/shaders/vulkan/blend_style.glsl", "pc/shaders/vulkan/linear_*",
+         "pc/shaders/vulkan/vram.glsl", "pc/assets/blend/overrides.txt",
+         "pc/shaders/vulkan/upload.*", "pc/shaders/vulkan/present_movie.frag", "pc/shaders/vulkan/fullscreen.vert",
          "pc/shaders/vulkan/scaled.frag", "pc/shaders/vulkan/downsample.*", "pc/shaders/vulkan/brightness.*",
-         "pc/third_party/glslang/*"]
+         "pc/src/tex_provider.*", "pc/src/hw_calls.*", "pc/third_party/glslang/*"]
 suites = ["@render"]
+
+# ---- vertex positions (the floor snap, the game's camera, room group origins, the world palette and the camera in the vertex stage) ----
+[[rule]]
+paths = ["pc/src/render.*", "pc/src/room_native.c", "pc/src/actor_native.c", "pc/src/actor_prepare.c", "pc/src/effect_native.c", "pc/src/dev_state.*",
+         "game/battle/vs_actors_setActorTranslation.zig", "game/battle/vs_actors_updateMotionAndLookAt.zig", "pc/src/vk_render.inc", "pc/shaders/vulkan/native*",
+         "game/battle/vs_render_buildCameraViewMatrix.zig", "pc/tools/vertex_jitter.py", "pc/tools/vertex_seams.py"]
+suites = ["vertex_jitter_smoke", "vertex_seams_smoke", "actor_subunit_smoke"]
+
+# ---- the draw lists' arrays (render.c trim_list: what the ring holds follows the lists drawn) ----
+[[rule]]
+paths = ["pc/src/render.c", "pc/src/render_photo.inc", "pc/tests/render_list_memory_smoke.py"]
+suites = ["render_list_memory_smoke"]
 
 # ---- the present frame header, canary, guards, service and jitter harness ----
 [[rule]]
-paths = ["pc/src/present_*", "pc/src/render_jitter.*", "pc/src/render_thread.*", "pc/src/renderer_rq.*", "pc/src/hw_cmd.*", "pc/src/boot_window.c",
+paths = ["pc/src/present_*", "pc/src/render_jitter.*", "pc/src/render_thread.*", "pc/src/renderer_rq.*", "pc/src/renderer_frame_state.h", "pc/src/hw_cmd.*", "pc/src/upload_mode.h", "pc/src/boot_window.c",
          "pc/src/vk_present.c", "pc/src/stack_selftest.*"]
-suites = ["present_pacing_smoke", "present_canary_smoke", "stack_selftest_smoke", "render_thread_tsan", "render_jitter_smoke",
-          "interpolation_smoke"]
+suites = ["present_pacing_smoke", "vsync_row_smoke", "present_canary_smoke", "stack_selftest_smoke", "render_thread_tsan", "render_jitter_smoke",
+          "interpolation_smoke", "render_exit_smoke", "render_thread_room_smoke", "render_thread_room_fatal_smoke"]
 
 # ---- scene capture (the room in world space for lighting) ----
 [[rule]]
@@ -213,12 +263,28 @@ suites = ["gi_smoke", "probe_gi_smoke", "fixture_lighting_smoke", "light_actors_
 
 # ---- RPC, the developer state and the overlay's panels ----
 [[rule]]
+# The sky, the weather and the talk bubbles as the renderer's items (draw_items.c's sky_native.inc, weather_native.inc and
+# bubble_native.inc, the game's sky_item, weather_item and bubble_item) and the item census tool.
+paths = ["pc/src/sky_native.inc", "pc/src/weather_native.inc", "pc/src/bubble_native.inc", "pc/assets/environment/sky_dome.txt",
+         "game/common/sky_item.zig", "game/common/weather_item.zig", "game/common/bubble_item.zig", "game/battle/vs_menu_drawTextBoxFrame.zig",
+         "pc/tools/effect_census.py"]
+suites = ["sky_native_smoke", "weather_native_smoke", "weather_box_smoke", "bubbles_native_smoke", "game_sky_smoke", "ui_lines_smoke"]
+
+[[rule]]
+# The effect plugins' primitives (draw_items.c's prim_native.inc; the shared helpers in src/game/EFFECT, the plugins' own ring loops) and rood.effects.
+paths = ["pc/src/prim_native.inc", "pc/src/effect_particles.c", "pc/src/effect_native.c", "pc/src/lua/lua_api_effects.cpp", "pc/src/game/EFFECT/*",
+         "pc/src/game/EFFECT/*/*", "pc/tests/lua/plugins/test.effects/*", "pc/tests/prims_native_smoke.py"]
+suites = ["prims_native_smoke", "effect_opcode_smoke", "particles_smoke", "effects_stage_native_smoke"]
+
+[[rule]]
 paths = ["pc/src/dev_layout.*", "pc/tools/layout_table.py", "pc/tests/layout_smoke.py"]
 suites = ["layout_smoke", "rpc_smoke"]
 
 [[rule]]
-paths = ["pc/src/dev_rpc.c"]
-suites = ["rpc_smoke", "layout_smoke", "rpc_tcp_token_smoke", "repl_smoke", "lua_smoke", "tunables_smoke", "player_state_smoke"]
+paths = ["pc/src/dev_rpc.c", "pc/src/rpc_transport.*", "pc/src/rpc_json.h", "pc/tests/rpc_io_stall_smoke.py",
+         "pc/tests/rpc_host_stall_smoke.py"]
+suites = ["rpc_smoke", "layout_smoke", "rpc_tcp_token_smoke", "repl_smoke", "lua_smoke", "tunables_smoke", "player_state_smoke",
+          "rpc_io_stall_smoke", "rpc_host_stall_smoke", "focus_pause_smoke", "engine_reload_smoke"]
 
 [[rule]]
 paths = ["pc/src/dev_state.*"]
@@ -228,22 +294,47 @@ suites = ["rpc_smoke", "tunables_smoke", "editor_selection_smoke", "room_browser
 paths = ["pc/src/dev_overlay.cpp", "pc/src/vk_overlay.cpp", "pc/third_party/imgui/*", "pc/third_party/ImGuizmo/*"]
 suites = ["editor_*", "tunables_smoke", "room_browser_smoke", "photo_mode_smoke", "lua_smoke", "rpc_smoke"]
 
+# ---- the content root and data layers (content_root.*, data_layers.*, rood.data, the catalogs on them) ----
+[[rule]]
+paths = ["pc/src/content_root.*", "pc/src/data_layers.*", "pc/src/lua/lua_api_data.cpp", "pc/src/status_catalog.cpp"]
+suites = ["data_layer_smoke", "status_catalog_smoke", "material_catalog", "ctest"]
+
+# ---- event scripts as data: the codec (instructions, blocks, dialogue markup), the name resolver, the import ----
+[[rule]]
+paths = ["pc/src/event_codec.*", "pc/src/event_text.*", "pc/src/data_names.*", "pc/assets/names/*",
+         "pc/src/event_import.*", "pc/assets/schemas/events/*"]
+suites = ["ctest", "event_roundtrip"]
+
+# ---- the event load seam: every script compiled from its document where the game hands it to the interpreter ----
+[[rule]]
+paths = ["pc/src/event_scripts.*", "pc/src/event_import.*", "pc/src/event_codec.*", "pc/src/event_text.*",
+         "game/battle/vs_event_updateEventPlayback.zig", "game/battle/load_mpd_cleared_script_door_sections.zig",
+         "pc/tests/event_seam_smoke.py"]
+suites = ["event_seam_smoke", "cutscene_viewer_smoke", "cutscene_player_smoke"]
+
 # ---- settings (settings.cfg, the Option and System pages' storage) ----
 [[rule]]
-paths = ["pc/src/project_settings.cpp"]
-suites = ["system_settings_smoke", "ui_system_smoke", "options_*", "window_mode_smoke", "tunables_smoke",
+paths = ["pc/src/project_settings.cpp", "pc/src/blend_style.h"]
+suites = ["system_settings_smoke", "ui_system_smoke", "options_*", "window_mode_smoke", "tunables_smoke", "vsync_row_smoke",
           "camera_options_smoke", "analog_move_smoke", "skip_intro_smoke", "rpc_smoke"]
+
+# ---- the battle text boxes' band and header (info_box_*) ----
+[[rule]]
+paths = ["game/battle/vs_menu_drawInformationBoxBackdrop.zig", "game/battle/vs_menu_updateTextBoxes.zig"]
+suites = ["info_box_smoke", "battle_message_label_smoke", "text_fade_smoke", "classic_hud_smoke", "menu_edges_screens_smoke", "options_classic_smoke"]
 
 # ---- sound ----
 [[rule]]
-paths = ["pc/src/audio*"]
-suites = ["heal_audio_smoke", "heal_audio_noirq_smoke", "room_entry_sound_smoke", "movie_smoke", "skip_intro_smoke",
-          "rpc_smoke"]
+paths = ["pc/src/audio*", "pc/src/sound_bank.*", "pc/src/sound_stream.*", "pc/src/game/SLUS_010.40/25AC.c",
+         "pc/third_party/psycross-audio/src/audio/PsyX_SPUCore.*"]
+suites = ["audio_golden_smoke", "sound_bank_smoke", "heal_audio_smoke", "sound_stream_smoke", "room_entry_sound_smoke",
+          "sample_replace_smoke", "movie_smoke", "skip_intro_smoke", "rpc_smoke"]
 
 # ---- input recording and replay (rewind marks, the oracle's replays) ----
 [[rule]]
-paths = ["pc/src/input_record.c"]
-suites = ["ctest", "ownership_smoke", "engine_rewind_smoke", "cutscene_player_smoke", "input:start-through-the-opening"]
+paths = ["pc/src/input_record.c", "pc/tests/input_replay_stick_smoke.py"]
+suites = ["ctest", "ownership_smoke", "engine_rewind_smoke", "cutscene_player_smoke", "input:start-through-the-opening",
+          "input_replay_stick_smoke"]
 
 # ---- fonts ----
 [[rule]]
@@ -281,11 +372,66 @@ suites = ["ownership_smoke", "ctest"]
 paths = ["pc/src/frame_cost.*", "pc/tools/frame_cost_bench.py"]
 suites = ["frame_cost_smoke", "rpc_smoke", "ctest"]
 
+# ---- display-rate baseline (T2 plan) ----
+[[rule]]
+paths = ["pc/tools/present_steps.py", "pc/tests/display_rate_smoke.py", "pc/src/dev_overlay.cpp", "pc/src/vk_overlay.cpp", "pc/src/present_header.*"]
+suites = ["display_rate_smoke"]
+
+[[rule]]  # present_steps.both_rates / scene_rates / check_ticks: the display's rate against the game frames pinned to their ticks
+paths = ["pc/tools/present_steps.py"]
+suites = ["menu_present_smoke", "title_present_smoke", "map_present_smoke", "minimap_present_smoke", "screen_fade_smoke",
+          "modern_present_smoke", "text_fade_smoke", "fade_present_smoke_1", "fade_present_smoke_2",
+          "fade_present_smoke_3", "fade_present_smoke_4"]
+
+[[rule]]
+paths = ["game/battle/pc/draw_particles.zig", "pc/src/effect_native.c", "pc/src/hw_registry.*", "pc/tests/effects_particles_native_smoke.py"]
+suites = ["display_rate_smoke", "particles_smoke", "render_jitter_smoke", "effects_particles_native_smoke"]
+
+# ---- the classic UI's presenters (T2 slice 1: pc/docs/plans/2026-12-01-t2-display-rate.md) ----
+[[rule]]
+paths = ["pc/src/gpu_hw.c", "pc/src/hud/ui_damage.h", "pc/src/game/TITLE/TITLE.PRG/22C.c", "pc/tests/title_present_smoke.py"]
+suites = ["title_present_smoke"]
+
+[[rule]]
+paths = ["pc/src/game/TITLE/TITLE.PRG/22C.c", "pc/src/project_settings.cpp", "pc/tests/title_panel_fade_smoke.py"]
+suites = ["title_panel_fade_smoke"]
+
+[[rule]]
+paths = ["pc/src/gpu_hw.c", "pc/src/hw_cmd.c", "pc/src/hw_meter.h", "game/battle/pc/draw_menu_target_shape.zig", "game/common/sprite_item.zig"]
+suites = ["sphere_present_smoke", "wire_sphere_smoke"]
+
+[[rule]]
+paths = ["pc/src/hud_figure.*", "pc/src/hud/hud_bridge.c", "pc/tests/hud_figure_smoke.py"]
+suites = ["hud_figure_smoke", "classic_hud_smoke", "gauge_present_smoke"]
+
+[[rule]]
+paths = ["pc/src/range_disk.*", "game/battle/pc/draw_area_map_screen.zig", "pc/shaders/vulkan/scaled.frag", "pc/src/vk_present.c", "pc/tests/range_disk_smoke.py"]
+suites = ["range_disk_smoke", "narrowed_2d_smoke"]
+
+[[rule]]
+paths = ["pc/src/vk_overlay.cpp", "pc/src/dev_overlay.cpp", "pc/src/project_settings.cpp", "pc/src/ui/ui_draw.cpp", "pc/src/ui/ui_*_draw.cpp", "pc/src/ui/ui_present_fade.h", "pc/tests/modern_present_smoke.py"]
+suites = ["modern_present_smoke"]
+
+[[rule]]
+paths = ["pc/src/hud/hud_bridge.c", "pc/src/draw_items.*", "pc/src/ui_shapes.c", "pc/src/gpu_attr.h", "pc/tests/gauge_present_smoke.py", "pc/tests/menu_present_smoke.py", "pc/tests/text_present_smoke.py", "pc/tests/text_native_smoke.py", "pc/tools/text_census.py", "pc/tests/sphere_present_smoke.py", "pc/tests/map_present_smoke.py", "pc/tests/minimap_present_smoke.py", "pc/tests/gauge_rewind_smoke.py", "game/battle/scene_submit.zig", "game/battle/pc/draw_area_map.zig", "pc/src/game/MENU/MENU5.PRG/4D8.c", "pc/src/classic/classic_hook.h", "pc/src/project_settings.cpp", "pc/src/lua/lua_api_hud.cpp", "pc/plugins/rood.classic/main.lua"]
+suites = ["gauge_present_smoke", "menu_present_smoke", "text_native_smoke", "text_present_smoke", "sphere_present_smoke", "map_present_smoke", "minimap_present_smoke", "gauge_rewind_smoke", "damage_numbers_smoke", "miss_stroke_smoke", "classic_hud_smoke"]
+
+[[rule]]
+paths = ["pc/src/hud/ui_damage.*", "pc/assets/ui/classic_damage.json", "pc/src/hud/hud_bridge.c", "pc/src/gpu_hw.c",
+         "pc/src/gl_present.c", "pc/src/vk_hw.c", "pc/src/vk_present.c", "pc/src/hw_cmd.c", "pc/tests/damage_present_smoke.py"]
+suites = ["damage_present_smoke"]
+
+# ---- The editor's type stub for rood (pc/docs/lua, .luarc.json) ----
+[[rule]]
+paths = ["pc/src/lua/**", "pc/docs/lua/**", "*.luarc.json", "pc/src/hud/hud_elements.cpp", "pc/tests/lua_stub_test.py"]
+suites = ["lua_stub_test"]
+
 # ---- Lua plugins ----
 [[rule]]
 paths = ["pc/src/lua/*", "pc/plugins/*", "pc/tests/lua/*", "pc/third_party/lua*"]
 suites = ["lua_smoke", "ctest", "hud_bench_smoke", "repl_smoke", "options_classic_smoke", "options_confirm_smoke",
-          "classic_parity", "classic_hud_smoke", "photo_foundation_smoke", "menu_model_smoke"]
+          "options_preview_all_smoke",
+          "classic_parity", "classic_hud_smoke", "photo_foundation_smoke", "menu_model_smoke", "plugin_thread_smoke"]
 
 # ---- developer tool windows in Lua (rood.imgui, rood.dev.window, rood.dev.rpc) ----
 [[rule]]
@@ -301,6 +447,17 @@ paths = ["pc/src/photo*", "pc/src/*_photo.inc", "pc/src/lua/lua_api_photo.cpp", 
          "pc/src/editor_view.cpp", "pc/src/post_profile.cpp", "pc/src/post.h"]
 suites = ["photo_foundation_smoke", "photo_engine_reload_smoke", "photo_mode_smoke", "photo_pace_smoke", "photo_full_room_smoke", "ctest"]
 
+# ---- the retained photo view and its texture provider ----
+[[rule]]
+paths = ["pc/src/gpu_hw.c", "pc/src/tex_provider.*"]
+suites = ["photo_pace_smoke"]
+
+# ---- equipment recovered in a moved photo view ----
+[[rule]]
+paths = ["pc/src/actor_native.c", "pc/src/render_photo.inc", "pc/src/gpu_hw_photo.inc",
+         "pc/src/photo_actor_pose*", "game/battle/weapon_model.zig", "pc/tests/photo_equipment_smoke.py"]
+suites = ["photo_equipment_smoke"]
+
 # ---- the free camera's view of the room and the sky (photo_full_room; the background sphere) ----
 [[rule]]
 paths = ["pc/src/room_geometry.c", "pc/src/room_native.c", "pc/src/room_editor.h", "pc/src/boot_sdk.c",
@@ -310,9 +467,9 @@ suites = ["photo_full_room_smoke", "editor_cutaway_smoke", "facing_cutaway_smoke
 # ---- the cutscene player and the story scene viewer (takes, marks, the Cutscene window, its catalog,
 # the story's scenes and how they start, opcode names) ----
 [[rule]]
-paths = ["pc/src/cutscene*", "pc/assets/cutscenes/*", "pc/src/state_rewind.c", "pc/src/scene_submit.inc",
+paths = ["pc/src/cutscene*", "pc/assets/cutscenes/*", "pc/src/state_rewind.c", "pc/src/state_cells.h", "pc/src/scene_submit.inc",
          "pc/src/boot_controller.*", "pc/src/photo_capture.cpp", "pc/src/photo.cpp", "pc/src/story_boot.c"]
-suites = ["cutscene_player_smoke", "cutscene_viewer_smoke", "cutscene_sequencer_smoke", "ctest"]
+suites = ["cutscene_player_smoke", "cutscene_viewer_smoke", "cutscene_sequencer_smoke", "picture_state_smoke", "ctest"]
 
 # ---- the event's screen images (stills, the credits' tear wipe: widened in 16:9); text fading out ----
 [[rule]]
@@ -321,9 +478,14 @@ suites = ["cutscene_player_smoke", "widescreen_smoke", "text_fade_smoke"]
 
 # ---- the cutscene player's offline tools (catalog scan, opcode names) ----
 [[rule]]
-paths = ["pc/tools/cutscene_scan.py", "pc/tools/cutscene_opcodes.py", "pc/tools/story_scan.py",
-         "pc/tools/story_verify.py"]
+paths = ["pc/tools/cutscene_scan.py", "pc/tools/story_verify.py"]
 suites = []
+
+# ---- the event opcode catalog (E0) and its converter; story_scan reads the disc's scripts it is checked against ----
+[[rule]]
+paths = ["pc/assets/events/opcodes.json", "pc/tools/event_catalog_import.py", "pc/tests/event_catalog_test.py",
+         "pc/tools/story_scan.py"]
+suites = ["event_catalog", "event_roundtrip", "cutscene_sequencer_smoke"]
 
 # ---- the shipped photo mode (pc/plugins/rood.photo) and its button (bind_*_photo), plugins' panels ----
 [[rule]]
@@ -354,6 +516,31 @@ suites = ["ui_*", "ctest", "button_roles_smoke", "button_roles_symbols_smoke", "
           "interp_menu_2d_smoke", "system_settings_smoke", "weapon_slots_smoke", "menu0_levelled_smoke",
           "save_menu_smoke", "options_*", "quit_smoke"]
 
+# the Score screen's original (MENU9) and its loader the Bestiary viewer shares
+[[rule]]
+paths = ["pc/src/game/MENU/MENU9.PRG/*"]
+suites = ["ui_score_smoke", "ui_bestiary_viewer_smoke"]
+
+# ---- L1 / R1 paging on lists (list_page_step): the lists that page, the menus that keep L1 / R1, the modern loot list ----
+[[rule]]
+paths = ["pc/src/list_paging.h", "pc/src/game/MENU/MAINMENU.PRG/58EC.*", "pc/src/game/MENU/MENUB.PRG/260.c",
+         "pc/src/game/MENU/MENUC.PRG/168.c", "pc/src/game/MENU/items2.h", "pc/src/game/MENU/MENUD.PRG/234.c",
+         "pc/src/game/MENU/MENU4.PRG/120.c", "pc/src/ui/ui_loot.cpp", "pc/tests/list_paging_smoke.py"]
+suites = ["list_paging_smoke"]
+
+# ---- menu extensions: the plugin rows of the bag's menus and the loot, the core's effects, the shipped rood.storage ----
+[[rule]]
+paths = ["pc/src/ui/menu_ext*", "pc/src/ui/menu_effects.*", "pc/src/ui/loot_storage.*", "pc/src/lua/lua_api_menu_ext.cpp",
+         "pc/plugins/rood.storage/**", "pc/plugins/rood.options/**", "pc/src/lua/lua_api_plugins.cpp", "pc/src/game/MENU/items2.h", "pc/src/game/MENU/MENUB.PRG/260.c"]
+suites = ["ui_items_smoke", "ui_items_pickup_smoke", "ui_loot_smoke", "container_journey_check", "lua_smoke", "ctest",
+          "plugins_page_smoke", "options_classic_smoke", "options_preview_all_smoke", "crafting_smoke", "crafting_screens_smoke"]
+
+# ---- the crafting plugin's effects (workshop steps with two records), the workshop commits the modern tab shares ----
+[[rule]]
+paths = ["pc/src/ui/workshop_bridge.c", "pc/src/ui/menu_effects.*", "pc/src/ui/workshop_screen.*", "pc/plugins/rood.crafting/**",
+         "pc/src/game/MENU/MENUC.PRG/168.c"]
+suites = ["crafting_smoke", "crafting_screens_smoke", "ui_workshop_smoke", "player_state_smoke"]
+
 # ---- Quit to title / Quit to desktop (the soft reset's path, the menus' entries) ----
 [[rule]]
 paths = ["pc/src/quit_options.*"]
@@ -365,14 +552,18 @@ paths = ["pc/src/display_confirm.*", "pc/src/host_format.*"]
 suites = ["options_*", "ui_system_smoke", "system_settings_smoke", "window_mode_smoke", "ctest"]
 
 [[rule]]
-paths = ["pc/src/game/MENU/*", "config/MENU/*"]
+paths = ["pc/src/game/MENU/*"]
 suites = ["ui_*", "menu0_levelled_smoke", "save_menu_smoke", "fast_travel_*", "weapon_slots_smoke",
           "button_roles_*", "interp_menu_2d_smoke", "input:data-menu*", "widescreen_smoke", "snapshot_equivalence",
           "hud_label_solid_smoke", "skip_charging_smoke", "options_*", "narrowed_2d_smoke", "quit_smoke"]
 
+[[rule]]
+paths = ["pc/src/game/menuItem.h"]
+suites = ["menu_model_smoke", "save_menu_smoke"]
+
 # ---- the battle overlay (field play too), its split config, the actors and the native helpers it calls ----
 [[rule]]
-paths = ["pc/src/game/BATTLE/*", "config/BATTLE/*", "pc/src/charge_skip.*", "pc/src/gameplay_walls.*", "pc/src/actor_*",
+paths = ["pc/src/game/BATTLE/*", "pc/src/charge_skip.*", "pc/src/gameplay_walls.*", "pc/src/actor_*",
          "pc/src/battle_*", "pc/src/navigation.c"]
 suites = ["tunables_smoke", "skip_charging_smoke", "charge_skip_soak", "soak", "soak:save", "two_model_enemy_smoke",
           "route_continuation_smoke", "damage_numbers_smoke", "narrowed_2d_smoke", "menu0_levelled_smoke", "input:*",
@@ -380,44 +571,107 @@ suites = ["tunables_smoke", "skip_charging_smoke", "charge_skip_soak", "soak", "
           "snapshot_equivalence", "facing_cutaway_smoke", "camera_stick_smoke", "ending_smoke", "weapon_slots_smoke",
           "hud_bench_smoke", "classic_parity", "classic_hud_smoke"]
 
+# ---- battle targeting: the hooks (rood.battle), the rood.targeting plugin, the L2 shortcut menu's tap option ----
+[[rule]]
+paths = ["pc/src/battle_targeting.*", "pc/src/lua/lua_api_battle.cpp", "pc/plugins/rood.targeting/**",
+         "game/battle/battle_exec.zig", "game/battle/vs_battle_updateTargetSelectionMenu.zig",
+         "game/battle/vs_battle_beginActorActionSelection.zig", "pc/tests/targeting_smoke.py"]
+suites = ["targeting_smoke", "lua_smoke", "plugins_page_smoke", "button_roles_smoke", "weapon_slots_smoke",
+          "sphere_present_smoke"]
+
+# ---- the shortcut menu's opening: hold | tap (setting shortcut_menu), and the weapon slots' L2 + R2 with it ----
+[[rule]]
+paths = ["game/battle/battle_exec.zig", "game/battle/vs_field_beginShortcutMenu.zig",
+         "game/battle/vs_field_endShortcutMenu.zig", "pc/src/weapon_slots.c", "pc/tests/shortcut_menu_smoke.py"]
+suites = ["shortcut_menu_smoke", "weapon_slots_smoke"]
+
+# ---- the characters' rim light: drawn on the body by the native shader, never as a second copy ----
+[[rule]]
+paths = ["pc/src/actor_rim.*", "pc/src/actor_prepare.c", "pc/src/actor_native.c", "pc/src/game/MENU/MAINMENU.PRG/224.c",
+         "game/battle/vs_actors_updateAndDrawRoomModels.zig", "game/battle/vs_battle_setActorEdgeHighlight.zig",
+         "pc/shaders/vulkan/native*", "pc/tests/actor_rim_smoke.py"]
+suites = ["actor_rim_smoke"]
+
+# ---- training spawns: the bestiary table, RPC spawn_enemy, the room spawner's shared steps ----
+[[rule]]
+paths = ["pc/src/enemy_spawn.c", "game/battle/vs_actors_spawnRoomEnemy.zig", "game/battle/enemy_defeated.zig",
+         "game/battle/vs_actors_rememberEnemy.zig", "game/battle/vs_field_spawnRoomActors.zig", "game/battle/battle_exec.zig",
+         "pc/src/game/MENU/MENU9.PRG/592C.c", "pc/src/room_warp.c", "game/battle/vs_audio_playActorModelSound.zig",
+         "pc/tests/enemy_spawn_smoke.py"]
+suites = ["enemy_spawn_smoke", "targeting_smoke", "room_browser_smoke"]
+
+# ---- room crates (gimmicks): their fall and break steps, model sharing and release, the free-time heap check ----
+[[rule]]
+paths = ["pc/src/game/BATTLE/BATTLE.PRG/44F14.c", "game/battle/vs_field_updateGimmickMotion.zig",
+         "game/battle/vs_field_updateGimmickReactionAnimation.zig", "game/battle/vs_field_createGimmickInstance.zig",
+         "game/battle/vs_field_releaseGimmickInstance.zig", "game/battle/vs_field_dropUnsupportedGimmickStack.zig",
+         "game/battle/remove_actor_at_index.zig", "game/battle/vs_actors_updatePalettePulse.zig",
+         "game/battle/gimmick_object_info.zig", "pc/src/game/SLUS_010.40/main.c"]
+suites = ["gimmick_fall_heap_smoke"]
+
+# ---- the game's memory mappings: the heap's reservation, the port arena, their fallback when an address is taken ----
+[[rule]]
+paths = ["pc/src/boot_runtime.c", "pc/src/psx_types.h", "game/common/port_arena.zig", "pc/tests/address_taken_smoke.py"]
+suites = ["address_taken_smoke", "port_arena_smoke", "gimmick_fall_heap_smoke", "heap_growth_smoke"]
+
+# ---- the game heap's growth: the allocator, its query guard, the model viewers' heap check, the RPC heap ----
+[[rule]]
+paths = ["pc/src/game/SLUS_010.40/main.c", "pc/src/hud/player_bridge.c", "pc/src/ui/model_host.c", "pc/src/ui/ashley_bridge.c",
+         "pc/src/ui/bestiary_bridge.c", "pc/tests/heap_growth_smoke.py"]
+suites = ["heap_growth_smoke", "ui_ashley_smoke", "ui_bestiary_viewer_smoke"]
+
 # ---- the lint's baseline ----
 [[rule]]
 paths = ["pc/tools/ps1_address_baseline.json"]
 suites = ["ps1_address_lint"]
 
-# ---- the dev RPC action driver (a developer's tool: build_compare --casts drive runs it, no suite does) ----
+# ---- the dev RPC action driver (build_compare --casts drive and the effect census run it) ----
 [[rule]]
-paths = ["pc/src/action_driver.c"]
-suites = ["rpc_smoke"]
+paths = ["pc/src/action_driver.c", "pc/tests/actor_action_smoke.py"]
+suites = ["rpc_smoke", "actor_action_smoke"]
 
 # ---- the pointer sweep's tools (they read the tree, nothing runs them in a suite) ----
 [[rule]]
 paths = ["pc/tools/pointer_sites.py", "pc/tools/build_compare.py"]
 suites = ["ps1_address_lint"]
 
+# ---- see-through cut walls ----
+[[rule]]
+paths = ["pc/src/gameplay_walls.*", "pc/src/room_native.c", "pc/src/room_geometry.c", "game/battle/pc/draw_room_groups.zig",
+         "pc/src/render.c", "pc/src/render.h", "pc/src/vk_render.inc", "pc/shaders/vulkan/native*",
+         "pc/src/occlusion.*", "pc/tests/see_through_walls_smoke.py", "pc/tests/walls_classic_smoke.py"]
+suites = ["see_through_walls_smoke", "facing_cutaway_smoke", "walls_classic_smoke"]
+
+# ---- seeing Ashley through walls ----
+[[rule]]
+paths = ["pc/src/see_player.*", "pc/src/room_native.c", "pc/src/render.c", "pc/src/render.h", "pc/src/vk_render.inc",
+         "pc/shaders/vulkan/native*", "pc/src/occlusion.*", "pc/tests/see_player_smoke.py"]
+suites = ["see_player_smoke", "ctest"]
+
 # ---- occlusion in play ----
 [[rule]]
-paths = ["pc/src/occlusion.*", "pc/tests/occlusion_smoke.py"]
-suites = ["occlusion_smoke", "ctest", "tunables_smoke"]
+paths = ["pc/src/occlusion.*", "pc/tests/occlusion_smoke.py", "pc/tests/occlusion_soft_smoke.py",
+         "pc/shaders/vulkan/native_frag.glsl"]
+suites = ["occlusion_smoke", "occlusion_soft_smoke", "ctest", "tunables_smoke"]
 
 [[rule]]
-paths = ["pc/src/game/EFFECT/*", "config/EFFECT/*", "pc/src/effect_*", "pc/src/gte_value*"]
+paths = ["pc/src/game/EFFECT/*", "pc/src/effect_*", "pc/src/gte_value*"]
 suites = ["glow_stability_smoke", "damage_numbers_smoke", "skip_charging_smoke", "charge_skip_soak",
           "particles_smoke", "save_point_glow_smoke", "ctest", "soak:save"]
 
 [[rule]]
-paths = ["pc/src/game/TITLE/*", "config/TITLE/*"]
+paths = ["pc/src/game/SLUS_010.40/main.c", "pc/src/boot_sdk.c", "pc/src/project_settings.cpp", "game/battle/vs_field_unloadCurrentRoom.zig",
+         "game/battle/vs_field_finishRoomLoad.zig", "game/battle/finish_load_znd.zig"]
+suites = ["load_screen_smoke", "room_load_smoke", "title_fade_smoke", "opening_smoke", "quit_smoke"]
+
+[[rule]]
+paths = ["pc/src/game/TITLE/*"]
 suites = ["title_fade_smoke", "skip_intro_smoke", "opening_smoke", "input:*", "snapshot_equivalence",
           "interp_menu_2d_smoke", "widescreen_smoke", "save_menu_smoke", "movie_smoke"]
 
 [[rule]]
-paths = ["pc/src/game/ENDING/*", "config/ENDING/*", "pc/src/draw_items.*"]
+paths = ["pc/src/game/ENDING/*", "pc/src/draw_items.*"]
 suites = ["ending_smoke", "classic_parity", "snapshot_equivalence", "golden_frames", "ctest"]
-
-# ---- the small overlays' split config (no source of their own here) ----
-[[rule]]
-paths = ["config/SMALL/*", "config/GIM/*"]
-suites = ["@broad"]
 
 # ---- the editor ----
 [[rule]]
@@ -429,10 +683,10 @@ suites = ["editor_*", "barn_doors_smoke", "emissive_entries_smoke", "emissive_to
 [[rule]]
 paths = ["pc/src/emissive*", "pc/assets/emissive/*", "pc/assets/materials/*", "pc/assets/materials/masters/*", "pc/shaders/vulkan/emissive.glsl",
          "pc/tools/check_material_maps.py", "pc/src/window_pattern*", "pc/shaders/vulkan/window_pattern*"]
-suites = ["emissive_smoke", "emissive_entries_smoke", "emissive_tools_smoke", "emissive_metadata", "editor_selection_smoke", "editor_undo_smoke",
+suites = ["emissive_smoke", "emissive_colour_map_smoke", "emissive_entries_smoke", "emissive_tools_smoke", "emissive_metadata", "editor_selection_smoke", "editor_undo_smoke",
           "editor_schema_smoke", "editor_inspect_smoke", "material_smoke", "material_relief_smoke", "material_survey_smoke",
           "material_catalog", "material_instances_smoke", "material_palette_anim_smoke",
-          "emissive_palette_anim_smoke", "material_key_light_smoke"]
+          "emissive_palette_anim_smoke", "material_key_light_smoke", "weapon_held_smoke", "window_light_shadow_smoke"]
 
 # Shader hot reload (pc/docs/Vulkan_Renderer.md "Hot reload"): the in-process compiler.
 [[rule]]
@@ -448,7 +702,7 @@ suites = ["shader_reload_smoke", "shader_compiler"]
 [[rule]]
 paths = ["pc/src/material*", "pc/shaders/vulkan/material*", "pc/shaders/vulkan/rt_reflect*",
          "pc/shaders/vulkan/rt_paths.glsl", "pc/tools/material_survey.py"]
-suites = ["material_smoke", "material_relief_smoke", "material_survey_smoke", "material_catalog", "emissive_smoke", "gi_smoke",
+suites = ["material_smoke", "material_relief_smoke", "material_survey_smoke", "material_catalog", "emissive_smoke", "emissive_colour_map_smoke", "gi_smoke",
           "material_instances_smoke", "material_review_smoke", "material_baked_smoke", "editor_inspect_smoke",
           "material_palette_anim_smoke", "material_key_light_smoke"]
 
@@ -479,7 +733,7 @@ suites = ["light_actors_smoke", "fixture_lighting_smoke", "lighting_presets_smok
 paths = ["lighting/*", "pc/tools/lighting_*.py", "pc/tools/generate_lighting.py", "pc/tools/fixture_*.py",
          "pc/tools/estimate_lights.py", "pc/tools/outdoor.py"]
 suites = ["lighting_lint", "fixture_lighting_smoke", "light_actors_smoke", "sky_smoke", "atmosphere_smoke",
-          "glow_stability_smoke", "save_point_glow_smoke", "room_browser_smoke", "ctest"]
+          "glow_stability_smoke", "save_point_glow_smoke", "room_browser_smoke", "emissive_catalog", "ctest"]
 
 [[rule]]
 paths = ["pc/src/lighting_quality.*"]
@@ -512,30 +766,46 @@ suites = ["particles_smoke", "ctest"]
 [[rule]]
 paths = ["pc/src/post*", "pc/src/post_*.inc", "pc/assets/post/*", "pc/shaders/vulkan/bloom*",
          "pc/shaders/vulkan/post_*", "pc/shaders/vulkan/blur.frag", "pc/shaders/vulkan/dof*"]
-suites = ["post_smoke", "dof_smoke", "dof_subject_smoke", "dof_loading_smoke", "aa_smoke", "transition_fade_smoke", "tunables_smoke"]
+suites = ["post_smoke", "dof_smoke", "dof_subject_smoke", "dof_face_smoke", "dof_range_smoke", "dof_handover_smoke", "dof_loading_smoke", "aa_smoke", "transition_fade_smoke", "tunables_smoke"]
 
 [[rule]]
-paths = ["pc/src/antialias.*", "pc/shaders/vulkan/smaa*", "pc/shaders/vulkan/fxaa.frag",
+paths = ["pc/tests/dof_face_smoke.py", "pc/plugins/rood.photo/data.lua"]
+suites = ["dof_face_smoke"]
+
+[[rule]]
+paths = ["pc/src/antialias.*", "pc/src/vk_hw.c", "pc/src/vk_render.inc", "pc/src/vk_core.*", "pc/src/gpu_hw.c", "pc/tests/aa_flip_smoke.py",
+         "pc/tests/resolution_switch_smoke.py",
+         "pc/shaders/vulkan/smaa*", "pc/shaders/vulkan/fxaa.frag",
          "pc/shaders/vulkan/aa_geometry.glsl", "pc/shaders/vulkan/ms_*", "pc/third_party/smaa/*"]
-suites = ["aa_smoke", "ui_lines_smoke", "ui_text_smoke", "post_smoke", "flipped_sprite_smoke"]
+suites = ["aa_smoke", "aa_flip_smoke", "resolution_switch_smoke", "ui_lines_smoke", "ui_text_smoke", "post_smoke", "flipped_sprite_smoke"]
 
 # ---- 2D: text, fonts, bubbles, prompts, upscaling ----
+# (menu rows' labels: the row printers say how a label is set, line layout sets it so; the smoke checks every row on every image)
 [[rule]]
-paths = ["pc/src/ui_text.*", "pc/src/fixed_font.c", "pc/src/text_lines.c", "pc/src/ui_labels.h",
-         "pc/shaders/vulkan/text_*"]
-suites = ["text_fade_smoke", "ui_text_smoke", "hud_label_solid_smoke", "damage_numbers_smoke", "button_prompts_smoke",
+paths = ["game/battle/render_menu_item.zig", "pc/src/game/MENU/MAINMENU.PRG/58EC.*", "pc/src/game/MENU/MENU9.PRG/*", "pc/tests/menu_row_align_smoke.py"]
+suites = ["menu_row_align_smoke", "ui_text_smoke", "menu_list_end_fade_smoke", "ui_text_columns_smoke"]
+
+[[rule]]
+paths = ["pc/src/ui_text.*", "pc/src/ui_draw_settings.h", "pc/src/fixed_font.c", "pc/src/text_lines.c", "pc/src/ui_labels.h", "pc/tests/miss_stroke_smoke.py",
+         "pc/tests/ui_text_info_align_smoke.py", "game/battle/print_variable_width_font.zig",
+         "pc/shaders/vulkan/text_*", "pc/tests/ui_text_darken_smoke.py"]
+suites = ["text_fade_smoke", "ui_text_smoke", "menu_row_align_smoke", "ui_text_darken_smoke", "ui_text_info_align_smoke", "hud_label_solid_smoke", "damage_numbers_smoke", "miss_stroke_smoke", "button_prompts_smoke",
           "button_roles_symbols_smoke", "ui_manual_smoke", "ui_score_smoke", "ctest", "classic_hud_smoke"]
 
 [[rule]]
-paths = ["pc/src/ui_bubbles.*", "pc/src/ui_emotes.c"]
+paths = ["pc/src/ui_msdf.*", "pc/third_party/msdfgen/*", "pc/tests/ui_msdf_probe.cpp", "pc/tests/ui_text_msdf_smoke.py", "pc/tests/ui_text_snap_smoke.py"]
+suites = ["ui_text_msdf_smoke", "ui_text_snap_smoke", "ui_text_smoke", "ctest"]
+
+[[rule]]
+paths = ["pc/src/ui_bubbles.*", "pc/src/ui_draw_settings.h", "pc/src/ui_emotes.c"]
 suites = ["ui_lines_smoke", "ui_text_smoke", "interp_menu_2d_smoke", "opening_smoke", "scene_smoke"]
 
 [[rule]]
-paths = ["pc/src/ui_upscale*", "pc/shaders/vulkan/ui_mmpx.comp"]
+paths = ["pc/src/ui_upscale*", "pc/src/ui_draw_settings.h", "pc/shaders/vulkan/ui_mmpx.comp"]
 suites = ["ui_upscale_smoke", "flipped_sprite_smoke", "ui_text_smoke"]
 
 [[rule]]
-paths = ["pc/src/button_prompts.*", "pc/src/prompt_glyphs.cpp"]
+paths = ["pc/src/button_prompts.*", "pc/src/ui_draw_settings.h", "pc/src/prompt_glyphs.cpp"]
 suites = ["button_prompts_smoke", "button_roles_symbols_smoke", "ui_manual_smoke", "fast_travel_smoke", "tunables_smoke"]
 
 [[rule]]
@@ -547,32 +817,56 @@ paths = ["pc/src/widescreen.h"]
 suites = ["widescreen_*", "interp_menu_2d_smoke", "ui_map_smoke", "ui_manual_smoke", "ui_score_smoke",
           "ui_ashley_smoke", "title_fade_smoke", "narrowed_2d_smoke"]
 
+# ---- the viewport record (view.h): the picture's shape, the projection's squeeze, the culling margin ----
+[[rule]]
+paths = ["pc/src/view.h", "pc/src/view.c", "pc/tests/view_aspect_smoke.py"]
+suites = ["view_aspect_smoke", "widescreen_*", "golden_frames", "menu_edges_smoke", "interp_menu_2d_smoke", "narrowed_2d_smoke"]
+
 # ---- controls, camera ----
 [[rule]]
 paths = ["pc/tests/send_key.c", "pc/tests/send_mouse.c"]
 suites = ["input:*", "window_smoke"]
 
 [[rule]]
-paths = ["pc/src/boot_controller.*", "pc/src/boot_gamepad.c"]
+paths = ["pc/src/boot_window.c", "pc/src/host_thread.c"]
+suites = ["focus_pause_smoke", "window_smoke", "host_pump_stall_smoke", "cursor_autohide_smoke", "window_mode_smoke"]
+
+[[rule]]
+paths = ["pc/src/cursor_autohide.*", "pc/tests/cursor_autohide_smoke.py"]
+suites = ["cursor_autohide_smoke", "system_settings_smoke", "ctest"]
+
+[[rule]]
+paths = ["pc/src/boot_controller.*", "pc/src/boot_gamepad.c", "pc/src/pad_input.h"]
 suites = ["input:*", "window_smoke", "system_settings_smoke", "camera_stick_smoke", "button_prompts_smoke", "ctest",
           "analog_move_smoke"]
 
 [[rule]]
 paths = ["pc/src/actor_native.c"]
-suites = ["pose_blend_smoke", "animation_smoke"]
+suites = ["pose_blend_smoke", "animation_smoke", "actor_detail_smoke"]
 
 [[rule]]
 paths = ["pc/src/analog_move.c", "pc/src/analog_state.*", "pc/src/boot_sdk.c", "game/battle/vs_actors_updateAshleyMovementInput.zig",
          "game/battle/vs_actors_moveActorWithCollision.zig", "game/battle/vs_actors_updateAndDrawRoomModels.zig",
          "game/common/analog.zig", "game/battle/vs_field_findInteractableGimmickAhead.zig",
          "game/battle/vs_field_refreshAshleyInteractionTile.zig", "game/battle/vs_field_tileInFrontOfActor.zig",
-         "game/battle/vs_actors_restoreActorBasePose.zig", "pc/src/pose_blend.c"]
-suites = ["analog_corner_smoke", "analog_turn_smoke", "pose_blend_smoke", "analog_move_smoke", "analog_angle_smoke", "analog_pace_smoke", "analog_interact_smoke", "enemy_free_angle_smoke",
+         "game/battle/vs_actors_restoreActorBasePose.zig", "pc/src/pose_blend.c", "pc/tests/ledge_grab_smoke.py"]
+suites = ["actor_subunit_smoke", "analog_corner_smoke", "ledge_grab_smoke", "analog_turn_smoke", "pose_blend_smoke", "analog_move_smoke", "analog_angle_smoke", "analog_pace_smoke", "analog_interact_smoke", "enemy_free_angle_smoke",
           "analog_sweep_smoke", "input:*", "camera_stick_smoke", "camera_options_smoke"]
 
 [[rule]]
-paths = ["pc/src/camera_stick.*"]
-suites = ["camera_stick_smoke", "camera_options_smoke", "facing_cutaway_smoke", "ctest"]
+paths = ["pc/src/camera_stick.*", "pc/tests/camera_return_smoke.py"]
+suites = ["camera_stick_smoke", "field_heal_smoke", "camera_options_smoke", "camera_stick_close_smoke", "camera_stick_sphere_smoke", "camera_return_smoke", "facing_cutaway_smoke", "ctest"]
+
+[[rule]]
+paths = ["pc/plugins/rood.fps_camera/**", "pc/src/lua/lua_api_follow_camera.cpp", "pc/tests/fps_camera_smoke.py", "pc/src/camera_stick.*", "pc/src/room_render.c", "pc/src/actor_native.c", "pc/plugins/rood.targeting/**"]
+suites = ["fps_camera_smoke", "lua_smoke"]
+
+# ---- the right stick's free view during actions ----
+[[rule]]
+paths = ["pc/src/camera_stick.*", "pc/tests/camera_stick_action_smoke.py", "game/battle/vs_render_buildCameraViewMatrix.zig",
+         "game/battle/compute_step_and_displacement.zig", "game/battle/vs_field_drawRoomBackground.zig",
+         "game/battle/vs_field_applyCameraGeometryOcclusion.zig", "game/battle/scene_submit.zig"]
+suites = ["camera_stick_action_smoke", "facing_cutaway_smoke"]
 
 # ---- rooms, warps, fast travel ----
 [[rule]]
@@ -588,9 +882,17 @@ suites = ["fast_travel_*", "ctest"]
 
 # ---- saves, weapons, movies ----
 [[rule]]
-paths = ["pc/src/memory_card.c"]
-suites = ["save_menu_smoke", "ui_data_smoke", "ui_container_smoke", "replace_file_test", "fast_travel_smoke",
+paths = ["pc/src/memory_card.*", "pc/src/save_store.*", "pc/src/game_save*", "pc/tests/save_store_test.c",
+         "pc/tests/save_native_smoke.py", "pc/src/save_picture.*", "pc/tests/save_picture_smoke.py", "pc/assets/save_pictures/*"]
+suites = ["save_native_smoke", "save_picture_smoke", "file_cue_smoke", "save_menu_smoke", "ui_data_smoke", "ui_container_smoke", "container_journey_check",
+          "opening_smoke", "replace_file_test", "fast_travel_smoke",
           "weapon_slots_smoke", "snapshot_equivalence", "input:data-menu*", "ctest"]
+
+# the file screens' beat after the select sound (main.c pc_file_cue_hold, 25AC.c pc_sfx_id_running)
+[[rule]]
+paths = ["pc/src/game/MENU/MENU7.PRG/260.c", "pc/src/game/TITLE/TITLE.PRG/22C.c", "pc/src/game/SLUS_010.40/main.c",
+         "pc/src/game/SLUS_010.40/25AC.c", "pc/tests/file_cue_smoke.py"]
+suites = ["file_cue_smoke", "save_menu_smoke", "save_picture_smoke"]
 
 [[rule]]
 paths = ["pc/src/tails.c", "pc/tests/tails_smoke.py", "pc/tests/tails_soak.py"]
@@ -601,8 +903,8 @@ paths = ["pc/src/weapon_slots.c", "pc/src/weapon_packets.c"]
 suites = ["weapon_slots_smoke", "animation_smoke", "ui_equip_smoke", "ui_ashley_*", "tunables_smoke"]
 
 [[rule]]
-paths = ["pc/src/mdec.c", "pc/src/xa_audio.c"]
-suites = ["movie_smoke", "skip_intro_smoke", "ctest"]
+paths = ["pc/src/str_decode.*", "pc/src/movie.c", "pc/src/movie.h", "pc/src/xa_audio.c"]
+suites = ["movie_smoke", "movie_resume_smoke", "stream_smoke", "skip_intro_smoke", "title_fade_smoke", "opening_smoke", "snapshot_equivalence", "ctest"]
 
 # ---- LP64 tools ----
 [[rule]]
@@ -611,7 +913,7 @@ suites = ["lp64_alias_scan"]
 
 # ---- tools no test uses (a test that imports one is found by the import scan) ----
 [[rule]]
-paths = ["pc/tools/aa_bench.py", "pc/tools/anim_trace.py", "pc/tools/font_match.py", "pc/tools/inventory.py",
+paths = ["pc/tools/aa_bench.py", "pc/tools/anim_trace.py", "pc/tools/font_match.py", 
          "pc/tools/manual_dump.py", "pc/tools/lighting_gallery.py", "pc/tools/windows_dist.py"]
 suites = ["ctest"]
 
@@ -619,3 +921,148 @@ suites = ["ctest"]
 paths = ["pc/src/material_graph.*", "pc/assets/materials/nodes/**", "pc/assets/materials/masters/**",
          "pc/shaders/vulkan/material_graph.glsl", "pc/plugins/rood.material_graph/**"]
 suites = ["material_graph_smoke", "material_instances_smoke", "shader_reload_smoke"]
+
+# ---- the asset catalog (T9) and the standalone studio's host ----
+[[rule]]
+paths = ["pc/src/asset_catalog.*", "pc/src/rood_studio_host.c"]
+suites = ["asset_catalog", "rood_studio_smoke", "movie_smoke", "stream_smoke"]
+
+# ---- the material layer stack (core: ctest through pc/CMakeLists.txt; the studio's side and its file against rood-studio) ----
+[[rule]]
+paths = ["pc/src/studio_layers.*", "pc/src/material_stack*", "pc/tests/material_stack_io_test.py", "pc/tests/studio_layers_vary_test.py", "pc/assets/materials/paint-presets.json", "pc/assets/materials/stacks/*", "pc/tests/shipped_stacks_unbaked.json"]
+suites = ["shipped_stacks", "studio_layers_smoke", "material_stack_io", "material_layers_bake", "studio_layers_live", "studio_layers_palette", "studio_layers_vary", "rood_studio_smoke"]
+
+# Generated masks bake on a synthetic skinned model.
+[[rule]]
+paths = ["pc/src/generated_mask.*", "pc/src/studio_mask_bake.*", "pc/src/studio_layers.*", "pc/src/material_stack*", "pc/src/studio.cpp", "pc/src/render.[ch]", "pc/assets/materials/mask-sources.json", "pc/tests/studio_mask_source_test.py", "pc/tests/actor_standin.py", "pc/tests/generated_mask_test.cpp"]
+suites = ["studio_mask_source"]
+
+# the AI-assisted material layers tool (offline mask maths; the tool itself needs rood-studio and Codex, which no suite calls)
+[[rule]]
+paths = ["pc/tools/material_agent*", "pc/tools/material_agent_*.json", "pc/tools/material_agent_prompt.md", "pc/tests/material_agent_test.py"]
+suites = ["material_agent"]
+
+# the shipped weapon materials: the tool that plans, runs, re-keys and ships them, and what it ships (entries and flat maps)
+[[rule]]
+paths = ["pc/tools/weapon_materials.py", "pc/assets/materials/*/@m*", "pc/assets/materials/weapon_materials.json", "pc/tests/weapon_materials_test.py"]
+suites = ["material_catalog", "material_agent", "weapon_materials", "weapon_held_smoke"]
+
+# what makes the shipped weapon materials match the weapon in play: the model's key and the palette's (the studio and the game give the same ones)
+[[rule]]
+paths = ["pc/src/model_key.*", "pc/src/actor_prepare.c", "pc/src/native_model/native_model.c", "pc/tests/weapon_held_smoke.py"]
+suites = ["weapon_held_smoke", "model_key_smoke", "ctest"]
+
+# the channel table and the painter's import: the bake must write what the import writes
+[[rule]]
+paths = ["pc/tools/aseprite/channels.json", "pc/tools/paint_channels.py", "pc/tools/paint_roundtrip.py", "pc/tests/material_layers_bake_test.py"]
+suites = ["material_layers_bake"]
+
+# the external editors' one-layer link (paint_layer.py) and the PhotoCraft link it shares
+[[rule]]
+paths = ["pc/tools/paint_layer.py", "pc/tools/paint_photocraft.py", "pc/tests/photocraft_layer_test.py", "pc/tests/photocraft_fixture.py"]
+suites = ["photocraft_layer", "photocraft", "aseprite"]
+
+# the one SDL-free PNG codec: the material maps' reader and writer and the stack file
+[[rule]]
+paths = ["pc/src/png_io.*"]
+suites = ["material_smoke", "paint_roundtrip_smoke", "studio_layers_smoke"]
+
+# ---- the model studio (in-game and rood-studio) ----
+[[rule]]
+paths = ["pc/src/studio.h", "pc/src/studio_stage.h", "pc/assets/studio/*"]
+suites = ["studio_smoke", "rood_studio_smoke", "open_in_studio_smoke", "studio_layers_smoke", "studio_names_smoke", "studio_lights_smoke"]
+
+# the studio's light setups (looks' lights, the pointer light) and the light list they join
+[[rule]]
+paths = ["pc/src/lights.cpp", "pc/tests/studio_lights_smoke.py"]
+suites = ["studio_lights_smoke"]
+
+[[rule]]
+paths = ["pc/tests/studio_names_smoke.py", "pc/src/ui/item_names.*"]
+suites = ["studio_names_smoke"]
+
+# ---- classic menu pieces hold their 4:3 screen edge at any aspect ----
+[[rule]]
+paths = ["pc/src/menu_edges.h", "pc/src/widescreen.h", "pc/src/classic/classic_hook.h", "pc/src/game/MENU/**", "pc/plugins/rood.classic/**",
+         "game/battle/draw_cursor.zig", "game/battle/vs_menu_updateTextBoxes.zig",
+         "game/battle/vs_menu_frameworkUpdateMenuOverlay.zig", "pc/src/game/BATTLE/BATTLE.PRG/5BF94.c",
+         "pc/src/game/TITLE/**", "pc/src/hud/hud_bridge.c", "pc/tests/menu_edges_screens_smoke.py", "pc/tests/menu_edges_tour_smoke.py"]
+suites = ["menu_edges_smoke", "menu_edges_screens_smoke", "menu_edges_tour_smoke", "menu_open_slide_smoke", "battle_message_label_smoke", "quick_sort_smoke", "ui_items_smoke", "classic_hud_smoke"]
+
+# the shipped actor materials (characters and enemies): the tool that surveys, stacks and ships them, its picks, and the stand-in smoke
+[[rule]]
+paths = ["pc/tools/actor_materials.py", "pc/assets/materials/actor-materials.json", "pc/tests/actor_detail_smoke.py", "pc/tests/actor_standin.py", "pc/tests/actor_detail_game.py"]
+suites = ["material_catalog", "actor_detail_smoke", "material_detail_smoke"]
+
+# the file-check throttle material detail and the material catalog share (issue 28)
+[[rule]]
+paths = ["pc/src/files_due.h", "pc/src/material_detail.cpp"]
+suites = ["material_detail_smoke", "room_reload_flat_smoke"]
+
+# the rays' (page, palette) resource table: kept per room, capped by data (issue 28)
+[[rule]]
+paths = ["pc/src/ptgi.c", "pc/src/gpu_hw.c"]
+suites = ["room_pairs_tour_smoke"]
+
+[[rule]]
+paths = ["pc/assets/ui/classic_actor_word.json", "pc/src/hud/ui_damage.*", "pc/src/hud/hud_bridge.c",
+         "pc/src/gpu_hw.c", "pc/tests/actor_word_present_smoke.py"]
+suites = ["actor_word_present_smoke"]
+
+[[rule]]
+paths = ["pc/assets/ui/classic_actor_word.json", "pc/src/hud/ui_damage.*", "pc/src/hud/hud_bridge.c", "pc/src/gpu_hw.c",
+         "pc/src/ui_text.*", "pc/tests/status_labels_smoke.py"]
+suites = ["status_labels_smoke", "miss_stroke_smoke", "classic_hud_smoke"]
+
+[[rule]]
+paths = ["pc/src/hud/ui_damage.*", "pc/src/hud/hud_bridge.c", "pc/src/draw_items.c", "pc/src/gpu_hw.c",
+         "pc/tests/hud_marker_present_smoke.py", "pc/tests/actor_word_present_smoke.py"]
+suites = ["hud_marker_present_smoke"]
+
+[[rule]]  # the HUD under every screen fade (the composed image's held text, the records, the published fades)
+paths = ["pc/src/gpu_hw.c", "pc/src/hud/hud_bridge.c", "pc/src/draw_items.c", "pc/src/screen_fade.h", "pc/src/hud/ui_damage.cpp", "pc/tests/fade_hud_smoke.py"]
+suites = ["fade_hud_smoke"]
+
+[[rule]]  # a mirrored record cell's texels (the emote balloons facing left)
+paths = ["pc/src/hud/hud_bridge.c", "pc/src/gpu_hw.c", "pc/tests/emote_edge_smoke.py", "pc/tests/hud_marker_present_smoke.py"]
+suites = ["emote_edge_smoke"]
+
+[[rule]]
+paths = ["pc/src/hud/ui_damage.*", "pc/src/hud/hud_bridge.c", "pc/src/draw_items.c", "pc/src/gpu_hw.c", "pc/src/gpu_attr.h",
+         "pc/plugins/rood.classic/main.lua", "pc/tests/window_present_smoke.py", "pc/tests/hud_marker_present_smoke.py",
+         "pc/src/game/MENU/MENU4.PRG/120.c", "pc/src/game/MENU/MENU8.PRG/21A0.c", "pc/src/game/MENU/MENU7.PRG/260.c",
+         "pc/src/game/TITLE/TITLE.PRG/22C.c"]
+suites = ["window_present_smoke"]
+
+[[rule]]  # the Status menu's model and limb leader lines at the display rate
+paths = ["pc/src/draw_items.*", "pc/src/gpu_hw.c", "pc/src/gpu_attr.h", "pc/src/boot_runtime.c", "pc/src/actor_native.c",
+         "pc/src/game/MENU/MENU4.PRG/120.c", "pc/tests/status_present_smoke.py"]
+suites = ["status_present_smoke"]
+
+
+[[rule]]
+paths = ["pc/assets/ui/classic_gauges.json", "pc/src/hud/ui_damage.*", "pc/src/hud/hud_bridge.c",
+         "pc/src/gpu_hw.c", "pc/tests/gauge_native_present_smoke.py", "pc/tests/actor_word_present_smoke.py"]
+suites = ["gauge_native_present_smoke"]
+
+[[rule]]
+paths = ["pc/src/boot_runtime.c"]
+suites = ["out_unwritable_smoke"]
+
+# A camera cut under a fade (gpu_hw.c hw_target: the picture shown between two recordings) and the shade target's precision (vk_hw.h).
+[[rule]]
+paths = ["pc/src/gpu_hw.c", "pc/src/screen_fade.h", "pc/tests/cutscene_entry_black_smoke.py"]
+suites = ["cutscene_entry_black_smoke", "door_black_smoke"]
+
+[[rule]]  # the published fade's level at an image between two game frames
+paths = ["pc/src/screen_fade.h"]
+suites = ["screen_fade_smoke"]
+
+[[rule]]
+paths = ["pc/src/vk_hw.*", "pc/src/vk_render.inc", "pc/shaders/vulkan/scaled.frag", "pc/tests/relief_shade_steps_smoke.py"]
+suites = ["relief_shade_steps_smoke", "material_relief_smoke"]
+
+# ---- the image table: the owners of the texture space, named at the game's uploads (T5 slice 2) ----
+[[rule]]
+paths = ["pc/src/image_table.*", "pc/tests/image_table_smoke.py", "pc/tests/image_table_test.c", "game/common/image.zig"]
+suites = ["image_table_smoke", "ctest"]

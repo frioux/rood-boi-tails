@@ -14,12 +14,12 @@ pub fn vs_field_snapRoomActorsToSupport() callconv(.c) void {
     while (i < 17) : (i +%= 1) {
         const actor = actors[@intCast(i)] orelse continue;
 
-        if (psx.getBits(&actor.unk0, "unkA_5") == 0 and
-            actor.unk0.unk5D < 2 and
-            psx.getBits(&actor.unk0, "unkA_0") == 0)
+        if (psx.getBits(&actor.instance, "motionLocked") == 0 and
+            actor.instance.currentTileLayer < 2 and
+            psx.getBits(&actor.instance, "movementMode") == 0)
         {
-            const x: c_int = actor.unk0.position.vx;
-            const z: c_int = actor.unk0.position.vz;
+            const x: c_int = actor.instance.position.vx;
+            const z: c_int = actor.instance.position.vz;
             var h: c_int = c.vs_field_interpolatedFloorHeight(x, z);
             // Sign-extend the low 15 bits: h <<= 17; h >>= 17.
             h = (h << 17) >> 17;
@@ -27,15 +27,15 @@ pub fn vs_field_snapRoomActorsToSupport() callconv(.c) void {
             var j: c_int = 0;
             while (j < 16) : (j +%= 1) {
                 const obj = objs[@intCast(j)] orelse continue;
-                if (@as(c_int, obj.unk1C) == x and
-                    @as(c_int, obj.unk20) == z and
-                    @as(c_int, obj.unk1E) -% 0x80 < h)
+                if (@as(c_int, obj.positionX) == x and
+                    @as(c_int, obj.positionZ) == z and
+                    @as(c_int, obj.positionY) -% 0x80 < h)
                 {
-                    h = @as(c_int, obj.unk1E) -% 0x80;
+                    h = @as(c_int, obj.positionY) -% 0x80;
                 }
             }
 
-            actor.unk0.position.vy = psx.conv(i16, h);
+            actor.instance.position.vy = psx.conv(i16, h);
         }
     }
 }

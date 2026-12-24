@@ -28,10 +28,11 @@
  * (render-to-texture: screen effects sample the framebuffer) and regions
  * whose content changes on most frames (bypassed for a while) stay nearest. */
 #define _POSIX_C_SOURCE 200809L
-#include "vram_texels.h"
+#include "tex_provider.h"
 #include "gl_api.h"
 #include "ui_upscale.h"
-#include "ui_text.h" /* ui_text font: glyph regions drawn from a font instead of magnified */
+#include "ui_text.h"
+#include "ui_draw_settings.h" /* ui_text font: glyph regions drawn from a font instead of magnified */
 #include "button_prompts.h" /* button pictographs and sprites drawn from icon fonts */
 #include "ui_bubbles.h" /* emote bubbles drawn as shapes and fonts (ui_emotes.c) */
 #include <stdio.h>
@@ -254,12 +255,21 @@ void pc_ui_upscale_draw_area(const int* clip)
     if (debug > 1)
         fprintf(stderr, "[ui] drawing area %d,%d %dx%d\n", clip[0], clip[1], clip[2], clip[3]);
 }
-void pc_ui_upscale_frame(void)
+static int factor_for(int scale);
+static int make_atlas(int factor);
+void pc_ui_upscale_frame(int scale)
 {
     if (debug < 0)
         debug = getenv("ROOD_UI_DEBUG") ? atoi(getenv("ROOD_UI_DEBUG")) : 0;
     ++frame;
-    if (pc_ui_text)
+    /* The atlas the image's draws sample, made before any of them asks (pc_ui_upscale_draw_factor): made by the first lookup instead,
+     * a present that tested the factor before then drew its text in the glyphs' own cells, and the next one laid out, so the
+     * picture depended on whether anything had drawn text before (a game resumed at a talk bubble had not; one booted had). */
+    int want = PC_UI_DRAW_SETTING(text, pc_ui_text) || pc_button_prompts_active() || PC_UI_DRAW_SETTING(bubbles, pc_ui_bubbles)
+            || PC_UI_DRAW_SETTING(upscale, pc_ui_upscale) == PC_UI_MMPX ? factor_for(scale) : 0;
+    if (want && atlas_factor != want)
+        make_atlas(want);
+    if (PC_UI_DRAW_SETTING(text, pc_ui_text))
         pc_ui_text_warm(2.0); /* glyph fields ahead of use, a little each frame */
     pc_ui_text_frame();
     frame_new_texels = 0;
@@ -279,13 +289,13 @@ void pc_ui_upscale_frame(void)
 static int factor_for(int scale)
 {
     int f = scale < 2 ? 0 : scale <= 2 ? 2 : scale <= 4 ? 4 : 8;
-    if ((pc_ui_text || pc_button_prompts_active() || pc_ui_bubbles) && f < 4)
+    if ((PC_UI_DRAW_SETTING(text, pc_ui_text) || pc_button_prompts_active() || PC_UI_DRAW_SETTING(bubbles, pc_ui_bubbles)) && f < 4)
         f = 4;
     return f;
 }
 int pc_ui_upscale_factor(int scale)
 {
-    if (pc_ui_upscale != PC_UI_MMPX || scale < 2)
+    if (PC_UI_DRAW_SETTING(upscale, pc_ui_upscale) != PC_UI_MMPX || scale < 2)
         return 0;
     return factor_for(scale);
 }
@@ -444,7 +454,7 @@ static int make_atlas(int factor)
 }
 int pc_ui_upscale_draw_factor(void)
 {
-    return pc_ui_upscale == PC_UI_MMPX || pc_ui_text || pc_button_prompts_active() || pc_ui_bubbles ? atlas_factor : 0;
+    return PC_UI_DRAW_SETTING(upscale, pc_ui_upscale) == PC_UI_MMPX || PC_UI_DRAW_SETTING(text, pc_ui_text) || pc_button_prompts_active() || PC_UI_DRAW_SETTING(bubbles, pc_ui_bubbles) ? atlas_factor : 0;
 }
 unsigned pc_ui_upscale_gl_texture(void) { return atlas_factor ? gl_levels[atlas_levels] : 0; }
 #ifdef ROOD_VULKAN
@@ -463,14 +473,20 @@ static uint64_t mix64(uint64_t h)
     return h;
 }
 /* The region's texels as PS1 colours (row by row) and their content hash. */
-static uint64_t decode(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int w, int h,
+static uint64_t decode(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int w, int h,
     uint16_t* out)
 {
     uint64_t hash = 0x9e3779b97f4a7c15ull ^ ((uint64_t)w << 32 | (uint64_t)h);
+    int depth = (int)(tpage >> 7 & 3);
+    const uint16_t* layer = pc_tex_layer(view, tpage);
+    uint16_t palette[256];
+    if (depth < 2)
+        pc_tex_clut(view, clut, depth == 1, palette);
     for (int y = 0; y < h; y++) {
         uint16_t* o = out + y * w;
+        const uint16_t* row = layer + ((v0 + y) & 255) * 256;
         for (int x = 0; x < w; x++)
-            o[x] = (uint16_t)pc_tex_colour(vram, tpage, clut, u0 + x, v0 + y);
+            o[x] = depth >= 2 ? row[(u0 + x) & 255] : palette[row[(u0 + x) & 255]];
         /* Four texels at a time into the hash. */
         for (int x = 0; x < w; x += 4) {
             uint64_t word = 0;
@@ -529,19 +545,18 @@ static uint16_t decode_buffer[256 * 256];
 int pc_ui_upscale_lookup(pc_tex_view view, unsigned tpage, unsigned clut, unsigned window, int u0, int v0,
     int u1, int v1, int scale, int16_t offset[2])
 {
-    const uint16_t* vram = view.image;
-    if (!vram || (window & 0x3ff) || u0 < 0 || v0 < 0 || u1 > 255 || v1 > 255 || u1 < u0 || v1 < v0)
+    if (!pc_tex_view_valid(view) || (window & 0x3ff) || u0 < 0 || v0 < 0 || u1 > 255 || v1 > 255 || u1 < u0 || v1 < v0)
         return 0;
     /* ui_text: a glyph the font draws (whatever ui_upscale is). */
     uint64_t glyph_key = 0;
     /* button_prompts: a PS1 button drawn as the bound key or gamepad button
      * (at internal resolution 1 too: a 2x atlas whose blocks are uniform). */
-    int prompt = pc_button_prompts_classify(vram, tpage, clut, u0, v0, u1, v1, &glyph_key);
+    int prompt = pc_button_prompts_classify(view, tpage, clut, u0, v0, u1, v1, &glyph_key);
     /* ui_bubbles vector, ui_text font: the emote bubbles over actors. */
-    int emote = !prompt && (pc_ui_bubbles || pc_ui_text)
-             && pc_ui_emote_classify(vram, tpage, clut, u0, v0, u1, v1, &glyph_key);
+    int emote = !prompt && (PC_UI_DRAW_SETTING(bubbles, pc_ui_bubbles) || PC_UI_DRAW_SETTING(text, pc_ui_text))
+             && pc_ui_emote_classify(view, tpage, clut, u0, v0, u1, v1, &glyph_key);
     int text = prompt || emote
-            || (pc_ui_text && pc_ui_text_classify(vram, tpage, clut, u0, v0, u1, v1, &glyph_key));
+            || (PC_UI_DRAW_SETTING(text, pc_ui_text) && pc_ui_text_classify(view, tpage, clut, u0, v0, u1, v1, &glyph_key));
     int factor = text ? factor_for(scale) : pc_ui_upscale_factor(scale);
     if (!factor)
         return 0;
@@ -570,7 +585,7 @@ int pc_ui_upscale_lookup(pc_tex_view view, unsigned tpage, unsigned clut, unsign
         }
         key |= 1ull << 62 | 1ull << 61; /* page bits stop at 55; ui_text's generation below 61 */
     } else if (text) {
-        key |= 1ull << 62 | (uint64_t)(pc_ui_text_generation & 0x1f) << 56;
+        key |= 1ull << 62 | (uint64_t)(PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation) & 0x1f) << 56;
         /* A sign ui_text draws in one style or another by where it is
          * printed (beside the digits, or in the info style's words) keeps a
          * place for each: the style's low bit (bit 55 is free above the page). */
@@ -634,7 +649,7 @@ int pc_ui_upscale_lookup(pc_tex_view view, unsigned tpage, unsigned clut, unsign
             return 0;
         }
     }
-    uint64_t hash = decode(vram, tpage, clut, u0, v0, w, h, decode_buffer);
+    uint64_t hash = decode(view, tpage, clut, u0, v0, w, h, decode_buffer);
     if (text) /* the glyph, where it sits in the page (strips of different glyphs can match) and the fonts */
         hash = mix64(hash ^ glyph_key ^ ((uint64_t)u0 | (uint64_t)v0 << 8 | (uint64_t)u1 << 16 | (uint64_t)v1 << 24
                                             | (uint64_t)(clut & 0xffff) << 32)) | 1;
@@ -688,9 +703,9 @@ int pc_ui_upscale_lookup(pc_tex_view view, unsigned tpage, unsigned clut, unsign
         if (text) {
             texels = malloc((size_t)w * factor * h * factor * sizeof *texels);
             if (!texels
-                || !(prompt  ? pc_button_prompts_render(vram, tpage, clut, u0, v0, u1, v1, factor, scale, texels)
-                     : emote ? pc_ui_emote_render(vram, tpage, clut, u0, v0, u1, v1, factor, texels)
-                             : pc_ui_text_render(vram, tpage, clut, u0, v0, u1, v1, factor, texels))) {
+                || !(prompt  ? pc_button_prompts_render(view, tpage, clut, u0, v0, u1, v1, factor, scale, texels)
+                     : emote ? pc_ui_emote_render(view, tpage, clut, u0, v0, u1, v1, factor, texels)
+                             : pc_ui_text_render(view, tpage, clut, u0, v0, u1, v1, factor, texels))) {
                 free(texels);
                 loc->hash = 0;
                 frame_ms_acc += now_ms() - start;
@@ -1055,7 +1070,7 @@ int pc_ui_precise_find(int slot, const unsigned* xy, int count, float* corners)
 }
 int pc_ui_precise_lookup(int slot, const unsigned* xy, int count, float* corners)
 {
-    if (!pc_ui_subpixel || count != 4)
+    if (!PC_UI_DRAW_SETTING(subpixel, pc_ui_subpixel) || count != 4)
         return 0;
     if (debug > 2)
         fprintf(stderr, "[ui] 2D quad: %s\n", slot >= 0 ? "recorded" : "not recorded");

@@ -54,6 +54,8 @@
 #include "../quit_options.h"
 #include "../host_format.h" /* pc_format, pc_log_line, pc_host_seconds */
 #include "../classic/classic_hook.h"
+#include "../menu_edges.h"
+#include "../widescreen.h"
 #include <libetc.h>
 #include <string.h>
 
@@ -178,7 +180,7 @@ static int fit(u_char* g, int n, int room, const char* what)
 }
 
 /* The OT slot the menu windows' labels go in (vs_battle_renderMenuItem's). */
-static u_long* label_slot(void) { return (u_long*)((char*)vs_scratch.unk8 + 8); }
+static u_long* label_slot(void) { return (u_long*)((char*)vs_scratch.frontOt + 8); }
 
 /* Glyphs in the game's menu font (font colour c: 0 white, 1 lit, 3 grey); returns the pen. */
 static int draw_glyphs(const u_char* g, int n, int x, int y, int c)
@@ -339,7 +341,8 @@ static int row_info(int abs, pc_option_row* out)
     return pc_option_page_row(page_index(), PC_UI_WHERE_CLASSIC, abs, out);
 }
 
-static int selectable_kind(int kind) { return kind != PC_UI_SET_HEADER && kind != PC_UI_SET_NOTE; }
+/* (a note is a row like the others: the cursor reaches it and the information box reads its text whole) */
+static int selectable_kind(int kind) { return kind != PC_UI_SET_HEADER; }
 
 /* The rows from the page model; the focus kept by id. 0: the page is gone. */
 static int rebuild(void)
@@ -401,6 +404,7 @@ static int label_room(int kind)
     switch (kind) {
     case PC_UI_SET_ACTION:
     case PC_UI_SET_HEADER:
+    case PC_UI_SET_NOTE: /* (no value beside it) */
         room = style(PC_STYLE_ROW_W) - 12;
         break;
     case PC_UI_SET_LINK:
@@ -412,22 +416,36 @@ static int label_room(int kind)
     }
     return room > 320 - style(PC_STYLE_ROW_X) - 12 ? 320 - style(PC_STYLE_ROW_X) - 12 : room;
 }
-/* The label wider than its room (the classic screen cuts it). */
+/* Where a binding's or an info row's value starts in a window at row_x whose values end at `right`:
+ * the value column, or, for a value wider than it, as far left as the label leaves room (the label's
+ * pen starts 6 in; 8 between them), right-aligned; it is cut only past that. */
+static int value_start(const pc_option_row* r, int row_x, int right)
+{
+    int x = row_x + style(PC_STYLE_VALUE_X), tw = text_width(r->row.value),
+        lo = row_x + 6 + text_width(r->row.label ? r->row.label : "") + 8;
+    if (tw <= right - x)
+        return x;
+    return right - tw > lo ? right - tw : lo < x ? lo : x;
+}
+/* The label wider than its room, or a binding's or info row's value wider than the room the label
+ * leaves it, in the window at rest (the classic screen cuts it). */
 static int label_cut(const pc_option_row* r)
 {
     u_char g[TEXT];
-    if (r->row.kind == PC_UI_SET_NOTE)
-        return 0;
-    return width_of(g, encode(r->row.label, g, sizeof g, style(PC_STYLE_UPPERCASE))) > label_room(r->row.kind);
+    if (width_of(g, encode(r->row.label, g, sizeof g, style(PC_STYLE_UPPERCASE))) > label_room(r->row.kind))
+        return 1;
+    if (r->row.kind == PC_UI_SET_BINDING || r->row.kind == PC_UI_SET_INFO) {
+        int row_x = style(PC_STYLE_ROW_X), right = row_x + style(PC_STYLE_ROW_W) - 6;
+        if (right > 316)
+            right = 316;
+        return text_width(r->row.value) > right - value_start(r, row_x, right);
+    }
+    return 0;
 }
 static void row_label(const pc_option_row* r, u_char* g, int cap)
 {
     int n;
     const char* text = r->row.label ? r->row.label : "";
-    if (r->row.kind == PC_UI_SET_NOTE) { /* drawn by draw_values (wider than a window's label) */
-        g[0] = GLYPH_END;
-        return;
-    }
     n = encode(text, g, cap - 3, style(PC_STYLE_UPPERCASE));
     n = fit(g, n, label_room(r->row.kind), text);
     g[n < 30 ? n : 30] = GLYPH_END; /* a window holds 31 glyphs */
@@ -446,7 +464,7 @@ static void place(int i, int x, int slide)
     }
     row_label(&r, label, sizeof label);
     item = vs_battle_setMenuItem(ROW_BASE + i, x, row_y(i),
-        r.row.kind == PC_UI_SET_NOTE ? 0 : style(PC_STYLE_ROW_W), 0, (char*)label);
+        style(PC_STYLE_ROW_W), 0, (char*)label);
     if (slide) {
         item->state = menuItemStateSlideX;
         item->targetPosition0 = style(PC_STYLE_ROW_X);
@@ -525,12 +543,16 @@ static void draw_values(void)
         if (right > 316 + item->x - style(PC_STYLE_ROW_X))
             right = 316 + item->x - style(PC_STYLE_ROW_X);
         c = r.row.enabled ? style(PC_STYLE_LIT) : 3;
+        /* the edge its row holds (menu_edges.h) */
+        pc_view_layer layer = pc_menu_row_edge(ROW_BASE + i, item);
         /* PC_CLASSIC (classic_hook.h): the row's value as drawn below, from what it is drawn from */
         pc_classic_option_value value = { abs, r.row.kind, r.row.enabled, abs == S.cursor && r.row.enabled,
             r.row.index, x, right, c, r.row.enabled ? style(PC_STYLE_OTHER) : 3, style(PC_STYLE_TOGGLE_GAP),
             style(PC_STYLE_BAR_COLOUR), style(PC_STYLE_BAR_WIDTH), 0, r.row.enabled && r.link >= 0,
-            style(PC_STYLE_UPPERCASE), item->x, y, r.row.value, "On", "Off", r.row.label };
-        void* first = vs_scratch.unk0;
+            style(PC_STYLE_UPPERCASE), item->x, y, pc_classic_edge_code(layer), r.row.value, "On", "Off", r.row.label };
+        void* first = vs_scratch.nextPrim;
+        int first_item = pc_frame_count();
+        int first_marker = pc_frame_marker_count();
         if (r.row.kind == PC_UI_SET_TOGGLE) {
             pc_ui_settings_catalog_choice(r.catalog, 1, &value.on, NULL);
             pc_ui_settings_catalog_choice(r.catalog, 0, &value.off, NULL);
@@ -572,23 +594,23 @@ static void draw_values(void)
         }
         case PC_UI_SET_BINDING:
         case PC_UI_SET_INFO:
+            value.x = x = value_start(&r, item->x, right);
             draw_text(r.row.value, x, y, r.row.enabled ? 0 : 3, right - x);
             break;
         case PC_UI_SET_LINK:
             draw_text(">", right - text_width(">"), y, r.row.enabled && r.link >= 0 ? 0 : 3, 0);
             break;
-        case PC_UI_SET_NOTE: { /* a line of help: as written (the info box's case), dim */
-            u_char g[TEXT];
-            int n = encode(r.row.label, g, sizeof g - 3, 0);
-            draw_glyphs(g, fit(g, n, right - item->x - 6, NULL), item->x + 6, y, 3);
-            break;
-        }
         default:
             break;
         }
+        void* last = vs_scratch.nextPrim;
+        if (layer != PC_LAYER_DEFAULT) {
+            pc_frame_view_layer_markers(first_marker, layer);
+            pc_frame_view_layer(first_item, layer);
+        }
         if (pc_classic_site)
             pc_classic_site(PC_CLASSIC_SITE_OPTION_VALUE, &value, value.x, y, first,
-                vs_scratch.unk0);
+                last);
     }
 }
 
@@ -624,6 +646,7 @@ static int peek_update(void)
     pc_option_row r;
     int on = S.state == S_PAGE && S.count && row_info(S.cursor, &r) && r.row.preview && r.row.enabled
           && (vs_main_buttonsState & PADRleft) && pc_ui_settings_capture_button() < 0;
+    pc_option_peek_keep_hud(on && r.row.hud);
     pc_option_peek(on, on ? r.row.label : NULL, on ? r.row.value : NULL);
     return on;
 }
@@ -1304,6 +1327,8 @@ int pc_options_json(char* out, int size)
             PUT(",\"confirm\":true");
         if (r.row.preview)
             PUT(",\"preview\":true");
+        if (r.row.hud)
+            PUT(",\"hud\":true");
         if (label_cut(&r))
             PUT(",\"cut\":true");
         PUT("}");
@@ -1354,7 +1379,11 @@ int pc_options_json(char* out, int size)
         PUT("%s", i > help.shown * help.per_box ? "," : "");
         TEXT_(line);
     }
-    PUT("],\"peek\":%s,\"info\":", pc_option_peek_active() ? "true" : "false");
+    PUT("],\"peek\":%s,\"peek_hud\":%s,\"peek_level\":%.3f,\"peek_size\":%.2f,\"peek_font\":",
+        pc_option_peek_active() ? "true" : "false", pc_option_peek_hud() ? "true" : "false", pc_option_peek_shown(),
+        pc_option_peek_size());
+    TEXT_(pc_option_peek_font()); /* the readout's font file, as it last drew (option_peek.h) */
+    PUT(",\"info\":");
     TEXT_(S.state != S_NONE ? S.info_key : "");
     PUT("}");
 #undef PUT

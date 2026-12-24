@@ -13,13 +13,13 @@ pub fn vs_effects_loadEffectTimeline(arg0: ?*v.vs_effects_EffectInstance, arg1: 
     var count: c_int = 0;
     var i: c_int = 0;
 
-    if (psx.get(owner.context.unk30) != null) {
-        c.vs_main_freeHeapR(psx.get(owner.context.unk30));
+    if (psx.get(owner.context.timeline) != null) {
+        c.vs_main_freeHeapR(psx.get(owner.context.timeline));
     }
 
     const size: c_int = entry.count *% @as(c_int, @sizeOf(v.func_800D5780_t)) +% @as(c_int, @offsetOf(v.vs_effects_EffectTimeline, "tracks"));
-    psx.put(&owner.context.unk30, c.vs_main_allocHeapR(psx.conv(c_uint, size)));
-    const p = psx.get(owner.context.unk30).?;
+    psx.put(&owner.context.timeline, c.vs_main_allocHeapR(psx.conv(c_uint, size)));
+    const p = psx.get(owner.context.timeline).?;
     p.trackCount = psx.conv(u8, entry.count);
     p.frame = 0;
     p.activeTracks = 0;
@@ -35,13 +35,13 @@ pub fn vs_effects_loadEffectTimeline(arg0: ?*v.vs_effects_EffectInstance, arg1: 
         }
 
         slot.keyIndex = -1;
-        slot.unk8 = 0;
-        slot.unkA = 0;
-        slot.unkC = 0;
+        slot.curveFrame = 0;
+        slot.keyTimer = 0;
+        slot.keyParameter = 0;
         _ = c.vs_effects_advanceTimelineKey(@ptrCast(slot));
         // i & 31: the C shifts by i, and x86 takes the count modulo 32.
         p.activeTracks |= @as(i32, @bitCast(@as(c_uint, 1) << psx.conv(u5, i)));
     }
 
-    p.unk1 = if (count != 0) 2 else 0;
+    p.flags = if (count != 0) 2 else 0;
 }

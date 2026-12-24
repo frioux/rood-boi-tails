@@ -26,7 +26,7 @@ Shell-only checks (process b, after the parity list):
     vs_battle_chainAbilityOffsets / defenseAbilityOffsets with
     vs_main_actions[id].unlocked, in that order, names non-empty, RISK cost =
     vs_main_actions[id].cost; the slots' ids = the mapped bytes;
-    next_ability_kills = vs_main_battleAbilitiesPointsRequirements
+    next_ability_kills = the effective battle ability threshold
     [kills.battleAbilitiesUnlocked] - kills.total
   - break arts, set up in RAM (this card has none): the equipped category's
     first art learned (unlocked bit + artsLearned), kills for the second one
@@ -40,7 +40,7 @@ Shell-only checks (process b, after the parity list):
     cost (HP too low); drawn with HP enough: usable, no reason
   - cast: weapon drawn, Circle on the art: the shell closes, vs_menu_frameworkActionSelection
     executeAbility = the art, unk2 6, executeAbilityType 5, returnState 0x42,
-    then targeting (D_800F196C 2) with the menu closed (0x3F); Circle confirms
+    then targeting (vs_battle_execMode 2) with the menu closed (0x3F); Circle confirms
     (until targeting ends): HP drops by the cost
   - loading: a second art learned, cursor memory on; the shell reopens on it
     while MAINMENU still loads: the art says "Loading…" and a click on it is
@@ -77,7 +77,7 @@ from weapon_slots_smoke import default_card  # noqa: E402
 
 CLOSED = 0x3F
 BREAK_ARTS = 0x42  # the original Break Arts list from the top level (command 1 + 1 | 0x40)
-TARGETING = 2      # D_800F196C while a break art's target is chosen
+TARGETING = 2      # vs_battle_execMode while a break art's target is chosen
 ACTOR2 = "vs_battle_characterState->stats"  # the character's vs_battle_actor2 (currentHP)
 
 # vs_main_settings (main.h): cursorMemory at 1, mappedChainAbilities[4] at 12, mappedDefenseAbilities[4] at 16
@@ -457,7 +457,8 @@ def lists_checks(b, check):
         check(slots == list(mapped[t * 4:t * 4 + 3]), f"{kind}: the slots {slots} = the mapped bytes")
     unlocked, total = b.g.value("vs_main_artsStatus.kills.battleAbilitiesUnlocked"), b.g.value("vs_main_artsStatus.kills.total")
     if unlocked < 22:
-        req = b.g.value(f"vs_main_battleAbilitiesPointsRequirements[{unlocked}]")
+        threshold = b.g.lua(f"return rood.game.battle_ability_learning()['ability.{unlocked}']")
+        req = threshold["results"][0]
         want = max(0, req - total)
     else:
         want = -1
@@ -472,7 +473,8 @@ def arts_checks(b, check):
     cat = ab["equipped_category"]
     c = cat % 10
     status = "vs_main_artsStatus"
-    req = struct.unpack("<4H", g.data(f"vs_main_artsPointsRequirements[{c}]", 8))
+    thresholds = g.lua("local copy = {} for k,v in pairs(rood.game.break_art_learning()) do copy[k] = v end return copy")
+    req = [thresholds["results"][0][f"weapon.{c}.art.{i}"] for i in range(4)]
     art0 = FIRST_ART + (cat - 1) * 4
     dagger0 = FIRST_ART + (DAGGER - 1) * 4
     kills = req[1] + 3 if req[1] + 3 < req[2] else req[1]
@@ -634,7 +636,7 @@ def confirm(b, check, cost, what):
     """Circle on the target (until targeting ends): HP drops by the cost."""
     g = b.g
     hp1 = b.hp()
-    F = "D_800F196C"
+    F = "vs_battle_execMode"
     target(b, "circle", lambda: g.data(F, 1)[0] != TARGETING)
     b.wait(lambda: b.hp() != hp1, 60, "", step=2, quiet=True)
     g.run(4)
@@ -666,7 +668,7 @@ def cancel(b, check, art, row, cat, what):
     check(b.hp() == hp1, f"{what}: cancelled, no HP spent ({hp1} -> {b.hp()})")
     check(n is not None and BREAK_ARTS not in seen and b.menu() == 0,
           f"{what}: target cancelled: the shell, no original screen (currentMenu {b.menu():#x}, "
-          f"seen {sorted(hex(m) for m in seen)}, D_800F196C {g.data('D_800F196C', 1)[0]}, "
+          f"seen {sorted(hex(m) for m in seen)}, vs_battle_execMode {g.data('vs_battle_execMode', 1)[0]}, "
           f"menuItems {b.g.value('vs_battle_menuItems'):#x})")
     check(s.get("visible") and s.get("tab") == "abilities" and ab.get("sub") == "arts"
           and ab.get("mode") == "arts" and ab.get("category") == cat and ab.get("art") == row,
@@ -689,7 +691,7 @@ def original_cancel(b, check, art, row, cat):
     g.run(10)
     rows = list(range(20, 20 + b.ab_rows(cat) + 1))
     b.nav(rows, 20 + row)
-    F = "D_800F196C"
+    F = "vs_battle_execMode"
     g.press("circle", vsyncs=3, settle=1)
     n = b.wait(lambda: g.data(F, 1)[0] == TARGETING and b.menu() == CLOSED, 300, "", step=2, quiet=True)
     e = g.data("vs_menu_frameworkActionSelection", 8)
@@ -740,7 +742,7 @@ def cast(b, check, art, row=0):
                                                  f"('{x['reason']}', drawn {ab['weapon_drawn']}, HP {ab['hp']})"):
         b.shot("not-usable")
         raise RuntimeError("the cast cannot start")
-    F = "D_800F196C"
+    F = "vs_battle_execMode"
     before = g.data(F, 1)[0]
     g.press("circle", vsyncs=3, settle=1)
     b.wait(lambda: not b.ui()["visible"], 30, "the shell closes for the cast")
@@ -751,7 +753,7 @@ def cast(b, check, art, row=0):
           f"cast: vs_menu_frameworkActionSelection executeAbility {ability} ({art}), unk2 {unk2}, executeAbilityType {ms[2]}, "
           f"returnState {ms[1]:#x}")
     n = b.wait(lambda: g.data(F, 1)[0] == TARGETING and b.menu() == CLOSED, 300, "", step=2, quiet=True)
-    check(n is not None, f"targeting (D_800F196C {before} -> {g.data(F, 1)[0]}), the menu closed ({b.menu():#x})")
+    check(n is not None, f"targeting (vs_battle_execMode {before} -> {g.data(F, 1)[0]}), the menu closed ({b.menu():#x})")
     g.run(20)
     b.shot("targeting")
 

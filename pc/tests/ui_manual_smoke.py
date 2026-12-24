@@ -64,7 +64,6 @@ import struct
 import subprocess
 import sys
 import tempfile
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pc/tools"))
@@ -72,6 +71,7 @@ sys.path.insert(0, str(ROOT / "pc/tests"))
 from rood_rpc import OUT, BUILD  # noqa: E402
 from checkpoints import launch_at  # noqa: E402
 from weapon_slots_smoke import default_card  # noqa: E402
+import string_assets  # noqa: E402
 
 CLOSED = 0x3F
 MANUAL_MENU = 10 | 0x40
@@ -112,6 +112,8 @@ CHARSET = None
 
 def decode(raw):
     """pc_ui_text_decode: blanks collapsed, codes skipped (0xEC.. but 0xFC take an operand)."""
+    global CHARSET
+    CHARSET = CHARSET or charset()
     out = ""
     i = 0
     while i < len(raw):
@@ -195,8 +197,9 @@ def topic_reference(disc, t):
 
 
 def menu_text():
-    """MENUE's menuText (the build's extracted table): 14 names, 14 lines."""
-    data = (ROOT / "build/assets/MENU/MENUE.PRG/menuText.vsString.bin").read_bytes()
+    """MENUE's menuText (the table in the disc's MENUE.PRG, at pc/names/string_assets.tsv's range): 14 names, 14 lines."""
+    row = next(r for r in string_assets.rows() if r[0] == "MENU/MENUE.PRG/menuText")
+    data = (ROOT / "data" / row[2]).read_bytes()[int(row[3]):int(row[4])]
     out = []
     for i in range(2 * TOPICS):
         off = struct.unpack_from("<H", data, 2 * i)[0] * 2
@@ -305,9 +308,9 @@ class Session:
         return ok
 
     def wait_top(self):
-        """The original top level takes input (rows slid in: D_800F4CC0 >= 0)."""
+        """The original top level takes input (rows slid in: vs_menu_mainMenuCursorAnimation >= 0)."""
         return self.wait(lambda: self.current_menu() == 0 and struct.unpack(
-            "<i", self.game.data("D_800F4CC0", 4))[0] >= 0 and self.game.data("vs_battle_menuItems", 4) != b"\0\0\0\0")
+            "<i", self.game.data("vs_menu_mainMenuCursorAnimation", 4))[0] >= 0 and self.game.data("vs_battle_menuItems", 4) != b"\0\0\0\0")
 
     def wait_shell(self):
         ok = self.wait(lambda: self.shell()["visible"] and self.current_menu() == 0, 300, 3)
@@ -352,16 +355,15 @@ class Session:
 
     def at_rest(self, polls=2000):
         """Until the last drawn frame has nothing gliding (RPC ui_menu at_rest: the card sliding as the
-        rail steps aside, its k, the lines' scroll, the focus). The glides run on real time, not vsyncs,
-        and the paused game redraws after every request, so polling alone lets them finish; `polls` only
-        bounds a hang (each poll waits on the game: a paused or slow game does not use them up)."""
+        rail steps aside, its k, the lines' scroll, the focus). The glides step by the game's vsyncs
+        (dev_overlay.cpp: a redraw of the paused game steps nothing), so each poll runs one."""
         for _ in range(polls):
             s = self.shell()
             if "at_rest" not in s:
                 raise RuntimeError(f"{self.name}: RPC ui_menu has no at_rest (an older game?)")
             if s["at_rest"]:
                 return
-            time.sleep(0.01)
+            self.game.run(1)
         raise TimeoutError(f"{self.name}: the menus still gliding after {polls} polls")
 
     def hit(self, kind, index=None):
@@ -720,7 +722,7 @@ def walk_to(b, check, topic, what):
 
 
 def wait_k(b):
-    """The 4:3 card slides in real time: the manual once the slide is over (at rest)."""
+    """The 4:3 card slides in: the manual once the slide is over (at rest)."""
     b.at_rest()
     return b.manual()
 
@@ -785,7 +787,7 @@ def wide_checks(b, check):
     g.call("graphics", widescreen=True)
     g.run(10)
     b.open_shell()
-    b.at_rest()  # the card slides in real time
+    b.at_rest()  # the card slides in
     m = b.manual()
     hits = m["hits"]
     canvas = next((h for h in hits if h["kind"] == "canvas"), None)

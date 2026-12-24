@@ -11,11 +11,16 @@
 // by copies around two rings under the fill; fitted text shrinks to keep that
 // outline inside its box. Prompt icons: button_prompts.h's images, outlined
 // the same way (tinted copies).
+#include "view.h"
 #include "hud/hud_internal.h"
 #include "button_prompts.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "ui_text.h"
+#include "ui/ui_draw_internal.h" // the modern menus' fonts and the Items list's icons (read only)
+#include "ui/option_peek.h"
+#include "ui/option_style.h"
+extern "C" float pc_ui_layout_scale(void) __attribute__((weak)); // ui_draw.cpp: the Interface size
 
 #include <cmath>
 #include <cstdio>
@@ -23,9 +28,7 @@
 #include <string>
 #include <sys/stat.h>
 
-extern "C" int pc_gl_view[4];
-extern "C" int pc_gte_widescreen;
-extern "C" void pc_display_size(int* w, int* h) __attribute__((weak)); // boot_runtime.c
+extern "C" int pc_gl_view[4], pc_gl_display[4], pc_present_view_n;
 
 namespace {
 using hud::Command;
@@ -59,6 +62,13 @@ ImFont* font_file(const char* path)
 }
 ImFont* font_of(const Style& st)
 {
+    if (st.font >= PC_UI_TEXT_STYLES) { // the modern menus' fonts (theme.json's name, label and data files)
+        uidraw::ensure_fonts(ui::theme());
+        ImFont* f = st.font == PC_UI_TEXT_STYLES ? uidraw::fonts.name
+            : st.font == PC_UI_TEXT_STYLES + 1   ? uidraw::fonts.label
+                                                 : uidraw::fonts.data;
+        return f ? f : ImGui::GetFont();
+    }
     int i = st.font >= 0 && st.font < PC_UI_TEXT_STYLES ? st.font : PC_UI_TEXT_LABELS;
     ImFont* f = font_file(pc_ui_text_styles[i].font);
     return f ? f : ImGui::GetFont();
@@ -69,15 +79,14 @@ ImFont* font_of(const Style& st)
 struct Map {
     float vx, vy, vw, vh, gw, gh;
     bool wide;
+    float k; // the squeeze (view.h)
     Map()
     {
         vx = (float)pc_gl_view[0], vy = (float)pc_gl_view[1], vw = (float)pc_gl_view[2], vh = (float)pc_gl_view[3];
-        int w = 320, h = 224;
-        if (pc_display_size)
-            pc_display_size(&w, &h);
+        const int w = pc_gl_display[2], h = pc_gl_display[3];
         gw = w >= 64 && w <= 1024 ? (float)w : 320.0f;
         gh = h >= 64 && h <= 512 ? (float)h : 224.0f;
-        wide = pc_gte_widescreen != 0;
+        wide = pc_present_view_n != 0, k = pc_view_k(pc_present_view_n);
     }
     float x(float px, int anchor) const
     {
@@ -87,14 +96,24 @@ struct Map {
             return vx + px / 320.0f * vw;
         float f = px / gw;
         if (wide)
-            f = anchor == 1 ? f * 0.75f : anchor == 2 ? 1.0f - (1.0f - f) * 0.75f : 0.5f + (f - 0.5f) * 0.75f;
+            f = anchor == 1 ? f * k : anchor == 2 ? 1.0f - (1.0f - f) * k : 0.5f + (f - 0.5f) * k;
         return vx + f * vw;
     }
     static bool square(int anchor) { return anchor == PC_HUD_ANCHOR_PICTURE || anchor == PC_HUD_ANCHOR_SCREEN; }
     float y(float py, int anchor) const { return vy + py / (square(anchor) ? 240.0f : gh) * vh; }
     // window pixels per game pixel down, and across (widescreen's 3/4 for the game's 2D)
     float down(int anchor) const { return vh / (square(anchor) ? 240.0f : gh); }
-    float across(int anchor) const { return square(anchor) ? down(anchor) : vw / gw * (wide ? 0.75f : 1.0f); }
+    float across(int anchor) const { return square(anchor) ? down(anchor) : vw / gw * k; }
+};
+
+// The Interface size (ui_scale; ui_draw.cpp pc_ui_layout_scale) on a claimed element: its commands scaled
+// together about a pivot, in window pixels: across, its left edge when it sits in the picture's left third,
+// its right edge in the right third, its middle between (down the same), so an element in a corner keeps its
+// corner and one in the middle grows about its middle. Text and icons are drawn at the larger size.
+struct Xf {
+    float px = 0, py = 0, s = 1;
+    float x(float v) const { return px + (v - px) * s; }
+    float y(float v) const { return py + (v - py) * s; }
 };
 
 unsigned rgba(unsigned rgb, float a)
@@ -154,7 +173,7 @@ template <class Draw> void rings(float r, float squeeze, Draw draw)
         }
 }
 
-void draw_text(ImDrawList* dl, const Map& m, const Command& c, const Style& st, const char* s)
+void draw_text(ImDrawList* dl, const Map& m, const Command& c, const Style& st, const char* s, const Xf& xf)
 {
     ImFont* font = font_of(st);
     float ratio = cap_ratio(font);
@@ -187,7 +206,8 @@ void draw_text(ImDrawList* dl, const Map& m, const Command& c, const Style& st, 
             : st.anchor == hud::V_BOTTOM                ? line
                                                         : 0.0f;
     }
-    left = std::round(left), top = std::round(top);
+    left = std::round(xf.x(left)), top = std::round(xf.y(top));
+    px *= xf.s, r *= xf.s;
     int start = dl->VtxBuffer.Size;
     if (r > 0 && st.stroke_alpha > 0) {
         unsigned sc = rgba(st.stroke_color, st.stroke_alpha * c.alpha);
@@ -201,14 +221,14 @@ void draw_text(ImDrawList* dl, const Map& m, const Command& c, const Style& st, 
 }
 
 // A prompt icon: left at x, middle at y, h high; the style's stroke outlines it (tinted copies).
-void draw_glyph(ImDrawList* dl, const Map& m, const Command& c, const Style* st)
+void draw_glyph(ImDrawList* dl, const Map& m, const Command& c, const Style* st, const Xf& xf)
 {
-    float ky = m.down(c.anchor);
+    float ky = m.down(c.anchor) * xf.s;
     pc_prompt_image g = pc_prompt_glyph(c.button, c.h * ky);
     if (!g.texture || g.h <= 0)
         return;
     ImTextureRef tex = ((ImTextureData*)g.texture)->GetTexRef();
-    float left = std::round(m.x(c.x, c.anchor)), top = std::round(m.y(c.y, c.anchor) - g.h * 0.5f);
+    float left = std::round(xf.x(m.x(c.x, c.anchor))), top = std::round(xf.y(m.y(c.y, c.anchor)) - g.h * 0.5f);
     ImVec2 uv0(g.uv0[0], g.uv0[1]), uv1(g.uv1[0], g.uv1[1]);
     float r = st ? st->stroke * ky : 0.0f;
     if (r > 0 && st->stroke_alpha > 0) {
@@ -228,20 +248,65 @@ void render(const Command* cmds, int count, const char* text)
     Map m;
     dl->PushClipRect(ImVec2(m.vx, m.vy), ImVec2(m.vx + m.vw, m.vy + m.vh), true);
     const hud::StyleSlot* styles = hud::styles();
+    // the Interface size: each claimed element's pivot from its commands' extent (Xf)
+    float scale = pc_ui_layout_scale ? pc_ui_layout_scale() : 1.0f;
+    static Xf xfs[PC_HUD_POOL + 1];
+    if (scale != 1.0f) {
+        static float box[PC_HUD_POOL + 1][4];
+        for (auto& b : box)
+            b[0] = b[1] = 1e9f, b[2] = b[3] = -1e9f;
+        for (int i = 0; i < count; ++i) {
+            const Command& c = cmds[i];
+            if (!c.group || c.group > PC_HUD_POOL)
+                continue;
+            float x0 = m.x(c.x, c.anchor), y0 = m.y(c.y, c.anchor);
+            float x1 = x0 + std::fmax(c.w, 0.0f) * m.across(c.anchor), y1 = m.y(c.y + std::fmax(c.h, 0.0f), c.anchor);
+            if (c.type == hud::CMD_GLYPH) // (y its middle)
+                y0 -= c.h * 0.5f * m.down(c.anchor), y1 = y0 + c.h * m.down(c.anchor), x1 = x0 + c.h * m.down(c.anchor);
+            else if (c.type == hud::CMD_CIRCLE || c.type == hud::CMD_ICON) { // (x, y the centre; w the radius, h the size)
+                float half = (c.type == hud::CMD_CIRCLE ? c.w : c.h * 0.5f) * m.down(c.anchor);
+                x1 = x0 + half, y1 = y0 + half, x0 -= half, y0 -= half;
+            }
+            float* b = box[c.group];
+            b[0] = std::fmin(b[0], x0), b[1] = std::fmin(b[1], y0), b[2] = std::fmax(b[2], x1), b[3] = std::fmax(b[3], y1);
+        }
+        for (int g = 0; g <= PC_HUD_POOL; ++g) {
+            const float* b = box[g];
+            xfs[g] = Xf{};
+            if (g == 0 || b[2] < b[0])
+                continue;
+            float cx = (b[0] + b[2]) * 0.5f, cy = (b[1] + b[3]) * 0.5f;
+            xfs[g].s = scale;
+            xfs[g].px = cx < m.vx + m.vw / 3 ? b[0] : cx > m.vx + m.vw * 2 / 3 ? b[2] : cx;
+            xfs[g].py = cy < m.vy + m.vh / 3 ? b[1] : cy > m.vy + m.vh * 2 / 3 ? b[3] : cy;
+        }
+    }
     for (int i = 0; i < count; ++i) {
         const Command& c = cmds[i];
+        const Xf& xf = scale != 1.0f && c.group <= PC_HUD_POOL ? xfs[c.group] : xfs[0];
         if (c.type == hud::CMD_TEXT)
-            draw_text(dl, m, c, styles[c.style].style, text + c.text);
+            draw_text(dl, m, c, styles[c.style].style, text + c.text, xf);
         else if (c.type == hud::CMD_GLYPH)
-            draw_glyph(dl, m, c, c.style < HUD_STYLES ? &styles[c.style].style : nullptr);
-        else if (c.type == hud::CMD_RECT && c.w > 0 && c.h > 0)
-            dl->AddRectFilled(ImVec2(m.x(c.x, c.anchor), m.y(c.y, c.anchor)),
-                ImVec2(m.x(c.x, c.anchor) + c.w * m.across(c.anchor), m.y(c.y + c.h, c.anchor)),
+            draw_glyph(dl, m, c, c.style < HUD_STYLES ? &styles[c.style].style : nullptr, xf);
+        else if (c.type == hud::CMD_CIRCLE && c.w > 0) {
+            ImVec2 centre(xf.x(m.x(c.x, c.anchor)), xf.y(m.y(c.y, c.anchor)));
+            float r = c.w * m.down(c.anchor) * xf.s, line = c.h * m.down(c.anchor) * xf.s;
+            if (line > 0)
+                dl->AddCircle(centre, r, rgba(c.color, c.alpha), 0, line);
+            else
+                dl->AddCircleFilled(centre, r, rgba(c.color, c.alpha));
+        } else if (c.type == hud::CMD_ICON && c.h > 0) { // the Items list's icon (window pixels; Frame{dl, 0, 0, 1})
+            uidraw::Frame frame{ dl, 0, 0, 1 };
+            uidraw::bag_icon(frame, c.button, 0, text + c.text, "", xf.x(m.x(c.x, c.anchor)),
+                xf.y(m.y(c.y, c.anchor)), c.h * m.down(c.anchor) * xf.s, rgba(c.color, c.alpha));
+        } else if (c.type == hud::CMD_RECT && c.w > 0 && c.h > 0)
+            dl->AddRectFilled(ImVec2(xf.x(m.x(c.x, c.anchor)), xf.y(m.y(c.y, c.anchor))),
+                ImVec2(xf.x(m.x(c.x, c.anchor) + c.w * m.across(c.anchor)), xf.y(m.y(c.y + c.h, c.anchor))),
                 rgba(c.color, c.alpha));
         else if (c.type == hud::CMD_GRADIENT && c.w > 0 && c.h > 0) {
             unsigned a = rgba(c.color, c.alpha), b = rgba(c.color2, c.alpha);
-            dl->AddRectFilledMultiColor(ImVec2(m.x(c.x, c.anchor), m.y(c.y, c.anchor)),
-                ImVec2(m.x(c.x, c.anchor) + c.w * m.across(c.anchor), m.y(c.y + c.h, c.anchor)), a,
+            dl->AddRectFilledMultiColor(ImVec2(xf.x(m.x(c.x, c.anchor)), xf.y(m.y(c.y, c.anchor))),
+                ImVec2(xf.x(m.x(c.x, c.anchor) + c.w * m.across(c.anchor)), xf.y(m.y(c.y + c.h, c.anchor))), a,
                 c.vertical ? a : b, b, c.vertical ? b : a);
         }
     }
@@ -366,7 +431,7 @@ extern "C" void pc_weapon_slots_text_draw(void)
         const int* rgb = pc_qol_weapon_slots_color[l.palette];
         c.color = (unsigned)(rgb[0] & 255) << 16 | (unsigned)(rgb[1] & 255) << 8 | (unsigned)(rgb[2] & 255);
         st.align = l.align == 1 ? hud::ALIGN_CENTRE : l.align == 2 ? hud::ALIGN_RIGHT : hud::ALIGN_LEFT;
-        draw_text(dl, m, c, st, l.text);
+        draw_text(dl, m, c, st, l.text, Xf{});
     }
     dl->PopClipRect();
 }
@@ -384,4 +449,66 @@ extern "C" int pc_weapon_slots_text_json(char* out, int size)
         n += std::snprintf(out + n, (size_t)(size - n), "%s\"%s\"", i ? "," : "", lines[i].text);
     n += std::snprintf(out + n, (size_t)(size - n), "]}");
     return n;
+}
+
+// ---- the Option pages' preview readout (option_peek.h) ----
+// While Square holds a row's preview the menu's layers are hidden (the game's 2D layer with the classic page's rows,
+// the modern shell), so the row's name and value are drawn here, over the presented picture, in the typography that
+// page sets its row labels in: the classic look's in the ui_text menu style (its font file and stretch, at the cap
+// height of the game's own menu capitals, in capitals when classic_uppercase says so, in the game's 2D proportions);
+// the modern look's in the theme's name font at the System page's row-label size and colour. A dim band behind it
+// keeps it legible over any room.
+extern "C" int pc_ui_menus; // project_settings.cpp
+extern "C" void pc_option_peek_draw(void)
+{
+    const char *label, *value;
+    if (!pc_option_peek_text(&label, &value) || pc_gl_view[2] <= 0 || pc_gl_view[3] <= 0)
+        return;
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const unsigned band = IM_COL32(10, 10, 12, 150);
+    if (pc_ui_menus) { // the modern System page's row label (ui_system_draw.cpp: fonts.name, 17, bone)
+        const ui::Theme& t = ui::theme();
+        uidraw::ensure_fonts(t);
+        ImFont* font = uidraw::fonts.name ? uidraw::fonts.name : ImGui::GetFont();
+        float scale = pc_ui_layout_scale ? pc_ui_layout_scale() : 1.0f;
+        uidraw::Frame f{ dl, (float)pc_gl_view[0], (float)pc_gl_view[1], pc_gl_view[3] / 720.0f * scale };
+        f.W = pc_gl_view[2] / f.k, f.H = 720.0f / scale;
+        const float size = 17, gap = 14;
+        float lw = uidraw::measure(f, font, size, label), vw = uidraw::measure(f, font, size, value);
+        float w = lw + (value[0] ? gap + vw : 0), x = (f.W - w) * 0.5f, y = f.H - 24 - size - 4;
+        dl->AddRectFilled(f.p(x - 12, y - 6), f.p(x + w + 12, y + size + 10), band, f.s(4));
+        uidraw::text(f, font, size, x, y, t.bone, label);
+        if (value[0])
+            uidraw::text(f, font, size, x + lw + gap, y, t.ash, value);
+        pc_option_peek_drawn(uidraw::fonts.name ? t.font_name.c_str() : "", f.s(size));
+        return;
+    }
+    // the classic page's row label (classic_options.c: the game's menu font, which ui_text sets in its menu style)
+    const pc_ui_text_style& menu = pc_ui_text_styles[PC_UI_TEXT_MENU];
+    hud::Style st;
+    st.font = PC_UI_TEXT_MENU;
+    float measured = pc_ui_text_original_cap(PC_UI_TEXT_MENU);
+    st.cap = measured > 0 ? measured : pc_option_peek_classic_cap;
+    st.stretch = menu.stretch > 0.25f ? menu.stretch : 1.0f;
+    st.align = hud::ALIGN_CENTRE;
+    st.anchor = hud::V_BOTTOM;
+    std::string text = std::string(label) + (value[0] ? "   " : "") + value;
+    if (pc_option_style_int(PC_STYLE_UPPERCASE))
+        text = uidraw::upper(text.c_str());
+    Map m;
+    hud::Command c = {};
+    c.type = hud::CMD_TEXT;
+    c.anchor = 0; // centred, in the game's 2D proportions (widescreen's 3/4 across)
+    c.x = m.gw * 0.5f, c.y = m.gh - pc_option_peek_classic_margin;
+    c.alpha = 1.0f;
+    c.length = (unsigned)text.size();
+    c.color = (unsigned)(pc_option_peek_classic_rgb[0] & 255) << 16 | (unsigned)(pc_option_peek_classic_rgb[1] & 255) << 8
+        | (unsigned)(pc_option_peek_classic_rgb[2] & 255);
+    float w, h;
+    measure(st, text.c_str(), text.size(), &w, &h);
+    float pad = 4; // (the game's pixels; the band's width as the text's: measure's across, in the game's 2D proportions)
+    dl->AddRectFilled(ImVec2(m.x(c.x - w * 0.5f - pad, 0), m.y(c.y - h - pad * 0.5f, 0)),
+        ImVec2(m.x(c.x + w * 0.5f + pad, 0), m.y(c.y + pad * 0.5f, 0)), band, 2 * m.down(0));
+    draw_text(dl, m, c, st, text.c_str(), Xf{});
+    pc_option_peek_drawn(font_of(st) != ImGui::GetFont() ? menu.font : "", st.cap * m.down(0));
 }

@@ -16,14 +16,14 @@ repros, RPC), `pc/src/cutscene_panel.cpp` (the window),
 (the marks), hooks in `input_record.c`, `boot_runtime.c`
 (`vs_core_elapsedFrameCounterTicks`), `dev_rpc.c` (poll), `boot_window.c` (pacing),
 `scene_submit.inc` (the event interpreter's place, what it waits for),
-`room_warp.c` / `room_catalog.c` (the room's door), and three `ROOD_PC`
-hooks in src (`vs_battle_exec`'s frame, `vs_main_execTitle` after the
-title, `vs_main_playSfx` with no sound set). Data:
+`room_warp.c` / `room_catalog.c` (the room's door), and small hooks in
+the game's frame loop (`game/battle/battle_exec.zig`) and `vs_main_playSfx`. Data:
 `pc/assets/cutscenes/story.json` (the story's scenes),
 `pc/assets/cutscenes/catalog.json` (the player's recipes),
-`pc/assets/cutscenes/opcodes.json` (opcode names). Tools:
+`pc/assets/events/opcodes.json` (the event opcode catalog: each opcode's handler, shown beside the running opcode, or its
+VS-NativePort name where our handler is still a `func_` address). Tools:
 `pc/tools/story_scan.py`, `pc/tools/story_verify.py`,
-`pc/tools/cutscene_scan.py`, `pc/tools/cutscene_opcodes.py`. Tests:
+`pc/tools/cutscene_scan.py`, `pc/tools/event_catalog_import.py`. Tests:
 `pc/tests/cutscene_viewer_smoke.py`, `pc/tests/cutscene_player_smoke.py`,
 `pc/tests/cutscene_freecam_smoke.py` (run.py `cutscene_viewer_smoke`,
 `cutscene_player_smoke`, `cutscene_freecam_smoke`).
@@ -171,22 +171,20 @@ it is reached:
 A take runs from its start frame (frame 0) to its *head*, the newest frame
 played. While it runs:
 
-- a **mark** (an in-memory checkpoint of the whole game state: guest RAM,
-  scratchpad, I/O, the native game statics, overlays, VRAM, the game stack,
-  the SPU, the interactive fog) is taken every N frames (default 30) into a
+- a **mark** (an in-memory checkpoint of the whole game state: the native game
+  statics, overlays, VRAM, the game stack, the SPU, the interactive fog) is taken every N frames (default 30) into a
   ring of at most M marks (default 64) and a memory budget (default
   2048 MB). A full ring reuses the buffers of the mark it drops. The start
   mark and the newest stay; the others are thinned evenly;
 - every input the game reads is **logged** per frame: the pad buttons, the
-  camera stick and every value of the scanline estimate (the one host-clock
-  input of game state: the AI reads it as a time budget).
+  camera stick and every value of the elapsed-scanline read (the AI reads it
+  as a time budget; since 2026-11-08 it is a fixed step per read, not the host's clock).
 
-Going to frame t rewinds to an earlier mark and steps there unpaced. When
-available, a short replay lead-in rebuilds native renderer lists and targets
-(the game-state marks do not contain them), avoiding a blank picture when t
-is exactly a mark. Frames already played **replay** their logged input (the window
-says REPLAY), so they are the frames played before, byte for byte (the
-smoke test compares per-vsync state digests, the hashes and both pictures).
+Going to frame t rewinds to an earlier mark and advances the game unpaced.
+The seek leaves time for a genuine game draw to supply the retained scene,
+including when t falls on a mark. Frames already played use their logged
+input (the window says REPLAY). The player smoke test compares per-vsync
+state digests, the hashes and both pictures.
 Past the head the game is **live** again and the take grows. *Cut here*
 drops everything after the current frame (to try another branch).
 
@@ -267,13 +265,18 @@ Captures go to `pc/user/cutscenes/<scene>/f<frame>.png` (gitignored;
 `ROOD_CUTSCENES` moves the folder). A capture is the photo mode's: it holds
 the frozen moment and redraws it with the HUD and this overlay hidden (and
 the dialogue with *Hide dialogue too*), at the window's resolution with
-post-processing. The redraw runs the game a frame or two from the moment
-(then rewinds): the picture is that redraw's. Where the photo mode refuses
-to hold (a room transition, loading, a card write) the picture is taken as
-shown instead, and the capture says so.
+post-processing. The retained scene supplies the redraw. Where photo mode
+refuses to hold (a room transition, loading, a card write), the capture
+uses the displayed picture and reports that fallback.
+
+The free camera takes ownership of the displayed scene. A seek to the first
+mark can land before any draw is available. Turning on the camera then lets
+the game finish one draw and holds that scene, even before the display flips. Moving the held camera
+does not advance the take.
 
 **Copy repro** writes `repro-f<frame>.json` beside them: the scene, the
-frame, a save state of the mark at or before it (`.snap`), the take's log
+frame, a save state of the mark far enough before it for the log to draw
+the frame again (as a seek does: a state holds no picture; `.snap`), the take's log
 from there (`.log`) and the settings file's path and text. **Open** (or RPC
 `cutscene {action: "jump", repro: path}`) loads the state in place, replays
 the log and pauses on the frame. Save states are build-keyed: a repro opens
@@ -308,7 +311,10 @@ not undo it).
 
 ### What the free camera shows
 
-The free camera draws the moment as the game built it, from another place:
+The free camera and clean capture use the scene retained from the presented
+game frame. Moving the camera rebuilds the view from its native meshes and
+effect data while the game clock stays paused. A seek gives the camera back
+and the next camera session uses the scene captured at the destination.
 
 - **The room is the game's set.** Story rooms are built for the game's
   cameras: one-sided walls (the PS1 culls their backs too), no outer shells,
@@ -341,13 +347,13 @@ The free camera draws the moment as the game built it, from another place:
   the renderer's temporal history (GI, denoisers, frame interpolation) is
   host state, so a replayed *picture* matches when those settle or are off
   (the native picture always matches; with GI off and interpolation off
-  the presented picture matched too). Screen copies are the exception while
-  `screen_copy native` is on: a flash or afterimage blends the frame before
-  it from the render target, whose 8 bits a mark does not hold, so the same
-  frame replayed from another mark can be a level off in a tenth of its
-  pixels (cutscene_viewer_smoke compares with `screen_copy ps1`, where the
-  copy is VRAM's and a mark holds it).
-- Inputs outside the pad, the camera stick and the scanline estimate are
+  the presented picture matched too). A mark holds no picture: a rewind
+  leaves the target the texture memory and shows the last presented image
+  until the game draws the display again, so a picture the game keeps from
+  frame to frame (a flash or the Map's afterimage, which blend the frame
+  before from the render target) is rebuilt from then on and can stay a
+  level off in some pixels (pc/docs/plans/2026-12-22-no-saved-picture.md).
+- Inputs outside the pad, the camera stick and the elapsed-scanline read are
   not logged: Lua plugins that change game state, the modern menus (host
   UI), RPC memory writes. A replayed read the log does not hold counts as a
   divergence (shown in the window; 0 in every test).

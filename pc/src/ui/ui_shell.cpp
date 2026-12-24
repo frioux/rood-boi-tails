@@ -1,6 +1,7 @@
 // Modern menu shell: tabs, rows, focus and the game's result protocol
 // (pc/docs/Modern_Menus.md). Pure state; drawing is ui_draw.cpp.
 #include "ui/ui_shell.h"
+#include "ui/ui_shell_state.h"
 #include "ui/map_frame.h"
 #include "ui/data_frame.h"
 #include "ui/container_frame.h"
@@ -22,6 +23,7 @@ extern "C" int pc_quit_pending(void) __attribute__((weak));
 extern "C" int pc_quit_ask(int) __attribute__((weak));
 extern "C" void pc_quit_answer(int) __attribute__((weak));
 extern "C" void pc_quit_cancel(void) __attribute__((weak));
+extern "C" void pc_ui_draw_layout_json(char* out, unsigned size) __attribute__((weak)); // ui_draw.cpp (ui_shell_probe: none)
 
 namespace {
 
@@ -63,7 +65,8 @@ const TabDef TABS[] = {
     // native screen: the game's own System screens and the settings pages (ui_settings.cpp)
     {"system", "System", {}, 0, SCREEN_SYSTEM, -1},
 };
-const int TAB_COUNT = sizeof TABS / sizeof TABS[0];
+constexpr int TAB_COUNT = sizeof TABS / sizeof TABS[0];
+static_assert(TAB_COUNT == pc_ui::PC_UI_SHELL_TABS, "the saved focus covers every tab");
 
 // Equipment screen: sub-tabs Gear and Quick swap, each with a pick list.
 enum EquipMode { M_GEAR = PC_UI_EQ_GEAR, M_PICK = PC_UI_EQ_PICK, M_QUICK = PC_UI_EQ_QUICK,
@@ -73,98 +76,14 @@ const char* const SLOT_IDS[PC_UI_EQUIP_SLOTS] = {
     "weapon", "shield", "right_arm", "left_arm", "head", "body", "legs", "accessory"};
 // quick-swap slots in weapon_slots.c order: 1-4 face buttons, 5-8 D-pad
 const char* const QUICK_IDS[PC_UI_QUICK] = {"circle", "triangle", "square", "cross", "up", "down", "right", "left"};
-struct Equip {
-    int sub = 0;        // 0 Gear, 1 Quick swap
-    int mode = M_GEAR;
-    int slot = 0;       // focused gear slot (PC_UI_SLOT_*)
-    int quick = 0;      // focused quick slot 0..7
-    int cursor = -1;    // pick list row; -1 = not placed yet (the list has not arrived)
-    int pending_weapon = -1; // quick: the weapon picked before the shield step
-    int prefer = -2;    // where the cursor goes when the list arrives (inventory); -2 = what is in place
-    bool has_pending = false; // quick shield step: pending_item is the weapon picked (for drawing)
-    pc_ui_item pending_item = {};
-};
-// The pointer between two ticks (pc_ui_shell_mouse).
-struct Mouse {
-    int hover_kind = PC_UI_MOUSE_NONE, hover_index = 0;
-    int click_kind = PC_UI_MOUSE_NONE, click_index = 0;
-    float wheel = 0;
-    // System: a value the pointer changed (pc_ui_shell_system_value)
-    bool value = false, value_set = false, value_preview = false;
-    int value_row = 0, value_delta = 0;
-    double value_number = 0;
-};
+using namespace pc_ui;
+State& s = pc_ui_shell_state;
 
-// Abilities screen: sub-tabs Chain / Defense / Break Arts (PC_UI_AB_*), modes PC_UI_ABM_*.
-struct Abil {
-    int kind = PC_UI_AB_CHAIN;            // the sub-tab (kept as its kind: the shown set changes)
-    int mode = PC_UI_ABM_SLOTS;
-    int slot[2] = {0, 0};                 // chain / defense: focused button 0..2
-    int cursor[2] = {0, 0};               // chain / defense: list row
-    int category = 0;                     // Break Arts: focused category 1..10, 0 = the equipped one when placed
-    int art = 0;                          // focused art 0..3
-};
-
-// Magick screen: sub-tabs PC_UI_SCHOOL_* / PC_UI_MG_TELEPORT, one list each.
-struct Magic {
-    int kind = PC_UI_SCHOOL_WARLOCK;      // the sub-tab (kept as its kind: the shown set changes)
-    int cursor[PC_UI_SCHOOLS + 1] = {};   // each list's row
-    int level = 0;                        // the LV picker's level (one for every levelled spell)
-    bool placed = false;                  // Teleport's cursor was put on the current circle since the open
-    bool seeded = false;                  // level was taken from the game's (level_memory) since the open
-};
-
-// Items screen: the category, each category's row, the mode and its menus' state.
-struct It {
-    int category = PC_UI_IC_WEAPON;
-    int cursor[PC_UI_ITEM_CATEGORIES] = {};
-    int mode = PC_UI_IT_LIST;
-    int action = 0;                       // the action menu's row
-    int confirm_kind = PC_UI_ITA_DISCARD; // what the Yes / No confirms
-    int confirm = 1;                      // 0 Yes, 1 No (it opens on No, as _discardMenu's Yes / No does)
-    int count = 0, count_max = 0, step = 0; // the quantity picker
-    int sort = 0;                         // the sort list's row
-    int move_from = -1;                   // MOVE: the row being moved
-    bool ws = false;                      // the Workshop sub-tab (after misc; ui_workshop.cpp) is the current one
-};
-
-const int QUEUE = 16;
-struct State {
-    bool visible = false;
-    bool holding = false; // closed, a result held by the bridge: still drawn
-    int tab = 0;
-    int row[TAB_COUNT] = {};
-    pc_ui_commands commands = {0, 0, 0};
-    Equip eq;
-    pc_ui_equipment model = {};
-    pc_ui_request queue[QUEUE] = {};
-    int q_head = 0, q_count = 0;
-    Mouse mouse;
-    pc_ui_ashley ash = {};
-    int ash_row = 0;         // PC_UI_ASH_*
-    int ash_limb = -1;       // on the Condition row: the body part focused, -1 the panel (pc_ui_shell_ashley_limb)
-    struct {
-        int item = 0;  // focused list entry
-        int page = -1; // the entered settings page; -1: the list has the focus
-        std::map<std::string, int> rows; // each page's focused row, by page id
-        // The pages as last seen (pc_ui_settings_generation): a plugin's page coming
-        // or going renumbers them; the focus stays on its page by id.
-        unsigned generation = 0;
-        std::string page_id, item_page_id;
-        int quit_focus = 1;       // "Unsaved progress will be lost": 0 Yes, 1 No (it opens on No)
-        bool quit_seen = false;   // the question is up (its focus starts on No each time)
-        int confirm_focus = 0;    // "Keep these settings?": 0 Keep, 1 Revert
-        bool confirm_seen = false; // the modal is up (its focus starts on Keep each time)
-    } sys;
-    Abil ab;
-    pc_ui_abilities ab_model = {};
-    Magic mg;
-    pc_ui_magick mg_model = {};
-    It it;
-    pc_ui_items it_model = {};
-    int ash_shown = -1;      // effect chips the drawing fits, -1 all
-    float drag_x = 0, drag_y = 0; // model drag since the bridge last took it
-} s;
+// The settings registry and its page history belong to the host session.
+struct {
+    std::map<std::string, int> rows;
+    std::string page_id, item_page_id;
+} settings_pages;
 
 void push_request(const pc_ui_request& r)
 {
@@ -697,19 +616,19 @@ void sys_sync()
     s.sys.generation = generation;
     int g[SYSTEM_GAMES];
     int games = sys_games(g);
-    if (!s.sys.item_page_id.empty()) {
-        int page = pc_ui_settings_page_index(s.sys.item_page_id.c_str());
+    if (!settings_pages.item_page_id.empty()) {
+        int page = pc_ui_settings_page_index(settings_pages.item_page_id.c_str());
         if (page >= 0)
             s.sys.item = games + page;
     }
     if (s.sys.page >= 0) {
-        s.sys.page = pc_ui_settings_page_index(s.sys.page_id.c_str());
+        s.sys.page = pc_ui_settings_page_index(settings_pages.page_id.c_str());
         if (s.sys.page < 0)
-            s.sys.page_id.clear();
+            settings_pages.page_id.clear();
     }
 }
 // The page's focused row (kept per page id).
-int& sys_row(int page) { return s.sys.rows[page_key(page)]; }
+int& sys_row(int page) { return settings_pages.rows[page_key(page)]; }
 // The page the card shows: the entered one, else the focused entry's (-1: a game entry).
 int sys_shown_page()
 {
@@ -733,7 +652,7 @@ int sys_clamp()
     if (s.sys.item < 0)
         s.sys.item = 0;
     int item_page = sys_item_page(s.sys.item);
-    s.sys.item_page_id = page_key(item_page);
+    settings_pages.item_page_id = page_key(item_page);
     int page = sys_shown_page();
     if (page < 0)
         return 0;
@@ -752,6 +671,8 @@ int sys_clamp()
 // The Option pages' preview (option_peek.h): weak, the probes run without it.
 extern "C" void pc_option_peek(int on, const char* label, const char* value) __attribute__((weak));
 extern "C" int pc_option_peek_active(void) __attribute__((weak));
+extern "C" float pc_option_peek_shown(void) __attribute__((weak));
+extern "C" const char* pc_option_peek_font(void) __attribute__((weak));
 extern "C" unsigned pc_ui_menu_held(void) __attribute__((weak)); // menu_bridge.c
 void peek(bool on, const pc_ui_setting_row* r = nullptr)
 {
@@ -767,12 +688,12 @@ void sys_leave()
         pc_ui_settings_capture_done(-1, 0);
     pc_ui_settings_flush();
     s.sys.page = -1;
-    s.sys.page_id.clear();
+    settings_pages.page_id.clear();
 }
 void sys_enter(int page)
 {
     s.sys.page = page;
-    s.sys.page_id = page_key(page);
+    settings_pages.page_id = page_key(page);
     sys_clamp();
 }
 // Circle (or Right) on the list. Returns the game's result (n > 0: an original screen).
@@ -1037,10 +958,14 @@ void system_json(std::string& j)
             j += ",\"preview\":true";
         j += "}";
     }
-    std::snprintf(buf, sizeof buf, "],\"peek\":%s,\"capture\":\"%s\",\"dirty\":%s,\"saves\":%d,",
-        pc_option_peek_active && pc_option_peek_active() ? "true" : "false", capture_row_id(),
+    std::snprintf(buf, sizeof buf, "],\"peek\":%s,\"peek_level\":%.3f,\"capture\":\"%s\",\"dirty\":%s,\"saves\":%d,",
+        pc_option_peek_active && pc_option_peek_active() ? "true" : "false", pc_option_peek_shown ? pc_option_peek_shown() : 0.0f,
+        capture_row_id(),
         pc_ui_settings_dirty() ? "true" : "false", pc_ui_settings_saves());
     j += buf;
+    j += "\"peek_font\":\"";
+    j += escape(pc_option_peek_font ? pc_option_peek_font() : ""); // the readout's font file
+    j += "\",";
     double quiet, quiet_before;
     pc_ui_settings_debounce(&quiet, &quiet_before);
     std::snprintf(buf, sizeof buf, "\"debounce\":{\"quiet\":%.4f,\"quiet_before\":%.4f},", quiet, quiet_before);
@@ -1560,6 +1485,9 @@ const char* const IT_ACTION_IDS[PC_UI_ITA_COUNT] = {"use", "search", "discard", 
     "original"};
 const char* const IT_ACTION_LABELS[PC_UI_ITA_COUNT] = {"Use", "Search", "Discard", "Discard all", "Sort", "Move",
     "Original screen"};
+// The core rows' ids as the plugins' `after` names them (menu_ext.h).
+const char* const IT_CORE_NAMES[PC_UI_ITA_COUNT] = {"core/use", "core/search", "core/discard", "core/discard_all",
+    "core/sort", "core/move", "core/original"};
 const int IT_STEPS[3] = {1, 10, 100}; // _discardMenu discardSteps
 bool on_items() { return TABS[s.tab].screen == SCREEN_ITEMS; }
 int it_category()
@@ -1602,6 +1530,8 @@ struct ItAction {
     int kind;
     bool enabled;
     const char* reason;
+    const char* label = nullptr; // a plugin's row (PC_UI_ITA_EXT + k): its label and id
+    const char* id = nullptr;
 };
 int it_actions(ItAction* out)
 {
@@ -1621,6 +1551,22 @@ int it_actions(ItAction* out)
         out[n++] = {PC_UI_ITA_SORT, !lock && it_sorts(c) > 0, lock};
         bool two = it_rows(c) >= 2;
         out[n++] = {PC_UI_ITA_MOVE, !lock && two, lock ? lock : two ? nullptr : "Nothing else here to move it to."};
+        // the plugins' rows (menu_ext.h), each after the core row it names, else after Move
+        const char* ids[PC_UI_ITA_MAX];
+        for (int i = 0; i < n; ++i)
+            ids[i] = IT_CORE_NAMES[out[i].kind];
+        for (int k = 0; k < s.it_model.ext_count && k < PC_EXT_MAX && n < PC_UI_ITA_MAX; ++k) {
+            if (!((r->ext_listed >> k) & 1))
+                continue;
+            bool ok = (r->ext_enabled >> k) & 1;
+            int at = pc_ext_place(s.it_model.ext[k].after, ids, n);
+            for (int i = n; i > at; --i)
+                out[i] = out[i - 1], ids[i] = ids[i - 1];
+            out[at] = {PC_UI_ITA_EXT + k, ok, ok ? nullptr : r->ext_reason[k], s.it_model.ext[k].label,
+                s.it_model.ext[k].id};
+            ids[at] = "";
+            ++n;
+        }
     }
     out[n++] = {PC_UI_ITA_ORIGINAL, true, nullptr};
     return n;
@@ -1641,7 +1587,7 @@ void it_clamp()
         t.mode = PC_UI_IT_LIST; // the list emptied under a sub-mode
     if (t.mode == PC_UI_IT_MOVE && (t.move_from < 0 || t.move_from >= rows))
         t.mode = PC_UI_IT_LIST;
-    ItAction a[PC_UI_ITA_COUNT];
+    ItAction a[PC_UI_ITA_MAX];
     int n = it_actions(a);
     if (t.action >= n || t.action < 0)
         t.action = 0;
@@ -1757,6 +1703,13 @@ int it_do(const ItAction& a)
         }
         return 0;
     default:
+        if (a.kind >= PC_UI_ITA_EXT) { // a plugin's row: the bridge runs its action (or buzzes: the row says why not, and the menu stays)
+            pc_ui_request q = {};
+            q.kind = PC_UI_REQ_ITEM_EXT, q.slot = c, q.item = row, q.shield = it_inventory(), q.flags = a.kind - PC_UI_ITA_EXT;
+            push_request(q);
+            if (a.enabled)
+                it_base();
+        }
         return 0;
     }
 }
@@ -1922,22 +1875,24 @@ void items_json(std::string& j)
         const pc_ui_item_row& e = *it_row(c, r);
         std::snprintf(buf, sizeof buf,
             "%s{\"row\":%d,\"inventory\":%d,\"id\":%d,\"count\":%d,\"mark\":%d,\"material\":%d,\"parent_category\":%d,"
-            "\"parent\":%d,\"discard\":%s,\"discard_all\":%s,\"usable\":%s,\"action\":%d,\"name\":\"",
+            "\"parent\":%d,\"discard\":%s,\"discard_all\":%s,\"usable\":%s,\"ext_listed\":%u,\"ext_enabled\":%u,\"action\":%d,\"name\":\"",
             r ? "," : "", r, e.inventory, e.id, e.count, e.mark, e.material, e.parent_category, e.parent,
-            e.discard ? "true" : "false", e.discard_all ? "true" : "false", e.usable ? "true" : "false", e.action);
+            e.discard ? "true" : "false", e.discard_all ? "true" : "false", e.usable ? "true" : "false",
+            e.ext_listed, e.ext_enabled, e.action);
         j += buf;
         j += escape(e.name) + "\",\"sub\":\"" + escape(e.sub) + "\",\"help\":\"" + escape(e.help) +
             "\",\"discard_reason\":\"" + escape(e.discard_reason) + "\",\"discard_all_reason\":\"" +
-            escape(e.discard_all_reason) + "\",\"use_reason\":\"" + escape(e.use_reason) + "\"}";
+            escape(e.discard_all_reason) + "\",\"use_reason\":\"" + escape(e.use_reason) + "\",\"ext_reason\":[\"" +
+            escape(e.ext_reason[0]) + "\",\"" + escape(e.ext_reason[1]) + "\"]}";
     }
     j += "]";
     if (t.mode != PC_UI_IT_LIST && t.mode != PC_UI_IT_DETAILS) {
-        ItAction a[PC_UI_ITA_COUNT];
+        ItAction a[PC_UI_ITA_MAX];
         int n = it_actions(a);
         std::snprintf(buf, sizeof buf, ",\"action\":%d,\"actions\":[", t.action);
         j += buf;
         for (int i = 0; i < n; ++i) {
-            j += std::string(i ? "," : "") + "{\"id\":\"" + IT_ACTION_IDS[a[i].kind] + "\",\"enabled\":" +
+            j += std::string(i ? "," : "") + "{\"id\":\"" + (a[i].id ? a[i].id : IT_ACTION_IDS[a[i].kind]) + "\",\"enabled\":" +
                 (a[i].enabled ? "true" : "false");
             if (a[i].reason)
                 j += ",\"reason\":\"" + escape(a[i].reason) + "\"";
@@ -2097,7 +2052,7 @@ bool mouse_focus(int kind, int index)
             return false;
         It& t = s.it;
         if (t.mode == PC_UI_IT_ACTIONS) {
-            ItAction a[PC_UI_ITA_COUNT];
+            ItAction a[PC_UI_ITA_MAX];
             if (index >= it_actions(a))
                 return false;
             t.action = index;
@@ -2159,7 +2114,7 @@ bool ab_click_zone(int kind, int index)
 // it did.
 bool it_click_zone(int kind, int index)
 {
-    if (kind >= PC_UI_MOUSE_WS_ROW && kind <= PC_UI_MOUSE_WS_CONFIRM) // the Workshop's: a click that does it all
+    if (kind >= PC_UI_MOUSE_WS_ROW && kind <= PC_UI_MOUSE_WS_PAD) // the Workshop's: a click that does it all
         return on_items() && s.it.ws && pc_ui_ws_mouse_click(kind, index);
     if (kind != PC_UI_MOUSE_ITEM || !on_items() || s.it.ws || s.it.mode == PC_UI_IT_LIST || s.it.mode == PC_UI_IT_DETAILS
         || s.it.mode == PC_UI_IT_MOVE || index < 0 || index >= it_rows(it_category()))
@@ -2396,7 +2351,7 @@ extern "C" void pc_ui_shell_open(const pc_ui_commands* commands, int remember)
     pc_ui_manual_leave(); // a manual left open by a session that ended without its close (nothing when off)
     pc_ui_score_leave();  // likewise the Score screen
     s.sys.page = -1; // the System screen opens on its list
-    s.sys.page_id.clear();
+    settings_pages.page_id.clear();
     if (!remember) {
         s.tab = 0;
         std::memset(s.row, 0, sizeof s.row);
@@ -2404,7 +2359,7 @@ extern "C" void pc_ui_shell_open(const pc_ui_commands* commands, int remember)
         s.ash_row = 0;
         s.ash_limb = -1;
         s.sys.item = 0;
-        s.sys.rows.clear();
+        settings_pages.rows.clear();
         s.ab = Abil();
         s.mg = Magic();
         s.it = It();
@@ -2435,6 +2390,12 @@ extern "C" void pc_ui_shell_close(void)
 }
 
 extern "C" int pc_ui_shell_visible(void) { return s.visible; }
+
+extern "C" int pc_ui_shell_snapshot_ready(void)
+{
+    // System and Workshop also depend on other host-side sessions.
+    return s.visible && !s.holding && TABS[s.tab].screen != SCREEN_SYSTEM && !s.it.ws;
+}
 extern "C" int pc_ui_shell_face_buttons(void) { return s.visible && ab_takes_triangle(); }
 
 extern "C" int pc_ui_shell_tick(const pc_ui_input* input)
@@ -2629,6 +2590,13 @@ extern "C" void pc_ui_shell_json(char* out, unsigned size)
     pc_ui_container_json(container, sizeof container);
     j += container;
     ui::theme_json(j); // the colours shown (menu tint), every screen
+    {
+        char layout[1024] = "null"; // (no drawing linked: ui_shell_probe)
+        if (pc_ui_draw_layout_json)
+            pc_ui_draw_layout_json(layout, sizeof layout);
+        j += ",\"layout\":";
+        j += layout;
+    }
     j += "}";
     std::snprintf(out, size, "%s", j.c_str());
 }
@@ -2762,17 +2730,24 @@ extern "C" void pc_ui_shell_ashley_effects_shown(int n)
     ash_clamp();
 }
 extern "C" int pc_ui_shell_wants_model(void) { return on_ashley(); }
+// The Score screen's Bestiary viewer (ui_score.cpp): its foe while the shell shows it.
+extern "C" int pc_ui_shell_wants_foe(void)
+{
+    return s.visible && on_system() && pc_ui_score_mode() == PC_UI_SCORE_BESTIARY ? pc_ui_score_viewer_foe() : -1;
+}
+// A model shows that the drag turns: Ashley's, or the Bestiary viewer's foe.
+static bool on_model() { return on_ashley() || pc_ui_shell_wants_foe() >= 0; }
 extern "C" void pc_ui_shell_model_drag(float dx, float dy)
 {
-    if (!on_ashley() || dx != dx || dy != dy) // not shown, or NaN
+    if (!on_model() || dx != dx || dy != dy) // not shown, or NaN
         return;
     s.drag_x += dx;
     s.drag_y += dy;
 }
 extern "C" void pc_ui_shell_model_turn(float* yaw_delta, float* pitch_delta)
 {
-    *yaw_delta = on_ashley() ? s.drag_x : 0;
-    *pitch_delta = on_ashley() ? s.drag_y : 0;
+    *yaw_delta = on_model() ? s.drag_x : 0;
+    *pitch_delta = on_model() ? s.drag_y : 0;
     s.drag_x = s.drag_y = 0;
 }
 
@@ -2909,12 +2884,12 @@ extern "C" void pc_ui_shell_items_view(pc_ui_items_view* v)
     v->row = it_row(c, t.cursor[c]);
     v->locked = it_locked();
     v->reason = it_lock_reason();
-    ItAction a[PC_UI_ITA_COUNT];
+    ItAction a[PC_UI_ITA_MAX];
     v->actions = it_actions(a);
     for (int i = 0; i < v->actions; ++i) {
         v->action_kind[i] = a[i].kind;
         v->action_enabled[i] = a[i].enabled;
-        v->action_label[i] = IT_ACTION_LABELS[a[i].kind];
+        v->action_label[i] = a[i].label ? a[i].label : IT_ACTION_LABELS[a[i].kind];
         v->action_reason[i] = a[i].reason && a[i].reason[0] ? a[i].reason : nullptr;
     }
     v->action = t.action;

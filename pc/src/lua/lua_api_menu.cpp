@@ -232,7 +232,7 @@ int api_page(lua_State* L)
     }
     std::string group = text_field(L, 1, "group", "the page");
     if (group.empty() && parent.empty()) /* (a sub-page is placed among its siblings) */
-        group = core ? "system" : "plugins";
+        group = core && !plugin_optional(p) ? "system" : "plugins"; /* an optional plugin's page sits with the plugins */
     if (group == "system" && !core)
         return luaL_error(L, "rood.menu.page: '%s': group 'system' is the shipped pages' (plugins' pages are 'plugins')",
             id.c_str());
@@ -300,7 +300,11 @@ int api_page(lua_State* L)
                 label.clear(); /* the definition's own label */
             } else if (!std::strcmp(form, "header") || !std::strcmp(form, "help")) {
                 d.form = !std::strcmp(form, "header") ? PC_OPT_HEADER : PC_OPT_NOTE;
-                d.label = hold(value);
+                /* a note's text is its help (the information box reads it whole); the row itself is its
+                 * short label when it has one, else the text (cut to the row) */
+                d.label = hold(!std::strcmp(form, "help") && !label.empty() ? label : value);
+                if (!std::strcmp(form, "help"))
+                    d.help = hold(value);
                 if (!encodable(value))
                     log(LOG_WARN, p->id(), "rood.menu.page '" + id + "': row " + std::to_string(row)
                         + " has characters the game's font lacks (shown as ?)");

@@ -4,6 +4,8 @@
 #include "common.h"
 #include "25AC.h"
 #include "hw.h"
+#include "pc/src/disc_text.h"
+#include "pc/src/snapshot.h"
 #include "sound.h"
 #include <kernel.h>
 #include <libspu.h>
@@ -11,16 +13,12 @@
 #include <libetc.h>
 #include <libcd.h>
 #include "pc/src/psx_types.h"
+#include "pc/src/audio.h"
+#include "pc/src/sound_bank.h"
+#include "pc/src/sound_stream.h"
 
 #define SPU_VOICE_INDEX_STRIDE                                                           \
     8 // u16s to skip per voice when indexing voice register arrays
-
-typedef struct {
-    int unk0;
-    int unk4;
-    int unk8;
-    int unkC;
-} D_80036770_t;
 
 // From https://ff7-mods.github.io/ff7-flat-wiki/FF7/PSX/Sound/AKAO_sequence.html
 
@@ -57,26 +55,18 @@ typedef struct {
 } func_800172D4_t;
 
 typedef struct {
-    __UINTPTR_TYPE__ unk0; /* a parameter word: an id, or the address of a sequence */
-    int unk4;
-    int unk8;
-    int unkC;
+    __UINTPTR_TYPE__ param1; /* a parameter word: an id, or the address of a sequence */
+    int param2;
+    int param3;
+    int param4;
     int extParam1;
     int extParam2;
 } vs_audio_CommandArguments;
 
-// Streaming state for vs_audio_samplesUploadBankChunk (instrument bank uploaded in chunks)
-typedef struct {
-    int* pInstrumentDst; // next g_InstrumentInfo word to fill
-    int SpuAddr; // next SPU transfer address; 0 = start a new stream
-    u_int SpuBytesRemaining;
-    u_int InstrumentBytesRemaining;
-} vs_audio_BankStreamState;
-
 #define AKAO_MAGIC 0x4F414B41 // 'AKAO'
 
 // A field-music sequence queued by sound command 0x14 (guest address), started
-// once the active music stops. Only this word is used; D_80037790 (the
+// once the active music stops. Only this word is used; vs_g_Sound_CommandContext (the
 // parameters vs_audio_mixerDispatchCommand queues with a command) starts 8 bytes on.
 typedef struct {
     __UINTPTR_TYPE__ PendingSequence;
@@ -97,18 +87,8 @@ int vs_audio_samplesSoundEffectBankSlot(int);
 u_int vs_audio_mixerDispatchCommand(u_int);
 psx_long vs_audio_seqTickPlayback(void);
 static void StopSound(void);
-static void _writeSpu(char* data, u_int len);
-static void _waitTransferAvailable(void);
-void Sound_CopyAndRelocateInstruments(FSoundInstrumentInfo* in_A,
-    FSoundInstrumentInfo* in_B, int in_AddrOffset, int in_Count);
 void Sound_ClearVoiceFromSchedulerState(FSoundChannel* arg0, int arg1);
-void Sound_Cutscene_OnInitialTransferComplete(void);
-void Sound_Cutscene_InitVoice(int, int, int, int);
-void Sound_Cutscene_BeginPlayback(int, int, void (*)(void));
-void Sound_Cutscene_LoadNextBuffer(int, int, int, void (*)(void));
-void Sound_Cutscene_OnBufferAComplete(void);
-void Sound_Cutscene_OnBufferBComplete(void);
-void IRQCallbackProc(void);
+static void Sound_Cutscene_InitVoice(int, int, int, int);
 void Sound_LoadAkaoSequence(FAkaoSequence* in_Sequence);
 void Sound_SetMusicSequence(FAkaoSequence* in_Sequence, int in_SwapWithSavedState);
 void vs_audio_seqReleaseSavedVoiceConflicts(void);
@@ -127,40 +107,36 @@ void vs_audio_mixerCommitPlaybackVoices();
 extern int _soundEvent;
 extern char _soundFlush[64];
 extern CdlATV _cdlAtv;
-extern D_80036770_t D_80036770;
-extern int D_800377E0[3];
+extern int vs_audio_samplesSoundEffectBankIds[3];
 extern u_int* g_Sound_SfxProgramOffsets;
 extern u_short* g_Sound_SfxMetadataTable;
 extern char* g_Sound_SfxProgramData;
-extern int D_800378A0;
+extern int vs_audio_mixerPausedSoundEffectVoices;
 vs_audio_CommandArguments vs_audio_driverCommandArguments;
+PC_SNAPSHOT_ID_OR_POINTER(vs_audio_driverCommandArguments.param1);
 extern int vs_audio_mixerMutedMusicChannels;
-extern char _spuMemInfo;
-extern volatile int _isSpuTransfer;
 /* Defined here (LP64): the channels and configs mix words with pointers, so they cannot be imports. */
 /* The 12 sound channels are one array: the game indexes it as vs_audio_soundEffectsChannels[0..11] and
  * as SfxSoundChannels[-10..1] (SfxSoundChannels = vs_audio_soundEffectsChannels + 10). */
 FSoundChannel vs_audio_soundEffectsChannels[12];
-extern int D_80039AFC;
+extern int vs_audio_driverMixBehavior;
 extern int g_Sound_CdVolumeFadeStep;
 extern short g_Sound_CdVolumeFadeLength;
 extern int g_CdVolume;
 extern short vs_audio_seqDiscVolumeLevel;
-extern char D_8002F66C[];
-extern int D_800378D4;
-extern char D_80039AF2;
+extern char vs_audio_seqProgramKeymapData[];
+extern int vs_audio_seqMusicTransitionTimer;
+extern char vs_audio_seqTempoScale;
 extern int vs_audio_driverRecentTickCostTotal;
 extern u_short vs_audio_seqTickCounter;
 extern int vs_audio_driverRecentTickCosts[];
-D_80037788_t D_80037788;
-extern int D_80037898;
-extern int D_8003789C;
-extern int D_80039B00;
+D_80037788_t vs_audio_seqPendingMusicData;
+extern int vs_audio_mixerKeyedVoices;
+extern int vs_audio_mixerPendingKeyOffVoices;
+extern int vs_audio_driverPendingUpdates;
 extern u_int vs_audio_seqSemitonePitches[];
-extern int vs_audio_samplesBankStreamDestination;
-vs_audio_BankStreamState vs_audio_samplesBankStream;
-extern int D_80037850[16];
-FSoundCommandParams D_80037790;
+FSoundCommandParams vs_g_Sound_CommandContext;
+PC_SNAPSHOT_ID_OR_POINTER(vs_g_Sound_CommandContext.Param1);
 extern FSoundCommandHandler vs_audio_mixerCommandHandlers[];
 
 extern FSoundChannelConfig* g_pActiveMusicConfig;
@@ -194,7 +170,6 @@ FSoundCutsceneStreamState g_Sound_Cutscene_StreamState;
 extern u_int g_Sound_ProgramCounter;
 extern FSoundChannelConfig* g_Sound_VoiceChannelConfigs[VOICE_COUNT];
 #define SfxSoundChannels (vs_audio_soundEffectsChannels + 10)
-extern volatile int g_bSpuTransferring;
 #define SPU_PAN_TABLE_SIZE (0x100)
 #define PAN_CENTER_INDEX (SPU_PAN_TABLE_SIZE / 2)
 extern short g_Sound_StereoPanGainTableQ15[SPU_PAN_TABLE_SIZE];
@@ -216,11 +191,12 @@ extern int pc_sound_autopan_quirk; /* project_settings.cpp */
  * type of 16 or more used a code address as a wave: every one the disc's music uses (auto pan 30, 40, 65, 72; MUSIC047, 147,
  * 159, 169, 172) reads the 0x40 bytes of code around Sound_Cmd_11_Nop as 16-bit samples, which the wave format loops through
  * (a run of zero samples jumps back). That is how those tracks sound on the original, so it is the default
- * (sound_autopan_quirk 1): the bytes come from the player's own executable at start-up (pc_sound_lfo_quirk_load, called by
- * boot_runtime.c), never from the sources. Off: a type of 16 or more is a flat wave (no modulation). */
+ * (sound_autopan_quirk 1): the bytes come from the player's own executable at start-up (PC_DISC_TEXT: the range is
+ * in pc/names/string_assets.tsv, import_data.c copies it in), never from the sources. Off: a type of 16 or more is a flat wave (no modulation). */
 #define LFO_QUIRK_SHORTS 36
 #define LFO_QUIRK_START 30 /* the first sample: Sound_Cmd_11_Nop, the original table's word for every type of 16 and up */
-static short vs_audio_lfoQuirkWaves[LFO_QUIRK_SHORTS];
+static short vs_audio_lfoQuirkWaves[LFO_QUIRK_SHORTS] = { 1 }; /* (not zero: initialised data, as the text arrays) */
+PC_DISC_TEXT(vs_audio_lfoQuirkWaves, "SLUS_010.40/lfoQuirk");
 static short vs_audio_lfoFlatWave[4] = { 0, 0, 0, -1 }; /* sample 0; a zero pair jumps by the next word (here back to the start) */
 static short* pc_sound_lfo_wave(u_int type)
 {
@@ -232,14 +208,8 @@ static short* pc_sound_lfo_wave(u_int type)
     }
     return pc_sound_autopan_quirk ? vs_audio_lfoQuirkWaves + LFO_QUIRK_START : vs_audio_lfoFlatWave;
 }
-/* `bytes` (LFO_QUIRK_SHORTS * 2) are the executable's bytes from 0x40 before Sound_Cmd_11_Nop on. */
-void pc_sound_lfo_quirk_load(const unsigned char* bytes)
-{
-    for (int i = 0; i < LFO_QUIRK_SHORTS; i++)
-        vs_audio_lfoQuirkWaves[i] = (short)(bytes[2 * i] | (bytes[2 * i + 1] << 8));
-}
 #define LFO_TABLE(type) pc_sound_lfo_wave(type)
-FSoundCommandParams D_80037800;
+FSoundCommandParams vs_audio_seqEmbeddedSoundEffectParams;
 extern int vs_audio_mixerMusicPitchScaleStep;
 extern int vs_audio_mixerTempoScaleStep;
 extern short vs_audio_mixerMusicPitchScaleSlideLength;
@@ -248,7 +218,7 @@ extern int g_Sound_MasterPitchScaleQ16_16;
 extern int g_Sound_TempoMultiplier;
 extern int g_Sound_LfoPhase;
 extern FSoundVoiceModeFlags g_Sound_VoiceModeFlags;
-extern int D_80037894;
+extern int vs_audio_mixerPendingKeyOnVoices;
 
 int InitSound(void)
 {
@@ -286,7 +256,7 @@ int vs_audio_playbackActivePlaybackFlags(void)
             var_v1 |= 2;
         }
     }
-    if (D_80037788.PendingSequence != 0) {
+    if (vs_audio_seqPendingMusicData.PendingSequence != 0) {
         var_v1 |= 0x10;
     }
     if (g_Sound_VoiceSchedulerState.ActiveChannelMask != 0) {
@@ -313,14 +283,14 @@ int vs_audio_playbackMusicVolume(u_int arg0)
 
 int vs_audio_playbackPackedMusicSampleBankIds(void)
 {
-    return (u_short)D_80036770.unk0 | ((u_short)D_80036770.unk4 << 0x10);
+    return (u_short)vs_audio_musicBankIds.primary | ((u_short)vs_audio_musicBankIds.alternate << 0x10);
 }
 
 int vs_audio_playbackLongestMusicFade(int arg0)
 {
     int var_a1 = 0;
     if (arg0 & 1) {
-        var_a1 = g_pActiveMusicConfig->unk68;
+        var_a1 = g_pActiveMusicConfig->masterVolumeSlideLength;
     }
     if (arg0 & 2) {
         if (var_a1 < vs_audio_mixerTempoScaleSlideLength) {
@@ -333,7 +303,7 @@ int vs_audio_playbackLongestMusicFade(int arg0)
     return var_a1;
 }
 
-int func_80011F90(void)
+int vs_Sound_GetMusicPosition(void)
 {
     int upper = g_pActiveMusicConfig->TimerUpperCurrent;
     int top = g_pActiveMusicConfig->TimerTopCurrent;
@@ -343,13 +313,13 @@ int func_80011F90(void)
 
 u_int vs_audio_playbackStartMusic(void* arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
     return vs_audio_mixerDispatchCommand(0x10);
 }
 
 void vs_audio_playbackStopMusic(u_int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
     vs_audio_mixerDispatchCommand(0x11);
 }
 
@@ -367,7 +337,7 @@ u_int vs_audio_playbackStartLayeredMusic(void* arg0, int arg1)
 {
     u_int temp_v0;
 
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
     temp_v0 = vs_audio_mixerDispatchCommand(0x19);
     vs_audio_controlSetMusicVolume(temp_v0, arg1);
     return temp_v0;
@@ -375,35 +345,35 @@ u_int vs_audio_playbackStartLayeredMusic(void* arg0, int arg1)
 
 u_int vs_audio_playbackCrossfadeMusic(void* arg0, u_int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0x7F;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0x7F;
     return vs_audio_mixerDispatchCommand(0x1A);
 }
 
 void vs_audio_playbackStartMusicAtLoop(void* arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1;
     vs_audio_mixerDispatchCommand(0x12);
 }
 
 u_int vs_audio_playbackQueueMusicTransition(void* arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
     return vs_audio_mixerDispatchCommand(0x14);
 }
 
-void func_8001215C(void) { vs_audio_mixerDispatchCommand(0x17); }
+void vs_audio_playbackRequestMusicLayerSwap(void) { vs_audio_mixerDispatchCommand(0x17); }
 
 int vs_audio_playbackPlaySoundEffect(u_long arg0, int arg1, int arg2, int arg3)
 {
     int temp_s0 = g_Sound_SfxProgramOffsets[arg0 & 0x3FF];
     if (temp_s0 != -1) {
-        vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0x3FF));
-        vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
-        vs_audio_driverCommandArguments.unk8 = arg2 & 0xFF;
-        vs_audio_driverCommandArguments.unkC = arg3 & 0x7F;
+        vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0x3FF));
+        vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
+        vs_audio_driverCommandArguments.param3 = arg2 & 0xFF;
+        vs_audio_driverCommandArguments.param4 = arg3 & 0x7F;
         vs_audio_mixerDispatchCommand(0x20);
     }
     return temp_s0;
@@ -415,10 +385,10 @@ __UINTPTR_TYPE__ vs_audio_playbackPlaySoundEffectBlob(void* arg0, int arg1, int 
 
     var_v0 = (void*)-1;
     if (Sound_IsNotAkaoFile(arg0) == 0) {
-        vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-        vs_audio_driverCommandArguments.unk4 = (int)(arg1 & 0xFFFFFF);
-        vs_audio_driverCommandArguments.unk8 = (int)(arg2 & 0xFF);
-        vs_audio_driverCommandArguments.unkC = (int)(arg3 & 0x7F);
+        vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+        vs_audio_driverCommandArguments.param2 = (int)(arg1 & 0xFFFFFF);
+        vs_audio_driverCommandArguments.param3 = (int)(arg2 & 0xFF);
+        vs_audio_driverCommandArguments.param4 = (int)(arg3 & 0x7F);
         vs_audio_mixerDispatchCommand(0x24);
         var_v0 = arg0;
     }
@@ -427,14 +397,14 @@ __UINTPTR_TYPE__ vs_audio_playbackPlaySoundEffectBlob(void* arg0, int arg1, int 
 
 void vs_audio_playbackStopSoundEffects(__UINTPTR_TYPE__ arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
     vs_audio_mixerDispatchCommand(0x21);
 }
 
 void vs_audio_playbackPlayInterfaceSound(u_long arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0x3FF));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0x3FF));
     vs_audio_mixerDispatchCommand(0x30);
 }
 
@@ -456,7 +426,7 @@ int vs_audio_playbackActiveSoundEffectTags(void)
 
     do {
         if (mask & var_v1) {
-            var_a0 |= var_a1->unk28;
+            var_a0 |= var_a1->effectTags;
         }
         var_v1 *= 2;
         ++var_a1;
@@ -475,15 +445,35 @@ __UINTPTR_TYPE__ vs_audio_playbackSoundEffectIdForTag(int arg0)
     }
     for (var_a1 = SfxSoundChannels - 10, var_v1 = 0x1000; var_v1 & 0xFFFFFF;
         var_v1 *= 2, ++var_a1) {
-        if ((a2 & var_v1) && (arg0 == var_a1->unk28)) {
-            return var_a1->unk3C;
+        if ((a2 & var_v1) && (arg0 == var_a1->effectTags)) {
+            return var_a1->SfxKey;
         }
     }
 
     return 0;
 }
 
-int func_800123C8(vs_main_sfxContext* arg0)
+#ifdef ROOD_PC
+/* 1 while a sound effect played by id (vs_main_playSfx's built-in ids: the menus' sounds) still runs on one of the
+ * driver's twelve effect channels: its program has not ended. The file screens wait on the select sound with it
+ * (main.c pc_file_cue_hold). Under the sound lock: the audio thread runs the driver. */
+int pc_sfx_id_running(u_int id)
+{
+    int running = 0;
+    pc_sound_lock();
+    int mask = g_Sound_VoiceSchedulerState.ActiveChannelMask;
+    for (int i = 0; i < 12; ++i) {
+        if ((mask & (0x1000 << i)) && vs_audio_soundEffectsChannels[i].SfxKey == (id & 0x3FF)) {
+            running = 1;
+            break;
+        }
+    }
+    pc_sound_unlock();
+    return running;
+}
+#endif
+
+int vs_audio_isBuiltInSfx(vs_main_sfxContext* arg0)
 {
     int ret = 0;
     if ((__UINTPTR_TYPE__)arg0 > 0xFFFF) { /* an address (an id is below 0x10000) */
@@ -505,13 +495,13 @@ void vs_sound_setMonoSound(int arg0)
 
 void vs_audio_controlSetMusicMuteMask(void* arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
     vs_audio_mixerDispatchCommand(0x90);
 }
 
 void vs_audio_controlSetMusicBranchThreshold(void* arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
     vs_audio_mixerDispatchCommand(0x92);
 }
 
@@ -551,7 +541,7 @@ void vs_audio_controlResumePlaybackGroup(u_int arg0)
     }
 }
 
-int func_80012568(int arg0)
+int vs_audio_controlSetMixOptionLatch(int arg0)
 {
     if (arg0 != 0) {
         g_Sound_GlobalFlags.MixBehavior |= 0x10;
@@ -563,199 +553,199 @@ int func_80012568(int arg0)
 
 void vs_audio_controlSetSceneSoundEffectVolume(u_long arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0x7F));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0x7F));
     vs_audio_mixerDispatchCommand(0xA8);
 }
 
 void vs_audio_controlFadeSceneSoundEffectVolume(void* arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0x7F;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0x7F;
     vs_audio_mixerDispatchCommand(0xA9);
 }
 
 void vs_audio_controlSetSoundEffectVolume(void* arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0x7F;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0x7F;
     vs_audio_mixerDispatchCommand(0xA0);
 }
 
 void vs_audio_controlFadeSoundEffectVolume(__UINTPTR_TYPE__ arg0, int arg1, int arg2, int arg3)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
-    vs_audio_driverCommandArguments.unk8 = arg2;
-    vs_audio_driverCommandArguments.unkC = arg3 & 0x7F;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
+    vs_audio_driverCommandArguments.param3 = arg2;
+    vs_audio_driverCommandArguments.param4 = arg3 & 0x7F;
     vs_audio_mixerDispatchCommand(0xA1);
 }
 
 void vs_audio_controlSetSceneSoundEffectPan(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
     vs_audio_mixerDispatchCommand(0xAA);
 }
 
 void vs_audio_controlFadeSceneSoundEffectPan(void* arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
     vs_audio_mixerDispatchCommand(0xAB);
 }
 
 void vs_audio_controlSetSoundEffectPan(void* arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0xFF;
     vs_audio_mixerDispatchCommand(0xA2);
 }
 
 void vs_audio_controlFadeSoundEffectPan(__UINTPTR_TYPE__ arg0, int arg1, int arg2, int arg3)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
-    vs_audio_driverCommandArguments.unk8 = arg2;
-    vs_audio_driverCommandArguments.unkC = arg3 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
+    vs_audio_driverCommandArguments.param3 = arg2;
+    vs_audio_driverCommandArguments.param4 = arg3 & 0xFF;
     vs_audio_mixerDispatchCommand(0xA3);
 }
 
 void vs_audio_controlSetSceneSoundEffectPitch(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
     vs_audio_mixerDispatchCommand(0xAC);
 }
 
 void vs_audio_controlFadeSceneSoundEffectPitch(void* arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
     vs_audio_mixerDispatchCommand(0xAD);
 }
 
 void vs_audio_controlSetSoundEffectPitch(void* arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0xFF;
     vs_audio_mixerDispatchCommand(0xA4);
 }
 
 void vs_audio_controlFadeSoundEffectPitch(__UINTPTR_TYPE__ arg0, int arg1, int arg2, int arg3)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFFFFFF;
-    vs_audio_driverCommandArguments.unk8 = arg2;
-    vs_audio_driverCommandArguments.unkC = arg3 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFFFFFF;
+    vs_audio_driverCommandArguments.param3 = arg2;
+    vs_audio_driverCommandArguments.param4 = arg3 & 0xFF;
     vs_audio_mixerDispatchCommand(0xA5);
 }
 
 void vs_audio_controlSetMusicVolume(u_long arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0x7F;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0x7F;
     vs_audio_mixerDispatchCommand(0xC0);
 }
 
 void vs_audio_controlFadeMusicVolume(u_long arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0x7F;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0x7F;
     vs_audio_mixerDispatchCommand(0xC1);
 }
 
 void vs_audio_controlFadeMusicVolumeFrom(void* arg0, int arg1, int arg2, int arg3)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0x7F;
-    vs_audio_driverCommandArguments.unkC = arg3 & 0x7F;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0x7F;
+    vs_audio_driverCommandArguments.param4 = arg3 & 0x7F;
     vs_audio_mixerDispatchCommand(0xC2);
 }
 
 void vs_audio_controlSetDiscVolume(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
     vs_audio_mixerDispatchCommand(0xC8);
 }
 
 void vs_audio_controlFadeDiscVolume(int arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1;
     vs_audio_mixerDispatchCommand(0xC9);
 }
 
 void vs_audio_controlFadeDiscVolumeFrom(void* arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1;
-    vs_audio_driverCommandArguments.unk8 = arg2;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1;
+    vs_audio_driverCommandArguments.param3 = arg2;
     vs_audio_mixerDispatchCommand(0xCA);
 }
 
 void vs_audio_controlSetMusicTempoScale(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
     vs_audio_mixerDispatchCommand(0xD0);
 }
 
 void vs_audio_controlFadeMusicTempoScale(int arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
     vs_audio_mixerDispatchCommand(0xD1);
 }
 
 void vs_audio_controlFadeMusicTempoScaleFrom(void* arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0xFF;
     vs_audio_mixerDispatchCommand(0xD2);
 }
 
 void vs_audio_controlSetMusicPitchScale(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
     vs_audio_mixerDispatchCommand(0xD4);
 }
 
 int vs_audio_controlFadeMusicPitchScale(int arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
     return vs_audio_mixerDispatchCommand(0xD5);
 }
 
 void vs_audio_controlFadeMusicPitchScaleFrom(void* arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0xFF;
     vs_audio_mixerDispatchCommand(0xD6);
 }
 
 void vs_audio_controlSetMusicTempoAndPitch(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)((arg0 & 0xFF));
     vs_audio_mixerDispatchCommand(0xD8);
 }
 
 void vs_audio_controlFadeMusicTempoAndPitch(void* arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
     vs_audio_mixerDispatchCommand(0xD9);
 }
 
 void vs_audio_controlFadeMusicTempoAndPitchFrom(void* arg0, int arg1, int arg2)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = arg1 & 0xFF;
-    vs_audio_driverCommandArguments.unk8 = arg2 & 0xFF;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = arg1 & 0xFF;
+    vs_audio_driverCommandArguments.param3 = arg2 & 0xFF;
     vs_audio_mixerDispatchCommand(0xDA);
 }
 
@@ -765,201 +755,64 @@ void vs_audio_controlStopSceneSoundEffects(void) { vs_audio_mixerDispatchCommand
 
 void vs_audio_samplesLoadBank(void* arg0, int arg1)
 {
-    while (vs_audio_samplesLoadDeclaredBank(arg0, arg1) == 1)
-        ;
+    vs_audio_samplesLoadDeclaredBank(arg0, arg1);
 }
 
-int vs_sound_spuTransferring(void) { return _isSpuTransfer; }
+int vs_sound_spuTransferring(void) { return pc_sound_bank_result(); }
 
 int vs_audio_samplesChooseMusicBankDestination(u_int* arg0, int* arg1, int* arg2)
 {
-    int var_a3;
-
-    if (g_pActiveMusicConfig->ActiveChannelMask == 0) {
-        g_pActiveMusicConfig->StatusFlags &= ~0x60;
-    }
-
-    var_a3 = 0;
-
-    if ((arg0[7] >= 0x21U) || (arg0[5] > 0x20000U)) {
-        g_Sound_GlobalFlags.MixBehavior &= 0xFFFEFFFF;
-        D_80036770.unk4 = 0;
-        D_80036770.unk0 = 0;
-    } else {
-        if ((g_pActiveMusicConfig->StatusFlags & 0x20)
-            || (!(g_pActiveMusicConfig->StatusFlags & 0x40) && (D_80039AFC & 0x10000))) {
-            var_a3 = 1;
-            g_Sound_GlobalFlags.MixBehavior &= 0xFFFEFFFF;
-        } else {
-            g_Sound_GlobalFlags.MixBehavior |= 0x10000;
-        }
-    }
-    if (var_a3 == 0) {
-        *arg1 = 0x40;
-        *arg2 = 0x35100;
-        D_80036770.unk0 = arg0[1];
-        if (D_80036770.unk4 == arg0[1]) {
-            D_80036770.unk4 = 0;
-        }
-    } else {
-        *arg1 = 0x60;
-        *arg2 = 0x55100;
-        D_80036770.unk4 = arg0[1];
-        if (D_80036770.unk0 == arg0[1]) {
-            D_80036770.unk0 = 0;
-        }
-    }
-    return var_a3;
+    return pc_sound_bank_choose_music(arg0, arg1, arg2);
 }
 
-static int vs_audio_samplesChooseSoundEffectBankDestination(int* arg0, int* arg1, int* arg2, int arg3)
+int vs_audio_samplesSelectMusicBank(int arg0)
 {
-    u_int i;
-
-    for (i = 0; i < 3; ++i) {
-        if (D_800377E0[i] == arg0[1]) {
-            D_800377E0[i] = 0;
-        }
-    }
-    switch (arg3) {
-    case 1:
-        *arg1 = 0xA0;
-        *arg2 = 0x13100;
-        D_800377E0[1] = arg0[1];
-        break;
-    case 2:
-        *arg1 = 0xC0;
-        *arg2 = 0x1B100;
-        D_800377E0[2] = arg0[1];
-        break;
-    default:
-        *arg1 = 0x80;
-        *arg2 = 0xB100;
-        D_800377E0[0] = arg0[1];
-        break;
-    }
-    return arg3;
-}
-
-int func_80012E50(int arg0)
-{
-    if (D_80036770.unk0 == arg0) {
+    if (vs_audio_musicBankIds.primary == arg0) {
         g_Sound_GlobalFlags.MixBehavior |= 0x10000;
-    } else if (D_80036770.unk4 == arg0) {
+    } else if (vs_audio_musicBankIds.alternate == arg0) {
         g_Sound_GlobalFlags.MixBehavior &= 0xFFFEFFFF;
     }
-    return D_80039AFC & 0x10000;
+    return vs_audio_driverMixBehavior & 0x10000;
 }
 
 int vs_audio_samplesClearMusicBankIds(void)
 {
+    pc_sound_lock();
     g_Sound_GlobalFlags.MixBehavior &= ~0x10000;
-    D_80036770.unk4 = 0;
-    D_80036770.unk0 = 0;
+    vs_audio_musicBankIds.alternate = 0;
+    vs_audio_musicBankIds.primary = 0;
+    pc_sound_bank_clear_music();
+    pc_sound_unlock();
     return 0;
 }
 
 int vs_audio_samplesBeginBankStream(void)
 {
-    vs_audio_samplesBankStreamDestination = 0;
-    g_Sound_GlobalFlags.ControlLatches |= 1;
-    return 0;
+    return pc_sound_bank_begin_stream();
 }
 
 int vs_audio_samplesUploadBankChunk(int* in_Data, u_int in_Size, int in_Slot, int in_Wait)
 {
-    int instrumentIndex;
-    int spuAddr;
-    u_int chunk;
-    u_int spuChunk;
-
-    if (g_Sound_GlobalFlags.ControlLatches & 1) {
-        if (vs_audio_samplesBankStream.SpuAddr == 0) {
-            if (Sound_IsNotAkaoFile(in_Data) == 0) {
-                if (in_Data[4] == 0x35100) {
-                    vs_audio_samplesChooseMusicBankDestination((u_int*)in_Data, &instrumentIndex, &spuAddr);
-                } else if (in_Data[4] == 0xB100) {
-                    vs_audio_samplesChooseSoundEffectBankDestination(in_Data, &instrumentIndex, &spuAddr, in_Slot);
-                } else {
-                    spuAddr = in_Data[4];
-                    instrumentIndex = in_Data[6];
-                }
-                Sound_memcpy32(in_Data, D_80037850, 0x40);
-                in_Data += 0x10;
-                in_Size -= 0x40;
-                D_80037850[4] = spuAddr;
-                vs_audio_samplesBankStream.SpuAddr = spuAddr;
-                D_80037850[6] = instrumentIndex;
-                vs_audio_samplesBankStream.SpuBytesRemaining = D_80037850[5];
-                vs_audio_samplesBankStream.pInstrumentDst = (int*)&g_InstrumentInfo[instrumentIndex];
-                vs_audio_samplesBankStream.InstrumentBytesRemaining =
-                    D_80037850[7] * sizeof(FSoundInstrumentInfo);
-            } else {
-                in_Size = 0;
-                vs_audio_samplesBankStream.SpuBytesRemaining = 0;
-                vs_audio_samplesBankStream.InstrumentBytesRemaining = 0;
-            }
-        }
-        if ((vs_audio_samplesBankStream.InstrumentBytesRemaining != 0) && (in_Size != 0)) {
-            chunk = vs_audio_samplesBankStream.InstrumentBytesRemaining;
-            if (chunk >= in_Size) {
-                chunk = in_Size;
-            }
-            // The original reuses the spuAddr stack slot for the chunk size.
-            spuAddr = chunk;
-            Sound_memcpy32(in_Data, vs_audio_samplesBankStream.pInstrumentDst, spuAddr);
-            in_Data += (u_int)spuAddr / 4;
-            in_Size -= spuAddr;
-            vs_audio_samplesBankStream.pInstrumentDst += (u_int)spuAddr / 4;
-            vs_audio_samplesBankStream.InstrumentBytesRemaining -= spuAddr;
-            if (vs_audio_samplesBankStream.InstrumentBytesRemaining == 0) {
-                Sound_CopyAndRelocateInstruments(&g_InstrumentInfo[D_80037850[6]],
-                    &g_InstrumentInfo[D_80037850[6]], D_80037850[4], D_80037850[7]);
-            }
-        }
-        if ((in_Size != 0) && (vs_audio_samplesBankStream.SpuBytesRemaining != 0)) {
-            spuChunk = vs_audio_samplesBankStream.SpuBytesRemaining;
-            if (spuChunk >= in_Size) {
-                spuChunk = in_Size;
-            }
-            in_Size = spuChunk;
-            SpuSetTransferStartAddr(vs_audio_samplesBankStream.SpuAddr);
-            _writeSpu((char*)in_Data, in_Size);
-            vs_audio_samplesBankStream.SpuAddr += in_Size;
-            vs_audio_samplesBankStream.SpuBytesRemaining -= in_Size;
-            if (in_Wait != 0) {
-                _waitTransferAvailable();
-            }
-        }
-        if (vs_audio_samplesBankStream.SpuBytesRemaining == 0) {
-            g_Sound_GlobalFlags.ControlLatches &= ~1;
-        }
-    }
-    return vs_audio_samplesBankStream.SpuBytesRemaining;
+    (void)in_Wait;
+    return pc_sound_bank_upload_chunk(in_Data, in_Size, in_Slot);
 }
 
 int vs_audio_samplesLoadMusicBank(void* arg0, int arg1)
 {
-    int sp10;
-    int sp14;
-    int temp_s0 = vs_audio_samplesChooseMusicBankDestination(arg0, &sp10, &sp14);
-    vs_audio_samplesUploadBank(arg0, arg1, sp10, sp14);
-    return temp_s0;
+    (void)arg1;
+    return pc_sound_bank_load(PC_SOUND_BANK_MUSIC, arg0, PC_SOUND_BANK_SIZE_UNKNOWN, 0);
 }
 
 int vs_audio_samplesLoadSoundEffectBank(void* arg0, int arg1, int arg2)
 {
-    int sp10;
-    int sp14;
-
-    vs_audio_samplesChooseSoundEffectBankDestination((int*)arg0, &sp10, &sp14, arg1);
-    vs_audio_samplesUploadBank(arg0, arg2, sp10, sp14);
+    (void)arg2;
+    pc_sound_bank_load(PC_SOUND_BANK_EFFECT, arg0, PC_SOUND_BANK_SIZE_UNKNOWN, arg1);
     return 0;
 }
 
 int vs_sound_setCdVol(u_int arg0)
 {
-    if (D_80039AFC & 2) {
+    if (vs_audio_driverMixBehavior & 2) {
         _cdlAtv.val0 = _cdlAtv.val2 = _cdlAtv.val1 = _cdlAtv.val3 =
             (arg0 * 0xB570) >> 0x11;
     } else {
@@ -975,9 +828,9 @@ int vs_sound_setCdVol(u_int arg0)
 void vs_audio_controlStartCutsceneStream(void* arg0, int arg1, int arg2)
 {
     if (Sound_IsNotAkaoFile(arg0) == 0) {
-        vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-        vs_audio_driverCommandArguments.unk4 = (arg1 & 0xFF) << 8;
-        vs_audio_driverCommandArguments.unk8 = arg2;
+        vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+        vs_audio_driverCommandArguments.param2 = (arg1 & 0xFF) << 8;
+        vs_audio_driverCommandArguments.param3 = arg2;
         vs_audio_mixerDispatchCommand(0xE0);
     }
 }
@@ -986,35 +839,21 @@ void vs_audio_controlStopCutsceneStream(void) { vs_audio_mixerDispatchCommand(0x
 
 void vs_audio_controlSetCutsceneVolume(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(((arg0 & 0x7F) << 8));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(((arg0 & 0x7F) << 8));
     vs_audio_mixerDispatchCommand(0xE4);
 }
 
 void vs_audio_controlFadeCutsceneVolume(int arg0, int arg1)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(arg0);
-    vs_audio_driverCommandArguments.unk4 = (arg1 & 0x7F) << 8;
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(arg0);
+    vs_audio_driverCommandArguments.param2 = (arg1 & 0x7F) << 8;
     vs_audio_mixerDispatchCommand(0xE5);
 }
 
 void vs_audio_controlSetCutscenePan(int arg0)
 {
-    vs_audio_driverCommandArguments.unk0 = (__UINTPTR_TYPE__)(((arg0 & 0xFF) << 8));
+    vs_audio_driverCommandArguments.param1 = (__UINTPTR_TYPE__)(((arg0 & 0xFF) << 8));
     vs_audio_mixerDispatchCommand(0xE6);
-}
-
-void Sound_CopyAndRelocateInstruments(FSoundInstrumentInfo* in_A,
-    FSoundInstrumentInfo* in_B, int in_AddrOffset, int in_Count)
-{
-    do {
-        in_B->StartAddr = in_A->StartAddr + in_AddrOffset;
-        in_B->LoopAddr = in_A->LoopAddr + in_AddrOffset;
-        *(int*)&in_B->FineTune = *(int*)&in_A->FineTune;
-        *(int*)&in_B->AdsrLower = *(int*)&in_A->AdsrLower;
-        in_A++;
-        in_B++;
-        in_Count--;
-    } while (in_Count != 0);
 }
 
 static int Sound_IsNotAkaoFile(int* data)
@@ -1022,81 +861,23 @@ static int Sound_IsNotAkaoFile(int* data)
     return data[0] - ('A' | ('K' << 8) | ('A' << 16) | ('O' << 24));
 }
 
-static void _spuWriteComplete(void)
-{
-    SpuSetTransferCallback(NULL);
-    _isSpuTransfer = 0;
-}
-
-void spuSetTransferCallback(void)
-{
-    _isSpuTransfer = 1;
-    SpuSetTransferCallback(_spuWriteComplete);
-}
-
-static void _writeSpu(char* data, u_int len)
-{
-    _isSpuTransfer = 1;
-    SpuSetTransferCallback(_spuWriteComplete);
-    SpuWrite(data, len);
-}
-
-static void _readSpu(char* data, u_int len)
-{
-    spuSetTransferCallback();
-    SpuRead(data, len);
-}
-
-static void _waitTransferAvailable(void)
-{
-    if (_isSpuTransfer == 1) {
-        do {
-
-        } while (_isSpuTransfer == 1);
-    }
-}
-
 int vs_audio_samplesLoadDeclaredBank(void* arg0, int arg1)
 {
-    if (Sound_IsNotAkaoFile(arg0) == 0) {
-        vs_audio_samplesUploadBank(arg0, arg1, ((int*)arg0)[6], ((int*)arg0)[4]);
-        return 0;
-    }
-    return -1;
+    (void)arg1;
+    return pc_sound_bank_load(PC_SOUND_BANK_DECLARED, arg0, PC_SOUND_BANK_SIZE_UNKNOWN, 0);
 }
 
 int vs_audio_samplesUploadBank(void* in_Data, int in_Wait, int in_FirstInstrument, int in_SpuAddr)
 {
-    FAkaoSequence* header;
-    FSoundInstrumentInfo* instruments;
-
-    _waitTransferAvailable();
-    if (Sound_IsNotAkaoFile(in_Data) == 0) {
-        header = in_Data;
-        SpuSetTransferStartAddr(in_SpuAddr);
-        in_Data = ((FAkaoSequence*)in_Data)->Payload;
-        instruments = in_Data;
-        in_Data = instruments + header->unk1C;
-        _writeSpu(in_Data, header->unk14);
-        Sound_CopyAndRelocateInstruments(instruments,
-            &g_InstrumentInfo[in_FirstInstrument], in_SpuAddr, header->unk1C);
-        if (in_Wait != 0) {
-            _waitTransferAvailable();
-        }
-        return 0;
-    }
-    _isSpuTransfer = -1;
-    return -1;
+    (void)in_Wait;
+    return pc_sound_bank_upload(in_Data, in_FirstInstrument, in_SpuAddr);
 }
 
 // https://decomp.me/scratch/nDizh
-#ifndef ROOD_PC
-INCLUDE_ASM("build/src/SLUS_010.40/nonmatchings/25AC", vs_audio_driverResetPlaybackState);
-#else
 /* PC only: the decomp's closest non-matching C (rood-reverse .work/ultracode/
  * r15-25AC-ENDING/i69_85.c, score 85); it differs only in register allocation/scheduling.
  */
-extern FSoundChannel* D_800377FC;
+extern FSoundChannel* vs_g_Sound_pMusicSoudChannels;
 void vs_audio_driverResetPlaybackState(void)
 {
     u_short i;
@@ -1104,23 +885,23 @@ void vs_audio_driverResetPlaybackState(void)
 
     g_pActiveMusicConfig = &vs_audio_seqPrimaryMusicConfig;
     g_pSavedMousicConfig = NULL;
-    D_800377FC = g_ActiveMusicChannels;
+    vs_g_Sound_pMusicSoudChannels = g_ActiveMusicChannels;
     g_pSecondaryMusicChannels = NULL;
     g_Sound_GlobalFlags.ControlLatches = 0;
     g_Sound_LfoPhase = 0;
-    D_80037788.PendingSequence = 0;
-    D_80036770.unk4 = 0;
-    D_80036770.unk0 = 0;
-    D_800377E0[2] = 0;
-    D_800377E0[1] = 0;
-    D_800377E0[0] = 0;
+    vs_audio_seqPendingMusicData.PendingSequence = 0;
+    vs_audio_musicBankIds.alternate = 0;
+    vs_audio_musicBankIds.primary = 0;
+    vs_audio_samplesSoundEffectBankIds[2] = 0;
+    vs_audio_samplesSoundEffectBankIds[1] = 0;
+    vs_audio_samplesSoundEffectBankIds[0] = 0;
     g_Sound_GlobalFlags.MixBehavior = 1;
     g_Sound_VoiceSchedulerState.ActiveChannelMask = 0;
     vs_audio_seqPrimaryMusicConfig.ActiveChannelMask = 0;
     vs_audio_seqPrimaryMusicConfig.KeyedMask = 0;
     vs_audio_seqPrimaryMusicConfig.MusicId = 0;
     g_Sound_VoiceSchedulerState.unk_Flags_0x10 = 0;
-    vs_audio_seqPrimaryMusicConfig.unk1C = 0;
+    vs_audio_seqPrimaryMusicConfig.pausedChannels = 0;
     g_PushedMusicConfig.MusicId = 0;
     g_PushedMusicConfig.ActiveChannelMask = 0;
     vs_audio_seqPrimaryMusicConfig.A_Volume = 0x7F0000;
@@ -1129,7 +910,7 @@ void vs_audio_driverResetPlaybackState(void)
     g_Sound_MasterPitchScaleQ16_16 = 0;
     vs_audio_mixerTempoScaleSlideLength = 0;
     g_Sound_TempoMultiplier = 0;
-    vs_audio_seqPrimaryMusicConfig.unk68 = 0;
+    vs_audio_seqPrimaryMusicConfig.masterVolumeSlideLength = 0;
     g_Sound_CdVolumeFadeLength = 0;
     g_Sound_VoiceSchedulerState.NoiseVoiceFlags = 0;
     vs_audio_seqPrimaryMusicConfig.NoiseChannelFlags = 0;
@@ -1161,7 +942,7 @@ void vs_audio_driverResetPlaybackState(void)
         pChannel->UpdateFlags = 0;
         pChannel->VoiceParams.AssignedVoiceNumber = VOICE_COUNT;
         pChannel->Type = 0;
-        pChannel->unk58 = 0;
+        pChannel->Priority = 0;
     }
 
     pChannel = vs_audio_soundEffectsChannels;
@@ -1169,11 +950,11 @@ void vs_audio_driverResetPlaybackState(void)
         pChannel->UpdateFlags = 0;
         pChannel->VoiceParams.AssignedVoiceNumber = i;
         pChannel->Type = 1;
-        pChannel->unk58 = 0;
-        pChannel->unkDC = 0x7F00;
+        pChannel->Priority = 0;
+        pChannel->VolumeMod = 0x7F00;
         pChannel->effectVolumeSlideLength = 0;
-        pChannel->unk86 = 0;
-        pChannel->unk40 = 0;
+        pChannel->PitchModStepsRemaining = 0;
+        pChannel->PitchMod = 0;
         pChannel->KeyOnVolumeSlideLength = 0;
     }
 
@@ -1181,33 +962,26 @@ void vs_audio_driverResetPlaybackState(void)
     g_pActiveMusicConfig->ActiveNoteMask = 0;
     g_pActiveMusicConfig->PendingKeyOnMask = 0;
     g_Sound_VoiceSchedulerState.TempoAccumumulator = 1;
-    g_Sound_VoiceSchedulerState.unk14 = 0x66A80000;
+    g_Sound_VoiceSchedulerState.effectTempo = 0x66A80000;
     g_Sound_VoiceSchedulerState.KeyOffFlags = 0;
     g_Sound_VoiceSchedulerState.KeyedFlags = 0;
     g_Sound_VoiceSchedulerState.KeyOnFlags = 0;
     g_pActiveMusicConfig->RevDepth = 0x3FFF000;
-    g_pActiveMusicConfig->unk5C = 0;
+    g_pActiveMusicConfig->reverbDepthSlideStep = 0;
     g_pActiveMusicConfig->ReverbDepthSlideLength = 0;
     g_Sound_GlobalFlags.UpdateFlags |= 0x80;
     Sound_SetReverbMode(4);
     SpuSetReverb(SPU_ON);
 }
 
-#endif
 
 static void StartSound(void)
 {
     int event;
 
     SpuStart();
-    SpuInitMalloc(4, &_spuMemInfo);
-    SpuSetTransferMode(SPU_TRANSFER_BY_DMA);
-    SpuSetTransferStartAddr(0x1010);
-    _writeSpu(_soundFlush, 64);
-    _waitTransferAvailable();
+    pc_spu_upload(0x1010, _soundFlush, sizeof _soundFlush);
     vs_audio_driverResetPlaybackState();
-    SpuSetIRQ(SPU_OFF);
-    SpuSetIRQCallback(NULL);
     while (SetRCnt(RCntCNT2, 0x44E8, RCntMdINTR) == 0)
         ;
     while (StartRCnt(RCntCNT2) == 0)
@@ -1222,17 +996,13 @@ static void StartSound(void)
 
 static void StopSound(void)
 {
-    if (_isSpuTransfer == 1) {
-        _writeSpu(_soundFlush, 64);
-        _waitTransferAvailable();
-    }
     while (StopRCnt(RCntCNT2) == 0)
         ;
-    UnDeliverEvent(RCntCNT2, EvSpINT);
     while (DisableEvent(_soundEvent) == 0)
         ;
     while (CloseEvent(_soundEvent) == 0)
         ;
+    pc_sound_stream_stop();
     SetVoiceKeyOff(0xFFFFFF);
     SpuQuit();
 }
@@ -1635,7 +1405,7 @@ void Sound_UpdateSlidesAndDelays(
 
         in_pChannel->VibratoBase = var_lo;
 
-        if ((in_pChannel->VibratoDelayCurrent == 0) && (in_pChannel->unkA4 != 1)) {
+        if ((in_pChannel->VibratoDelayCurrent == 0) && (in_pChannel->vibratoRateCounter != 1)) {
             Wave = LFO_WAVE(in_pChannel->VibratoWave);
             if (Wave[0] == 0 && Wave[1] == 0) {
                 Wave += Wave[2];
@@ -1657,7 +1427,7 @@ void Sound_UpdateSlidesAndDelays(
         in_pChannel->TremeloDepthSlideLength--;
         in_pChannel->TremeloDepth += (u_short)in_pChannel->TremeloDepthSlideStep;
         if (((u_short)in_pChannel->TremeloDelayCurrent == 0)
-            && ((u_short)in_pChannel->unkB6 != 1)) {
+            && ((u_short)in_pChannel->tremoloRateCounter != 1)) {
             int FinalVolume;
             int TremeloDepthHi8;
             int VolumeBalanceHigh8;
@@ -1724,8 +1494,8 @@ void vs_audio_mixerUpdateMusicChannelModulation(FSoundChannel* in_pChannel, int 
 
     if (UpdateFlags & SOUND_UPDATE_VIBRATO) {
         if (in_pChannel->VibratoDelayCurrent == 0) {
-            if (--in_pChannel->unkA4 == 0) {
-                in_pChannel->unkA4 = in_pChannel->VibratoRatePhase;
+            if (--in_pChannel->vibratoRateCounter == 0) {
+                in_pChannel->vibratoRateCounter = in_pChannel->VibratoRatePhase;
                 Wave = in_pChannel->VibratoWave;
                 if (Wave[0] == 0 && Wave[1] == 0) {
                     in_pChannel->VibratoWave = Wave + Wave[2];
@@ -1745,8 +1515,8 @@ void vs_audio_mixerUpdateMusicChannelModulation(FSoundChannel* in_pChannel, int 
 
     if (UpdateFlags & SOUND_UPDATE_TREMOLO) {
         if (in_pChannel->TremeloDelayCurrent == 0) {
-            if (!(--in_pChannel->unkB6 & 0xFFFF)) {
-                in_pChannel->unkB6 = in_pChannel->TremeloRatePhase;
+            if (!(--in_pChannel->tremoloRateCounter & 0xFFFF)) {
+                in_pChannel->tremoloRateCounter = in_pChannel->TremeloRatePhase;
                 Wave = in_pChannel->TremeloWave;
                 if (Wave[0] == 0 && Wave[1] == 0) {
                     in_pChannel->TremeloWave = Wave + Wave[2];
@@ -1790,7 +1560,7 @@ void vs_audio_mixerUpdateMusicChannelModulation(FSoundChannel* in_pChannel, int 
         Volume =
             (Volume * (int)(((u_int)g_pActiveMusicConfig->A_Volume >> 16) & 0x7F)) >> 7;
         temp = ((in_pChannel->ChannelPan >> 8) + in_pChannel->AutoPanVolume) & 0xFF;
-        if (D_80039AFC & 2) {
+        if (vs_audio_driverMixBehavior & 2) {
             in_pChannel->VoiceParams.Volume.left = in_pChannel->VoiceParams.Volume.right =
                 (Volume * vs_audio_mixerCenterPanGain) >> 15;
         } else {
@@ -1846,8 +1616,8 @@ void vs_audio_mixerUpdateSoundEffectModulation(FSoundChannel* in_pChannel, int i
 
     if (UpdateFlags & SOUND_UPDATE_VIBRATO) {
         {
-            if (--in_pChannel->unkA4 == 0) {
-                in_pChannel->unkA4 = in_pChannel->VibratoRatePhase;
+            if (--in_pChannel->vibratoRateCounter == 0) {
+                in_pChannel->vibratoRateCounter = in_pChannel->VibratoRatePhase;
                 Wave = in_pChannel->VibratoWave;
                 if (Wave[0] == 0 && Wave[1] == 0) {
                     in_pChannel->VibratoWave = Wave + Wave[2];
@@ -1867,8 +1637,8 @@ void vs_audio_mixerUpdateSoundEffectModulation(FSoundChannel* in_pChannel, int i
 
     if (UpdateFlags & SOUND_UPDATE_TREMOLO) {
         {
-            if (!(--in_pChannel->unkB6 & 0xFFFF)) {
-                in_pChannel->unkB6 = in_pChannel->TremeloRatePhase;
+            if (!(--in_pChannel->tremoloRateCounter & 0xFFFF)) {
+                in_pChannel->tremoloRateCounter = in_pChannel->TremeloRatePhase;
                 Wave = in_pChannel->TremeloWave;
                 if (Wave[0] == 0 && Wave[1] == 0) {
                     in_pChannel->TremeloWave = Wave + Wave[2];
@@ -1909,15 +1679,15 @@ void vs_audio_mixerUpdateSoundEffectModulation(FSoundChannel* in_pChannel, int i
 
     if (in_pChannel->VoiceParams.VoiceParamFlags & VOICE_PARAM_VOLUME) {
         Volume += in_pChannel->TremeloVolume;
-        if (!(in_pChannel->unk28 & 0x2000000)) {
-            Volume = (Volume * (in_pChannel->unkDC >> 8)) >> 7;
-            temp = ((in_pChannel->ChannelPan + in_pChannel->unk6C) >> 8)
+        if (!(in_pChannel->effectTags & 0x2000000)) {
+            Volume = (Volume * (in_pChannel->VolumeMod >> 8)) >> 7;
+            temp = ((in_pChannel->ChannelPan + in_pChannel->PanMod) >> 8)
                  + in_pChannel->AutoPanVolume + 0x80;
             temp &= 0xFF;
         } else {
             temp = 0x80;
         }
-        if (D_80039AFC & 2) {
+        if (vs_audio_driverMixBehavior & 2) {
             in_pChannel->VoiceParams.Volume.left = in_pChannel->VoiceParams.Volume.right =
                 (Volume * vs_audio_mixerCenterPanGain) >> 15;
         } else {
@@ -1931,8 +1701,8 @@ void vs_audio_mixerUpdateSoundEffectModulation(FSoundChannel* in_pChannel, int i
     if (UpdateFlags & SOUND_UPDATE_SIDE_CHAIN_PITCH) {
         Sample = (in_pChannel - 1)->VoiceParams.SampleRate + in_pChannel->VibratoPitch
                + (in_pChannel->PitchSlide >> 16);
-        if (!(in_pChannel->unk28 & 0x2000000)) {
-            temp = in_pChannel->unk40 & 0xFF00;
+        if (!(in_pChannel->effectTags & 0x2000000)) {
+            temp = in_pChannel->PitchMod & 0xFF00;
             if (temp != 0) {
                 temp >>= 8;
                 if (temp < 0x80) {
@@ -1948,8 +1718,8 @@ void vs_audio_mixerUpdateSoundEffectModulation(FSoundChannel* in_pChannel, int i
     } else if (in_pChannel->VoiceParams.VoiceParamFlags & VOICE_PARAM_SAMPLE_RATE) {
         Sample = in_pChannel->PitchBase + in_pChannel->VibratoPitch
                + (in_pChannel->PitchSlide >> 16);
-        if (!(in_pChannel->unk28 & 0x2000000)) {
-            temp = in_pChannel->unk40 & 0xFF00;
+        if (!(in_pChannel->effectTags & 0x2000000)) {
+            temp = in_pChannel->PitchMod & 0xFF00;
             if (temp != 0) {
                 temp >>= 8;
                 if (temp < 0x80) {
@@ -2303,7 +2073,7 @@ void vs_audio_mixerCommitPlaybackVoices(void)
             Voices <<= 1;
             pChannel++;
         } while (Flags != 0);
-        D_80037894 = 0;
+        vs_audio_mixerPendingKeyOnVoices = 0;
     }
 
     Flags = g_Sound_GlobalFlags.UpdateFlags;
@@ -2504,9 +2274,6 @@ u_short Sound_MapInstrumentToBaseSampleBank(u_int in_Flags, FSoundChannel* in_Ch
     return in_Channel->InstrumentIndex;
 }
 
-#ifndef ROOD_PC
-INCLUDE_ASM("build/src/SLUS_010.40/nonmatchings/25AC", vs_audio_seqReleaseSavedVoiceConflicts);
-#else
 /* PC only: the decomp's closest non-matching C (rood-reverse .work/ultracode/
  * r16-25AC/f5bac_60.c, score 60); it differs only in register allocation/scheduling. */
 void vs_audio_seqReleaseSavedVoiceConflicts(void)
@@ -2552,7 +2319,6 @@ void vs_audio_seqReleaseSavedVoiceConflicts(void)
     }
 }
 
-#endif
 
 void vs_audio_seqSelectChannelInstrument(FSoundChannel* arg0, int arg1);
 
@@ -2620,7 +2386,7 @@ void Sound_LoadAkaoSequence(FAkaoSequence* in_Sequence)
 
     pSequence = in_Sequence;
     pChannelOffsets = (u_short*)in_Sequence;
-    g_pActiveMusicConfig->unk38 = (int)(__UINTPTR_TYPE__)in_Sequence; /* an identity: compared, never followed */
+    g_pActiveMusicConfig->sequenceBase = in_Sequence;
     channelMask = in_Sequence->ChannelEnableMask;
     if (g_pSavedMousicConfig != NULL) {
         mask = vs_audio_seqAssignedVoiceMask(
@@ -2634,9 +2400,9 @@ void Sound_LoadAkaoSequence(FAkaoSequence* in_Sequence)
     pConfig->PendingKeyOffMask = 0;
     if (g_Sound_Cutscene_StreamState.ControlFlags & 1) {
         pConfig->ActiveChannelMask = 0;
-        pConfig->unk1C |= channelMask;
+        pConfig->pausedChannels |= channelMask;
     } else {
-        pConfig->unk1C = 0;
+        pConfig->pausedChannels = 0;
         pConfig->ActiveChannelMask |= channelMask;
     }
 
@@ -2644,14 +2410,14 @@ void Sound_LoadAkaoSequence(FAkaoSequence* in_Sequence)
     g_pActiveMusicConfig->AllocatedVoiceMask = pSequence->AllocatedVoiceMask;
     g_pActiveMusicConfig->StatusFlags &= ~0x61;
     g_pActiveMusicConfig->StatusFlags |=
-        pSequence->unk14 == D_80036770.unk4 ? 0x40 : 0x20;
+        pSequence->sampleBankId == vs_audio_musicBankIds.alternate ? 0x40 : 0x20;
     pRegion = (char*)pSequence + (pSequence->PatchRegionOffset + 0x30);
     g_pActiveMusicConfig->SequencePatchTable = pSequence->PatchRegionOffset != 0 ? (FAkaoSequence*)pRegion : NULL;
     pRegion = (char*)pSequence + (pSequence->KeymapRegionOffset + 0x34);
     g_pActiveMusicConfig->KeymapTable = pSequence->KeymapRegionOffset != 0 ? (u_short*)pRegion : NULL;
     g_pActiveMusicConfig->SomeIndexRelatedToSpuVoiceInfo = 0;
-    g_pActiveMusicConfig->unk2C = pSequence->unk38;
-    g_pActiveMusicConfig->unk30 = pSequence->unk3C;
+    g_pActiveMusicConfig->resumeKeyOnMask = pSequence->resumeKeyOnMask;
+    g_pActiveMusicConfig->pushReleaseMask = pSequence->pushReleaseMask;
 
     mask = 1;
     i = 0;
@@ -2664,7 +2430,7 @@ void Sound_LoadAkaoSequence(FAkaoSequence* in_Sequence)
             pChannel->Length2 = 2;
             pChannel->VolumeBalance = 0x7F00;
             pChannel->Volume = 0x3FFF0000;
-            pChannel->unkDC = 0x4000;
+            pChannel->VolumeMod = 0x4000;
             pChannel->FineTune = 0;
             pChannel->Transpose = 0;
             pChannel->PortamentoSteps = 0;
@@ -2712,11 +2478,11 @@ void Sound_LoadAkaoSequence(FAkaoSequence* in_Sequence)
     }
 
     g_pActiveMusicConfig->Tempo = 0xFFFF0000;
-    g_pActiveMusicConfig->unk28 = 1;
+    g_pActiveMusicConfig->tickAccumulator = 1;
     g_pActiveMusicConfig->TempoSlideLength = 0;
     g_pActiveMusicConfig->RevDepth = 0;
     g_pActiveMusicConfig->ReverbDepthSlideLength = 0;
-    g_pActiveMusicConfig->unk5C = 0;
+    g_pActiveMusicConfig->reverbDepthSlideStep = 0;
     g_pActiveMusicConfig->TimerLowerCurrent = 0;
     g_pActiveMusicConfig->TimerLower = 0;
     g_pActiveMusicConfig->TimerUpperCurrent = 0;
@@ -2778,7 +2544,7 @@ void Sound_EvictSfxVoice(__UINTPTR_TYPE__ in_SfxId, int in_StopFlags)
 
     if (in_StopFlags & 0x0FFFFFFF) {
         for (i = 0; i < 12; i++, pChannel++, voiceBit <<= 1) {
-            if ((activeVoices & voiceBit) && (pChannel->unk28 & in_StopFlags)) {
+            if ((activeVoices & voiceBit) && (pChannel->effectTags & in_StopFlags)) {
                 if (pChannel->UpdateFlags & 0x100000) {
                     pChannel->UpdateFlags |= 0x200000;
                 } else {
@@ -2792,17 +2558,17 @@ void Sound_EvictSfxVoice(__UINTPTR_TYPE__ in_SfxId, int in_StopFlags)
         pChannel += in_SfxId;
         voiceBit <<= in_SfxId;
         if (activeVoices & voiceBit) {
-            Sound_EvictSfxVoice(pChannel->unk3C, 0);
+            Sound_EvictSfxVoice(pChannel->SfxKey, 0);
         }
         voiceBit <<= 1;
         pChannel++;
         if (activeVoices & voiceBit) {
-            Sound_EvictSfxVoice(pChannel->unk3C, 0);
+            Sound_EvictSfxVoice(pChannel->SfxKey, 0);
         }
         return;
     } else if (in_StopFlags & 0x40000000) {
         for (i = 0; i < 12; i++, pChannel++, voiceBit <<= 1) {
-            if (pChannel->unk28 != 0) {
+            if (pChannel->effectTags != 0) {
                 activeVoices &= ~voiceBit;
             }
         }
@@ -2810,14 +2576,14 @@ void Sound_EvictSfxVoice(__UINTPTR_TYPE__ in_SfxId, int in_StopFlags)
         voiceBit = 0x1000;
         maxPriority = 0;
         for (i = 0; i < 12; i++, pChannel++, voiceBit <<= 1) {
-            if ((activeVoices & voiceBit) && (maxPriority < (int)pChannel->unk58)) {
-                maxPriority = pChannel->unk58;
+            if ((activeVoices & voiceBit) && (maxPriority < (int)pChannel->Priority)) {
+                maxPriority = pChannel->Priority;
             }
         }
         pChannel = vs_audio_soundEffectsChannels;
         voiceBit = 0x1000;
         for (i = 0; i < 12; i++, pChannel++, voiceBit <<= 1) {
-            if ((activeVoices & voiceBit) && (maxPriority == pChannel->unk58)) {
+            if ((activeVoices & voiceBit) && (maxPriority == pChannel->Priority)) {
                 if (pChannel->UpdateFlags & 0x100000) {
                     pChannel->UpdateFlags |= 0x200000;
                 } else {
@@ -2831,7 +2597,7 @@ void Sound_EvictSfxVoice(__UINTPTR_TYPE__ in_SfxId, int in_StopFlags)
         for (i = 0; i < 12; i++, pChannel++, voiceBit <<= 1) {
             if (activeVoices & voiceBit) {
                 if ((int)in_SfxId == -1) {
-                    if (pChannel->unk3C > 0xFFFF) { /* the sounds started from a blob (their identity is its address) */
+                    if (pChannel->SfxKey > 0xFFFF) { /* the sounds started from a blob (their identity is its address) */
                         if (pChannel->UpdateFlags & 0x100000) {
                             pChannel->UpdateFlags |= 0x200000;
                         } else {
@@ -2841,7 +2607,7 @@ void Sound_EvictSfxVoice(__UINTPTR_TYPE__ in_SfxId, int in_StopFlags)
                         }
                     }
                 } else if ((int)in_SfxId == -2) {
-                    if (pChannel->unk28 == 0) {
+                    if (pChannel->effectTags == 0) {
                         if (pChannel->UpdateFlags & 0x100000) {
                             pChannel->UpdateFlags |= 0x200000;
                         } else {
@@ -2850,7 +2616,7 @@ void Sound_EvictSfxVoice(__UINTPTR_TYPE__ in_SfxId, int in_StopFlags)
                             pChannel->UpdateFlags = 0;
                         }
                     }
-                } else if (pChannel->unk3C == in_SfxId) {
+                } else if (pChannel->SfxKey == in_SfxId) {
                     if (pChannel->UpdateFlags & 0x100000) {
                         pChannel->UpdateFlags |= 0x200000;
                     } else {
@@ -2873,24 +2639,24 @@ void vs_audio_soundEffectsStartChannelProgram(FSoundChannel* in_Channel, FSoundC
     int volume;
     int voiceMask;
 
-    in_Channel->unk3C = in_CommandParams->Param1;
-    in_Channel->unk28 = in_CommandParams->Param2;
+    in_Channel->SfxKey = in_CommandParams->Param1;
+    in_Channel->effectTags = in_CommandParams->Param2;
     pan = (u_char)in_CommandParams->Param3 << 8;
-    in_Channel->unk6E = 0;
+    in_Channel->PanModStepsRemaining = 0;
     in_Channel->ChannelPan = 0x8000;
     in_Channel->ChannelPanSlideLength = 0;
-    in_Channel->unk6C = pan;
+    in_Channel->PanMod = pan;
     volume = ((u_short)in_CommandParams->Param4 & 0x7F) << 8;
     in_Channel->effectVolumeSlideLength = 0;
-    in_Channel->unkDC = volume;
+    in_Channel->VolumeMod = volume;
     voiceMask = 1 << in_CommandParams->ExtParam1;
     in_Channel->Length1 = 2;
-    in_Channel->unk38 = voiceMask;
+    in_Channel->effectVoiceMask = voiceMask;
     in_Channel->Length2 = 1;
     in_Channel->Type = 1;
-    in_Channel->unk58 = -2;
-    in_Channel->unk40 = 0;
-    in_Channel->unk86 = 0;
+    in_Channel->Priority = -2;
+    in_Channel->PitchMod = 0;
+    in_Channel->PitchModStepsRemaining = 0;
     vs_audio_seqResetSoundEffectChannel(in_Channel, in_ProgramCounter);
     g_Sound_VoiceChannelConfigs[in_Channel->VoiceParams.AssignedVoiceNumber] = NULL;
     SetVoiceAdsrReleaseRateAndMode(in_Channel->VoiceParams.AssignedVoiceNumber, 5, 3);
@@ -2909,7 +2675,7 @@ void vs_audio_soundEffectsStartChannelProgram(FSoundChannel* in_Channel, FSoundC
         in_Channel = vs_audio_soundEffectsChannels;
         for (i = 12; i != 0; i--, in_Channel++, in_VoiceBit <<= 1) {
             if ((g_Sound_VoiceSchedulerState.ActiveChannelMask & in_VoiceBit)
-                && !(in_Channel->unk28 & 0x02000000)) {
+                && !(in_Channel->effectTags & 0x02000000)) {
                 g_Sound_VoiceSchedulerState.ActiveChannelMask &= ~in_VoiceBit;
                 g_Sound_VoiceSchedulerState.unk_Flags_0x10 |= in_VoiceBit;
             }
@@ -3076,6 +2842,7 @@ void Sound_memswp32(void* in_A, void* in_B, u_int in_Size);
 
 void Sound_SetMusicSequence(FAkaoSequence* in_Sequence, int in_SwapWithSavedState)
 {
+    __PTRDIFF_TYPE__ shift; /* from the sequence the cursors were in to this one */
     int delta;
     u_int mask;
     u_int channelBit;
@@ -3093,28 +2860,28 @@ void Sound_SetMusicSequence(FAkaoSequence* in_Sequence, int in_SwapWithSavedStat
 
     g_pActiveMusicConfig->StatusFlags &= ~0x60;
     g_pActiveMusicConfig->StatusFlags |=
-        in_Sequence->unk14 == D_80036770.unk4 ? 0x40 : 0x20;
+        in_Sequence->sampleBankId == vs_audio_musicBankIds.alternate ? 0x40 : 0x20;
 
-    delta = (int)(__UINTPTR_TYPE__)in_Sequence - vs_audio_seqPrimaryMusicConfig.unk38;
-    g_pActiveMusicConfig->unk38 = (int)(__UINTPTR_TYPE__)in_Sequence; /* an identity: compared, never followed */
+    shift = (char*)in_Sequence - (char*)vs_audio_seqPrimaryMusicConfig.sequenceBase;
+    g_pActiveMusicConfig->sequenceBase = in_Sequence;
     g_pActiveMusicConfig->PendingKeyOnMask = 0;
     g_Sound_GlobalFlags.UpdateFlags |= 0x90;
     g_pActiveMusicConfig->SequencePatchTable = (FAkaoSequence*)((char*)g_pActiveMusicConfig->SequencePatchTable
-                         + delta);
+                         + shift);
     mask = g_pActiveMusicConfig->ActiveChannelMask;
-    g_pActiveMusicConfig->KeymapTable = (u_short*)((char*)g_pActiveMusicConfig->KeymapTable + delta);
+    g_pActiveMusicConfig->KeymapTable = (u_short*)((char*)g_pActiveMusicConfig->KeymapTable + shift);
     g_pActiveMusicConfig->PendingKeyOnMask = g_pActiveMusicConfig->ActiveNoteMask;
 
     pChannel = g_ActiveMusicChannels;
     for (count = 0x20, channelBit = 1; count != 0;
         count--, pChannel++, channelBit <<= 1) {
         if (mask & channelBit) {
-            (pChannel->ProgramCounter) += (delta);
-            (pChannel->Keymap) += (delta);
-            (pChannel->LoopStartPc[0]) += (delta);
-            (pChannel->LoopStartPc[1]) += (delta);
-            (pChannel->LoopStartPc[2]) += (delta);
-            (pChannel->LoopStartPc[3]) += (delta);
+            (pChannel->ProgramCounter) += (shift);
+            (pChannel->Keymap) += (shift);
+            (pChannel->LoopStartPc[0]) += (shift);
+            (pChannel->LoopStartPc[1]) += (shift);
+            (pChannel->LoopStartPc[2]) += (shift);
+            (pChannel->LoopStartPc[3]) += (shift);
             pChannel->Length1 += 2;
             pChannel->Length2 += 2;
             pChannel->VoiceParams.VoiceParamFlags |= 0x1FF93;
@@ -3142,7 +2909,7 @@ void Sound_SetMusicSequence(FAkaoSequence* in_Sequence, int in_SwapWithSavedStat
     g_Sound_GlobalFlags.UpdateFlags |= 0x100;
 
     if (in_SwapWithSavedState != 0) {
-        delta = pConfig->RevDepth + pConfig->unk5C * pConfig->ReverbDepthSlideLength;
+        delta = pConfig->RevDepth + pConfig->reverbDepthSlideStep * pConfig->ReverbDepthSlideLength;
         channelBit = 0x30;
         delta &= ~0xFFF;
         if (pConfig->ReverbDepthSlideLength != 0) {
@@ -3154,7 +2921,7 @@ void Sound_SetMusicSequence(FAkaoSequence* in_Sequence, int in_SwapWithSavedStat
         g_pActiveMusicConfig->RevDepth &= ~0xFFF;
         delta -= g_pActiveMusicConfig->RevDepth;
         if (delta != 0) {
-            g_pActiveMusicConfig->unk5C = delta / (int)channelBit;
+            g_pActiveMusicConfig->reverbDepthSlideStep = delta / (int)channelBit;
             g_pActiveMusicConfig->ReverbDepthSlideLength = channelBit;
         } else {
             g_pActiveMusicConfig->ReverbDepthSlideLength = 0;
@@ -3162,7 +2929,7 @@ void Sound_SetMusicSequence(FAkaoSequence* in_Sequence, int in_SwapWithSavedStat
     }
 
     if (g_Sound_Cutscene_StreamState.ControlFlags & 1) {
-        g_pActiveMusicConfig->unk1C = g_pActiveMusicConfig->ActiveChannelMask;
+        g_pActiveMusicConfig->pausedChannels = g_pActiveMusicConfig->ActiveChannelMask;
         g_pActiveMusicConfig->ActiveChannelMask = 0;
     }
 }
@@ -3176,9 +2943,9 @@ int vs_audio_samplesSoundEffectBankSlot(int flags)
     if (flags == 0) {
         return 0;
     }
-    if (flags == D_800377E0[1]) {
+    if (flags == vs_audio_samplesSoundEffectBankIds[1]) {
         var_v1 = 1;
-    } else if (flags == D_800377E0[2]) {
+    } else if (flags == vs_audio_samplesSoundEffectBankIds[2]) {
         var_v1 = 2;
     }
     return var_v1;
@@ -3221,7 +2988,7 @@ void Sound_Cmd_19_Unk(FSoundCommandParams* arg0)
     }
     Sound_LoadAkaoSequence((FAkaoSequence*)(arg0->Param1));
     g_pActiveMusicConfig->A_Volume = (arg0->ExtParam1 & 0x7F) << 0x10;
-    g_pActiveMusicConfig->unk68 = 0;
+    g_pActiveMusicConfig->masterVolumeSlideLength = 0;
     g_pActiveMusicConfig->MusicId = arg0->Param3;
     vs_audio_seqReleaseSavedVoiceConflicts();
     g_Sound_GlobalFlags.MixBehavior &= ~0x100;
@@ -3255,8 +3022,8 @@ void Sound_Cmd_1A_Unk(FSoundCommandParams* arg0)
         g_Sound_MasterFadeTimer.Step = (int)0xFF810000 / temp_a1;
     }
     g_pActiveMusicConfig->A_Volume = 0;
-    g_pActiveMusicConfig->unk68 = arg0->ExtParam1;
-    g_pActiveMusicConfig->unk64 = ((arg0->ExtParam2 & 0x7F) << 0x10) / arg0->ExtParam1;
+    g_pActiveMusicConfig->masterVolumeSlideLength = arg0->ExtParam1;
+    g_pActiveMusicConfig->masterVolumeStep = ((arg0->ExtParam2 & 0x7F) << 0x10) / arg0->ExtParam1;
     vs_audio_seqReleaseSavedVoiceConflicts();
 }
 
@@ -3366,14 +3133,14 @@ void Sound_Cmd_C0_unk(FSoundCommandParams* arg0)
         var_a0 = g_pActiveMusicConfig;
         var_a1 = g_ActiveMusicChannels;
         var_a0->A_Volume = (arg0->Param2 & 0x7F) << 0x10;
-        var_a0->unk68 = 0;
+        var_a0->masterVolumeSlideLength = 0;
         Sound_MarkActiveChannelsVolumeDirty(var_a0, var_a1);
     } else {
         var_a0 = g_pSavedMousicConfig;
         if ((var_a0 != NULL) && (temp_v1 != 0) && (temp_v1 == var_a0->MusicId)) {
             var_a1 = g_pSecondaryMusicChannels;
             var_a0->A_Volume = (arg0->Param2 & 0x7F) << 0x10;
-            var_a0->unk68 = 0;
+            var_a0->masterVolumeSlideLength = 0;
             Sound_MarkActiveChannelsVolumeDirty(var_a0, var_a1);
         }
     }
@@ -3400,8 +3167,8 @@ void Sound_Cmd_C1_unk(FSoundCommandParams* arg0)
         var_v1 = (int)(var_v1 - var_a0->A_Volume);
         var_v1 = var_v1 / var_a2;
         var_a1 = g_ActiveMusicChannels;
-        var_a0->unk68 = var_a2;
-        var_a0->unk64 = var_v1;
+        var_a0->masterVolumeSlideLength = var_a2;
+        var_a0->masterVolumeStep = var_v1;
         Sound_MarkActiveChannelsVolumeDirty(var_a0, var_a1);
     } else {
         var_a0 = g_pSavedMousicConfig;
@@ -3409,8 +3176,8 @@ void Sound_Cmd_C1_unk(FSoundCommandParams* arg0)
             var_v1 = (int)(var_v1 - var_a0->A_Volume);
             var_v1 = var_v1 / var_a2;
             var_a1 = g_pSecondaryMusicChannels;
-            var_a0->unk68 = var_a2;
-            var_a0->unk64 = var_v1;
+            var_a0->masterVolumeSlideLength = var_a2;
+            var_a0->masterVolumeStep = var_v1;
             Sound_MarkActiveChannelsVolumeDirty(var_a0, var_a1);
         }
     }
@@ -3443,8 +3210,8 @@ void Sound_Cmd_C2_unk(FSoundCommandParams* arg0)
     }
     temp_v1_2 = (arg0->Param3 & 0x7F) << 0x10;
     var_a0->A_Volume = temp_v1_2;
-    var_a0->unk64 = (int)(((arg0->Param4 & 0x7F) << 0x10) - temp_v1_2) / var_a2;
-    var_a0->unk68 = var_a2;
+    var_a0->masterVolumeStep = (int)(((arg0->Param4 & 0x7F) << 0x10) - temp_v1_2) / var_a2;
+    var_a0->masterVolumeSlideLength = var_a2;
     Sound_MarkActiveChannelsVolumeDirty(var_a0, var_a1);
 }
 
@@ -3491,16 +3258,16 @@ void Sound_Cmd_A0_unk(FSoundCommandParams* arg0)
 
     if (arg0->Param2 != 0) {
         for (i = 0; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-            if ((mask & var_a3) && (var_a1->unk28 & arg0->Param2)) {
-                var_a1->unkDC = (arg0->Param3 & 0x7F) << 8;
+            if ((mask & var_a3) && (var_a1->effectTags & arg0->Param2)) {
+                var_a1->VolumeMod = (arg0->Param3 & 0x7F) << 8;
                 var_a1->effectVolumeSlideLength = 0;
                 var_a1->VoiceParams.VoiceParamFlags |= 3;
             }
         }
     } else {
         for (i = 0; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-            if ((mask & var_a3) && (var_a1->unk3C == arg0->Param1)) {
-                var_a1->unkDC = (arg0->Param3 & 0x7F) << 8;
+            if ((mask & var_a3) && (var_a1->SfxKey == arg0->Param1)) {
+                var_a1->VolumeMod = (arg0->Param3 & 0x7F) << 8;
                 var_a1->effectVolumeSlideLength = 0;
                 var_a1->VoiceParams.VoiceParamFlags |= 3;
             }
@@ -3517,17 +3284,17 @@ void Sound_Cmd_A1_unk(FSoundCommandParams* arg0)
 
     if (arg0->Param2 != 0) {
         for (i = 0; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-            if ((mask & var_t0) && (var_a2->unk28 & arg0->Param2)) {
+            if ((mask & var_t0) && (var_a2->effectTags & arg0->Param2)) {
                 short v = arg0->Param3 != 0 ? arg0->Param3 : 1;
-                var_a2->effectVolumeSlideStep = (short)(((arg0->Param4 & 0x7F) << 8) - var_a2->unkDC) / v;
+                var_a2->effectVolumeSlideStep = (short)(((arg0->Param4 & 0x7F) << 8) - var_a2->VolumeMod) / v;
                 var_a2->effectVolumeSlideLength = v;
             }
         }
     } else {
         for (i = 0; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-            if ((mask & var_t0) && (var_a2->unk3C == arg0->Param1)) {
+            if ((mask & var_t0) && (var_a2->SfxKey == arg0->Param1)) {
                 short v = arg0->Param3 != 0 ? arg0->Param3 : 1;
-                var_a2->effectVolumeSlideStep = (short)(((arg0->Param4 & 0x7F) << 8) - var_a2->unkDC) / v;
+                var_a2->effectVolumeSlideStep = (short)(((arg0->Param4 & 0x7F) << 8) - var_a2->VolumeMod) / v;
                 var_a2->effectVolumeSlideLength = v;
             }
         }
@@ -3542,8 +3309,8 @@ void Sound_Cmd_A8_unk(FSoundCommandParams* arg0)
     FSoundChannel* var_a1;
 
     for (i = 0, var_a1 = vs_audio_soundEffectsChannels; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-        if ((mask & var_a3) && !(var_a1->unk28 & 0x02000000)) {
-            var_a1->unkDC = (arg0->Param1 & 0x7F) << 8;
+        if ((mask & var_a3) && !(var_a1->effectTags & 0x02000000)) {
+            var_a1->VolumeMod = (arg0->Param1 & 0x7F) << 8;
             var_a1->effectVolumeSlideLength = 0;
             var_a1->VoiceParams.VoiceParamFlags |= 3;
         }
@@ -3559,13 +3326,13 @@ void Sound_Cmd_A9_unk(FSoundCommandParams* arg0)
     FSoundChannel* var_a2;
 
     for (i = 0, var_a2 = vs_audio_soundEffectsChannels; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-        if ((mask & var_t0) && !(var_a2->unk28 & 0x02000000)) {
+        if ((mask & var_t0) && !(var_a2->effectTags & 0x02000000)) {
             var_a1 = 1;
             if (arg0->Param1 != 0) {
                 var_a1 = arg0->Param1;
             }
             var_a2->effectVolumeSlideStep =
-                ((short)(((arg0->Param2 & 0x7F) << 8) - var_a2->unkDC) / var_a1);
+                ((short)(((arg0->Param2 & 0x7F) << 8) - var_a2->VolumeMod) / var_a1);
             var_a2->effectVolumeSlideLength = var_a1;
         }
     }
@@ -3580,17 +3347,17 @@ void Sound_Cmd_A2_unk(FSoundCommandParams* arg0)
 
     if (arg0->Param2 != 0) {
         for (i = 0; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-            if ((mask & var_a3) && (var_a1->unk28 & arg0->Param2)) {
-                var_a1->unk6C = ((char)arg0->Param3) << 8;
-                var_a1->unk6E = 0;
+            if ((mask & var_a3) && (var_a1->effectTags & arg0->Param2)) {
+                var_a1->PanMod = ((char)arg0->Param3) << 8;
+                var_a1->PanModStepsRemaining = 0;
                 var_a1->VoiceParams.VoiceParamFlags |= 3;
             }
         }
     } else {
         for (i = 0; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-            if ((mask & var_a3) && (var_a1->unk3C == arg0->Param1)) {
-                var_a1->unk6C = ((char)arg0->Param3) << 8;
-                var_a1->unk6E = 0;
+            if ((mask & var_a3) && (var_a1->SfxKey == arg0->Param1)) {
+                var_a1->PanMod = ((char)arg0->Param3) << 8;
+                var_a1->PanModStepsRemaining = 0;
                 var_a1->VoiceParams.VoiceParamFlags |= 3;
             }
         }
@@ -3606,18 +3373,18 @@ void Sound_Cmd_A3_unk(FSoundCommandParams* arg0)
 
     if (arg0->Param2 != 0) {
         for (i = 0; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-            if ((mask & var_t0) && (var_a2->unk28 & arg0->Param2)) {
+            if ((mask & var_t0) && (var_a2->effectTags & arg0->Param2)) {
                 short v = arg0->Param3 != 0 ? arg0->Param3 : 1;
-                var_a2->effectPanSlideStep = (short)((((char)arg0->Param4) << 8) - var_a2->unk6C) / v;
-                var_a2->unk6E = v;
+                var_a2->effectPanSlideStep = (short)((((char)arg0->Param4) << 8) - var_a2->PanMod) / v;
+                var_a2->PanModStepsRemaining = v;
             }
         }
     } else {
         for (i = 0; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-            if ((mask & var_t0) && (var_a2->unk3C == arg0->Param1)) {
+            if ((mask & var_t0) && (var_a2->SfxKey == arg0->Param1)) {
                 short v = arg0->Param3 != 0 ? arg0->Param3 : 1;
-                var_a2->effectPanSlideStep = (short)((((char)arg0->Param4) << 8) - var_a2->unk6C) / v;
-                var_a2->unk6E = v;
+                var_a2->effectPanSlideStep = (short)((((char)arg0->Param4) << 8) - var_a2->PanMod) / v;
+                var_a2->PanModStepsRemaining = v;
             }
         }
     }
@@ -3631,9 +3398,9 @@ void Sound_Cmd_AA_unk(FSoundCommandParams* arg0)
     FSoundChannel* var_a1;
 
     for (i = 0, var_a1 = vs_audio_soundEffectsChannels; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-        if ((mask & var_a3) && !(var_a1->unk28 & 0x02000000)) {
-            var_a1->unk6C = ((char)arg0->Param1) << 8;
-            var_a1->unk6E = 0;
+        if ((mask & var_a3) && !(var_a1->effectTags & 0x02000000)) {
+            var_a1->PanMod = ((char)arg0->Param1) << 8;
+            var_a1->PanModStepsRemaining = 0;
             var_a1->VoiceParams.VoiceParamFlags |= 3;
         }
     }
@@ -3648,13 +3415,13 @@ void Sound_Cmd_AB_unk(FSoundCommandParams* arg0)
     FSoundChannel* var_a2;
 
     for (i = 0, var_a2 = vs_audio_soundEffectsChannels; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-        if ((mask & var_t0) && !(var_a2->unk28 & 0x02000000)) {
+        if ((mask & var_t0) && !(var_a2->effectTags & 0x02000000)) {
             var_a1 = 1;
             if (arg0->Param1 != 0) {
                 var_a1 = arg0->Param1;
             }
-            var_a2->effectPanSlideStep = (short)((((char)arg0->Param2) << 8) - var_a2->unk6C) / var_a1;
-            var_a2->unk6E = var_a1;
+            var_a2->effectPanSlideStep = (short)((((char)arg0->Param2) << 8) - var_a2->PanMod) / var_a1;
+            var_a2->PanModStepsRemaining = var_a1;
         }
     }
 }
@@ -3668,17 +3435,17 @@ void Sound_Cmd_A4_unk(FSoundCommandParams* arg0)
 
     if (arg0->Param2 != 0) {
         for (i = 0; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-            if ((mask & var_a3) && (var_a1->unk28 & arg0->Param2)) {
-                var_a1->unk40 = ((char)arg0->Param3) << 8;
-                var_a1->unk86 = 0;
+            if ((mask & var_a3) && (var_a1->effectTags & arg0->Param2)) {
+                var_a1->PitchMod = ((char)arg0->Param3) << 8;
+                var_a1->PitchModStepsRemaining = 0;
                 var_a1->VoiceParams.VoiceParamFlags |= 16;
             }
         }
     } else {
         for (i = 0; i < 12; ++i, ++var_a1, var_a3 *= 2) {
-            if ((mask & var_a3) && (var_a1->unk3C == arg0->Param1)) {
-                var_a1->unk40 = ((char)arg0->Param3) << 8;
-                var_a1->unk86 = 0;
+            if ((mask & var_a3) && (var_a1->SfxKey == arg0->Param1)) {
+                var_a1->PitchMod = ((char)arg0->Param3) << 8;
+                var_a1->PitchModStepsRemaining = 0;
                 var_a1->VoiceParams.VoiceParamFlags |= 16;
             }
         }
@@ -3694,20 +3461,20 @@ void Sound_Cmd_A5_unk(FSoundCommandParams* arg0)
 
     if (arg0->Param2 != 0) {
         for (i = 0; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-            if ((mask & var_t0) && (var_a2->unk28 & arg0->Param2)) {
+            if ((mask & var_t0) && (var_a2->effectTags & arg0->Param2)) {
                 short v = arg0->Param3 != 0 ? arg0->Param3 : 1;
-                var_a2->unk44 =
-                    (short)((short)((((char)arg0->Param4) << 8) - var_a2->unk40) / v);
-                var_a2->unk86 = v;
+                var_a2->PitchModStep =
+                    (short)((short)((((char)arg0->Param4) << 8) - var_a2->PitchMod) / v);
+                var_a2->PitchModStepsRemaining = v;
             }
         }
     } else {
         for (i = 0; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-            if ((mask & var_t0) && (var_a2->unk3C == arg0->Param1)) {
+            if ((mask & var_t0) && (var_a2->SfxKey == arg0->Param1)) {
                 short v = arg0->Param3 != 0 ? arg0->Param3 : 1;
-                var_a2->unk44 =
-                    (short)((short)((((char)arg0->Param4) << 8) - var_a2->unk40) / v);
-                var_a2->unk86 = v;
+                var_a2->PitchModStep =
+                    (short)((short)((((char)arg0->Param4) << 8) - var_a2->PitchMod) / v);
+                var_a2->PitchModStepsRemaining = v;
             }
         }
     }
@@ -3718,9 +3485,9 @@ void Sound_Cmd_AC_unk(FSoundCommandParams* arg0)
     int i;
     FSoundChannel* var_a1 = vs_audio_soundEffectsChannels;
     for (i = 12; i != 0; --i, ++var_a1) {
-        if (!(var_a1->unk28 & 0x02000000)) {
-            var_a1->unk40 = (char)arg0->Param1 << 8;
-            var_a1->unk86 = 0;
+        if (!(var_a1->effectTags & 0x02000000)) {
+            var_a1->PitchMod = (char)arg0->Param1 << 8;
+            var_a1->PitchModStepsRemaining = 0;
             var_a1->VoiceParams.VoiceParamFlags |= 0x10;
         }
     }
@@ -3735,25 +3502,25 @@ void Sound_Cmd_AD_unk(FSoundCommandParams* arg0)
     FSoundChannel* var_a2;
 
     for (i = 0, var_a2 = vs_audio_soundEffectsChannels; i < 12; ++i, ++var_a2, var_t0 *= 2) {
-        if ((mask & var_t0) && !(var_a2->unk28 & 0x02000000)) {
+        if ((mask & var_t0) && !(var_a2->effectTags & 0x02000000)) {
             var_a1 = 1;
             if (arg0->Param1 != 0) {
                 var_a1 = arg0->Param1;
             }
-            var_a2->unk44 =
-                (short)((short)((((char)arg0->Param2) << 8) - var_a2->unk40) / var_a1);
-            var_a2->unk86 = var_a1;
+            var_a2->PitchModStep =
+                (short)((short)((((char)arg0->Param2) << 8) - var_a2->PitchMod) / var_a1);
+            var_a2->PitchModStepsRemaining = var_a1;
         }
     }
 }
 
-void func_8001833C(signed char* arg0)
+void vs_Sound_Cmd_D0_SetTempoScale(signed char* arg0)
 {
     g_Sound_TempoMultiplier = *arg0 << 0x10;
     vs_audio_mixerTempoScaleSlideLength = 0;
 }
 
-void func_80018358(FSoundCommandParams* arg0)
+void vs_Sound_Cmd_D1_FadeTempoScale(FSoundCommandParams* arg0)
 {
     int temp_v0 = arg0->Param1;
     int var_a1 = 1;
@@ -3764,7 +3531,7 @@ void func_80018358(FSoundCommandParams* arg0)
     vs_audio_mixerTempoScaleSlideLength = var_a1;
 }
 
-void func_800183C0(FSoundCommandParams* arg0)
+void vs_Sound_Cmd_D2_FadeTempoScaleFrom(FSoundCommandParams* arg0)
 {
     int var_a1;
 
@@ -3823,7 +3590,7 @@ void vs_audio_mixerStopMusicAndCancelReplacement(void)
     }
 
     g_pActiveMusicConfig->StatusFlags &= 0xFFFEFFFF;
-    D_80037788.PendingSequence = 0;
+    vs_audio_seqPendingMusicData.PendingSequence = 0;
 }
 
 void Sound_Cmd_11_StopAllMusic(FSoundCommandParams* in_Params)
@@ -3849,7 +3616,7 @@ void vs_audio_mixerStopWorldSoundEffects(void)
     var_s1 = 0x1000;
     for (i = 0; i < 12; ++i, ++var_s2, var_s1 *= 2) {
         if ((g_Sound_VoiceSchedulerState.ActiveChannelMask & var_s1)
-            && !(var_s2->unk28 & 0x02000000)) {
+            && !(var_s2->effectTags & 0x02000000)) {
             g_Sound_VoiceSchedulerState.KeyOffFlags |= var_s1;
             Sound_ClearVoiceFromSchedulerState(var_s2, var_s1);
             var_s2->UpdateFlags = 0;
@@ -3860,7 +3627,7 @@ void vs_audio_mixerStopWorldSoundEffects(void)
 
 void Sound_Cmd_80_unk(FSoundCommandParams* in_Params __attribute__((unused)))
 {
-    D_80039AFC = 1;
+    vs_audio_driverMixBehavior = 1;
     Sound_MarkActiveChannelsVolumeDirty(g_pActiveMusicConfig, g_ActiveMusicChannels);
     if (g_pSavedMousicConfig != NULL) {
         Sound_MarkActiveChannelsVolumeDirty(
@@ -3871,7 +3638,7 @@ void Sound_Cmd_80_unk(FSoundCommandParams* in_Params __attribute__((unused)))
 
 void Sound_Cmd_81_unk(FSoundCommandParams* in_Params __attribute__((unused)))
 {
-    D_80039AFC = 2;
+    vs_audio_driverMixBehavior = 2;
     Sound_MarkActiveChannelsVolumeDirty(g_pActiveMusicConfig, g_ActiveMusicChannels);
     if (g_pSavedMousicConfig != NULL) {
         Sound_MarkActiveChannelsVolumeDirty(
@@ -3925,16 +3692,16 @@ void Sound_Cmd_9B_unk(FSoundCommandParams* arg0 __attribute__((unused)))
         }
         temp_v1 = g_pActiveMusicConfig->ActiveChannelMask;
         g_pActiveMusicConfig->ActiveChannelMask = 0;
-        g_pActiveMusicConfig->unk1C = temp_v1;
+        g_pActiveMusicConfig->pausedChannels = temp_v1;
     }
     g_Sound_Cutscene_StreamState.ControlFlags |= 1;
 }
 
 void Sound_Cmd_9A_unk(FSoundCommandParams* in_Params __attribute__((unused)))
 {
-    if (g_pActiveMusicConfig->unk1C != 0) {
+    if (g_pActiveMusicConfig->pausedChannels != 0) {
         FSoundChannel* c = g_ActiveMusicChannels;
-        int var_a2 = g_pActiveMusicConfig->unk1C;
+        int var_a2 = g_pActiveMusicConfig->pausedChannels;
         int var_a1 = 1;
         u_int temp_v1;
         do {
@@ -3946,8 +3713,8 @@ void Sound_Cmd_9A_unk(FSoundCommandParams* in_Params __attribute__((unused)))
             ++c;
         } while (var_a2 != 0);
 
-        temp_v1 = g_pActiveMusicConfig->unk1C;
-        g_pActiveMusicConfig->unk1C = 0;
+        temp_v1 = g_pActiveMusicConfig->pausedChannels;
+        g_pActiveMusicConfig->pausedChannels = 0;
         g_pActiveMusicConfig->ActiveChannelMask = temp_v1;
         g_Sound_GlobalFlags.UpdateFlags |= 0x100;
     }
@@ -3968,7 +3735,7 @@ void Sound_Cmd_9D_unk(FSoundCommandParams* in_Params __attribute__((unused)))
         var_s0 = 0x1000;
 
         for (i = 0; i < 12; ++i, ++var_a0, var_s0 *= 2) {
-            if ((var_s1 & var_s0) && (var_a0->unk28 & 0x02000000)) {
+            if ((var_s1 & var_s0) && (var_a0->effectTags & 0x02000000)) {
                 var_s1 &= ~var_s0;
             }
         }
@@ -3995,10 +3762,10 @@ void Sound_Cmd_9D_unk(FSoundCommandParams* in_Params __attribute__((unused)))
 
 void Sound_Cmd_9C_unk(FSoundCommandParams* in_Params __attribute__((unused)))
 {
-    if (D_800378A0 != 0) {
+    if (vs_audio_mixerPausedSoundEffectVoices != 0) {
         u_int temp_a2;
         FSoundChannel* c = vs_audio_soundEffectsChannels;
-        int var_a2 = D_800378A0;
+        int var_a2 = vs_audio_mixerPausedSoundEffectVoices;
         int var_a1 = 0x1000;
 
         do {
@@ -4060,14 +3827,14 @@ u_int vs_audio_mixerDispatchCommand(u_int in_Command)
     result = 0;
     DisableEvent(_soundEvent);
     in_Command &= 0xFF;
-    pParams = &D_80037790;
+    pParams = &vs_g_Sound_CommandContext;
 
     switch (in_Command) {
     case 0x10:
     case 0x12:
     case 0x19:
     case 0x1A:
-        pSequence = (AkaoSeqHeader*)vs_audio_driverCommandArguments.unk0;
+        pSequence = (AkaoSeqHeader*)vs_audio_driverCommandArguments.param1;
         if (*(int*)pSequence->magic == AKAO_MAGIC) {
             g_Sound_GlobalFlags.ControlLatches &= ~0x7700;
             if ((g_pActiveMusicConfig->MusicId != pSequence->id)
@@ -4078,18 +3845,18 @@ u_int vs_audio_mixerDispatchCommand(u_int in_Command)
                 pParams->Param3 = pSequence->id;
                 switch (in_Command) {
                 case 0x12:
-                    pParams->Param4 = vs_audio_driverCommandArguments.unk4;
+                    pParams->Param4 = vs_audio_driverCommandArguments.param2;
                     break;
                 case 0x19:
-                    pParams->ExtParam1 = vs_audio_driverCommandArguments.unk4;
+                    pParams->ExtParam1 = vs_audio_driverCommandArguments.param2;
                     break;
                 case 0x1A:
-                    fadeLength = vs_audio_driverCommandArguments.unk4;
+                    fadeLength = vs_audio_driverCommandArguments.param2;
                     if (fadeLength == 0) {
                         fadeLength = 1;
                     }
                     pParams->ExtParam1 = fadeLength;
-                    pParams->ExtParam2 = vs_audio_driverCommandArguments.unk8;
+                    pParams->ExtParam2 = vs_audio_driverCommandArguments.param3;
                     break;
                 }
                 result = pSequence->id;
@@ -4105,14 +3872,14 @@ u_int vs_audio_mixerDispatchCommand(u_int in_Command)
     case 0x14: {
         void* pData;
 
-        if (Sound_IsNotAkaoFile(vs_audio_driverCommandArguments.unk0) != 0) {
+        if (Sound_IsNotAkaoFile(vs_audio_driverCommandArguments.param1) != 0) {
             result = -1;
             break;
         }
-        pData = vs_audio_driverCommandArguments.unk0;
+        pData = vs_audio_driverCommandArguments.param1;
         g_pActiveMusicConfig->StatusFlags |= 0x10000;
-        D_80037788.PendingSequence = (__UINTPTR_TYPE__)pData;
-        result = ((AkaoSeqHeader*)vs_audio_driverCommandArguments.unk0)->id;
+        vs_audio_seqPendingMusicData.PendingSequence = (__UINTPTR_TYPE__)pData;
+        result = ((AkaoSeqHeader*)vs_audio_driverCommandArguments.param1)->id;
         break;
     }
     case 0x17:
@@ -4126,20 +3893,20 @@ u_int vs_audio_mixerDispatchCommand(u_int in_Command)
         in_Command = 0;
         break;
     case 0xD8:
-        pParams->Param1 = vs_audio_driverCommandArguments.unk0;
+        pParams->Param1 = vs_audio_driverCommandArguments.param1;
         vs_audio_mixerCommandHandlers[0xD0](pParams);
         in_Command = 0xD4;
         break;
     case 0xD9:
-        pParams->Param1 = vs_audio_driverCommandArguments.unk0;
-        pParams->Param2 = vs_audio_driverCommandArguments.unk4;
+        pParams->Param1 = vs_audio_driverCommandArguments.param1;
+        pParams->Param2 = vs_audio_driverCommandArguments.param2;
         vs_audio_mixerCommandHandlers[0xD1](pParams);
         in_Command = 0xD5;
         break;
     case 0xDA:
-        pParams->Param1 = vs_audio_driverCommandArguments.unk0;
-        pParams->Param2 = vs_audio_driverCommandArguments.unk4;
-        pParams->Param3 = vs_audio_driverCommandArguments.unk8;
+        pParams->Param1 = vs_audio_driverCommandArguments.param1;
+        pParams->Param2 = vs_audio_driverCommandArguments.param2;
+        pParams->Param3 = vs_audio_driverCommandArguments.param3;
         vs_audio_mixerCommandHandlers[0xD2](pParams);
         in_Command = 0xD6;
         break;
@@ -4154,10 +3921,10 @@ u_int vs_audio_mixerDispatchCommand(u_int in_Command)
         in_Command = 0x9E;
         break;
     default:
-        pParams->Param1 = vs_audio_driverCommandArguments.unk0;
-        pParams->Param2 = vs_audio_driverCommandArguments.unk4;
-        pParams->Param3 = vs_audio_driverCommandArguments.unk8;
-        pParams->Param4 = vs_audio_driverCommandArguments.unkC;
+        pParams->Param1 = vs_audio_driverCommandArguments.param1;
+        pParams->Param2 = vs_audio_driverCommandArguments.param2;
+        pParams->Param3 = vs_audio_driverCommandArguments.param3;
+        pParams->Param4 = vs_audio_driverCommandArguments.param4;
         pParams->ExtParam1 = vs_audio_driverCommandArguments.extParam1;
         pParams->ExtParam2 = vs_audio_driverCommandArguments.extParam2;
         break;
@@ -4253,7 +4020,7 @@ void vs_audio_seqUpdateGlobalSlides(void)
         temp_s1 = g_Sound_Cutscene_StreamState.Volume
                 + g_Sound_Cutscene_StreamState.VolFadeStepSize;
         if ((temp_s1 & 0xFF00) != (g_Sound_Cutscene_StreamState.Volume & 0xFF00)) {
-            if (D_80039AFC & 2) {
+            if (vs_audio_driverMixBehavior & 2) {
                 int temp_s0 = (g_Sound_Cutscene_StreamState.Volume * vs_audio_mixerCenterPanGain) >> 0x10;
                 SetVoiceVolume(
                     g_Sound_Cutscene_StreamState.VoiceIndex, temp_s0, temp_s0, 0);
@@ -4285,9 +4052,9 @@ void vs_audio_seqUpdateGlobalSlides(void)
         g_Sound_MasterPitchScaleQ16_16 = temp_s1;
     }
     if ((g_pActiveMusicConfig->ActiveChannelMask != 0)
-        && (g_pActiveMusicConfig->unk68 != 0)) {
-        --g_pActiveMusicConfig->unk68;
-        temp_s1 = g_pActiveMusicConfig->A_Volume + g_pActiveMusicConfig->unk64;
+        && (g_pActiveMusicConfig->masterVolumeSlideLength != 0)) {
+        --g_pActiveMusicConfig->masterVolumeSlideLength;
+        temp_s1 = g_pActiveMusicConfig->A_Volume + g_pActiveMusicConfig->masterVolumeStep;
         if ((temp_s1 & 0x7F0000) != (g_pActiveMusicConfig->A_Volume & 0x7F0000)) {
             Sound_MarkActiveChannelsVolumeDirty(
                 g_pActiveMusicConfig, g_ActiveMusicChannels);
@@ -4295,9 +4062,9 @@ void vs_audio_seqUpdateGlobalSlides(void)
         g_pActiveMusicConfig->A_Volume = temp_s1;
     }
     if ((g_pSavedMousicConfig != NULL) && (SAVED_MUSIC_CONFIG->ActiveChannelMask != 0)) {
-        if (SAVED_MUSIC_CONFIG->unk68 != 0) {
-            --SAVED_MUSIC_CONFIG->unk68;
-            temp_s1 = SAVED_MUSIC_CONFIG->A_Volume + SAVED_MUSIC_CONFIG->unk64;
+        if (SAVED_MUSIC_CONFIG->masterVolumeSlideLength != 0) {
+            --SAVED_MUSIC_CONFIG->masterVolumeSlideLength;
+            temp_s1 = SAVED_MUSIC_CONFIG->A_Volume + SAVED_MUSIC_CONFIG->masterVolumeStep;
             if ((temp_s1 & 0x7F0000) != (SAVED_MUSIC_CONFIG->A_Volume & 0x7F0000)) {
                 Sound_MarkActiveChannelsVolumeDirty(
                     g_pSavedMousicConfig, g_pSecondaryMusicChannels);
@@ -4317,43 +4084,43 @@ void vs_audio_seqUpdateGlobalSlides(void)
 
             if (var_a1_2->effectVolumeSlideLength != 0) {
                 --var_a1_2->effectVolumeSlideLength;
-                temp_s1 = var_a1_2->unkDC + var_a1_2->effectVolumeSlideStep;
-                if ((temp_s1 & 0xFF00) != (var_a1_2->unkDC & 0xFF00)) {
+                temp_s1 = var_a1_2->VolumeMod + var_a1_2->effectVolumeSlideStep;
+                if ((temp_s1 & 0xFF00) != (var_a1_2->VolumeMod & 0xFF00)) {
                     var_a1_2->VoiceParams.VoiceParamFlags |= 3;
                 }
-                var_a1_2->unkDC = temp_s1;
+                var_a1_2->VolumeMod = temp_s1;
             }
 
-            if (var_a1_2->unk6E != 0) {
-                --var_a1_2->unk6E;
-                temp_s1 = var_a1_2->unk6C + var_a1_2->effectPanSlideStep;
-                if ((temp_s1 & 0xFF00) != (var_a1_2->unk6C & 0xFF00)) {
+            if (var_a1_2->PanModStepsRemaining != 0) {
+                --var_a1_2->PanModStepsRemaining;
+                temp_s1 = var_a1_2->PanMod + var_a1_2->effectPanSlideStep;
+                if ((temp_s1 & 0xFF00) != (var_a1_2->PanMod & 0xFF00)) {
                     var_a1_2->VoiceParams.VoiceParamFlags |= 3;
                 }
-                var_a1_2->unk6C = temp_s1;
+                var_a1_2->PanMod = temp_s1;
             }
 
-            if (var_a1_2->unk86 != 0) {
-                --var_a1_2->unk86;
-                temp_s1 = var_a1_2->unk40 + var_a1_2->unk44;
-                if ((temp_s1 & 0xFF00) != (var_a1_2->unk40 & 0xFF00)) {
+            if (var_a1_2->PitchModStepsRemaining != 0) {
+                --var_a1_2->PitchModStepsRemaining;
+                temp_s1 = var_a1_2->PitchMod + var_a1_2->PitchModStep;
+                if ((temp_s1 & 0xFF00) != (var_a1_2->PitchMod & 0xFF00)) {
                     var_a1_2->VoiceParams.VoiceParamFlags |= 0x10;
                 }
-                var_a1_2->unk40 = temp_s1;
+                var_a1_2->PitchMod = temp_s1;
             }
             var_a3 ^= var_a2;
         }
     }
 }
 
-void func_80019614(void)
+void vs_audio_seqAdvanceMusicTransition(void)
 {
     int temp_v1;
     if (g_Sound_GlobalFlags.ControlLatches & 0x6600) {
         temp_v1 = g_pActiveMusicConfig->TimerLowerCurrent
                 + (g_pActiveMusicConfig->TimerUpperCurrent << 0x10);
-        D_800378D4 = temp_v1;
-        if (D_800378D4 == 0) {
+        vs_audio_seqMusicTransitionTimer = temp_v1;
+        if (vs_audio_seqMusicTransitionTimer == 0) {
             if (g_Sound_GlobalFlags.ControlLatches & 0x100) {
                 if (g_Sound_GlobalFlags.ControlLatches & 0x4000) {
                     g_Sound_GlobalFlags.ControlLatches =
@@ -4364,8 +4131,8 @@ void func_80019614(void)
                     (g_Sound_GlobalFlags.ControlLatches & ~0x2100) | 0x1000;
                 g_pActiveMusicConfig->PendingKeyOffMask |=
                     g_pActiveMusicConfig->ActiveChannelMask
-                    & ~g_pActiveMusicConfig->unk30;
-                g_pActiveMusicConfig->ActiveNoteMask &= g_pActiveMusicConfig->unk30;
+                    & ~g_pActiveMusicConfig->pushReleaseMask;
+                g_pActiveMusicConfig->ActiveNoteMask &= g_pActiveMusicConfig->pushReleaseMask;
                 return;
             }
             if (g_Sound_GlobalFlags.ControlLatches & 0x400) {
@@ -4389,7 +4156,7 @@ int vs_audio_seqUpdateMusicSequence(FSoundChannel* arg0, int arg1)
     u_int var_s1;
 
     int var_a0 = (u_short)(g_pActiveMusicConfig->Tempo >> 16);
-    u_int tempoScale = D_80039AF2;
+    u_int tempoScale = vs_audio_seqTempoScale;
 
     if (tempoScale != 0) {
         if (tempoScale < 0x80) {
@@ -4399,10 +4166,10 @@ int vs_audio_seqUpdateMusicSequence(FSoundChannel* arg0, int arg1)
         }
     }
 
-    g_pActiveMusicConfig->unk28 += var_a0;
+    g_pActiveMusicConfig->tickAccumulator += var_a0;
 
-    if ((g_pActiveMusicConfig->unk28 & 0xFFFF0000) || (g_Sound_Cutscene_StreamState.ControlFlags & 4)) {
-        g_pActiveMusicConfig->unk28 = g_pActiveMusicConfig->unk28 & 0xFFFF;
+    if ((g_pActiveMusicConfig->tickAccumulator & 0xFFFF0000) || (g_Sound_Cutscene_StreamState.ControlFlags & 4)) {
+        g_pActiveMusicConfig->tickAccumulator = g_pActiveMusicConfig->tickAccumulator & 0xFFFF;
 
         do {
             var_s2 = arg0;
@@ -4432,7 +4199,7 @@ int vs_audio_seqUpdateMusicSequence(FSoundChannel* arg0, int arg1)
 
             if (g_pActiveMusicConfig->ReverbDepthSlideLength != 0) {
                 --g_pActiveMusicConfig->ReverbDepthSlideLength;
-                g_pActiveMusicConfig->RevDepth += g_pActiveMusicConfig->unk5C;
+                g_pActiveMusicConfig->RevDepth += g_pActiveMusicConfig->reverbDepthSlideStep;
                 g_Sound_GlobalFlags.UpdateFlags |= (arg1 == 0) ? 0x80 : 0;
             }
 
@@ -4463,7 +4230,7 @@ int vs_audio_seqUpdateMusicSequence(FSoundChannel* arg0, int arg1)
             }
 
             if (g_pActiveMusicConfig == &vs_audio_seqPrimaryMusicConfig) {
-                func_80019614();
+                vs_audio_seqAdvanceMusicTransition();
             }
         } while (arg1 == 0 && g_Music_LoopCounter != 0);
     }
@@ -4510,8 +4277,8 @@ psx_long vs_audio_seqTickPlayback(void)
     if (g_Sound_GlobalFlags.ControlLatches & 0x1100) {
         if (g_Sound_GlobalFlags.ControlLatches & 0x100) {
             if (g_Sound_GlobalFlags.ControlLatches & 0x6000) {
-                SAVED_MUSIC_CONFIG->PendingKeyOnMask &= SAVED_MUSIC_CONFIG->unk2C;
-                SAVED_MUSIC_CONFIG->ActiveNoteMask &= SAVED_MUSIC_CONFIG->unk2C;
+                SAVED_MUSIC_CONFIG->PendingKeyOnMask &= SAVED_MUSIC_CONFIG->resumeKeyOnMask;
+                SAVED_MUSIC_CONFIG->ActiveNoteMask &= SAVED_MUSIC_CONFIG->resumeKeyOnMask;
             } else {
                 SAVED_MUSIC_CONFIG->PendingKeyOnMask = 0;
                 SAVED_MUSIC_CONFIG->ActiveNoteMask = 0;
@@ -4520,19 +4287,19 @@ psx_long vs_audio_seqTickPlayback(void)
         } else {
             if (g_Sound_GlobalFlags.ControlLatches & 0x600) {
                 g_pActiveMusicConfig->PendingKeyOnMask &=
-                    g_pActiveMusicConfig->unk2C | g_pActiveMusicConfig->unk30;
+                    g_pActiveMusicConfig->resumeKeyOnMask | g_pActiveMusicConfig->pushReleaseMask;
                 g_pActiveMusicConfig->ActiveNoteMask &=
-                    g_pActiveMusicConfig->unk2C | g_pActiveMusicConfig->unk30;
+                    g_pActiveMusicConfig->resumeKeyOnMask | g_pActiveMusicConfig->pushReleaseMask;
             } else {
-                g_pActiveMusicConfig->PendingKeyOnMask &= g_pActiveMusicConfig->unk30;
-                g_pActiveMusicConfig->ActiveNoteMask &= g_pActiveMusicConfig->unk30;
+                g_pActiveMusicConfig->PendingKeyOnMask &= g_pActiveMusicConfig->pushReleaseMask;
+                g_pActiveMusicConfig->ActiveNoteMask &= g_pActiveMusicConfig->pushReleaseMask;
             }
             var_a0 = g_pSavedMousicConfig;
         }
-        var_a0->PendingKeyOnMask &= ~var_a0->unk2C;
-        var_a0->ActiveNoteMask &= ~var_a0->unk2C;
+        var_a0->PendingKeyOnMask &= ~var_a0->resumeKeyOnMask;
+        var_a0->ActiveNoteMask &= ~var_a0->resumeKeyOnMask;
     }
-    if ((g_pActiveMusicConfig->PendingKeyOffMask != 0) || (D_8003789C != 0)
+    if ((g_pActiveMusicConfig->PendingKeyOffMask != 0) || (vs_audio_mixerPendingKeyOffVoices != 0)
         || (g_pSavedMousicConfig != NULL && SAVED_MUSIC_CONFIG->PendingKeyOffMask != 0)) {
         Sound_ProcessKeyOffRequests();
     }
@@ -4540,7 +4307,7 @@ psx_long vs_audio_seqTickPlayback(void)
     if (g_pSavedMousicConfig != NULL) {
         if (SAVED_MUSIC_CONFIG->ActiveChannelMask == 0) {
             g_pSavedMousicConfig = NULL;
-        } else if ((g_pActiveMusicConfig->ActiveChannelMask | g_pActiveMusicConfig->unk1C)
+        } else if ((g_pActiveMusicConfig->ActiveChannelMask | g_pActiveMusicConfig->pausedChannels)
                    == 0) {
             Sound_memcpy32(g_pSavedMousicConfig, g_pActiveMusicConfig, sizeof(FSoundChannelConfig));
             Sound_memcpy32(g_pSecondaryMusicChannels, g_ActiveMusicChannels, sizeof(g_ActiveMusicChannels));
@@ -4550,12 +4317,12 @@ psx_long vs_audio_seqTickPlayback(void)
             temp_v0->ActiveChannelMask = 0;
         }
     }
-    p = (u_short*)D_80037788.PendingSequence;
+    p = (u_short*)vs_audio_seqPendingMusicData.PendingSequence;
     if (p != 0) {
         if (g_pActiveMusicConfig->ActiveChannelMask == 0) {
-            D_80037800.Param1 = (__UINTPTR_TYPE__)p;
-            D_80037800.Param3 = p[2];
-            Sound_Cmd_10_StartFieldMusic(&D_80037800);
+            vs_audio_seqEmbeddedSoundEffectParams.Param1 = (__UINTPTR_TYPE__)p;
+            vs_audio_seqEmbeddedSoundEffectParams.Param3 = p[2];
+            Sound_Cmd_10_StartFieldMusic(&vs_audio_seqEmbeddedSoundEffectParams);
 
             var_s2_2 = g_ActiveMusicChannels;
             for (i = 32; i != 0; --i) {
@@ -4563,10 +4330,10 @@ psx_long vs_audio_seqTickPlayback(void)
                 ++var_s2_2;
             }
 
-            D_80037788.PendingSequence = 0;
+            vs_audio_seqPendingMusicData.PendingSequence = 0;
         }
     }
-    if (((D_80039B00 | g_pActiveMusicConfig->ActiveNoteMask | D_80037898) != 0)
+    if (((vs_audio_driverPendingUpdates | g_pActiveMusicConfig->ActiveNoteMask | vs_audio_mixerKeyedVoices) != 0)
         || ((g_pSavedMousicConfig != NULL)
             && (SAVED_MUSIC_CONFIG->ActiveNoteMask != 0))) {
         vs_audio_mixerCommitPlaybackVoices();
@@ -4592,7 +4359,7 @@ psx_long vs_audio_seqTickPlayback(void)
     if (g_Sound_VoiceSchedulerState.ActiveChannelMask != 0) {
         i = g_Sound_VoiceSchedulerState.ActiveChannelMask;
         g_Sound_VoiceSchedulerState.TempoAccumumulator +=
-            (g_Sound_VoiceSchedulerState.unk14 >> 0x10) & 0xFFFF;
+            (g_Sound_VoiceSchedulerState.effectTempo >> 0x10) & 0xFFFF;
         if ((g_Sound_VoiceSchedulerState.TempoAccumumulator & 0xFFFF0000)
             || (g_Sound_Cutscene_StreamState.ControlFlags & 4)) {
             g_Sound_VoiceSchedulerState.TempoAccumumulator &= 0xFFFF;
@@ -4600,8 +4367,8 @@ psx_long vs_audio_seqTickPlayback(void)
             var_s2_2 = vs_audio_soundEffectsChannels;
             do {
                 if (i & var_s1) {
-                    if (!(g_Sound_Cutscene_StreamState.ControlFlags & 2) || (var_s2_2->unk28 & 0x02000000)) {
-                        ++var_s2_2->unk58;
+                    if (!(g_Sound_Cutscene_StreamState.ControlFlags & 2) || (var_s2_2->effectTags & 0x02000000)) {
+                        ++var_s2_2->Priority;
                         --var_s2_2->Length1;
                         --var_s2_2->Length2;
                         if (var_s2_2->Length1 == 0) {
@@ -5069,9 +4836,9 @@ void vs_audio_seqExecuteChannelStep(FSoundChannel* arg0, int arg1)
             } else {
                 if (!(arg0->SfxMask & 2)) {
                     if (arg0->Type == 0) {
-                        if (D_80039AFC & 0x10) {
+                        if (vs_audio_driverMixBehavior & 0x10) {
                             temp_s0 +=
-                                *((signed char*)g_pActiveMusicConfig->unk44
+                                *((signed char*)g_pActiveMusicConfig->noteRemapTable
                                     + ((temp_s0) % 12));
                         }
                         if (temp_a1_2 & 0x1000) {
@@ -5085,8 +4852,8 @@ void vs_audio_seqExecuteChannelStep(FSoundChannel* arg0, int arg1)
 
                         if (arg0->KeyOnVolumeSlideLength != 0) {
                             arg0->ChannelVolumeSlideLength = arg0->KeyOnVolumeSlideLength;
-                            arg0->Volume = arg0->unk5C;
-                            arg0->VolumeSlideStep = arg0->unk60;
+                            arg0->Volume = arg0->KeyOnVolume;
+                            arg0->VolumeSlideStep = arg0->KeyOnVolumeSlideStep;
                         }
                     } else {
                         g_Sound_VoiceSchedulerState.KeyOnFlags |= arg1;
@@ -5138,13 +4905,13 @@ void vs_audio_seqExecuteChannelStep(FSoundChannel* arg0, int arg1)
                 if (!(arg0->SfxMask & 2)) {
                     arg0->VibratoWave = LFO_TABLE(arg0->VibratoType);
                     arg0->VibratoDelayCurrent = arg0->VibratoDelay;
-                    arg0->unkA4 = 1;
+                    arg0->vibratoRateCounter = 1;
                 }
             }
             if ((temp_s0 & 2) && !(arg0->SfxMask & 2)) {
                 arg0->TremeloWave = LFO_TABLE(arg0->TremeloType);
                 arg0->TremeloDelayCurrent = arg0->TremeloDelay;
-                arg0->unkB6 = 1;
+                arg0->tremoloRateCounter = 1;
             }
             arg0->VibratoPitch = 0;
             arg0->TremeloVolume = 0;
@@ -5195,8 +4962,8 @@ void Sound_ClearVoiceFromSchedulerState(FSoundChannel* arg0, int arg1)
     g_Sound_VoiceSchedulerState.FmVoiceFlags &= temp_a1;
     g_Sound_VoiceSchedulerState.KeyOnFlags &= temp_a1;
     g_Sound_VoiceSchedulerState.KeyedFlags &= temp_a1;
-    arg0->unk28 = 0;
-    arg0->unk3C = 0;
+    arg0->effectTags = 0;
+    arg0->SfxKey = 0;
 }
 
 #define SOUND_DEFAULT_PORTAMENTO_STEPS (0x100) // 256 steps
@@ -5300,7 +5067,7 @@ void SoundVM_FE03_SetMasterReverbSlide(
     Prev = g_pActiveMusicConfig->RevDepth & ~0xFFF;
     g_pActiveMusicConfig->RevDepth = Prev;
     Delta = Dest - Prev;
-    g_pActiveMusicConfig->unk5C = Delta / g_pActiveMusicConfig->ReverbDepthSlideLength;
+    g_pActiveMusicConfig->reverbDepthSlideStep = Delta / g_pActiveMusicConfig->ReverbDepthSlideLength;
 }
 
 void SoundVM_FE06_JumpRelativeOffset(
@@ -5413,7 +5180,7 @@ void SoundVM_FE19_unk(
     int Prev;
     int Delta;
 
-    in_pChannel->unk5C = ((signed char)*(in_pChannel->ProgramCounter)++) << 0x17;
+    in_pChannel->KeyOnVolume = ((signed char)*(in_pChannel->ProgramCounter)++) << 0x17;
     pPc1 = *(in_pChannel->ProgramCounter)++;
     in_pChannel->KeyOnVolumeSlideLength = (short)pPc1;
 
@@ -5422,9 +5189,9 @@ void SoundVM_FE19_unk(
     }
 
     Dest = ((signed char)*(in_pChannel->ProgramCounter)++) << 0x17;
-    Prev = in_pChannel->unk5C;
+    Prev = in_pChannel->KeyOnVolume;
     Delta = Dest - Prev;
-    in_pChannel->unk60 = Delta / in_pChannel->KeyOnVolumeSlideLength;
+    in_pChannel->KeyOnVolumeSlideStep = Delta / in_pChannel->KeyOnVolumeSlideLength;
 }
 
 void SoundVM_FE1A_unk(
@@ -5442,7 +5209,7 @@ void SoundVM_FE1B_unk(
 void SoundVM_FE0C_unk(
     FSoundChannel* in_pChannel, u_int in_VoiceFlags __attribute__((unused)))
 {
-    g_pActiveMusicConfig->unk34 = *(in_pChannel->ProgramCounter)++;
+    g_pActiveMusicConfig->sequenceControlValue = *(in_pChannel->ProgramCounter)++;
 }
 
 static void SoundVM_nop(FSoundChannel* in_pChannels, u_int in_VoiceFlags)
@@ -5457,7 +5224,7 @@ void SoundVM_unused1(FSoundChannel* in_pChannel, u_int in_VoiceFlags)
 void SoundVM_unused1(
     FSoundChannel* in_pChannel, u_int in_VoiceFlags __attribute__((unused)))
 {
-    in_pChannel->unkDC = *(in_pChannel->ProgramCounter)++ << 8;
+    in_pChannel->VolumeMod = *(in_pChannel->ProgramCounter)++ << 8;
     in_pChannel->effectVolumeSlideLength = 0;
     if (in_pChannel->UpdateFlags & 0x100) {
         in_pChannel->VoiceParams.VoiceParamFlags |= 3;
@@ -5477,9 +5244,9 @@ void SoundVM_unused2(
     }
 
     pc = *((in_pChannel->ProgramCounter)++) << 8;
-    v = in_pChannel->unkDC & 0xFF00;
+    v = in_pChannel->VolumeMod & 0xFF00;
     in_pChannel->effectVolumeSlideStep = ((pc - v) / in_pChannel->effectVolumeSlideLength);
-    in_pChannel->unkDC = v;
+    in_pChannel->VolumeMod = v;
 }
 
 void SoundVM_AA_ChannelPan(
@@ -5540,7 +5307,7 @@ void SoundVM_A1_LoadInstrument(
 
     int var_s0 = in_pChannel->Type == 0
                    ? vs_audio_seqResolveMusicInstrument(g_pActiveMusicConfig->StatusFlags, pc)
-                   : vs_audio_seqResolveSoundEffectInstrument(in_pChannel->unk38, pc);
+                   : vs_audio_seqResolveSoundEffectInstrument(in_pChannel->effectVoiceMask, pc);
     Sound_CopyInstrumentInfoToChannel(
         in_pChannel, &g_InstrumentInfo[var_s0], g_InstrumentInfo[var_s0].StartAddr);
     in_pChannel->InstrumentIndex = var_s0;
@@ -5724,7 +5491,7 @@ void SoundVM_B4_Vibrato(
     in_pChannel->VibratoBase = VibratoBase >> 7;
     in_pChannel->VibratoWave = LFO_TABLE(in_pChannel->VibratoType);
     in_pChannel->VibratoDelayCurrent = in_pChannel->VibratoDelay;
-    in_pChannel->unkA4 = 1;
+    in_pChannel->vibratoRateCounter = 1;
 }
 
 void SoundVM_B5_VibratoDepth(
@@ -5815,7 +5582,7 @@ void SoundVM_B8_Tremelo(
     in_pChannel->TremeloType = *(in_pChannel->ProgramCounter)++;
     in_pChannel->TremeloWave = LFO_TABLE(in_pChannel->TremeloType);
     in_pChannel->TremeloDelayCurrent = in_pChannel->TremeloDelay;
-    in_pChannel->unkB6 = 1;
+    in_pChannel->tremoloRateCounter = 1;
 }
 
 void SoundVM_B9_TremeloDepth(
@@ -6410,11 +6177,11 @@ void SoundVM_FE0B_unk(
         var_a2 = NULL;
     }
 
-    D_80037800.Param1 = 0;
-    D_80037800.Param2 = 0;
-    D_80037800.Param3 = in_pChannel->ChannelPan >> 8;
-    D_80037800.Param4 = in_pChannel->Volume >> 0x17;
-    Sound_PlaySfxProgram(&D_80037800, var_a1, var_a2, 0);
+    vs_audio_seqEmbeddedSoundEffectParams.Param1 = 0;
+    vs_audio_seqEmbeddedSoundEffectParams.Param2 = 0;
+    vs_audio_seqEmbeddedSoundEffectParams.Param3 = in_pChannel->ChannelPan >> 8;
+    vs_audio_seqEmbeddedSoundEffectParams.Param4 = in_pChannel->Volume >> 0x17;
+    Sound_PlaySfxProgram(&vs_audio_seqEmbeddedSoundEffectParams, var_a1, var_a2, 0);
     (in_pChannel->ProgramCounter) += (4);
 }
 
@@ -6428,7 +6195,7 @@ void SoundVM_FE1C_unk(
     FSoundChannel* in_pChannel, u_int in_VoiceFlags __attribute__((unused)))
 {
     int temp_v0 = *(in_pChannel->ProgramCounter)++;
-    g_pActiveMusicConfig->unk44 = (FSoundKeymapEntry8*)&D_8002F66C[temp_v0];
+    g_pActiveMusicConfig->noteRemapTable = (FSoundKeymapEntry8*)&vs_audio_seqProgramKeymapData[temp_v0];
 }
 
 void SoundVM_FE1D_MarkVoicesKeyed(
@@ -6460,17 +6227,14 @@ void SoundVM_XX_Unimplemented(FSoundChannel* in_pChannel, u_int in_VoiceFlags)
     SoundVM_A0_FinishChannel(in_pChannel, in_VoiceFlags);
 }
 
-void IRQCallbackProc(void)
+void vs_audio_cutsceneStopStream(void)
 {
-    int temp_a2;
-
-    if (g_Sound_Cutscene_StreamState.VoicesInUseFlags != 0) {
-        SpuSetIRQ(0);
-        SpuSetIRQCallback(NULL);
-        SetVoiceKeyOff(g_Sound_Cutscene_StreamState.VoicesInUseFlags);
-        temp_a2 = g_Sound_Cutscene_StreamState.VoicesInUseFlags;
+    pc_sound_stream_stop();
+    u_int voices = g_Sound_Cutscene_StreamState.VoicesInUseFlags;
+    if (voices != 0) {
+        SetVoiceKeyOff(voices);
         g_Sound_Cutscene_StreamState.VoicesInUseFlags = 0;
-        g_Sound_VoiceSchedulerState.ReverbVoiceFlags &= ~temp_a2;
+        g_Sound_VoiceSchedulerState.ReverbVoiceFlags &= ~voices;
         g_Sound_GlobalFlags.UpdateFlags |= 0x100;
     }
 }
@@ -6506,66 +6270,27 @@ int Sound_Cutscene_FindFreeVoicePair(void)
     return -1;
 }
 
-void vs_audio_cutsceneUploadSecondMonoBuffer(void)
+static void Sound_Cutscene_StartStream(const u_int* header, int pan, int reverb)
 {
-    u_char* temp_s0 = g_Sound_Cutscene_StreamState.pCurrentChunk + 0x800;
-    SpuSetTransferStartAddr(0x2100);
-    SpuSetTransferCallback(Sound_Cutscene_OnInitialTransferComplete);
-    SpuWrite(temp_s0, 0x800);
-}
-
-void vs_audio_cutsceneBeginStereoPlayback(void);
-
-void Sound_Cutscene_StartStream(u_int* arg0, int arg1, int arg2)
-{
-    int VoiceIndex;
-    u_int transferSize;
-
-    VoiceIndex = Sound_Cutscene_FindFreeVoicePair();
-    if (VoiceIndex != -1) {
-        u_int* s3;
-        g_Sound_Cutscene_StreamState.field19_0x4c.s32 = arg1;
-        SpuSetIRQ(0);
-        SpuSetIRQCallback(NULL);
-        s3 = arg0;
-        g_Sound_Cutscene_StreamState.pCurrentChunk = s3 + 0x10;
-        g_Sound_Cutscene_StreamState.TotalPages = s3[4];
-        g_Sound_Cutscene_StreamState.CurrentPage = s3[8];
-        g_Sound_Cutscene_StreamState.VoiceIndex = VoiceIndex;
-        g_Sound_Cutscene_StreamState.VoicesInUseFlags =
-            (1 << VoiceIndex) | (1 << (VoiceIndex + 1));
+    int voice = Sound_Cutscene_FindFreeVoicePair();
+    if (voice != -1) {
+        g_Sound_Cutscene_StreamState.field19_0x4c.s32 = pan;
+        g_Sound_Cutscene_StreamState.VoiceIndex = voice;
+        g_Sound_Cutscene_StreamState.VoicesInUseFlags = 3u << voice;
         SetVoiceKeyOff(g_Sound_Cutscene_StreamState.VoicesInUseFlags);
-        g_Sound_Cutscene_StreamState.field2_0x8 = s3[6];
-        g_Sound_Cutscene_StreamState.VoiceSampleRate = (u_short)s3[7];
-        g_Sound_Cutscene_StreamState.VoiceIndex = VoiceIndex;
-        g_Sound_Cutscene_StreamState.VoicesInUseFlags =
-            (1 << VoiceIndex) | (1 << (VoiceIndex + 1));
+        g_Sound_Cutscene_StreamState.Stereo = header[6] & 1;
+        g_Sound_Cutscene_StreamState.VoiceSampleRate = (u_short)header[7];
         SetVoiceKeyOff(g_Sound_Cutscene_StreamState.VoicesInUseFlags);
-        SpuSetTransferMode(0);
-        SpuSetTransferStartAddr(0x1100U);
-        _isSpuTransfer = 1;
 
-        g_Sound_Cutscene_StreamState.unk_Mask_0x4 = (g_Sound_Cutscene_StreamState.field2_0x8 & 2)
-                ? g_Sound_Cutscene_StreamState.pCurrentChunk + s3[5]
-                : NULL;
-        if (g_Sound_Cutscene_StreamState.field2_0x8 & 1) {
-            g_Sound_Cutscene_StreamState.field7_0x1c =
-                (g_Sound_Cutscene_StreamState.field2_0x8 & 2)
-                    ? g_Sound_Cutscene_StreamState.TotalPages - (s3[5] >> 1)
-                    : 0;
-            SpuSetTransferCallback(vs_audio_cutsceneBeginStereoPlayback);
-            transferSize = 0x2000;
-        } else {
-            g_Sound_Cutscene_StreamState.field7_0x1c =
-                (g_Sound_Cutscene_StreamState.field2_0x8 & 2)
-                    ? g_Sound_Cutscene_StreamState.TotalPages - s3[5]
-                    : 0;
-            SpuSetTransferCallback(vs_audio_cutsceneUploadSecondMonoBuffer);
-            transferSize = 0x800;
-        }
-        SpuWrite(
-            (u_char*)g_Sound_Cutscene_StreamState.pCurrentChunk, transferSize);
-        if (arg2 != 0) {
+        pc_sound_stream_start(header);
+        int stereo = g_Sound_Cutscene_StreamState.Stereo;
+        unsigned right = stereo ? PC_SOUND_STREAM_CHANNEL_BYTES : 0;
+        Sound_Cutscene_InitVoice(voice, stereo ? 1 : 0,
+            PC_SOUND_STREAM_BUFFER_A, PC_SOUND_STREAM_BUFFER_B);
+        Sound_Cutscene_InitVoice(voice + 1, stereo ? 2 : 0,
+            PC_SOUND_STREAM_BUFFER_A + right, PC_SOUND_STREAM_BUFFER_B + right);
+        SetVoiceKeyOn(g_Sound_Cutscene_StreamState.VoicesInUseFlags);
+        if (reverb != 0) {
             g_Sound_VoiceSchedulerState.ReverbVoiceFlags |=
                 g_Sound_Cutscene_StreamState.VoicesInUseFlags;
         } else {
@@ -6580,13 +6305,13 @@ void Sound_Cutscene_StartStream(u_int* arg0, int arg1, int arg2)
     }
 }
 
-void Sound_Cutscene_InitVoice(
+static void Sound_Cutscene_InitVoice(
     int in_Voice, int in_PanMode, int in_StartAddr, int in_RepeatAddr)
 {
     short VolR;
     short VolL;
 
-    if (D_80039AFC & 2) {
+    if (vs_audio_driverMixBehavior & 2) {
         int volume = (g_Sound_Cutscene_StreamState.Volume
                          * g_Sound_StereoPanGainTableQ15[PAN_CENTER_INDEX])
                   >> 0x10;
@@ -6626,114 +6351,21 @@ void Sound_Cutscene_InitVoice(
     SetVoiceAdsrReleaseRateAndMode(in_Voice, 6, 3);
 }
 
-void Sound_Cutscene_BeginPlayback(
-    int in_SomeIndex, int in_SampleAddr, void (*in_Callback)())
+void vs_audio_cutsceneSetRepeatAddresses(unsigned left, unsigned right)
 {
-    int var_s2 = in_SampleAddr;
-    if (g_Sound_Cutscene_StreamState.VoicesInUseFlags != 0) {
-        SpuSetTransferCallback(NULL);
-        _isSpuTransfer = 0;
-        if (g_Sound_Cutscene_StreamState.TotalPages >= 0x1001) {
-            g_Sound_Cutscene_StreamState.TotalPages -= 0x1000;
-            (g_Sound_Cutscene_StreamState.pCurrentChunk) += (in_SomeIndex);
-            SpuSetIRQCallback(in_Callback);
-        } else {
-            SpuSetIRQCallback(IRQCallbackProc);
-            var_s2 = 0x1030;
-            g_Sound_Cutscene_StreamState.TotalPages = 0;
-        }
-        SpuSetIRQAddr(var_s2 + 8);
-        SetVoiceKeyOn(g_Sound_Cutscene_StreamState.VoicesInUseFlags);
-        SpuSetIRQ(1);
-    }
+    int voice = g_Sound_Cutscene_StreamState.VoiceIndex;
+    SetVoiceRepeatAddr(voice, left);
+    SetVoiceRepeatAddr(voice + 1, right);
 }
-
-void Sound_Cutscene_OnInitialTransferComplete(void)
-{
-    Sound_Cutscene_InitVoice(g_Sound_Cutscene_StreamState.VoiceIndex, 0, 0x1100, 0x2100);
-    Sound_Cutscene_InitVoice(
-        g_Sound_Cutscene_StreamState.VoiceIndex + 1, 0, 0x1100, 0x2100);
-    Sound_Cutscene_BeginPlayback(0x1000, 0x2100, Sound_Cutscene_OnBufferAComplete);
-}
-
-void vs_audio_cutsceneRefillStereoFirstBuffer(void);
-
-void vs_audio_cutsceneBeginStereoPlayback(void)
-{
-    Sound_Cutscene_InitVoice(g_Sound_Cutscene_StreamState.VoiceIndex, 1, 0x1100, 0x2100);
-    Sound_Cutscene_InitVoice(
-        g_Sound_Cutscene_StreamState.VoiceIndex + 1, 2, 0x1900, 0x2900);
-    Sound_Cutscene_BeginPlayback(0x2000, 0x2100, vs_audio_cutsceneRefillStereoFirstBuffer);
-}
-
-void Sound_Cutscene_LoadNextBuffer(
-    int in_RepeatAddressL, int in_RepeatAddressR, int in_Param3, void (*in_IrqCallback)())
-{
-    if ((g_Sound_Cutscene_StreamState.VoicesInUseFlags != 0)
-        && (g_Sound_Cutscene_StreamState.TotalPages != 0)) {
-        SpuSetTransferStartAddr(in_RepeatAddressL);
-        spuSetTransferCallback();
-        SpuWrite((u_char*)g_Sound_Cutscene_StreamState.pCurrentChunk, in_Param3);
-        SpuSetIRQ(0);
-        if (g_Sound_Cutscene_StreamState.TotalPages > 0x800) {
-            SpuSetIRQCallback(in_IrqCallback);
-            g_Sound_Cutscene_StreamState.TotalPages -= 0x800;
-            (g_Sound_Cutscene_StreamState.pCurrentChunk) += (in_Param3);
-        } else if (g_Sound_Cutscene_StreamState.unk_Mask_0x4 != 0) {
-            SpuSetIRQCallback(in_IrqCallback);
-            g_Sound_Cutscene_StreamState.pCurrentChunk = g_Sound_Cutscene_StreamState.unk_Mask_0x4;
-            g_Sound_Cutscene_StreamState.TotalPages =
-                g_Sound_Cutscene_StreamState.field7_0x1c;
-        } else {
-            SpuSetIRQCallback(IRQCallbackProc);
-            in_RepeatAddressR = 0x1030;
-            in_RepeatAddressL = 0x1030;
-            g_Sound_Cutscene_StreamState.TotalPages = 0;
-        }
-        SetVoiceRepeatAddr(g_Sound_Cutscene_StreamState.VoiceIndex, in_RepeatAddressL);
-        SetVoiceRepeatAddr(
-            g_Sound_Cutscene_StreamState.VoiceIndex + 1, in_RepeatAddressR);
-        SpuSetIRQAddr(in_RepeatAddressL + 8);
-        SpuSetIRQ(1);
-    }
-}
-
-void Sound_Cutscene_OnBufferAComplete(void)
-{
-    Sound_Cutscene_LoadNextBuffer(
-        0x1100, 0x1100, 0x800, Sound_Cutscene_OnBufferBComplete);
-}
-
-void Sound_Cutscene_OnBufferBComplete(void)
-{
-    Sound_Cutscene_LoadNextBuffer(
-        0x2100, 0x2100, 0x800, Sound_Cutscene_OnBufferAComplete);
-}
-
-void vs_audio_cutsceneRefillStereoSecondBuffer();
-
-void vs_audio_cutsceneRefillStereoFirstBuffer(void)
-{
-    Sound_Cutscene_LoadNextBuffer(0x1100, 0x1900, 0x1000, vs_audio_cutsceneRefillStereoSecondBuffer);
-}
-
-void vs_audio_cutsceneRefillStereoSecondBuffer(void)
-{
-    Sound_Cutscene_LoadNextBuffer(0x2100, 0x2900, 0x1000, vs_audio_cutsceneRefillStereoFirstBuffer);
-}
-
-void Sound_Cutscene_StartStream(u_int*, int, int);
 
 /* The handler of sound command 0xE0 (vs_audio_mixerCommandHandlers): its argument is the command's FSoundCommandParams. */
 void vs_audio_cutsceneReplaceStream(FSoundCommandParams* arg0)
 {
-    IRQCallbackProc();
-    Sound_Cutscene_StartStream((u_int*)arg0->Param1, arg0->Param2, arg0->Param3);
+    vs_audio_cutsceneStopStream();
+    Sound_Cutscene_StartStream((const u_int*)arg0->Param1, arg0->Param2, arg0->Param3);
     g_Sound_VoiceSchedulerState.ActiveChannelMask &=
         ~g_Sound_Cutscene_StreamState.VoicesInUseFlags;
 }
-
-void vs_audio_cutsceneStopStream(void) { IRQCallbackProc(); }
 
 void Sound_Cmd_E4_SetCutsceneVolume(FSoundCommandParams* in_Params)
 {
@@ -6764,12 +6396,12 @@ void vs_audio_cutsceneSetStreamPan(int* arg0)
     g_Sound_Cutscene_StreamState.field19_0x4c.s32 = *arg0;
 
     if (g_Sound_Cutscene_StreamState.VoicesInUseFlags != 0) {
-        if (D_80039AFC & 2) {
+        if (vs_audio_driverMixBehavior & 2) {
             int var_s0 = (g_Sound_Cutscene_StreamState.Volume * vs_audio_mixerCenterPanGain) >> 0x10;
             SetVoiceVolume(g_Sound_Cutscene_StreamState.VoiceIndex, var_s0, var_s0, 0);
             SetVoiceVolume(
                 g_Sound_Cutscene_StreamState.VoiceIndex + 1, var_s0, var_s0, 0);
-        } else if (g_Sound_Cutscene_StreamState.field2_0x8 & 1) {
+        } else if (g_Sound_Cutscene_StreamState.Stereo) {
             int var_s0 = g_Sound_Cutscene_StreamState.Volume;
             var_s0 <<= 0xF;
             var_s0 >>= 0x10;

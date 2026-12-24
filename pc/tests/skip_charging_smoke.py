@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Battle charging skip (settings qol_skip_charging, pc/src/charge_skip.c and
 charge_skip.inc): the hold of an action's wind-up before it takes effect
-(BATTLE's action state D_800F196C 2: _cameraMode 4, the camera's move to the
+(BATTLE's action state vs_battle_execMode 2: _cameraMode 4, the camera's move to the
 caster and the name window, runs as it is; 5 casting and 6 flash are taken
 out), the name window kept up past the release, and nothing else changes.
 
@@ -44,7 +44,7 @@ vsync until the action has ended. Checks, per action:
     actor, MP -25 for Solid Shock, the Cure Root's healing and the stack one
     less, the art's HP cost, the event flags 0xB7 / 0xB9, the score data;
   - afterwards clean: BATTLE back in state 1, _cameraMode 0, no effects in
-    either list, no name window, D_800F522C 0, the object data slots empty,
+    either list, no name window, vs_effects_actionVariant 0, the object data slots empty,
     vs_gametime_tickspeed back, the free heap off's.
 After the battle ran on: every actor's HP, MP, statuses and position the
 same. Then the casters' room (who: all, Ashley standing by; unpaced, --fast:
@@ -98,7 +98,7 @@ MISC = 0xE00  # vs_main_inventory: the misc bag (id u16, count u8, index u8)
 SCORE = 0x114  # sizeof vs_main_scoredata_t
 FLAGS = ("magicUsed", "breakArtsUsed")  # vs_main_stateFlags members set by vs_battle_startActionPresentation
 OBJECT_SLOT = 0x14  # sizeof vs_battle_objectData
-ACTOR_POSITION = 0x1C  # D_800F4538_t unk0.position (facing at 0x26)
+ACTOR_POSITION = 0x1C  # D_800F4538_t instance.position (facing at 0x26)
 CLOSED = 0x3F
 FIELD_MS = 1001 / 60  # one NTSC field
 PIN = 4242  # the random number pin's seed
@@ -153,14 +153,14 @@ def card_default():
 class Run:
     """One paced game resumed from the room's save state, the option off or on."""
 
-    def __init__(self, mode, snap, card, env, out, socket, fast=False):
+    def __init__(self, mode, snap, card, env, out, socket, fast=False, window=False):
         self.mode = mode
         self.setting = "off" if mode.endswith("off") else "skip"
         # (the holds shown first: none in "skip", today's behaviour)
         self.holds = {"hold_mine": HOLD_MINE if "hold" in mode else 0.0,
                       "hold_enemy": HOLD_ENEMY if "hold" in mode else 0.0}
         self.g = Game.launch(card=str(card), log=out / f"{mode}.log", extra_env=env, socket_path=socket,
-                             snapshot=snap, fast=fast)
+                             snapshot=snap, fast=fast, window=window)
 
     def close(self):
         self.g.close()
@@ -186,15 +186,15 @@ class Run:
         return [self.stats(i) for i in range(16)]
 
     def positions(self):
-        """Every actor's position (x, y, z) and facing (vs_actors_actorRecords[i]->unk0), or None."""
+        """Every actor's position (x, y, z) and facing (vs_actors_actorRecords[i]->instance), or None."""
         out = []
         for i in range(17):
             actor = self.g.value(f"vs_actors_actorRecords[{i}]")
-            out.append(struct.unpack("<3h4xh", self.g.data(f"vs_actors_actorRecords[{i}]->unk0.position", 12)) if actor else None)
+            out.append(struct.unpack("<3h4xh", self.g.data(f"vs_actors_actorRecords[{i}]->instance.position", 12)) if actor else None)
         return out
 
     def mode_now(self):
-        return self.u8("D_800F196C"), self.u8("vs_battle_menuState")
+        return self.u8("vs_battle_execMode"), self.u8("vs_battle_menuState")
 
     def camera_mode(self):
         return self.u8("_cameraMode")
@@ -212,9 +212,9 @@ class Run:
     def clean(self):
         """What a finished action leaves (each should be its idle value)."""
         slots = self.g.data("vs_battle_objectDataSlots", 16 * OBJECT_SLOT)
-        return {"state": self.u8("D_800F196C"), "camera": self.camera_mode(),
+        return {"state": self.u8("vs_battle_execMode"), "camera": self.camera_mode(),
                 "effects": self.g.value("vs_effects_primaryInstances"), "background": self.g.value("vs_effects_secondaryInstances"),
-                "name window": self.g.value("vs_menu_sceneNotificationBuffer"), "D_800F522C": self.word("D_800F522C"),
+                "name window": self.g.value("vs_menu_sceneNotificationBuffer"), "vs_effects_actionVariant": self.word("vs_effects_actionVariant"),
                 "object slots": [slots[i * OBJECT_SLOT] for i in range(16) if slots[i * OBJECT_SLOT]],
                 "tickspeed": self.word("vs_gametime_tickspeed")}
 
@@ -283,7 +283,7 @@ class Run:
         while v < total:
             g.run(2)
             v += 2
-            if self.u8("D_800F196C") != 2 or self.camera_mode() not in (4, 5, 6):
+            if self.u8("vs_battle_execMode") != 2 or self.camera_mode() not in (4, 5, 6):
                 continue
             st = g.call("skip_charging")  # (a wind-up: an enemy's spell or art)
             if not st["charging"] or st["actor"] in (0, -1):
@@ -291,16 +291,16 @@ class Run:
             for _ in range(600):  # vsync by vsync to the release
                 g.run(1)
                 v += 1
-                if self.u8("D_800F196C") != 2 or self.camera_mode() not in (4, 5, 6):
+                if self.u8("vs_battle_execMode") != 2 or self.camera_mode() not in (4, 5, 6):
                     break
-            if self.u8("D_800F196C") == 2 and self.camera_mode() == 7:
+            if self.u8("vs_battle_execMode") == 2 and self.camera_mode() == 7:
                 g.run(PRESS_DELAY)
                 g.call("input", buttons=["circle"], vsyncs=3)
                 g.run(3)
                 v += PRESS_DELAY + 3
                 releases += 1
             for _ in range(900):  # to the action's end
-                if self.u8("D_800F196C") != 2:
+                if self.u8("vs_battle_execMode") != 2:
                     break
                 g.run(2)
                 v += 2
@@ -581,7 +581,7 @@ def main():
               f"skip: {what}'s outcome is off's (HP, MP and statuses of every actor before and after)")
         check(s["flags"] == o["flags"] and s["score"] == o["score"],
               f"skip: the event flags 0xB7/0xB9 {s['flags']} (off {o['flags']}) and the score data are off's")
-        idle = {"state": 1, "camera": 0, "effects": 0, "background": 0, "name window": 0, "D_800F522C": 0,
+        idle = {"state": 1, "camera": 0, "effects": 0, "background": 0, "name window": 0, "vs_effects_actionVariant": 0,
                 "object slots": []}
         for mode, x in (("off", o), ("skip", s)):
             c = x["clean"]

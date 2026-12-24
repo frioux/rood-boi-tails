@@ -1,3 +1,5 @@
+#include "pc/src/status_catalog.h"
+#include "pc/src/snapshot.h"
 #include "64.h"
 #include "pc/src/game/SLUS_010.40/sfx.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/573B8.h"
@@ -8,6 +10,14 @@
 #include "build/assets/MENU/MENU2.PRG/battleAbilities.h"
 #include "vs_string.h"
 #include <libetc.h>
+#include "pc/src/widescreen.h"
+#include "pc/src/disc_text.h"
+
+/* The button a chain / defense ability is assigned to, beside its row: it holds the edge the row holds (menu_edges). */
+static void _renderAbilityButton(enum vs_mainMenu_buttonIDs buttonId, int x, int y, u_long* before)
+{
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, vs_mainmenu_renderButton(buttonId, x, y, before));
+}
 
 /**
  * Prints the HP cost of an Ability using action data.
@@ -42,7 +52,9 @@ static void _setRiskCost(int id)
 u_short _battleAbilityStrings[] = {
 #include "build/assets/MENU/MENU2.PRG/battleAbilities.vsString"
 };
+PC_DISC_TEXT(_battleAbilityStrings, "MENU/MENU2.PRG/battleAbilities");
 static u_short* _abilityText = NULL;
+PC_SNAPSHOT_POINTERS(_abilityText, 1);
 static int _highlightedAbility = 0;
 static u_int _abilityMenuState = 0;
 static char _selectedAbilityType = 0;
@@ -225,7 +237,7 @@ static int _abilityMenu(void)
     int previousFirstAbility;
     int ability;
     vs_battle_menuItem_t* menuItem;
-    u_long* scratch = vs_scratch.unk8 + 8;
+    u_long* scratch = vs_scratch_menu()->overlayOrderingTable + 8;
 
     if (_abilityMenuState < 10) {
 
@@ -277,17 +289,17 @@ static int _abilityMenu(void)
                     ability = _unlockedChainAbilities[i];
 
                     if (vs_main_settings.mappedChainAbilities[0] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdCircle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedChainAbilities[1] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdTriangle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedChainAbilities[2] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdSquare, 199, i * 16 + 48, scratch);
                     }
                 } else {
@@ -295,17 +307,17 @@ static int _abilityMenu(void)
                     ability = _unlockedDefenseAbilities[i];
 
                     if (vs_main_settings.mappedDefenseAbilities[0] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdCircle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedDefenseAbilities[1] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdTriangle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedDefenseAbilities[2] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdSquare, 199, i * 16 + 48, scratch);
                     }
                 }
@@ -317,17 +329,17 @@ static int _abilityMenu(void)
                     ability = _unlockedChainAbilities[i + _firstAbility];
 
                     if (vs_main_settings.mappedChainAbilities[0] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdCircle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedChainAbilities[1] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdTriangle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedChainAbilities[2] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdSquare, 199, i * 16 + 48, scratch);
                     }
                 } else {
@@ -335,17 +347,17 @@ static int _abilityMenu(void)
                     ability = _unlockedDefenseAbilities[i + _firstAbility];
 
                     if (vs_main_settings.mappedDefenseAbilities[0] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdCircle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedDefenseAbilities[1] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdTriangle, 199, i * 16 + 48, scratch);
                     }
 
                     if (vs_main_settings.mappedDefenseAbilities[2] == ability) {
-                        vs_mainmenu_renderButton(
+                        _renderAbilityButton(
                             buttonIdSquare, 199, i * 16 + 48, scratch);
                     }
                 }
@@ -622,7 +634,7 @@ static void _setNextAbilityUnlockPointsRemaining(int row)
         return;
     }
 
-    points = vs_main_battleAbilitiesPointsRequirements[i] - points;
+    points = pc_battle_ability_threshold(i) - points;
     if (points < 0) {
         points = 0;
     }
@@ -644,8 +656,10 @@ static void _setNextAbilityUnlockPointsRemaining(int row)
     pointsStr = pointsBuf + i;
     *pointsStr = '#';
 
-    vs_battle_renderTextRaw("NEXT", pos, 0);
-    vs_battle_renderTextRaw(pointsStr, pos + 0x60, 0);
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, { /* (the points line belongs to the rows at the right edge) */
+        vs_battle_renderTextRaw("NEXT", pos, 0);
+        vs_battle_renderTextRaw(pointsStr, pos + 0x60, 0);
+    });
 }
 
 /**

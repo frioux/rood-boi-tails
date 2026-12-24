@@ -1,8 +1,10 @@
+#include "pc/src/fixed_angle.h"
 /* Host-only actor transform preparation, recovered from the retained decomp
  * candidate r12-d/b28/v12.c (see docs/decomp-blockers.md). The original matching
  * build keeps its assembly. This source is not claimed to match the PS1 binary;
  * validate rendered actors and less common animation branches as the port grows. */
 #include "common.h"
+#include "actor_model_state.h"
 #include <rand.h>
 #include <abs.h>
 #include "pc/src/game/BATTLE/BATTLE.PRG/146C.h"
@@ -12,15 +14,22 @@
 #include "pc/src/game/BATTLE/BATTLE.PRG/30DB0.h"
 #include "pc/src/psx_types.h"
 #include "pc/src/gte_value.h"
+#include "pc/src/actor_rim.h"
+#include "pc/src/photo_actor_pose.h"
 #include "pc/src/native_model/native_model_formats.h"
+
+/* The actor record's first member: the body (position, facing, model, tint). */
+#define ACTOR_BODY(a) (((const vs_actors_RecordAppearance*)(a))->instance)
+/* The actor's size (4096 = full), the scale its root offset and bones are drawn at. */
+#define ACTOR_SIZE(a) (((const vs_actors_RecordAppearance*)(a))->scale)
 
 
 typedef struct {
     char prefix[0x30];
     CVECTOR color;
     u_short tpage;
-    u_short unk36;
-    u_short unk38;
+    u_short palette;
+    u_short reserved38;
     u_short angleX, angleY;
     char padding[0xE];
     SVECTOR translation;
@@ -33,50 +42,75 @@ typedef struct {
     VECTOR scale;
     vs_actors_ShpModel* model __attribute__((packed, aligned(4)));
 } actorTransformScratch;
+/* (its pointers are the block's two pointer slots, which a save state names: scratch.h vs_xform_links_t) */
+_Static_assert(__builtin_offsetof(actorTransformScratch, parent) == __builtin_offsetof(vs_xform_links_t, parent) &&
+    __builtin_offsetof(actorTransformScratch, model) == __builtin_offsetof(vs_xform_links_t, model), "the block's pointer slots");
 PSX_ASSERT_SIZE(actorTransformScratch, 0xa4);
 extern struct {
     char prefix[0x1800];
     MATRIX boneMatrices[42];
     VECTOR boneScales[42];
-} D_800F2458;
+} vs_actors_modelRenderContext;
 extern MATRIX vs_actors_skeletonPose[];
 
-typedef struct {
-    int unk0;
-    int unk4;
-} actorIdentity;
+/* Armature tags 3 through 6 select the four joint slots. */
+_Static_assert(__builtin_offsetof(D_800F4538_t, jointSlots)
+    == __builtin_offsetof(vs_actors_RecordAppearance, shadowBlend.radiusExpandDelta)
+        + 3 * sizeof(vs_actors_JointSlot), "actor spin slot layout");
 
-typedef struct {
-    u_char header[8];
-    u_int flags;
-} actorFlags;
-
-typedef struct {
-    u_short step;
-    u_short angle;
-} boneSpin;
-
-extern char D_800E8FC0;
+extern char vs_actors_forceTransitionBlend;
 void vs_core_mathBuildEulerRotationMatrixQuadrant(SVECTOR*, MATRIX*);
 void vs_core_mathPremultiplyRotationMatrix(MATRIX*, MATRIX*);
 void vs_core_mathScaleMatrixColumns(MATRIX*, VECTOR*);
 int vs_render_projectModelVertices(void*, MATRIX*, int, void*);
 short vs_event_eventPlaybackState(void);
-void func_800B516C(void*, void*, void*, void*);
+void vs_render_drawModelFlatPolygonsWithOverrides(void*, void*, void*, void*);
 void vs_render_drawModelFlatPolygons(void*, void*, void*, void*);
 void vs_render_drawModelGouraudPolygons(void*, void*, void*, void*);
-void func_800B4B14(void*);
+void vs_render_drawActorGroundShadow(void*);
 void vs_render_drawModelGouraudPolygonsWithOverrides(void*, void*, void*, void*);
-void func_8008C458(int, int, void*, void*);
+void vs_field_sampleRoomGroundColor(int, int, void*, void*);
 int vs_gte_rsqrt(int);
 void pc_tails_tint(int slot, unsigned char* rgb); /* tails.c */
+
+extern int pc_hw_active;
+int pc_photo_view_far_scale(void)
+{
+    return vs_view.camera.farClip;
+}
+
+void pc_photo_actor_view(int eye[3], int angles[3])
+{
+    eye[0] = vs_view.camera.position.vx / ONE;
+    eye[1] = vs_view.camera.position.vy / ONE;
+    eye[2] = vs_view.camera.position.vz / ONE;
+    angles[0] = vs_view.camera.angles.vx;
+    angles[1] = vs_view.camera.angles.vy;
+    angles[2] = vs_view.camera.angles.vz;
+}
+
+static void photo_bone_capture(photo_bone_pose* pose, const MATRIX* local, const SVECTOR* offset,
+    int translation_parent, int rotation_parent)
+{
+    memcpy(pose->rotation, local->m, sizeof pose->rotation);
+    pose->translation[0] = offset->vx;
+    pose->translation[1] = offset->vy;
+    pose->translation[2] = offset->vz;
+    pose->translation_parent = translation_parent;
+    pose->rotation_parent = rotation_parent;
+    for (int axis = 0; axis < 3; ++axis) {
+        pose->scale[0][axis] = 4096;
+        pose->scale[1][axis] = 4096;
+        pose->draw_scale[axis] = 4096;
+    }
+}
 
 static inline void vs_actors_applyLockedBoneTransform(void* actorData, MATRIX* parent, int bone, int saved)
 {
     D_800F4538_t* actor = actorData;
     actorTransformScratch* scratch = VS_XFORM(actorTransformScratch);
     MATRIX* matrix = &scratch->matrix;
-    MATRIX* savedMatrix = (MATRIX*)actor->unk1890[saved - 1]; /* the saved bone matrices follow unk1890 */
+    MATRIX* savedMatrix = &vs_actors_recordAppearance(actor)->lockedBoneMatrices[saved - 1];
     vs_gte_view view;
     vs_gte_result transformed;
     *matrix = *savedMatrix;
@@ -89,7 +123,7 @@ static inline void vs_actors_applyLockedBoneTransform(void* actorData, MATRIX* p
     matrix->t[0] = transformed.mac[1];
     matrix->t[1] = transformed.mac[2];
     matrix->t[2] = transformed.mac[3];
-    D_800F2458.boneMatrices[bone] = *matrix;
+    vs_actors_modelRenderContext.boneMatrices[bone] = *matrix;
     actor->bones[bone] = *matrix;
 }
 
@@ -102,19 +136,181 @@ int pc_actor_pose_state(const void* object, pc_nm_actor_pose* state)
         const D_800F4538_t* actor = vs_actors_actorRecords[slot];
         if (!actor || (const void*)actor != object)
             continue;
-        int bones = actor->unk0.nBones;
+        int bones = ACTOR_BODY(actor).nBones;
         state->bones = bones < 0 ? 0 : bones > 42 ? 42 : bones;
         for (int i = 0; i < state->bones; i++) {
             state->turns[i][0] = actor->blendPose.turns[i].vx, state->turns[i][1] = actor->blendPose.turns[i].vy, state->turns[i][2] = actor->blendPose.turns[i].vz;
             state->scale_keys[i][0] = (u_short)actor->blendPose.scaleKeys[i].vx, state->scale_keys[i][1] = (u_short)actor->blendPose.scaleKeys[i].vy,
             state->scale_keys[i][2] = (u_short)actor->blendPose.scaleKeys[i].vz;
         }
-        state->actor_scale = actor->unk183C;
-        state->rotation_x = actor->unk0.rotationX, state->facing = actor->unk0.facing, state->rotation_z = actor->unk0.rotationZ;
+        state->actor_scale = ACTOR_SIZE(actor);
+        state->rotation_x = ACTOR_BODY(actor).rotationX, state->facing = ACTOR_BODY(actor).facing, state->rotation_z = ACTOR_BODY(actor).rotationZ;
         return 1;
     }
     return 0;
 }
+
+/* The bone links of the actor whose record `object` is, drawn with `model` (the draw's own model block): each bone's parent, the
+ * x offset it hangs at (minus the parent's length, as vs_actors_drawActorModel's chain reads it), whether the game placed it by a saved matrix
+ * (a locked bone), and the world offset the draw is placed at (scratch->offset, whole units). The chain's translations, which the
+ * game truncates to whole units at every link, are recomposed from this in float (actor_native.c). 0 when `object` is not an actor's
+ * record or `model` is not the model of its draw. */
+/* C's view of the on-disc armature record. The game and Zig keep the shared _armature_t layout. */
+typedef struct {
+    int length;
+    u_char parentIndex;
+    u_char reserved5;
+    u_char tag;
+    u_char limbIds;
+    u_char auxiliaryTag;
+    u_char reserved9;
+    u_short jointInitValue;
+    u_char poseLockSlot;
+    u_char reserved[3];
+} bone_link;
+_Static_assert(sizeof(bone_link) == sizeof(_armature_t), "armature stride");
+_Static_assert(__builtin_offsetof(bone_link, length) == __builtin_offsetof(_armature_t, length), "armature length");
+_Static_assert(__builtin_offsetof(bone_link, parentIndex) == __builtin_offsetof(_armature_t, parentIndex), "armature parent");
+_Static_assert(__builtin_offsetof(bone_link, auxiliaryTag) == __builtin_offsetof(_armature_t, auxiliaryTag), "armature tag");
+_Static_assert(__builtin_offsetof(bone_link, poseLockSlot) == __builtin_offsetof(_armature_t, poseLockSlot), "armature pose lock");
+
+extern int pc_actor_subunit_offset(int index, int x, int y, int z, float out[3]); /* analog_move.c */
+/* The fraction of a unit each actor's body was last drawn past the game's offset, and the position it was for, is kept by analog_move.c (this
+ * unit's statics are the game's state, so not here): what its drop shadow and the weapon it holds (drawn after the
+ * body, in the same frame) follow it with (pc_actor_drawn_fraction). */
+extern void pc_actor_drawn_note(int slot, const int at[3], const float fraction[3], const float carried[3]); /* analog_move.c */
+extern int pc_actor_drawn_get(int slot, const int at[3], int carried, float out[3]);
+extern int pc_vertex_snap;
+
+/* The part of a unit the game's root offset drops. The root bone hangs at the animation's root track (blendPose.turns[41], the doubled offset
+ * of the root in the actor's own frame): the game halves it, scales it by the actor's size, turns it by the actor's rotation (the GTE's
+ * 4096ths) and truncates, each to whole units (vs_actors_actorRootOffset, vs_actors_updateMotionAndLookAt), so the root of a walking
+ * actor moves in whole units whatever the track does. Here the same sum is taken in float and `out` is what it has past the whole-unit
+ * offset the game drew the root at (scratch->offset). Draw only: nothing of the game's is written, and it is a function of the actor's record
+ * (the track, size, rotation and position) at the draw, so there is nothing to keep, rewind or void. Zeros for an actor drawn at another size
+ * (the game's own two ways of reading it differ there) and when the sum is not within what truncation allows (3.5 units on an axis: the
+ * offset is not this actor's root). Returns 1 when it adds anything. */
+static int root_track_fraction(const D_800F4538_t* actor, const actorTransformScratch* scratch, float out[3])
+{
+    out[0] = out[1] = out[2] = 0;
+    if (pc_vertex_snap || ACTOR_BODY(actor).scaleX != 0x1000 || ACTOR_BODY(actor).scaleY != 0x1000 || ACTOR_BODY(actor).scaleZ != 0x1000)
+        return 0;
+    SVECTOR rotation = { ACTOR_BODY(actor).rotationX, ACTOR_BODY(actor).facing, ACTOR_BODY(actor).rotationZ, 0 };
+    MATRIX turn;
+    vs_core_mathRotationYXZ(&rotation, &turn);
+    const double track[3] = { actor->blendPose.turns[41].vx, actor->blendPose.turns[41].vy, actor->blendPose.turns[41].vz };
+    const double size = ACTOR_SIZE(actor) / 4096.0 / 2.0 / 4096.0;
+    const int at[3] = { ACTOR_BODY(actor).position.vx, ACTOR_BODY(actor).position.vy, ACTOR_BODY(actor).position.vz };
+    const short offset[3] = { scratch->offset.vx, scratch->offset.vy, scratch->offset.vz };
+    float result[3];
+    for (int a = 0; a < 3; a++) {
+        double exact = at[a] + size * (turn.m[a][0] * track[0] + turn.m[a][1] * track[1] + turn.m[a][2] * track[2]);
+        double dropped = exact - offset[a];
+        if (dropped > 3.5 || dropped < -3.5)
+            return 0;
+        result[a] = (float)dropped;
+    }
+    out[0] = result[0], out[1] = result[1], out[2] = result[2];
+    return 1;
+}
+/* `fraction`: the part of a unit the actor truly is past the whole-unit offset the game draws it at (analog_move.c pc_actor_subunit_offset: the
+ * game's position, and the offset, stay whole) and the part the root track's whole-unit sum drops (root_track_fraction). */
+int pc_actor_bone_links(const void* object, const void* model, int bones, int* parent, int* length, int* locked, int offset[3], float fraction[3])
+{
+    for (int slot = 0; slot < 17; slot++) {
+        const D_800F4538_t* actor = vs_actors_actorRecords[slot];
+        if (!actor || (const void*)actor != object)
+            continue;
+        pc_actor_drawn_note(slot, 0, 0, 0);
+        actorTransformScratch* scratch = VS_XFORM(actorTransformScratch);
+        if (!model || (const void*)scratch->model != model || bones < 1 || bones > 42)
+            return 0;
+        const bone_link* armatures = (const bone_link*)scratch->model->armatures;
+        for (int i = 0; i < bones; i++) {
+            int p = i ? armatures[i].parentIndex : 0;
+            if (i && (p < 0 || p >= i))
+                return 0;
+            parent[i] = p;
+            length[i] = i ? (short)-(int)(u_short)armatures[p].length : 0; /* (the chain's (-length, 0, 0) is an SVECTOR: a short) */
+            locked[i] = i && armatures[i].poseLockSlot != 0;
+        }
+        offset[0] = scratch->offset.vx, offset[1] = scratch->offset.vy, offset[2] = scratch->offset.vz;
+        pc_actor_subunit_offset(slot, ACTOR_BODY(actor).position.vx, ACTOR_BODY(actor).position.vy, ACTOR_BODY(actor).position.vz, fraction);
+        const int at[3] = { ACTOR_BODY(actor).position.vx, ACTOR_BODY(actor).position.vy, ACTOR_BODY(actor).position.vz };
+        /* the body is drawn past the offset by the actor's fraction and by what the root track drops (the shadow lies under the actor's own position, the
+         * weapon it holds goes with the bones) */
+        float root[3], carried[3];
+        root_track_fraction(actor, scratch, root);
+        for (int a = 0; a < 3; a++)
+            carried[a] = fraction[a] + root[a];
+        pc_actor_drawn_note(slot, at, fraction, carried);
+        for (int a = 0; a < 3; a++)
+            fraction[a] = carried[a];
+        return 1;
+    }
+    return 0;
+}
+
+/* The fraction of a unit actor `slot` was drawn past where the game puts it (zeros: where it says); `carried`: the bones' (what a weapon follows). */
+static int fraction_of_slot(int slot, int carried, float out[3])
+{
+    out[0] = out[1] = out[2] = 0;
+    if (slot < 0 || slot >= 17 || !vs_actors_actorRecords[slot])
+        return 0;
+    const short* position = &ACTOR_BODY(vs_actors_actorRecords[slot]).position.vx;
+    const int at[3] = { position[0], position[1], position[2] };
+    return pc_actor_drawn_get(slot, at, carried, out);
+}
+/* The follow camera's look-at is Ashley's position (x, z; y less 0x5A units) while it is within reach of it (vs_field_updateAshleyFollowCamera:
+ * _snapLookAtToPosition sets it to the position exactly, zone clamp and distant-target steps aside), and the camera sits at a fixed offset from the
+ * look-at: the camera is rigid on him. While that holds on an axis, the view is drawn that much further, by the fraction of a unit he is drawn past his
+ * whole-unit position (out, units, world; the game's camera, its look-at and position, stay whole): the chase's filter is the identity there. A look-at
+ * that is anywhere else on an axis (clamped to the zone, still catching up, another camera mode) gets 0 on it. Returns 0 when nothing is added. */
+int pc_camera_follow_offset(const int look_at[4], float out[3])
+{
+    const D_800F4538_t* actor = vs_actors_actorRecords[0];
+    out[0] = out[1] = out[2] = 0;
+    if (!actor)
+        return 0;
+    const int at[3] = { ACTOR_BODY(actor).position.vx, ACTOR_BODY(actor).position.vy, ACTOR_BODY(actor).position.vz };
+    float sub[3];
+    if (!pc_actor_subunit_offset(0, at[0], at[1], at[2], sub))
+        return 0;
+    const int target[3] = { at[0] * 4096, at[1] * 4096 - 0x5A000, at[2] * 4096 };
+    int any = 0;
+    for (int a = 0; a < 3; a++)
+        if (look_at[a] == target[a])
+            out[a] = sub[a], any = 1;
+    return any;
+}
+/* An actor's drop shadow (`actor` is its record) lies under the body: the body's fraction. */
+int pc_actor_drawn_fraction(const void* actor, float out[3])
+{
+    for (int i = 0; i < 17; i++)
+        if (vs_actors_actorRecords[i] && (const void*)vs_actors_actorRecords[i] == actor)
+            return fraction_of_slot(i, 0, out);
+    out[0] = out[1] = out[2] = 0;
+    return 0;
+}
+/* A weapon or shield an actor holds (`weapon` is its record) goes with its holder. */
+int pc_actor_weapon_fraction(const void* weapon, float out[3])
+{
+    for (int i = 0; i < 20; i++)
+        if (vs_battle_wepModels[i] && (const void*)vs_battle_wepModels[i] == weapon)
+            return fraction_of_slot(vs_battle_wepModels[i]->actorId, 1, out);
+    out[0] = out[1] = out[2] = 0;
+    return 0;
+}
+
+/* The loaded weapon's rotation keys have the same stride as SVECTOR. */
+typedef struct __attribute__((may_alias)) {
+    u_char beforeBones[__builtin_offsetof(vs_battle_wepModels_t, unkBoneInfo)];
+    SVECTOR bones[4];
+} vs_actors_WeaponPoseRecord;
+_Static_assert(__builtin_offsetof(vs_actors_WeaponPoseRecord, bones) ==
+    __builtin_offsetof(vs_battle_wepModels_t, unkBoneInfo), "weapon pose offset");
+_Static_assert(sizeof(((vs_actors_WeaponPoseRecord*)0)->bones) ==
+    sizeof(((vs_battle_wepModels_t*)0)->unkBoneInfo), "weapon pose extent");
 
 /* The pose state of a loaded weapon's (or shield's) record by its names (native_model_formats.h pc_nm_weapon_pose): its scale, and for each bone the armature's parent, the
  * parent's length and the bone's turns from the bone info the loader keeps in the record. The weapon's bone chain (game/battle/weapon_model.zig) reads this and nothing
@@ -125,28 +321,63 @@ int pc_weapon_pose_state(const void* weapon, pc_nm_weapon_pose* pose)
         const vs_battle_wepModels_t* w = vs_battle_wepModels[slot];
         if (!w || (const void*)w != weapon || !w->offsets)
             continue;
+        const vs_actors_WeaponPoseRecord* record = (const void*)w;
         const vs_actors_ShpModel* model = (const vs_actors_ShpModel*)w->offsets;
+        const bone_link* armatures = (const bone_link*)model->armatures;
         pose->bones = w->nBones > PC_NM_WEAPON_BONES ? PC_NM_WEAPON_BONES : w->nBones;
         pose->scale = w->scale;
         for (int i = 0; i < pose->bones; i++) {
-            int parent = model->armatures[i].unk4;
+            int parent = armatures[i].parentIndex;
             pose->parent[i] = parent;
-            pose->parent_length[i] = i ? (short)model->armatures[parent].unk0 : 0;
-            for (int k = 0; k < 3; k++)
-                pose->turns[i][k] = ((const short*)w->unkBoneInfo[i])[k];
+            pose->parent_length[i] = i ? (short)armatures[parent].length : 0;
+            pose->turns[i][0] = record->bones[i].vx;
+            pose->turns[i][1] = record->bones[i].vy;
+            pose->turns[i][2] = record->bones[i].vz;
         }
         return 1;
     }
     return 0;
 }
 
+/* The column the loader added to a loaded weapon record's texture coordinates ((slot & 1) * 64: pc_nm_weapon_texture_slot), 0 for any other model. */
+int pc_weapon_texture_column(const void* weapon)
+{
+    for (int slot = 0; slot < 20; slot++)
+        if (vs_battle_wepModels[slot] && (const void*)vs_battle_wepModels[slot] == weapon)
+            return (slot & 1) * 64;
+    return 0;
+}
+
+static void actor_body_tint(const vs_actors_RecordAppearance* appearance, const vs_actors_ModelDrawState* draw,
+    int floor_lit, SVECTOR* offset, CVECTOR* tint)
+{
+    if (appearance->poseFlags & 0x100)
+        return;
+    if (!floor_lit) {
+        tint->r = tint->g = tint->b = 0x80;
+        return;
+    }
+    unsigned position = ((unsigned)appearance->instance.position.vz << 16)
+        | (unsigned)appearance->instance.position.vx;
+    vs_field_sampleRoomGroundColor((int)position, draw->currentTileLayer, tint, offset);
+}
+
+static u_char actor_tint_channel(u_char tint, signed char fade)
+{
+    int value = tint + fade * 4;
+    return value < 0 ? 0 : value > 255 ? 255 : (u_char)value;
+}
+
 void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
 {
     D_800F4538_t* actor = actorData;
+    vs_actors_RecordAppearance* appearance = vs_actors_recordAppearance(actor);
+    vs_actors_RecordAppearance* sourceAppearance;
+    vs_actors_ModelDrawState* draw = (void*)&appearance->instance;
+    vs_actors_ModelDrawState* sourceDraw;
     actorTransformScratch* scratch = VS_XFORM(actorTransformScratch);
-    D_800F4538_t* source;
     int _[2] __attribute__((unused));
-    actorIdentity savedIdentity;
+    vs_actors_ModelGeometryCounts savedGeometry;
     int i;
     int value;
     int parentBone;
@@ -160,10 +391,13 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
     vs_gte_view view;
     vs_gte_result transformed;
 
-    scratch->model = actor->unk0.model;
+    photo_bone_pose photo_bones[42] = {0};
+    int photo_count = draw->geometry.boneCount;
+    int capture_photo = pc_hw_active && photo_count > 0 && photo_count <= 42;
+
+    scratch->model = appearance->instance.model;
     view = vs_gte_view_of(parent, VS_GTE_NO_SCREEN);
-    *(int*)&scratch->translation = *(int*)&scratch->offset;
-    *(int*)&scratch->translation.vz = *(int*)&scratch->offset.vz;
+    scratch->translation = scratch->offset;
     transformed = vs_gte_transform(&view, &scratch->translation);
     scratch->rotation.vx = actor->blendPose.turns[0].vx >> 1;
     scratch->rotation.vy = actor->blendPose.turns[0].vy >> 1;
@@ -171,73 +405,93 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
     scratch->matrix.t[0] = transformed.mac[1];
     scratch->matrix.t[1] = transformed.mac[2];
     scratch->matrix.t[2] = transformed.mac[3];
-    scratch->rotation.vx += actor->unk0.rotationX;
-    scratch->rotation.vy += actor->unk0.facing;
-    scratch->rotation.vz += actor->unk0.rotationZ;
+    scratch->rotation.vx += appearance->instance.rotationX;
+    scratch->rotation.vy += appearance->instance.facing;
+    scratch->rotation.vz += appearance->instance.rotationZ;
 
-    if (VS_OBJECT_FLAGS5AC(actor) & 0x200000) {
-        if ((short)vs_event_eventPlaybackState() == 4 || (((actorFlags*)actor)->flags & 4)) {
+    if (appearance->poseFlags & 0x200000) {
+        if ((short)vs_event_eventPlaybackState() == 4 || draw->isFrozen) {
             if (arg2 == 0) {
-                flags = VS_OBJECT_FLAGS5AC(actor);
+                flags = appearance->poseFlags;
                 if (!(flags & 0x400000)) {
-                    value = actor->unk1802[0] + 1;
-                    if (actor->unk1802[1] < value) {
-                        VS_OBJECT_FLAGS5AC(actor) = flags | 0x400000;
-                        value = actor->unk1802[1];
+                    value = appearance->paletteFadeState[0] + 1;
+                    if (appearance->paletteFadeState[1] < value) {
+                        appearance->poseFlags = flags | 0x400000;
+                        value = appearance->paletteFadeState[1];
                     }
                 } else {
-                    value = actor->unk1802[0] - 1;
+                    value = appearance->paletteFadeState[0] - 1;
                     if (value < 0) {
-                        VS_OBJECT_FLAGS5AC(actor) = flags & ~0x400000;
+                        appearance->poseFlags = flags & ~0x400000;
                         value = 0;
                     }
                 }
-                actor->unk1802[0] = value;
+                appearance->paletteFadeState[0] = value;
             }
         }
-        scratch->rotation.vy += actor->unk1802[0] >> 1;
+        scratch->rotation.vy += appearance->paletteFadeState[0] >> 1;
     }
 
-    *(int*)&scratch->rotation &= 0x0FFF0FFF;
-    *(int*)&scratch->rotation.vz &= 0xFFF;
+    scratch->rotation.vx &= 0xFFF;
+    scratch->rotation.vy &= 0xFFF;
+    scratch->rotation.vz &= 0xFFF;
+    scratch->rotation.pad = 0;
     vs_core_mathBuildEulerRotationMatrixQuadrant(&scratch->rotation, &scratch->matrix);
+    if (capture_photo)
+        photo_bone_capture(&photo_bones[0], &scratch->matrix, &scratch->translation, PHOTO_POSE_VIEW, PHOTO_POSE_VIEW);
     vs_core_mathPremultiplyRotationMatrix(parent, &scratch->matrix);
 
-    if (!(((actorFlags*)actor)->flags & 0x2000)) {
-        scratch->scale.vx = actor->unk183C;
-        scratch->scale.vy = actor->unk183C;
-        scratch->scale.vz = actor->unk183C;
+    if (!draw->isAttached) {
+        scratch->scale.vx = appearance->scale;
+        scratch->scale.vy = appearance->scale;
+        scratch->scale.vz = appearance->scale;
         vs_core_mathScaleMatrixColumns(&scratch->matrix, &scratch->scale);
     }
-    if (*(int*)&actor->unk0.scaleX != 0x10001000 || actor->unk0.scaleZ != 0x1000) {
-        scratch->scale.vx = actor->unk0.scaleY;
-        scratch->scale.vy = actor->unk0.scaleZ;
-        scratch->scale.vz = actor->unk0.scaleX;
+    if (appearance->instance.scaleX != 0x1000 || appearance->instance.scaleY != 0x1000 || appearance->instance.scaleZ != 0x1000) {
+        scratch->scale.vx = appearance->instance.scaleY;
+        scratch->scale.vy = appearance->instance.scaleZ;
+        scratch->scale.vz = appearance->instance.scaleX;
         vs_core_mathScaleMatrixColumns(&scratch->matrix, &scratch->scale);
+    }
+    if (capture_photo) {
+        for (int axis = 0; axis < 3; ++axis)
+            photo_bones[0].scale[0][axis] = draw->isAttached ? 4096 : appearance->scale;
+        photo_bones[0].scale[1][0] = appearance->instance.scaleY;
+        photo_bones[0].scale[1][1] = appearance->instance.scaleZ;
+        photo_bones[0].scale[1][2] = appearance->instance.scaleX;
     }
     *vs_actors_skeletonPose = scratch->matrix;
 
-    D_800F2458.boneScales[0].vx = scratch->scale.vx = actor->blendPose.scaleKeys[0].vx;
-    D_800F2458.boneScales[0].vy = scratch->scale.vy = actor->blendPose.scaleKeys[0].vy;
-    D_800F2458.boneScales[0].vz = scratch->scale.vz = actor->blendPose.scaleKeys[0].vz;
+    vs_actors_modelRenderContext.boneScales[0].vx = scratch->scale.vx = actor->blendPose.scaleKeys[0].vx;
+    vs_actors_modelRenderContext.boneScales[0].vy = scratch->scale.vy = actor->blendPose.scaleKeys[0].vy;
+    vs_actors_modelRenderContext.boneScales[0].vz = scratch->scale.vz = actor->blendPose.scaleKeys[0].vz;
     if (scratch->scale.vx != 64 || scratch->scale.vy != 64 || scratch->scale.vz != 64) {
         scratch->scale.vx <<= 6;
         scratch->scale.vy <<= 6;
         scratch->scale.vz <<= 6;
         vs_core_mathScaleMatrixColumns(&scratch->matrix, &scratch->scale);
     }
+    if (capture_photo) {
+        photo_bones[0].draw_scale[0] = actor->blendPose.scaleKeys[0].vx * 64;
+        photo_bones[0].draw_scale[1] = actor->blendPose.scaleKeys[0].vy * 64;
+        photo_bones[0].draw_scale[2] = actor->blendPose.scaleKeys[0].vz * 64;
+    }
     actor->bones[0] = scratch->matrix;
     scratch->translation.vx = scratch->translation.vy = 0;
 
-    for (i = 1; i < actor->unk0.nBones; ++i) {
-        value = scratch->model->armatures[i].unkC;
+    const bone_link* armatures = (const bone_link*)scratch->model->armatures;
+    for (i = 1; i < draw->geometry.boneCount; ++i) {
+        value = armatures[i].poseLockSlot;
         if (value != 0) {
             vs_actors_applyLockedBoneTransform(actor, parent, i, value);
+            if (capture_photo)
+                photo_bone_capture(&photo_bones[i], &appearance->lockedBoneMatrices[value - 1],
+                    &scratch->translation, PHOTO_POSE_VIEW, PHOTO_POSE_VIEW);
         } else {
-            parentBone = scratch->model->armatures[i].unk4;
+            parentBone = armatures[i].parentIndex;
             scratch->parent = &actor->bones[parentBone];
             view = vs_gte_view_of(scratch->parent, VS_GTE_NO_SCREEN);
-            length = (u_short)scratch->model->armatures[parentBone].unk0;
+            length = (u_short)armatures[parentBone].length;
             scratch->translation.vy = 0;
             scratch->translation.vz = 0;
             scratch->translation.vx = -length;
@@ -245,8 +499,15 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
             scratch->rotation.vx = actor->blendPose.turns[i].vx >> 1;
             scratch->rotation.vy = actor->blendPose.turns[i].vy >> 1;
             scratch->rotation.vz = actor->blendPose.turns[i].vz >> 1;
-            value = (i + scratch->model->armatures)->unk8;
+            value = armatures[i].auxiliaryTag;
 
+            if (capture_photo && value >= 7) {
+                photo_bones[i].view_tag = value;
+                photo_bones[i].pitch = scratch->rotation.vx;
+                photo_bones[i].pivot[0] = scratch->offset.vx;
+                photo_bones[i].pivot[1] = scratch->offset.vy;
+                photo_bones[i].pivot[2] = scratch->offset.vz;
+            }
             switch (value) {
             case 0:
                 break;
@@ -269,9 +530,9 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
             case 4:
             case 5:
             case 6:
-                if (((actorFlags*)actor)->flags & 4) {
-                    boneSpin* spin = (boneSpin*)&actor->unk1864.radiusExpandDelta + value;
-                    scratch->rotation.vx = spin->angle += spin->step;
+                if (draw->isFrozen) {
+                    vs_actors_JointSlot* joint = (vs_actors_JointSlot*)&appearance->shadowBlend.radiusExpandDelta + value;
+                    scratch->rotation.vx = joint->spin.angle += joint->spin.step;
                 }
                 break;
             case 7:
@@ -287,7 +548,7 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
                 if (dx == 0 && dz == 0) {
                     angle = 0;
                 } else {
-                    angle = -ratan2(dz, dx) & 0xFFF;
+                    angle = -vs_core_mathAtan2Angle(dz, dx) & 0xFFF;
                 }
                 scratch->rotation.vy = angle;
                 if (value == 8) {
@@ -304,7 +565,7 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
                     dx = vs_gte_rsqrt(dx + dz);
                     dz = frame->camera.position.vy / ONE;
                     angle = scratch->offset.vy;
-                    scratch->rotation.vz = ratan2(dz - angle, dx) & 0xFFF;
+                    scratch->rotation.vz = vs_core_mathAtan2Angle(dz - angle, dx) & 0xFFF;
                 } else {
                     scratch->rotation.vz = 0;
                 }
@@ -314,47 +575,65 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
             scratch->matrix.t[0] = transformed.mac[1];
             scratch->matrix.t[1] = transformed.mac[2];
             scratch->matrix.t[2] = transformed.mac[3];
-            *(int*)&scratch->rotation &= 0x0FFF0FFF;
-            *(int*)&scratch->rotation.vz &= 0xFFF;
+            scratch->rotation.vx &= 0xFFF;
+            scratch->rotation.vy &= 0xFFF;
+            scratch->rotation.vz &= 0xFFF;
+            scratch->rotation.pad = 0;
             if (value >= 7) {
-                RotMatrixYXZ_gte(&scratch->rotation, &scratch->matrix);
+                vs_core_mathRotationYXZ(&scratch->rotation, &scratch->matrix);
+                if (capture_photo) {
+                    photo_bone_capture(&photo_bones[i], &scratch->matrix, &scratch->translation, parentBone, PHOTO_POSE_VIEW);
+                    for (int axis = 0; axis < 3; ++axis)
+                        photo_bones[i].scale[0][axis] = appearance->scale;
+                    photo_bones[i].scale[1][0] = appearance->instance.scaleY;
+                    photo_bones[i].scale[1][1] = appearance->instance.scaleZ;
+                    photo_bones[i].scale[1][2] = appearance->instance.scaleX;
+                }
                 vs_core_mathPremultiplyRotationMatrix(parent, &scratch->matrix);
-                scratch->scale.vx = actor->unk183C;
-                scratch->scale.vy = actor->unk183C;
-                scratch->scale.vz = actor->unk183C;
+                scratch->scale.vx = appearance->scale;
+                scratch->scale.vy = appearance->scale;
+                scratch->scale.vz = appearance->scale;
                 vs_core_mathScaleMatrixColumns(&scratch->matrix, &scratch->scale);
-                scratch->scale.vx = actor->unk0.scaleY;
-                scratch->scale.vy = actor->unk0.scaleZ;
-                scratch->scale.vz = actor->unk0.scaleX;
+                scratch->scale.vx = appearance->instance.scaleY;
+                scratch->scale.vy = appearance->instance.scaleZ;
+                scratch->scale.vz = appearance->instance.scaleX;
                 vs_core_mathScaleMatrixColumns(&scratch->matrix, &scratch->scale);
             } else {
                 vs_core_mathBuildEulerRotationMatrixQuadrant(&scratch->rotation, &scratch->matrix);
-                vs_core_mathPremultiplyRotationMatrix(&D_800F2458.boneMatrices[parentBone], &scratch->matrix);
+                if (capture_photo)
+                    photo_bone_capture(&photo_bones[i], &scratch->matrix, &scratch->translation, parentBone, parentBone);
+                vs_core_mathPremultiplyRotationMatrix(&vs_actors_modelRenderContext.boneMatrices[parentBone], &scratch->matrix);
             }
 
-            if (*(int*)&actor->blendPose.scaleKeys[i] == 0x400040
+            if (actor->blendPose.scaleKeys[i].vx == 64
+                && actor->blendPose.scaleKeys[i].vy == 64
                 && actor->blendPose.scaleKeys[i].vz == 64) {
-                D_800F2458.boneScales[i].vx = scratch->scale.vx =
-                    D_800F2458.boneScales[parentBone].vx;
-                D_800F2458.boneScales[i].vy = scratch->scale.vy =
-                    D_800F2458.boneScales[parentBone].vy;
-                D_800F2458.boneScales[i].vz = scratch->scale.vz =
-                    D_800F2458.boneScales[parentBone].vz;
+                vs_actors_modelRenderContext.boneScales[i].vx = scratch->scale.vx =
+                    vs_actors_modelRenderContext.boneScales[parentBone].vx;
+                vs_actors_modelRenderContext.boneScales[i].vy = scratch->scale.vy =
+                    vs_actors_modelRenderContext.boneScales[parentBone].vy;
+                vs_actors_modelRenderContext.boneScales[i].vz = scratch->scale.vz =
+                    vs_actors_modelRenderContext.boneScales[parentBone].vz;
             } else {
-                scratch->scale.vx = D_800F2458.boneScales[parentBone].vx;
-                scratch->scale.vy = D_800F2458.boneScales[parentBone].vy;
-                scratch->scale.vz = D_800F2458.boneScales[parentBone].vz;
+                scratch->scale.vx = vs_actors_modelRenderContext.boneScales[parentBone].vx;
+                scratch->scale.vy = vs_actors_modelRenderContext.boneScales[parentBone].vy;
+                scratch->scale.vz = vs_actors_modelRenderContext.boneScales[parentBone].vz;
                 scratch->scale.vx *= actor->blendPose.scaleKeys[i].vx;
                 scratch->scale.vy *= actor->blendPose.scaleKeys[i].vy;
                 scratch->scale.vz *= actor->blendPose.scaleKeys[i].vz;
                 scratch->scale.vx >>= 6;
                 scratch->scale.vy >>= 6;
                 scratch->scale.vz >>= 6;
-                D_800F2458.boneScales[i].vx = scratch->scale.vx;
-                D_800F2458.boneScales[i].vy = scratch->scale.vy;
-                D_800F2458.boneScales[i].vz = scratch->scale.vz;
+                vs_actors_modelRenderContext.boneScales[i].vx = scratch->scale.vx;
+                vs_actors_modelRenderContext.boneScales[i].vy = scratch->scale.vy;
+                vs_actors_modelRenderContext.boneScales[i].vz = scratch->scale.vz;
             }
-            *(D_800F2458.boneMatrices + i) = scratch->matrix;
+            if (capture_photo) {
+                photo_bones[i].draw_scale[0] = scratch->scale.vx * 64;
+                photo_bones[i].draw_scale[1] = scratch->scale.vy * 64;
+                photo_bones[i].draw_scale[2] = scratch->scale.vz * 64;
+            }
+            *(vs_actors_modelRenderContext.boneMatrices + i) = scratch->matrix;
             if (scratch->scale.vx != 64 || scratch->scale.vy != 64
                 || scratch->scale.vz != 64) {
                 scratch->scale.vx <<= 6;
@@ -366,125 +645,121 @@ void vs_actors_drawActorModel(void* actorData, MATRIX* parent, char arg2)
         }
     }
 
-    if (!(((actorFlags*)actor)->flags & 2)) {
+    if (capture_photo)
+        pc_photo_actor_pose(actor->bones, parent, photo_bones, photo_count);
+    if (!draw->isVisible) {
         return;
     }
-    if (actor->unk0.position.vy >= 256) {
-        if (actor->unk0.slot == 0 || (short)vs_event_eventPlaybackState() != 4) {
+    if (appearance->instance.position.vy >= 256) {
+        if (appearance->instance.slot == 0 || (short)vs_event_eventPlaybackState() != 4) {
             return;
         }
     }
 
-    savedIdentity = *(actorIdentity*)actor;
-    source = actor;
-    if (arg2 < 2) {
-        scratch->model = actor->unk0.model;
-        scratch->unk36 = actor->unk6E8;
-        scratch->unk38 = actor->unk6EA;
-        scratch->tpage = vs_render_legacyActorTextureSlots[actor->unk5BB].tpage;
+    savedGeometry = draw->geometry;
+    sourceAppearance = appearance;
+    sourceDraw = draw;
+    if (arg2 == 0) {
+        scratch->model = appearance->instance.model;
+        scratch->palette = appearance->clutA;
+        scratch->reserved38 = appearance->clutB;
+        scratch->tpage = vs_render_legacyActorTextureSlots[appearance->textureSlot].tpage;
     } else {
-        *(actorIdentity*)actor = *(actorIdentity*)vs_actors_actorRecords[arg2];
-        scratch->model = vs_actors_actorRecords[arg2]->unk0.model;
-        scratch->unk36 = vs_actors_actorRecords[arg2]->unk6E8;
-        scratch->unk38 = vs_actors_actorRecords[arg2]->unk6EA;
-        scratch->tpage = vs_render_legacyActorTextureSlots[vs_actors_actorRecords[arg2]->unk5BB].tpage;
-        source = vs_actors_actorRecords[arg2];
+        scratch->model = ACTOR_BODY(vs_actors_actorRecords[arg2]).model;
+        sourceAppearance = vs_actors_recordAppearance(vs_actors_actorRecords[arg2]);
+        sourceDraw = (void*)&sourceAppearance->instance;
+        draw->geometry = sourceDraw->geometry;
+        scratch->palette = sourceAppearance->clutA;
+        scratch->reserved38 = sourceAppearance->clutB;
+        scratch->tpage = vs_render_legacyActorTextureSlots[sourceAppearance->textureSlot].tpage;
     }
 
+    blend = 0;
+    if (vs_actors_forceTransitionBlend != 0 || sourceAppearance->instance.palettePulse.pulse.kind != 0) {
+        blend = 1;
+    }
+    if ((unsigned)(sourceDraw->actionAnimationState - 4) < 5
+        && sourceDraw->actionAnimationState != 6) {
+        blend = 1;
+    }
+    if (sourceDraw->actionAnimationState == 15) {
+        blend = 1;
+    }
     if (vs_render_projectModelVertices(actor, actor->bones, -vs_main_nearClip << 2, scratch->model) == 0) {
-        ((actorFlags*)actor)->flags |= 0x1000;
-    } else {
-        blend = 0;
-        ((actorFlags*)actor)->flags &= ~0x1000;
-        if (D_800E8FC0 != 0 || source->unk0.palettePulse.unk0 != 0) {
-            blend = 1;
-        }
-        if (((((actorFlags*)source)->flags >> 8 & 0xF) - 4) < 5
-            && (((actorFlags*)source)->flags & 0xF00) != 0x600) {
-            blend = 1;
-        }
-        if ((((actorFlags*)source)->flags & 0xF00) == 0xF00) {
-            blend = 1;
-        }
-        if (!(((actorFlags*)actor)->flags & 8)) {
-            if (arg2 == 1) {
-                vs_render_drawModelFlatPolygons(&D_800F2458, actor, &actor->unk6F8, scratch->model);
+        draw->isPreviewModel = 1;
+        if (capture_photo) {
+            unsigned texture = (unsigned)scratch->tpage | ((unsigned)scratch->palette << 16);
+            if (draw->uvLayout) {
+                pc_photo_actor_rejected(blend ? PHOTO_ACTOR_COLORED_OVERRIDES : PHOTO_ACTOR_COLORED,
+                    actor, scratch->model, &draw->baseColor, texture);
             } else {
-                if (!(VS_OBJECT_FLAGS5AC(actor) & 0x100)) {
-                    if (VS_OBJECT_FLAGS648(actor) & 0x10000) {
-                        value = actor->unk0.position.vz;
-                        value <<= 16;
-                        func_8008C458(value | actor->unk0.position.vx, actor->unk0.unk5D,
-                            &actor->unk0.tint, &scratch->offset);
-                    } else {
-                        actor->unk0.tint.unk0 = 0x80;
-                        actor->unk0.tint.unk1 = 0x80;
-                        actor->unk0.tint.unk2 = 0x80;
-                    }
+                CVECTOR color = sourceDraw->baseColor;
+                if (sourceDraw->actionAnimationState < 4) {
+                    CVECTOR tint = draw->tint;
+                    actor_body_tint(appearance, draw, actor->floorLit, &scratch->offset, &tint);
+                    pc_tails_tint(appearance->instance.slot, (unsigned char*)&tint); /* the second player's colour (tails.c) */
+                    color.r = actor_tint_channel(tint.r, sourceAppearance->fadeRed);
+                    color.g = actor_tint_channel(tint.g, sourceAppearance->fadeGreen);
+                    color.b = actor_tint_channel(tint.b, sourceAppearance->fadeBlue);
                 }
-                pc_tails_tint(actor->unk0.slot, (unsigned char*)&actor->unk0.tint); /* the second player's colour (tails.c) */
-                if (((((actorFlags*)source)->flags >> 8) & 0xF) < 4) {
-                    ((u_char*)&source->unk1864)[0] = value = actor->unk0.tint.unk0;
-                    value += (signed char)source->unk6F2 * 4;
-                    if (value < 0) {
-                        value = 0;
-                    }
-                    if (value >= 256) {
-                        value = 255;
-                    }
-                    ((u_char*)&source->unk0.unk54)[0] = value;
-                    ((u_char*)&source->unk1864)[1] = value = actor->unk0.tint.unk1;
-                    value += (signed char)source->unk6F1 * 4;
-                    if (value < 0) {
-                        value = 0;
-                    }
-                    if (value >= 256) {
-                        value = 255;
-                    }
-                    ((u_char*)&source->unk0.unk54)[1] = value;
-                    ((u_char*)&source->unk1864)[2] = value = actor->unk0.tint.unk2;
-                    value += (signed char)source->unk6F0 * 4;
-                    if (value < 0) {
-                        value = 0;
-                    }
-                    if (value >= 256) {
-                        value = 255;
-                    }
-                    ((u_char*)&source->unk0.unk54)[2] = value;
-                }
-                if (blend) {
-                    func_800B516C(
-                        &D_800F2458, actor, &source->unk0.unk54, scratch->model);
-                } else {
-                    vs_render_drawModelFlatPolygons(
-                        &D_800F2458, actor, &source->unk0.unk54, scratch->model);
-                }
+                pc_photo_actor_rejected(blend ? PHOTO_ACTOR_FLAT_OVERRIDES : PHOTO_ACTOR_FLAT,
+                    actor, scratch->model, &color, texture);
             }
-        } else {
-            if (((((actorFlags*)actor)->flags >> 8) & 0xF) < 4) {
-                value = scratch->offset.vz;
-                value <<= 16;
-                func_8008C458(value | scratch->offset.vx, actor->unk0.unk5D,
-                    &scratch->color, &actor->unk0.position);
-                length = scratch->color.r;
-                value = (length >> 1) + 64;
-                ((u_char*)&actor->unk1864)[0] = value;
-                length = scratch->color.g;
-                value = (length >> 1) + 64;
-                ((u_char*)&actor->unk1864)[1] = value;
-                length = scratch->color.b;
-                value = (length >> 1) + 64;
-                ((u_char*)&actor->unk1864)[2] = value;
+        }
+    } else {
+        draw->isPreviewModel = 0;
+        /* The game's rim light (companionSlot 1, actor_rim.h): carried by the body's own native draw, never a copy. */
+        if (arg2 == 0) {
+            const D_800F4538_unk58_2* rimColor = &appearance->companionColor;
+            const unsigned char rgb[3] = { rimColor->red, rimColor->green, rimColor->blue };
+            const signed char offset[4] = { appearance->companionOffset.offsetX, appearance->companionOffset.offsetY,
+                appearance->companionOffset.offsetZ, (signed char)appearance->companionOffset.depthBias };
+            pc_actor_rim_begin(actor, actor->companionSlot == 1, rgb, offset);
+        }
+        if (!draw->uvLayout) {
+            actor_body_tint(appearance, draw, actor->floorLit, &scratch->offset, &draw->tint);
+            pc_tails_tint(appearance->instance.slot, (unsigned char*)&draw->tint); /* the second player's colour (tails.c) */
+            if (sourceDraw->actionAnimationState < 4) {
+                ((u_char*)&sourceAppearance->shadowBlend)[0] = draw->tint.r;
+                ((u_char*)&sourceAppearance->shadowBlend)[1] = draw->tint.g;
+                ((u_char*)&sourceAppearance->shadowBlend)[2] = draw->tint.b;
+                sourceDraw->baseColor.r = actor_tint_channel(draw->tint.r, sourceAppearance->fadeRed);
+                sourceDraw->baseColor.g = actor_tint_channel(draw->tint.g, sourceAppearance->fadeGreen);
+                sourceDraw->baseColor.b = actor_tint_channel(draw->tint.b, sourceAppearance->fadeBlue);
             }
             if (blend) {
-                vs_render_drawModelGouraudPolygonsWithOverrides(&D_800F2458, actor, &actor->unk0.unk54, scratch->model);
+                vs_render_drawModelFlatPolygonsWithOverrides(
+                    &vs_actors_modelRenderContext, actor, &sourceDraw->baseColor, scratch->model);
             } else {
-                vs_render_drawModelGouraudPolygons(&D_800F2458, actor, &actor->unk0.unk54, scratch->model);
+                vs_render_drawModelFlatPolygons(
+                    &vs_actors_modelRenderContext, actor, &sourceDraw->baseColor, scratch->model);
+            }
+        } else {
+            if (draw->actionAnimationState < 4) {
+                value = scratch->offset.vz;
+                value <<= 16;
+                vs_field_sampleRoomGroundColor(value | scratch->offset.vx, draw->currentTileLayer,
+                    &scratch->color, &appearance->instance.position);
+                length = scratch->color.r;
+                value = (length >> 1) + 64;
+                ((u_char*)&appearance->shadowBlend)[0] = value;
+                length = scratch->color.g;
+                value = (length >> 1) + 64;
+                ((u_char*)&appearance->shadowBlend)[1] = value;
+                length = scratch->color.b;
+                value = (length >> 1) + 64;
+                ((u_char*)&appearance->shadowBlend)[2] = value;
+            }
+            if (blend) {
+                vs_render_drawModelGouraudPolygonsWithOverrides(&vs_actors_modelRenderContext, actor, &draw->baseColor, scratch->model);
+            } else {
+                vs_render_drawModelGouraudPolygons(&vs_actors_modelRenderContext, actor, &draw->baseColor, scratch->model);
             }
         }
+        pc_actor_rim_begin(NULL, 0, NULL, NULL);
     }
-    if (arg2 == 0 && (((actorFlags*)actor)->flags & 0x8000)) {
-        func_800B4B14(actor);
+    if (arg2 == 0 && draw->soundEnabled) {
+        vs_render_drawActorGroundShadow(actor);
     }
-    *(actorIdentity*)actor = savedIdentity;
+    draw->geometry = savedGeometry;
 }

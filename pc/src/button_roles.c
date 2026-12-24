@@ -14,21 +14,21 @@
  * game's own state, read here (battle builds; this file is compiled with
  * the game headers):
  *
- *   field          D_800F196C 1 (the field, Ashley free to act): the field
+ *   field          vs_battle_execMode 1 (the field, Ashley free to act): the field
  *                  option. vs_battle_exec's case 1 tests Circle (draw,
  *                  attack: the targeting sphere) and Cross (interact,
  *                  sheathe).
- *   targeting      D_800F196C 2 with _cameraMode 1..3 (func_80078248,
- *                  func_800782E4, func_80078364: the target list and the
+ *   targeting      vs_battle_execMode 2 with _cameraMode 1..3 (vs_battle_waitToCommitInitialTarget,
+ *                  vs_battle_waitToFilterAreaTargets, vs_battle_waitToCommitFinalTarget: the target list and the
  *                  area target of an attack, a spell or an item): either
  *                  option. It is a menu confirm and the attack's second
  *                  press, so it follows Cross whenever one option is on.
  *   the game's     buttons stay the game's own:
- *                  - D_800F196C 2 with any other _cameraMode: the action
+ *                  - vs_battle_execMode 2 with any other _cameraMode: the action
  *                    runs (vs_battle_updateBattleAbilityTiming reads the chain and defense
  *                    abilities on Circle, Triangle and Square as the player
  *                    put them there);
- *                  - D_800F196C 6 (the L2 shortcut overlay: Circle and Cross
+ *                  - vs_battle_execMode 6 (the L2 shortcut overlay: Circle and Cross
  *                    pick slots) and 7 (the first-person view: Cross, R3 or
  *                    Start leave it);
  *                  - the Battle Abilities lists (MENU2 vs_menu2_exec state
@@ -67,7 +67,6 @@
  *            (pc_button_roles_texels); the packet in guest memory stays as
  *            the game built it. Only when both cells hold a picture (the
  *            page can hold something else). */
-#include "vram_texels.h"
 #include "common.h"
 #include "../../pc/src/game/BATTLE/BATTLE.PRG/146C.h"
 #include "../../pc/src/game/BATTLE/BATTLE.PRG/5BF94.h"
@@ -77,7 +76,7 @@
 extern int sprintf(char*, const char*, ...);
 
 extern int pc_qol_confirm_cross, pc_qol_field_cross_attack; /* project_settings.cpp */
-extern u_int D_800F196C;  /* field mode (weapon_slots.c lists them) */
+extern u_int vs_battle_execMode;  /* field mode (weapon_slots.c lists them) */
 extern u_int _cameraMode; /* BATTLE 146C.c: in field mode 2, the action's phase */
 extern unsigned pc_vsync_count(void);
 extern unsigned pc_battle_frame_count(void);
@@ -119,7 +118,7 @@ int pc_button_roles_context(void)
         return CONTEXT_MENUS;
     if (ability_lists() || (pc_ui_shell_face_buttons && pc_ui_shell_face_buttons()))
         return CONTEXT_GAME;
-    switch (D_800F196C) {
+    switch (vs_battle_execMode) {
     case 1:
         return CONTEXT_FIELD;
     case 2:
@@ -212,23 +211,25 @@ int pc_button_roles_glyph(int glyph)
 #define UI_PAGE 12
 #define UI_CLUT (223u << 6 | 944 / 16)
 #define BUTTON_ROW 128 /* ○ at u 32, × at u 48 */
-static int cell_inked(const unsigned short* vram, int u0)
+#define CELLS_X (UI_PAGE * 64 + 32 / 4) /* the words of the two cells: x 776 to 783, rows 128 to 143 */
+/* `cells`: those words, 8 a row (boot_runtime.c's window of the texture memory: the walk does not read the array). */
+static int cell_inked(const unsigned short* cells, int u0)
 {
     for (int y = 0; y < 16; y++)
         for (int x = 0; x < 16; x += 4) /* 4-bit: four texels a word */
-            if (pc_vram_row(vram, BUTTON_ROW + y)[UI_PAGE * 64 + (u0 + x) / 4])
+            if (cells[y * 8 + (UI_PAGE * 64 + (u0 + x) / 4 - CELLS_X)])
                 return 1;
     return 0;
 }
 
-int pc_button_roles_texels(const unsigned short* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1)
+int pc_button_roles_texels(const unsigned short* cells, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1)
 {
     /* 4-bit, page 12 at y 0, the buttons' CLUT, inside the ○ or × cell. */
     if ((tpage & 0x19f) != UI_PAGE || (clut & 0x7fff) != UI_CLUT || v0 < BUTTON_ROW || v1 >= BUTTON_ROW + 16
         || u0 < 32 || u1 >= 64 || u0 / 16 != u1 / 16)
         return 0;
     int symbol = u0 / 16 - 2; /* 0 ○, 1 × */
-    int swap = symbols_swap(0) && vram && cell_inked(vram, 32) && cell_inked(vram, 48);
+    int swap = symbols_swap(0) && cells && cell_inked(cells, 32) && cell_inked(cells, 48);
     symbols_swapped[1] += (unsigned long)swap;
     ++symbols_drawn[1][symbol ^ swap];
     return swap ? (symbol ? -16 : 16) : 0;

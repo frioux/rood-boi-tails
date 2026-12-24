@@ -33,7 +33,10 @@ lists' memories in unk3A and the action and sort menus' past it; see
 MEMORY_NOTE): (b) starts each operation from the bytes (a) had once on the
 operation's category, and must end with the bytes (a) ended with. The
 operations: discard of the equipped
-weapon (refused) and of a key and a sigil (refused); sort armor by every
+weapon (refused) and of a key and a sigil (refused); Send to storage (the PC's, last in the menu,
+the original's rows keep their places): the equipped weapon and a key refused, a weapon (its blade and grip go
+with it) and an armor into the journey's container, and (the cursor memory on, the stack of 100 the merges left) a misc stack, which RPC resident reports and both
+processes must hold the same; sort armor by every
 stat of its list (MENU3's per-category lists, shifted as the original's
 are), weapons and shields by two stats each; discard of the weapon with the
 gem (its blade, grip and gem cleared); misc: 3 of 12, a whole stack of 4
@@ -43,7 +46,7 @@ the cursor memory on (vs_main_settings.cursorMemory 1: the action and sort
 menus open where they were left), weapons sorted by row 10 and then row 3
 (the sort menu scrolled down, then up from its memory), a quantity discard,
 a swap and a misc sort; the option goes back off.
-Use: Cure Root through each path; once its target is up (D_800F196C 2,
+Use: Cure Root through each path; once its target is up (vs_battle_execMode 2,
 currentMenu 0x3F): vs_menu_frameworkActionSelection (8 bytes), vs_battle_menuState currentMenu /
 returnState / executeAbilityType, vs_battle_miscItemInvoked,
 vs_battle_submenuStates[0], vs_menu_frameworkMenuMemory bytes 58..103 (the Items lists' and
@@ -82,13 +85,14 @@ from checkpoints import launch_at  # noqa: E402
 from weapon_slots_smoke import default_card  # noqa: E402
 
 CLOSED = 0x3F
-TARGETING = 2  # D_800F196C while a target is chosen
+TARGETING = 2  # vs_battle_execMode while a target is chosen
 PTR = 8 if os.environ.get("ROOD_ARCH") == "64" else 4  # host pointers (vs_battle_menuItems, characterState)
 
 # vs_main_inventory_t / vs_main_inventoryIndices_t (BATTLE func_8006B57C_t.h)
 INVENTORY_BYTES, INDICES_BYTES = 0xF00, 176
 WEAPONS, SHIELDS, BLADES, GRIPS, ARMOR, GEMS, MISC = 0, 0x100, 0x280, 0x540, 0x640, 0x8C0, 0xE00
 WEAPON, SHIELD, BLADE, GRIP, ARMOR_REC, GEM = 32, 48, 44, 16, 40, 28
+ARMOR_LIMB = 38  # armor[i].limb: not 0 = worn (container_ops_probe --layout)
 IDX = {0: (0, 8), 1: (8, 16), 2: (24, 16), 3: (40, 8), 4: (48, 16), 5: (64, 48), 6: (112, 64)}
 CATEGORIES = ["weapons", "blades", "grips", "shields", "armor", "gems", "misc"]
 WEAPON_C, SHIELD_C, ARMOR_C, MISC_C = 0, 3, 4, 6
@@ -106,6 +110,9 @@ GRIP_STATS = [1, 4, 5, 6, 7, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30, 31, 32, 33, 3
 SHIELD_STATS = [0, 1, 4, 5, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
 EQUIPMENT_STATS = [8, 9, 10, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]
 SORT_STATS = [WEAPON_STATS, WEAPON_STATS, BLADE_STATS, GRIP_STATS, SHIELD_STATS, EQUIPMENT_STATS, [0, 56]]
+# By name (pc/src/ui/name_sort.h): the PC's own last row of every list, past the original's stats
+BY_NAME = 57
+SORT_STATS = [stats + [BY_NAME] for stats in SORT_STATS]
 
 # The misc bag both processes get: (id, count)
 CURE_ROOT, CURE_BULB, KEY, SIGIL = 323, 324, 459, 466
@@ -146,6 +153,7 @@ class Session:
     def __init__(self, name, out, card, env, shots):
         self.name, self.out, self.shots = name, out, shots
         self.g = launch_at("save_room", card=card, fast=True, log=out / f"{name}.log", extra_env=env)
+        self.g.call("lua", action="enable", plugin="rood.storage", enabled=True)  # Send to storage and the Take all question are the optional plugin (off by default)
         self.inventory, self.indices = "vs_main_inventory", "vs_main_inventoryIndices"  # (byte images: card layout)
         self.selected_action = "_selectedItemAction" if self.g.symbols_like("_selectedItemAction") else None
         self.action_offset = "_itemActionListOffset"
@@ -174,7 +182,7 @@ class Session:
         return self.g.value("vs_battle_characterState->stats->currentHP")
 
     def targeting(self):
-        return self.g.data("D_800F196C", 1)[0] == TARGETING
+        return self.g.data("vs_battle_execMode", 1)[0] == TARGETING
 
     def handoff(self):
         g = self.g
@@ -355,16 +363,15 @@ class Session:
 
     def at_rest(self, polls=2000):
         """Until the last drawn frame has nothing gliding (RPC ui_menu at_rest: the focus, the list's
-        scroll, a popover following its row, the card's width). The glides run on real time, and the
-        paused game redraws after every request, so polling alone lets them finish; `polls` only bounds
-        a hang (each poll waits on the game, so a paused or slow game does not use them up)."""
+        scroll, a popover following its row, the card's width). The glides step by the game's vsyncs
+        (dev_overlay.cpp: a redraw of the paused game steps nothing), so each poll runs one."""
         for _ in range(polls):
             s = self.ui()
             if "at_rest" not in s:
                 raise RuntimeError(f"{self.name}: RPC ui_menu has no at_rest (an older game?)")
             if s["at_rest"]:
                 return
-            time.sleep(0.01)
+            self.g.run(1)
         raise TimeoutError(f"{self.name}: the menus still gliding after {polls} polls")
 
     def s_open(self):
@@ -438,6 +445,14 @@ def discard_action(c):
     return 1 if c in (1, 2, 5, MISC_C) else 0
 
 
+STORE_ID = "rood.storage/send"  # the plugin's action in the shell's list
+
+
+def store_action(c):
+    """Send to storage's row in MENU3's action menu (the PC's: after Sort, which follows Discard (all))."""
+    return discard_action(c) + 2 + (c == MISC_C)
+
+
 def original_op(a, op):
     """Runs op; returns the cursor memories as they stood once the op's category was up."""
     name, kind, c, args = op
@@ -453,8 +468,14 @@ def original_op(a, op):
         got = a.o_action_index()
         if got is not None and got != args:
             raise TimeoutError(f"{a.name}: sort row {args} not reached ({got})")
+        by_name = "by name" in name
+        if by_name:
+            a.shot("name-menu-" + CATEGORIES[c])
         a.press("circle")
         a.wait_ready(want=20)
+        if by_name:
+            a.g.run(30)
+            a.shot("name-sorted-" + CATEGORIES[c])
         return before
     if kind == "move":
         src, dst = row_of(idx, c, args[0]), row_of(idx, c, args[1])
@@ -467,7 +488,7 @@ def original_op(a, op):
     r = row_of(idx, c, inventory)
     first = discard_action(c)
     if kind == "refused":
-        a.o_actions(c, r, {"use": 0, "discard": first, "discard_all": first + 1}[args[1]])
+        a.o_actions(c, r, {"use": 0, "discard": first, "discard_all": first + 1, "store": store_action(c)}[args[1]])
         a.press("circle")  # unselectable: the invalid buzz, the menu stays
         a.g.run(10)
         a.o_back()
@@ -476,6 +497,11 @@ def original_op(a, op):
         a.o_actions(c, r, first + 1)
         a.press("circle")
         a.o_yes()
+        return before
+    if kind == "store":  # the PC's Send to storage: no question, the row is gone
+        a.o_actions(c, r, store_action(c))
+        a.press("circle")
+        a.wait_ready(want=20)
         return before
     # discard
     a.o_actions(c, r, first)
@@ -507,7 +533,12 @@ def shell_op(b, op):
                 break
             b.press("down", settle=4)
         stats = [x["stat"] for x in b.it()["sort"]["stats"]]
+        by_name = "by name" in name
+        if by_name:
+            b.shot("name-menu-" + CATEGORIES[c])
         b.press("circle", settle=4)
+        if by_name:
+            b.shot("name-sorted-" + CATEGORIES[c])
         return stats
     if kind == "move":
         src, dst = row_of(idx, c, args[0]), row_of(idx, c, args[1])
@@ -517,8 +548,12 @@ def shell_op(b, op):
         b.press("circle", settle=4)
         return None
     r = row_of(idx, c, args[0])
+    if kind == "store":
+        b.s_actions(c, r, STORE_ID)
+        b.press("circle", settle=4)
+        return None
     if kind == "refused":
-        b.s_actions(c, r, args[1])
+        b.s_actions(c, r, STORE_ID if args[1] == "store" else args[1])
         b.press("circle", settle=4)
         b.g.run(6)
         if b.it().get("mode") != "list":
@@ -552,16 +587,27 @@ def plan(inv, idx, gem_weapon):
     if equipped is None or len(weapons) < 3 or len(list_rows(idx, ARMOR_C)) < 4 or shields < 2:
         return None
     misc = {k: k for k in range(len(MISC_BAG))}  # misc inventory index = its MISC_BAG row
+    other = next((i for i in weapons if i != equipped and i != gem_weapon), None)
+    free_armor = next((i for i in list_rows(idx, ARMOR_C) if not inv[ARMOR + i * ARMOR_REC + ARMOR_LIMB]), None)  # not worn
+    if other is None or free_armor is None:
+        return None
     ops = [
         ("discard the equipped weapon (refused)", "refused", WEAPON_C, (equipped, "discard")),
         ("discard a key (refused)", "refused", MISC_C, (4, "discard")),
         ("discard all of a sigil (refused)", "refused", MISC_C, (5, "discard_all")),
+        # Send to storage (the rood.storage plugin's, the core's container.store_bag_item effect): into the journey's container, the bag as the discards leave it
+        ("store the equipped weapon (refused)", "refused", WEAPON_C, (equipped, "store")),
+        ("store a key (refused)", "refused", MISC_C, (4, "store")),
+        ("store a weapon (its blade and grip go with it)", "store", WEAPON_C, (other,)),
+        ("store an armor", "store", ARMOR_C, (free_armor,)),
     ]
     ops += [(f"sort armor by row {i} (stat {SORT_STATS[ARMOR_C][i]})", "sort", ARMOR_C, i)
             for i in range(len(SORT_STATS[ARMOR_C]))]
     ops += [(f"sort weapons by row {i}", "sort", WEAPON_C, i) for i in (8, 0)]
     ops += [(f"sort shields by row {i} (gripSortStats[{i}]: the original's table)", "sort", SHIELD_C, i)
             for i in (1, 0)]
+    ops += [(f"sort {CATEGORIES[c]} by name (row {len(SORT_STATS[c]) - 1})", "sort", c, len(SORT_STATS[c]) - 1)
+            for c in (ARMOR_C, WEAPON_C, SHIELD_C)]
     ops += [
         ("discard the weapon with a gem (blade, grip, gem cleared)", "discard", WEAPON_C, (gem_weapon, None)),
         ("misc: discard 3 of 12", "discard", MISC_C, (misc[0], 3)),
@@ -570,6 +616,7 @@ def plan(inv, idx, gem_weapon):
         ("misc: discard a single one (no picker)", "discard", MISC_C, (misc[7], None)),
         ("misc: sort by quantity", "sort", MISC_C, 1),
         ("misc: sort by id", "sort", MISC_C, 0),
+        ("misc: sort by name", "sort", MISC_C, 2),
         ("misc: swap a Cure Root stack and the key", "move", MISC_C, (misc[2], misc[4])),
         ("misc: merge, the 95 stack moved onto the 30 one (> 100: 100 and 25)", "move", MISC_C,
          (misc[1], misc[2])),
@@ -588,6 +635,7 @@ def plan_memory_on():
         ("memory on: misc: discard 2 of 34", "discard", MISC_C, (2, 2)),
         ("memory on: misc: swap the stack of 100 and the key", "move", MISC_C, (1, 4)),
         ("memory on: misc: sort by quantity", "sort", MISC_C, 1),
+        ("memory on: misc: store the stack of 100", "store", MISC_C, (1,)),
     ]
 
 
@@ -668,6 +716,7 @@ def main():
             return 77
         dumps_a = [a.dump()]
         mems_a = []  # (before, after) each operation
+        stored_a = [a.g.call("resident")["counts"]]  # the journey's container after each operation (Send to storage)
         a.o_open()
         prev = a.dump()  # the Items menu rebuilt every list as it opened (a bag shield missing from one)
         memory_on = len(ops)
@@ -683,6 +732,11 @@ def main():
                 return 1
             mems_a.append((before, a.memories()))
             dumps_a.append(a.dump())
+            stored_a.append(a.g.call("resident")["counts"])
+            if op[1] == "store":
+                check(stored_a[-1] != stored_a[-2], f"original: {op[0]}: the container holds it ({stored_a[-1]})")
+            else:
+                check(stored_a[-1] == stored_a[-2], f"original: {op[0]}: the container is as it was")
             changed, prev = dumps_a[-1] != prev, dumps_a[-1]
             if op[1] == "refused":
                 check(not changed, f"original: {op[0]}: nothing changed")
@@ -691,10 +745,10 @@ def main():
         stored = sum(1 for op, (x, y) in zip(ops, mems_a) if op[1] != "refused" and x != y)
         done = sum(1 for op in ops if op[1] != "refused")
         check(stored >= done // 2, f"original: {stored} of {done} operations stored cursor memories")
-        # the sort menu's memory (45 + weapons) scrolled: row 10 from the top {5, 5}; Up to row 3 {1, 2}
+        # the sort menu's memory (45 + weapons) scrolled: row 10 from the top {1, 9} (the list has 25 rows with By name; 24: {5, 5}); Up to row 3 {1, 2}
         sorts_on = [y[2 * 45:2 * 45 + 2] for op, (x, y) in zip(ops, mems_a)
                     if op[0].startswith("memory on: sort weapons")]
-        check(sorts_on == [bytes([5, 5]), bytes([1, 2])],
+        check(sorts_on == [bytes([1, 9]), bytes([1, 2])],
               f"original: the weapons' sort menu memory after rows 10 and 3: {[m.hex() for m in sorts_on]} "
               "(0505, 0102)")
         reordered = [op[0] for op, x, y in zip(ops, dumps_a, dumps_a[1:]) if op[1] == "sort" and x != y]
@@ -706,6 +760,7 @@ def main():
         a.wait(lambda: a.menu() == CLOSED, 300, "the menu closes", step=4)
         a.g.run(30)
         use_a = original_use(a, check)
+        original_store_off(a, check)
     finally:
         a.close()
     print(f"original: {len(ops)} operations and Use in {time.monotonic() - t0:.0f} s", flush=True)
@@ -744,10 +799,13 @@ def main():
             got = b.dump()
             rest = diff(want, got)
             check(not rest, f"parity: {op[0]}" + (f" (differs: {describe(want, got, rest)})" if rest else ""))
+            counts = b.g.call("resident")["counts"]
+            check(counts == stored_a[n + 1], f"parity: {op[0]}: the container {counts} = the original's {stored_a[n + 1]}")
             if "gem" in op[0] and op[1] == "discard":
                 quick_checks(b, check, gem_weapon, got)
         b.cursor_memory(False)
         mouse_checks(b, check)
+        store_off_checks(b, check)
         b.s_close()
         b.g.run(30)
         shell_use(b, check, use_a)
@@ -759,6 +817,34 @@ def main():
         return 1
     print("PASS")
     return 0
+
+
+def store_off_checks(b, check):
+    """rood.storage off (the default): the action menu has no Send to storage row, only the original's plus Move."""
+    b.s_close()
+    b.g.run(30)
+    b.g.call("lua", action="enable", plugin="rood.storage", enabled=False)
+    b.s_open()
+    b.s_goto(MISC_C)
+    b.s_row(0)
+    b.press("circle", settle=4)
+    m = b.it()
+    ids = [x["id"] for x in m.get("actions", [])]
+    check(m.get("mode") == "actions" and "move" in ids and STORE_ID not in ids and ids[-1] == "original",
+          f"shell: storage extras off: the action menu {ids}")
+    b.press("cross", settle=4)
+    b.g.call("lua", action="enable", plugin="rood.storage", enabled=True)
+
+
+def original_store_off(a, check):
+    """rood.storage off: MENU3's misc action menu ends at Sort (Down from it wraps to Use, not to Send to storage)."""
+    a.g.call("lua", action="enable", plugin="rood.storage", enabled=False)
+    a.o_open()
+    sort = discard_action(MISC_C) + 1 + 1
+    a.o_actions(MISC_C, 0, sort)
+    a.press("down")
+    got = a.o_action_index()
+    check(got in (None, 0), f"original: storage extras off: Down from Sort wraps to Use ({got})")
 
 
 def use_row(s):
@@ -890,10 +976,8 @@ def mouse_checks(b, check):
     before = b.dump()
 
     def pointer(x, y, click=False):
-        """A click at (x, y) of the layout at rest (the clicks' coordinates are where things settle): the
-        menus glide in real time (ui_theme focus_grow, ui_draw.cpp approach), not in vsyncs, so a vsync
-        count says nothing about where a row or popover is (a resumed save state runs vsyncs faster than
-        the glide; a loaded machine slower)."""
+        """A click at (x, y) of the layout at rest (the clicks' coordinates are where things settle: the
+        menus' glides, ui_theme focus_grow, ui_draw.cpp approach)."""
         b.at_rest()
         b.ui(pointer={"x": x, "y": y, "click": click})
         g.run(4)

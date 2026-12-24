@@ -37,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unwind.h>
+#include "field_continuation.h"
 
 extern void* rood_engine_slots[];
 extern const char* const rood_engine_slot_names[];
@@ -307,7 +308,6 @@ static int callback_text(struct dl_phdr_info* info, size_t size, void* data)
  * this vsync; reloading now would return into unmapped code. The unwinder
  * walks the real frames (the game's units have unwind tables): a word that
  * only looks like a return address in a frame's padding does not count. */
-extern void vs_main_exec(void); /* main.c: the game thread starts here (boot_runtime.c run_game) */
 struct frames {
     int engine, count;
     uintptr_t at;
@@ -318,17 +318,31 @@ static _Unwind_Reason_Code frame(struct _Unwind_Context* context, void* data)
     uintptr_t ip = _Unwind_GetIP(context);
     if (ip >= text_start && ip < text_end && !f->engine++)
         f->at = ip;
-    /* The game thread's first frame: what lies below it was made by the
-     * process that saved a resumed snapshot (its libc's addresses), which
-     * the unwinder must not try to read. */
-    if (_Unwind_GetRegionStart(context) == (uintptr_t)vs_main_exec)
+    /* Stop at the phase loop shared by cold boot and field resume.
+     * Frames below it in a legacy snapshot can hold the saving process's libc addresses. */
+    if (_Unwind_GetRegionStart(context) == (uintptr_t)pc_main_run_phases)
         return _URC_END_OF_STACK;
     return ++f->count < 4096 ? _URC_NO_REASON : _URC_END_OF_STACK;
 }
+/* Classify the suspended game's stack while its unwind records are live.
+ * Reload can inspect the result without traversing the host's own stack. */
+extern int pc_snapshot_field_live(void);
+extern int pc_snapshot_field_owned_safe(void);
+static struct frames game_engine_frames;
+
+void pc_engine_capture_field_frames(void)
+{
+    game_engine_frames = (struct frames) { 0 };
+    _Unwind_Backtrace(frame, &game_engine_frames);
+}
+
 static int engine_frame_on_stack(void)
 {
-    struct frames f = { 0, 0, 0 };
-    _Unwind_Backtrace(frame, &f);
+    struct frames f = game_engine_frames;
+    if (!pc_snapshot_field_live()) {
+        f = (struct frames) { 0 };
+        _Unwind_Backtrace(frame, &f);
+    }
     if (f.engine) {
         Dl_info where;
         fprintf(stderr, "[engine] a frame of the library is live: %#lx (%s)\n", (unsigned long)f.at,
@@ -453,6 +467,9 @@ static const ElfW(Sym)* elf_symbol_at(const struct elf_symbols* e, uintptr_t add
     }
     return best;
 }
+extern int pc_host_pixels_hold(const void*) __attribute__((weak)); /* boot_runtime.c: the host's stores of pixels */
+extern int pc_host_paths_hold(const void*) __attribute__((weak)); /* boot_runtime.c: the host's path text buffers */
+extern int pc_image_table_holds(const void*) __attribute__((weak)); /* image_table.c: names and numbers */
 struct scan {
     uintptr_t lo, hi, bias;
     struct elf_symbols library, host;
@@ -480,6 +497,9 @@ static int callback_scan(struct dl_phdr_info* info, size_t size, void* data)
                     && (const char*)p < (const char*)(scan + 1)))
                 continue;
             if (p >= (const uintptr_t*)rood_engine_slots && p < (const uintptr_t*)(rood_engine_slots + rood_engine_slot_count))
+                continue;
+            if ((pc_host_pixels_hold && pc_host_pixels_hold(p)) || (pc_host_paths_hold && pc_host_paths_hold(p))
+                || (pc_image_table_holds && pc_image_table_holds(p)))
                 continue;
             if (++scan->candidates > 4096)
                 return 1; /* raw data, not pointers: enough */
@@ -768,6 +788,11 @@ static void reload(void)
     rood_engine_resume();
     pin_system_libraries(); /* (the driver's libraries the new Vulkan instance loaded) */
     carry_clear(); /* what the new library did not take */
+    /* What the old library and its renderer held (about 90 MB a generation; the emissive and material tables among it, in blocks of up to
+     * 18 MB) is free now, but stays resident unless handed back: a freed mapped block raises the allocator's mmap threshold, so these blocks
+     * come from the arenas, and the next generation's threads draw from other arenas than the ones they left. Each reload left about 90 MB
+     * more resident, up to about 1.1 GB (engine_reload_render_smoke). */
+    malloc_trim(0);
     double resumed = now_ms();
     {
         struct mallinfo2 mi = mallinfo2(); /* (a reload that leaks shows here: in use grows, not just the arenas) */
@@ -801,7 +826,7 @@ static void reload(void)
         scan.found ? "; host data still pointed into the old library (above)" : "");
 }
 
-/* pc_tick (boot_runtime.c), after the RPC poll: a requested reload. A
+/* The host field step after the RPC poll: a requested reload. A
  * refused one is answered at once (the caller retries: dev_loop.sh): waiting
  * here would run frames of a paused game. */
 void pc_engine_vsync(void)

@@ -17,15 +17,15 @@ void vs_battle_aiIssueActorCommand(vs_battle_aiState*, int);
 struct vs_battle_aiState;
 int vs_battle_aiCanFlyInDirection(struct vs_battle_aiState*, int);
 struct vs_battle_aiState;
-int func_800E0918(struct vs_battle_aiState*, int, int);
+int vs_battle_aiUpdateFlightGroundTransition(struct vs_battle_aiState*, int, int);
 void vs_battle_aiRecoverMovement(vs_battle_aiState*);
 void vs_battle_aiResolveDirectionalMovement(vs_battle_aiState*, int, int);
 int vs_field_groundHeightAtTile(int, int);
-int func_800E4764(vs_battle_aiState*, int*, int*);
-void func_800E4B18(vs_battle_aiState*);
+int vs_battle_aiPickArmedReaction(vs_battle_aiState*, int*, int*);
+void vs_battle_aiBeginAlternateTerrainMovement(vs_battle_aiState*);
 void vs_battle_aiReleaseActorAiReservations(vs_battle_aiState*);
 extern D_800F58BC_t* vs_battle_aiRoomAiState;
-extern D_800F5910_t* D_800F5910;
+extern D_800F5910_t* vs_battle_roomNavigationRouteGates;
 void vs_battle_aiSetTemporaryAwarenessIndicator(vs_battle_aiState* arg0, int arg1, int arg2);
 
 int vs_battle_aiCanTraverseTileEdge(vs_battle_aiState*, unsigned int, unsigned int, int);
@@ -44,7 +44,7 @@ int vs_battle_aiFindRouteGateAtTile(int arg0, u_int arg1, int arg2);
 
 typedef u_short routeEdgePair[2];
 
-extern u_char D_800F175C[];
+extern u_char vs_battle_aiRouteStepDirections[];
 int vs_field_movingPlatformDwellTicks(int);
 void vs_battle_aiSetAiContactOccupancy(int);
 
@@ -81,12 +81,12 @@ int vs_battle_aiCanFlyInDirection(vs_battle_aiState* state, int direction);
 
 int vs_battle_aiLowestReachableGroundHeight(vs_battle_aiState* arg0, u_int arg1);
 
-void vs_battle_aiMoveActorTowardDestinationTile();
-void func_800E4B70();
+void vs_battle_aiMoveActorTowardDestinationTile(vs_battle_aiState*, int);
+void vs_battle_aiBeginAiGroundMovement(vs_battle_aiState*, int);
 unsigned int vs_core_mathSquaredTileDistance(unsigned int, unsigned int);
 int vs_field_groundHeightAtPackedTile(unsigned int);
-void func_800E4B10(void*);
-int func_800E0918(vs_battle_aiState* state, int action, int mode);
+void vs_battle_aiBeginTerrainMovement(void*);
+int vs_battle_aiUpdateFlightGroundTransition(vs_battle_aiState* state, int action, int mode);
 
 typedef struct {
     char pad0[0x1E];
@@ -100,18 +100,18 @@ typedef struct {
 } movementStepActor;
 int vs_battle_aiFlightDirectionObstruction(vs_battle_aiState*, int, int);
 int vs_battle_aiMinimumAiGroundHeightAlongSegment(int, int, int, int);
-void func_800E1238(vs_battle_aiState*, int);
-void func_800E0A68(vs_battle_aiState* state, int action);
+void vs_battle_aiUpdateFlightDirectionalMovement(vs_battle_aiState*, int);
+void vs_battle_aiUpdateFlightMovement(vs_battle_aiState* state, int action);
 
 
-void func_800E1238(vs_battle_aiState* arg0, int arg1);
+void vs_battle_aiUpdateFlightDirectionalMovement(vs_battle_aiState* arg0, int arg1);
 
 void vs_battle_aiProjectClearRadialDestination(vs_battle_aiState* state, vs_battle_movementPosition source, int angle, unsigned int distance);
 
 unsigned int vs_core_mathSquaredVectorLength(int, int, int);
 unsigned int vs_core_mathSquaredTileDistance(unsigned int, unsigned int);
 void vs_battle_aiMoveActorTowardDestinationTile(vs_battle_aiState*, int);
-void func_800E153C(vs_battle_aiState* state, int unused);
+void vs_battle_aiMoveToRadialDestination(vs_battle_aiState* state, int unused);
 
 void vs_battle_aiMoveAwayFromReference(vs_battle_aiState* state, int angle);
 
@@ -119,8 +119,8 @@ u_char vs_battle_aiFilterDirectionsByGroundHeight(u_char arg0, u_int arg1, int a
 
 struct vs_battle_aiState;
 int vs_battle_aiResolveNavigationAreaRoute(struct vs_battle_aiState*, int, int);
-void func_800E4BB8(vs_battle_aiState*);
-void func_800E4B70(vs_battle_aiState*, int);
+void vs_battle_aiRebuildMovementFlags(vs_battle_aiState*);
+void vs_battle_aiBeginAiGroundMovement(vs_battle_aiState*, int);
 void vs_battle_aiMoveWithHeightFilteredDirections(vs_battle_aiState* state);
 
 void vs_battle_aiUpdateNavigationAreaMovement(vs_battle_aiState* state);
@@ -152,7 +152,7 @@ static inline void wanderStartWalk(vs_battle_aiState* s)
 void vs_battle_aiUpdateWanderMovement(vs_battle_aiState* state, unsigned int tile, unsigned int range);
 
 
-extern unsigned short (*D_800F58D8)[8];
+extern unsigned short (*vs_battle_roomNavigationPatrolRoutes)[8];
 void vs_battle_aiDispatchAiLocomotionMode(void*, int, int);
 static inline unsigned int patrolWaypoint(unsigned short* row, int index)
 {
@@ -162,14 +162,14 @@ static inline unsigned int patrolWaypoint(unsigned short* row, int index)
 }
 void vs_battle_aiUpdateWaypointPatrol(vs_battle_aiState* state);
 
-int func_800E4FB0(void*, int, int);
+int vs_battle_aiIsAiTargetBeyondNearRadius(void*, int, int);
 void vs_battle_aiDispatchAiLocomotionMode(void*, int, int);
-int func_800E4180(void*, int, int, int);
+int vs_battle_aiRequestActorCry(void*, int, int, int);
 void vs_battle_aiRefreshAiTargetTile(void*);
 
 int vs_battle_aiUpdateTargetApproachMovement(vs_battle_aiState* s, int option);
 
-int func_800E4180(void*, int, int, int);
+int vs_battle_aiRequestActorCry(void*, int, int, int);
 
 int vs_battle_aiUpdateTargetFacing(vs_battle_aiState* context, int targetId);
 
@@ -177,7 +177,7 @@ typedef struct {
     char pad0[0x1C];
     short x, y, z;
 } movementActorPosition;
-void func_800E4B10(void*);
+void vs_battle_aiBeginTerrainMovement(void*);
 int vs_field_groundHeightFlagsAtTile(int, int);
 void vs_battle_aiRecoverMovement(vs_battle_aiState* state);
 
@@ -189,9 +189,9 @@ int vs_battle_aiCardinalPassabilityMask(vs_battle_aiState*, movementPathTest);
 int vs_battle_aiFollowObstacleDetour(vs_battle_aiState* state, movementPathTest test, int mask);
 
 typedef int (*movementApproachTest)(vs_battle_aiState*, int);
-extern int (*D_800F1760[3][4])();
-u_int func_800E49D8(vs_battle_aiState*, u_int, int, int);
-int func_800E47E4(vs_battle_aiState*, u_int);
+extern int (*vs_battle_aiDetourStepHandlers[3][4])();
+u_int vs_battle_aiFindClimbTarget(vs_battle_aiState*, u_int, int, int);
+int vs_battle_aiIsTileBehindActorTarget(vs_battle_aiState*, u_int);
 u_int vs_battle_aiFindAdjacentMovementDestination(vs_battle_aiState*, int, int, u_int);
 
 void vs_battle_aiResolveDirectionalMovement(vs_battle_aiState* approach, int angleArg, int mode);

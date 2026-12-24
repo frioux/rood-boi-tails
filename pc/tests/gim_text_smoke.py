@@ -38,6 +38,8 @@ ACTIVE = {}  # work directory -> per frame, the GIM files the loader's layers sh
 STEP, SAMPLES = 30, 100  # the frames: every 30 vsyncs of the scene's replay, 100 of them
 
 
+TEXT_LINE_ROWS = 64  # window rows: one line of the game's text (the opening quote's, 43 rows tall here) at the test's size
+
 def make_pack(directory, names=("STAFF004", "JO", "VKP_2")):
     """A pack of the picture's lines with placeholder words (the tool's boxes and colours: its words are the player's, here none)."""
     directory.mkdir(parents=True, exist_ok=True)
@@ -69,7 +71,7 @@ def frames(work, text, pack, wide=False, step=None, samples=None, skip=0, overla
     (work / "prefabs").mkdir(exist_ok=True)
     (work / "settings.cfg").write_text(f"ui_menus 0\nui_text {text}\ninterpolate 0\nwidescreen {1 if wide else 0}\naspect 0\nui_text_overlay {overlay}\n")
     env = {"ROOD_SETTINGS": str(work / "settings.cfg"), "ROOD_WINDOW": "1280x720" if wide else "1280x960", "ROOD_AUDIO": "none", "ROOD_OUT": str(work),
-           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_GIM_TEXT": str(pack), "ROOD_SCALE": "1"}
+           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_GIM_TEXT": str(pack), "ROOD_GIM_TEXT_GENERATED": "", "ROOD_SCALE": "1"}
     if wide:
         env["ROOD_WIDESCREEN"] = "1"
     g = launch_at("title", fast=True, log=work / "game.log", extra_env=env)
@@ -119,16 +121,22 @@ def frames(work, text, pack, wide=False, step=None, samples=None, skip=0, overla
         g.close()
 
 
-def quote_frames(work, text, pack, overlay="auto", step=4, samples=64):
+QUOTE_DRAWN = {}  # work directory -> the lines drawn as text by the end of quote_frames (RPC gim_text)
+
+
+def quote_frames(work, text, pack, overlay="auto", step=4, samples=64, generated=False, live=None):
     """The opening's quote (JO.GIM) fading in: New Game from the title, Start again during the manor card (the game skips to the quote), then the frames every `step` vsyncs
     (the route build_compare's opening_quote plays: the same frames in every run)."""
     work.mkdir(parents=True, exist_ok=True)
     (work / "prefabs").mkdir(exist_ok=True)
     (work / "settings.cfg").write_text(f"ui_menus 0\nui_text {text}\ninterpolate 0\nwidescreen 0\naspect 0\nui_text_overlay {overlay}\n")
     env = {"ROOD_SETTINGS": str(work / "settings.cfg"), "ROOD_WINDOW": "1280x960", "ROOD_AUDIO": "none", "ROOD_OUT": str(work),
-           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_GIM_TEXT": str(pack), "ROOD_SCALE": "1"}
+           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_SCALE": "1",
+           **({"ROOD_GIM_TEXT": str(pack), **({} if generated else {"ROOD_GIM_TEXT_GENERATED": ""})} if pack is not None else {})}  # (pack None: the game's own lookup, as a player runs it)
     g = launch_at("title", fast=True, log=work / "game.log", extra_env=env)
     try:
+        if live:
+            g.call("graphics", **live)
         g.run(60)
         g.press("start", vsyncs=4, settle=90)
         for _ in range(15):
@@ -144,6 +152,7 @@ def quote_frames(work, text, pack, overlay="auto", step=4, samples=64):
                     break
                 g.run(2)
                 g.wait_presents(1)
+        QUOTE_DRAWN[str(work)] = g.call("gim_text")["drawn"]
         return sorted(work.glob("f[0-9][0-9][0-9].ppm"))
     finally:
         g.close()
@@ -155,7 +164,7 @@ def forced_frame(work, text, pack, mode, bright=64):
     (work / "prefabs").mkdir(exist_ok=True)
     (work / "settings.cfg").write_text(f"ui_menus 0\nui_text {text}\ninterpolate 0\nwidescreen 0\naspect 0\n")
     env = {"ROOD_SETTINGS": str(work / "settings.cfg"), "ROOD_WINDOW": "1280x960", "ROOD_AUDIO": "none", "ROOD_OUT": str(work),
-           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_GIM_TEXT": str(pack), "ROOD_SCALE": "1"}
+           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_GIM_TEXT": str(pack), "ROOD_GIM_TEXT_GENERATED": "", "ROOD_SCALE": "1"}
     g = launch_at("title", fast=True, log=work / "game.log", extra_env=env)
     try:
         g.call("cutscene", action="start", scene="evt-0001")
@@ -262,8 +271,15 @@ def main():
         shown = [i for i, n in enumerate(counts) if n > 50000]
         if overlay == "auto":
             shown_auto = shown
-            same_c = sum(int((load(fa[i]) != load(fc[i])).any()) for i in shown)
-            check(same_c == 0, f"modern text with no pack = original text on the card's frames: {same_c} of {len(shown)} differ")
+            # (The card's picture is the game's: modern text with no pack leaves all of it as it was. The one thing that may differ is
+            # the game's own text still on screen as the card comes in (the opening quote's last line, drawn in the font instead of
+            # the sprite letters): a band of rows no taller than one line of text, so a frame differs only if its differing rows
+            # reach beyond that.)
+            def rows(i):
+                d = (load(fa[i]) != load(fc[i])).any(axis=2).any(axis=1)
+                return int(d.nonzero()[0].max() - d.nonzero()[0].min() + 1) if d.any() else 0
+            tall = [i for i in shown if rows(i) > TEXT_LINE_ROWS]
+            check(not tall, f"modern text with no pack = original text on the card's frames, bar one line of the game's own text: {len(tall)} of {len(shown)} differ")
         check(len(shown) >= 3, f"{tag}the pack replaces the card's words in {len(shown)} frames (samples {shown[:1]}..{shown[-1:]})")
         if shown:
             i = shown[len(shown) // 2]

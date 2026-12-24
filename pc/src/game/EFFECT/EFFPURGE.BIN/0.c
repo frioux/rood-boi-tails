@@ -2,142 +2,9 @@
 #include "pc/src/game/BATTLE/BATTLE.PRG/5BF94.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/6E644.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
 
-/** Effect entrypoints, declarations to temporarily satisfy the compiler  */
-int func_800F9800(func_800D4910_t*, u_int, int);
-int func_800F9818(func_800D4910_t*, u_int, int);
-int func_800F98E0(func_800D4910_t*, u_int, int);
-int func_800F98F8(func_800D4910_t*, u_int, int);
-int func_800F9910(func_800D4910_t*, u_int, int);
-int func_800F9928(func_800D4910_t*, u_int, int);
-int func_800F99D8(func_800D4910_t*, u_int, int);
-int func_800F99F0(func_800D4910_t*, u_int, int);
-int func_800F9AE8(func_800D4910_t*, u_int, int);
-int func_800FA30C(func_800D4910_t*, u_int, int);
-int func_800FA324(func_800D4910_t*, u_int, int);
-int func_800FA368(func_800D4910_t*, u_int, int);
-int func_800FA398(func_800D4910_t*, u_int, int);
-int func_800FA3B0(func_800D4910_t*, u_int, int);
-int func_800FA41C(func_800D4910_t*, u_int, int);
-int func_800FA424(func_800D4910_t*, u_int, int);
-int func_800FA48C(func_800D4910_t*, u_int, int);
-int func_800FA490(func_800D4910_t*, u_int, int);
-int func_800FA4A8(func_800D4910_t*, u_int, int);
-int func_800FA588(func_800D4910_t*, u_int, int);
-int func_800FA6B8(func_800D4910_t*, u_int, int);
-int func_800FA6BC(func_800D4910_t*, u_int, int);
-int func_800FA6D0(func_800D4910_t*, u_int, int);
-int func_800FA6F8(func_800D4910_t*, u_int, int);
-int func_800FA710(func_800D4910_t*, u_int, int);
-int func_800FA740(func_800D4910_t*, u_int, int);
-int func_800FA770(func_800D4910_t*, u_int, int);
-int func_800FA7B0(func_800D4910_t*, u_int, int);
-int func_800FA7F0(func_800D4910_t*, u_int, int);
-int func_800FA84C(func_800D4910_t*, u_int, int);
-int func_800FA868(func_800D4910_t*, u_int, int);
-int func_800FA8D0(func_800D4910_t*, u_int, int);
-int func_800FAC78(func_800D4910_t*, u_int, int);
-int func_800FAF00(func_800D4910_t*, u_int, int);
-int func_800FAF30(func_800D4910_t*, u_int, int);
-int func_800FB00C(func_800D4910_t*, u_int, int);
-int func_800FB0CC(func_800D4910_t*, u_int, int);
-int func_800FB260(func_800D4910_t*, u_int, int);
-int func_800FB294(func_800D4910_t*, u_int, int);
-int func_800FB2D8(func_800D4910_t*, u_int, int);
-int func_800FB2DC(func_800D4910_t*, u_int, int);
-int func_800FB2F4(func_800D4910_t*, u_int, int);
-int func_800FB320(func_800D4910_t*, u_int, int);
-int func_800FB32C(func_800D4910_t*, u_int, int);
-int func_800FB338(func_800D4910_t*, u_int, int);
-int func_800FB348(func_800D4910_t*, u_int, int);
-int func_800FB3FC(func_800D4910_t*, u_int, int);
-int func_800FB400(func_800D4910_t*, u_int, int);
-int func_800FB418(func_800D4910_t*, u_int, int);
-int func_800FB4B8(func_800D4910_t*, u_int, int);
-int func_800FB4C0(func_800D4910_t*, u_int, int);
-int vs_spiritSurge_renderTrails(func_800D4910_t*, u_int, int);
-int func_800FB4D0(func_800D4910_t*, u_int, int);
-int func_800FB4D8(func_800D4910_t*, u_int, int);
-int func_800FB4E0(func_800D4910_t*, u_int, int);
-int func_800FB4F8(func_800D4910_t*, u_int, int);
-int func_800FB5B0(func_800D4910_t*, u_int, int);
-int func_800FB5B4(func_800D4910_t*, u_int, int);
-int func_800FB5CC(func_800D4910_t*, u_int, int);
-int func_800FB5D0(func_800D4910_t*, u_int, int);
-int func_800FB5F8(func_800D4910_t*, u_int, int);
-int func_800FB62C(func_800D4910_t*, u_int, int);
-int func_800FB71C(func_800D4910_t*, u_int, int);
-int func_800FB720(func_800D4910_t*, u_int, int);
-int func_800FB89C(func_800D4910_t*, u_int, int);
-int func_800FBA00(func_800D4910_t*, u_int, int);
-int func_800FBA18(func_800D4910_t*, u_int, int);
-int func_800FBAC8(func_800D4910_t*, u_int, int);
-int func_800FBB24(func_800D4910_t*, u_int, int);
-int func_800FBD60(func_800D4910_t*, u_int, int);
-int func_800FBDE4(func_800D4910_t*, u_int, int);
-int func_800FBDF8(func_800D4910_t*, u_int, int);
-int func_800FBE44(func_800D4910_t*, u_int, int);
-int func_800FBE88(func_800D4910_t*, u_int, int);
-int func_800FBEFC(func_800D4910_t*, u_int, int);
-int func_800FBF4C(func_800D4910_t*, u_int, int);
-int func_800FBF6C(func_800D4910_t*, u_int, int);
-int func_800FBF7C(func_800D4910_t*, u_int, int);
-int func_800FBF94(func_800D4910_t*, u_int, int);
-int func_800FBFCC(func_800D4910_t*, u_int, int);
-int func_800FBFDC(func_800D4910_t*, u_int, int);
-int func_800FC0E4(func_800D4910_t*, u_int, int);
-int func_800FC11C(func_800D4910_t*, u_int, int);
-int func_800FC21C(func_800D4910_t*, u_int, int);
-int func_800FC228(func_800D4910_t*, u_int, int);
-int func_800FC29C(func_800D4910_t*, u_int, int);
-int func_800FC2BC(func_800D4910_t*, u_int, int);
-int func_800FC42C(func_800D4910_t*, u_int, int);
-int func_800FC50C(func_800D4910_t*, u_int, int);
-int func_800FC524(func_800D4910_t*, u_int, int);
-int func_800FC568(func_800D4910_t*, u_int, int);
-int func_800FC56C(func_800D4910_t*, u_int, int);
-int func_800FC624(func_800D4910_t*, u_int, int);
-int func_800FC6EC(func_800D4910_t*, u_int, int);
-int func_800FC8C4(func_800D4910_t*, u_int, int);
-int func_800FC8D0(func_800D4910_t*, u_int, int);
-int func_800FC97C(func_800D4910_t*, u_int, int);
-int func_800FCA2C(func_800D4910_t*, u_int, int);
-int func_800FCA50(func_800D4910_t*, u_int, int);
-int func_800FCABC(func_800D4910_t*, u_int, int);
-int func_800FCB0C(func_800D4910_t*, u_int, int);
-int func_800FCB38(func_800D4910_t*, u_int, int);
-int func_800FCE0C(func_800D4910_t*, u_int, int);
-int func_800FCE78(func_800D4910_t*, u_int, int);
-int func_800FCE90(func_800D4910_t*, u_int, int);
-int func_800FCF18(func_800D4910_t*, u_int, int);
-int func_800FCFB4(func_800D4910_t*, u_int, int);
-int func_800FCFEC(func_800D4910_t*, u_int, int);
-int func_800FD074(func_800D4910_t*, u_int, int);
-int func_800FD104(func_800D4910_t*, u_int, int);
-int func_800FD198(func_800D4910_t*, u_int, int);
-int func_800FD2E4(func_800D4910_t*, u_int, int);
-int func_800FD354(func_800D4910_t*, u_int, int);
-int func_800FD420(func_800D4910_t*, u_int, int);
-int func_800FD4F4(func_800D4910_t*, u_int, int);
-int func_800FD51C(func_800D4910_t*, u_int, int);
-int func_800FD534(func_800D4910_t*, u_int, int);
-int func_800FD654(func_800D4910_t*, u_int, int);
-int func_800FD6C0(func_800D4910_t*, u_int, int);
-int func_800FDA1C(func_800D4910_t*, u_int, int);
-int func_800FDBAC(func_800D4910_t*, u_int, int);
-int func_800FDC20(func_800D4910_t*, u_int, int);
-int func_800FDE48(func_800D4910_t*, u_int, int);
-int func_800FDEC4(func_800D4910_t*, u_int, int);
-int func_800FE044(func_800D4910_t*, u_int, int);
-int func_800FE3EC(func_800D4910_t*, u_int, int);
-int func_800FE958(func_800D4910_t*, u_int, int);
-int func_800FF334(func_800D4910_t*, u_int, int);
-int func_800FF46C(func_800D4910_t*, u_int, int);
-int func_800FF4E8(func_800D4910_t*, u_int, int);
-int func_800FFB04(func_800D4910_t*, u_int, int);
-int func_800FFFA8(func_800D4910_t*, u_int, int);
-
-static u_char D_800FAE4C[] = { 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1,
+static u_char vs_effects_fbcClutRows[] = { 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 1,
     1, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 2, 2, 1, 1, 1, 2, 2, 3,
     1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 3,
     3, 3, 3, 1, 1, 2, 1, 2, 1, 1, 2, 1, 1, 1, 1, 1, 3, 3, 2, 0, 2, 2, 1, 1, 2, 1, 1, 1, 1,
@@ -169,11 +36,11 @@ static u_char _fbcSlots[] = { 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1 };
 
-#define FBC_DEFAULT { VS_E000_0_FBC_LBA - VS_E000_P_LBA, VS_E000_0_FBC_SIZE }
-#define FBC(x) { VS_E##x##_1_FBC_LBA - VS_E000_P_LBA, VS_E##x##_1_FBC_SIZE }
+#define FBC_DEFAULT { VS_E000_0_FBC_ASSET, VS_E000_0_FBC_SIZE }
+#define FBC(x) { VS_E##x##_1_FBC_ASSET, VS_E##x##_1_FBC_SIZE }
 
 static _loadFileContext _fbcFiles[] = {
-    { VS_E000_0_FBC_LBA - VS_E000_P_LBA, VS_E000_0_FBC_SIZE }, FBC(001), FBC(002),
+    { VS_E000_0_FBC_ASSET, VS_E000_0_FBC_SIZE }, FBC(001), FBC(002),
     FBC(003), FBC(004), FBC(005), FBC_DEFAULT, FBC(007), FBC(008), FBC(009), FBC(010),
     FBC_DEFAULT, FBC_DEFAULT, FBC(013), FBC(014), FBC(015), FBC(016), FBC(017), FBC(018),
     FBC(019), FBC(020), FBC_DEFAULT, FBC(022), FBC(023), FBC(024), FBC_DEFAULT, FBC(026),
@@ -275,7 +142,7 @@ static u_char _fbtSlots[] = { 0, 1, 2, 1, 2, 1, 2, 1, 2, 1, 2, 3, 1, 2, 1, 2, 1,
     1, 2, 3, 1, 2, 3, 1, 2, 1, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 1, 1, 2, 1, 1, 1, 2,
     3, 1, 1, 1, 2, 3, 1, 2, 3, 1, 0 };
 
-#define FBT(x) { VS_E##x##_FBT_LBA - VS_E000_P_LBA, VS_E##x##_FBT_SIZE }
+#define FBT(x) { VS_E##x##_FBT_ASSET, VS_E##x##_FBT_SIZE }
 
 static _loadFileContext _fbtFiles[] = { FBT(000_0), FBT(001_1), FBT(001_2), FBT(002_1),
     FBT(002_2), FBT(003_1), FBT(003_2), FBT(004_1), FBT(004_2), FBT(005_1), FBT(005_2),
@@ -387,7 +254,7 @@ static _loadFileContext _fbtFiles[] = { FBT(000_0), FBT(001_1), FBT(001_2), FBT(
     FBT(298_1), FBT(299_1), FBT(300_1), FBT(300_2), FBT(300_3), FBT(301_1), FBT(301_2),
     FBT(301_3), FBT(302_1) };
 
-#define P(x) { VS_E##x##_P_LBA - VS_E000_P_LBA, VS_E##x##_P_SIZE }
+#define P(x) { VS_E##x##_P_ASSET, VS_E##x##_P_SIZE }
 #define P_DEFAULT P(000)
 
 static _loadFileContext _pFiles[] = { P_DEFAULT, P(001), P(002), P(003), P(004), P(005),
@@ -471,76 +338,100 @@ static u_short _effectEntryPointIndices[] = { 0x000, 0x000, 0x000, 0x000, 0x000,
     0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157,
     0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157, 0x157 };
 
-#ifndef ROOD_PC
-static effectExec _effectEntryPoints[] = { func_800F9818, func_800F9800, func_800FB320,
-    func_800F9800, func_800F9800, vs_spiritSurge_renderTrails, func_800FBA00,
-    func_800FC624, func_800FD51C, func_800F98E0, func_800FC0E4, NULL, func_800F9800,
-    func_800F9800, func_800F9818, func_800FA368, func_800F9818, func_800FA368,
-    func_800F9818, func_800FA368, func_800F9818, func_800FA368, func_800FB4E0, NULL,
-    func_800FD354, func_800FF46C, func_800FB4E0, NULL, func_800FD354, func_800FF46C,
-    func_800FB4E0, NULL, func_800FD354, func_800FF46C, func_800FB4E0, NULL, func_800FD354,
-    func_800FF46C, func_800F9818, func_800FA3B0, func_800FAF00, func_800FBB24,
-    func_800F9818, func_800FA3B0, func_800FAF00, func_800FBB24, func_800F9818,
-    func_800FA3B0, func_800FAF00, func_800FBB24, func_800F9818, func_800FA3B0,
-    func_800FAF00, func_800FBB24, func_800F98F8, func_800FA7B0, func_800FB71C,
-    func_800FD6C0, func_800F98F8, func_800FA7B0, func_800FB71C, func_800FD6C0,
-    func_800F98F8, func_800FA7B0, func_800FB71C, func_800FD6C0, func_800F98F8,
-    func_800FA7B0, func_800FB71C, func_800FD6C0, func_800F98E0, func_800FBFCC,
-    func_800FC50C, func_800F98E0, func_800FBFCC, func_800FC50C, func_800F98E0,
-    func_800FBFCC, func_800FC50C, func_800F98E0, func_800FBFCC, func_800FC50C,
-    func_800F98F8, func_800FA7F0, func_800FCFEC, func_800FD534, func_800FE3EC,
-    func_800F98F8, func_800FA7F0, func_800FCFEC, func_800FD534, func_800FE3EC,
-    func_800F98F8, func_800FA7F0, func_800FCFEC, func_800FD534, func_800FE3EC,
-    func_800F98F8, func_800FA7F0, func_800FCFEC, func_800FD534, func_800FE3EC,
-    func_800F9818, func_800FA324, func_800FB294, func_800FBDE4, func_800FC97C,
-    func_800F9818, func_800FA324, func_800FB294, func_800FBDE4, func_800FC97C,
-    func_800F9818, func_800FA324, func_800FB294, func_800FBDE4, func_800FC97C,
-    func_800F9818, func_800FA324, func_800FB294, func_800FBDE4, func_800FC97C, NULL, NULL,
-    func_800F9800, func_800FA6B8, func_800FB2DC, func_800FB338, func_800FB5CC,
-    func_800FC11C, func_800F9800, func_800F9818, func_800FA368, func_800F9818,
-    func_800FA368, func_800F98F8, func_800FA868, func_800FB720, func_800FDE48,
-    func_800F99F0, func_800FA588, func_800FB4F8, func_800FDC20, func_800FF4E8,
-    func_800FB320, func_800FB418, func_800FCA2C, func_800F98F8, func_800FA490,
-    func_800FB400, func_800FC2BC, func_800FCE0C, NULL, func_800FDEC4, func_800FFFA8,
-    func_800F9800, NULL, func_800FA424, func_800FAF30, func_800FBAC8, func_800FC6EC,
-    func_800F9800, func_800F9800, func_800FB4B8, func_800FBA00, NULL, func_800F98E0, NULL,
-    func_800FC42C, func_800F9818, func_800FA368, func_800F98F8, func_800FBFDC,
-    func_800FC524, func_800FD074, func_800F9818, func_800FA6D0, func_800FB2F4,
-    func_800FBE44, func_800F9818, func_800FA710, func_800FB320, func_800FB4B8,
-    func_800F9818, func_800FA368, func_800FB2D8, func_800FBEFC, func_800F9800,
-    func_800FA6F8, func_800F9800, func_800F9800, func_800F99D8, func_800FA8D0,
-    func_800FC8C4, func_800FCB38, func_800FF334, func_800F98F8, func_800FB89C,
-    func_800FB4B8, func_800FBA00, func_800F9800, func_800F9818, func_800FA710,
-    func_800FB260, func_800FBDF8, func_800F9800, func_800F9928, func_800FBE88,
-    func_800FC11C, NULL, func_800F9910, func_800FA41C, func_800FCA50, func_800F9800,
-    func_800FA30C, func_800F9818, func_800FA710, func_800FB338, NULL, func_800FB5CC,
-    func_800F9800, func_800F9800, func_800FA398, func_800FB00C, func_800FBF7C,
-    func_800F9818, func_800FA710, func_800F9800, func_800FA6F8, NULL, func_800F98F8,
-    func_800FA7B0, func_800FCFB4, func_800FD4F4, func_800FE044, NULL, func_800F9800,
-    func_800FA740, func_800FB5F8, func_800FC21C, func_800FB320, func_800FB4D8, NULL,
-    func_800FBA18, func_800FC8D0, func_800FD420, func_800F9800, func_800FA6B8,
-    func_800FB32C, func_800FC29C, NULL, func_800F98E0, func_800FA84C, func_800FD2E4, NULL,
-    func_800FB5D0, func_800FCE90, func_800FD104, func_800FB4C0, NULL, func_800FBA00,
-    func_800FC624, func_800F9818, func_800FA48C, func_800FB348, func_800FBF6C,
-    func_800FCABC, func_800FD654, func_800F9800, func_800F9800, func_800F9818,
-    func_800FA710, func_800FAC78, func_800FB4C0, func_800F9800, func_800FA770,
-    func_800FB62C, func_800FC56C, func_800FAC78, func_800FAC78, func_800F98F8,
-    func_800FA7F0, func_800FCF18, NULL, NULL, func_800FB4B8, func_800F9800, NULL, NULL,
-    func_800F9800, NULL, NULL, func_800F9800, func_800FA6B8, func_800FB2DC, func_800F9800,
-    func_800F9800, func_800FA6BC, func_800F9800, func_800FB5B0, func_800FCE78,
-    func_800F9800, func_800F9800, func_800F9800, NULL, func_800F9910, func_800FA4A8,
-    func_800FB0CC, func_800FDA1C, func_800F9AE8, func_800FBD60, func_800FDBAC,
-    func_800FFB04, func_800FB4F8, func_800FCB0C, func_800FE958, NULL, NULL, func_800FB4B8,
-    func_800FB5B0, func_800FCE78, func_800F9818, func_800FA368, func_800FB2D8,
-    func_800F9800, func_800FB338, func_800FB5CC, func_800FC11C, func_800FB320,
-    func_800FB4D0, func_800FBA18, func_800FC568, func_800F9818, func_800FA48C,
-    func_800FB3FC, func_800FBF4C, func_800F9910, func_800FBF94, func_800FC228,
-    func_800FD198, func_800FB320, NULL, func_800FB5B4 };
+/* Native dispatch input parsed by build_boot.py: each entry is named as its effect's PLG defines it. */
+#if 0
+static effectExec _nativeEffectEntrySymbols[] = { vs_effect_analyze_0, vs_effect_solidShock_0,
+    vs_effect_lightningBolt_0, vs_effect_vulcanLance_0, vs_effect_solidShock_0, vs_spiritSurge_renderTrails,
+    vs_spiritSurge_1, vs_spiritSurge_2, vs_spiritSurge_3, vs_effect_darkChant_0, vs_effect_darkChant_1, NULL,
+    vs_effect_exorcism_0, vs_effect_exorcism_0, vs_effect_explosionLv1_0, vs_effect_explosionLv1_1,
+    vs_effect_explosionLv1_0, vs_effect_explosionLv1_1, vs_effect_explosionLv1_0, vs_effect_explosionLv1_1,
+    vs_effect_explosionLv1_0, vs_effect_explosionLv1_1, vs_effects_plg057UpdateTexturedParticles, NULL,
+    vs_effects_plg057UpdateNinePointTrail, vs_effects_plg057UpdateFivePointTrail,
+    vs_effects_plg057UpdateTexturedParticles, NULL, vs_effects_plg057UpdateNinePointTrail,
+    vs_effects_plg057UpdateFivePointTrail, vs_effects_plg057UpdateTexturedParticles, NULL,
+    vs_effects_plg057UpdateNinePointTrail, vs_effects_plg057UpdateFivePointTrail,
+    vs_effects_plg057UpdateTexturedParticles, NULL, vs_effects_plg057UpdateNinePointTrail,
+    vs_effects_plg057UpdateFivePointTrail, vs_effect_flameSphereLv1_0, vs_effects_plg061UpdateGrid,
+    vs_effects_plg061UpdateRing, vs_effects_plg061UpdateClosedRing, vs_effect_flameSphereLv1_0,
+    vs_effects_plg061UpdateGrid, vs_effects_plg061UpdateRing, vs_effects_plg061UpdateClosedRing,
+    vs_effect_flameSphereLv1_0, vs_effects_plg061UpdateGrid, vs_effects_plg061UpdateRing,
+    vs_effects_plg061UpdateClosedRing, vs_effect_flameSphereLv1_0, vs_effects_plg061UpdateGrid,
+    vs_effects_plg061UpdateRing, vs_effects_plg061UpdateClosedRing, vs_effect_gaeaStrikeLv1_0,
+    vs_effect_gaeaStrikeLv1_1, vs_effects_plg065UpdateRing, vs_effects_plg065UpdateLineParticles,
+    vs_effect_gaeaStrikeLv1_0, vs_effect_gaeaStrikeLv1_1, vs_effects_plg065UpdateRing,
+    vs_effects_plg065UpdateLineParticles, vs_effect_gaeaStrikeLv1_0, vs_effect_gaeaStrikeLv1_1,
+    vs_effects_plg065UpdateRing, vs_effects_plg065UpdateLineParticles, vs_effect_gaeaStrikeLv1_0,
+    vs_effect_gaeaStrikeLv1_1, vs_effects_plg065UpdateRing, vs_effects_plg065UpdateLineParticles,
+    vs_effect_avalancheLv1_0, vs_effects_plg069UpdateNinePointTrail, vs_effects_plg069UpdateTiledRing,
+    vs_effect_avalancheLv1_0, vs_effects_plg069UpdateNinePointTrail, vs_effects_plg069UpdateTiledRing,
+    vs_effect_avalancheLv1_0, vs_effects_plg069UpdateNinePointTrail, vs_effects_plg069UpdateTiledRing,
+    vs_effect_avalancheLv1_0, vs_effects_plg069UpdateNinePointTrail, vs_effects_plg069UpdateTiledRing,
+    vs_effect_radialSurgeLv1_0, vs_effect_radialSurgeLv1_1, vs_effects_plg073UpdateTrailEmitter,
+    vs_effects_plg073RotatingSurface, vs_effects_plg073UpdateAnalyzeGrid, vs_effect_radialSurgeLv1_0,
+    vs_effect_radialSurgeLv1_1, vs_effects_plg073UpdateTrailEmitter, vs_effects_plg073RotatingSurface,
+    vs_effects_plg073UpdateAnalyzeGrid, vs_effect_radialSurgeLv1_0, vs_effect_radialSurgeLv1_1,
+    vs_effects_plg073UpdateTrailEmitter, vs_effects_plg073RotatingSurface, vs_effects_plg073UpdateAnalyzeGrid,
+    vs_effect_radialSurgeLv1_0, vs_effect_radialSurgeLv1_1, vs_effects_plg073UpdateTrailEmitter,
+    vs_effects_plg073RotatingSurface, vs_effects_plg073UpdateAnalyzeGrid, vs_effect_meteorLv1_0,
+    vs_effects_plg077TiledClosedRing, vs_effects_plg077Grid, vs_effects_plg077RepeatingSurface,
+    vs_effects_plg077StretchedClosedRing, vs_effect_meteorLv1_0, vs_effects_plg077TiledClosedRing,
+    vs_effects_plg077Grid, vs_effects_plg077RepeatingSurface, vs_effects_plg077StretchedClosedRing,
+    vs_effect_meteorLv1_0, vs_effects_plg077TiledClosedRing, vs_effects_plg077Grid,
+    vs_effects_plg077RepeatingSurface, vs_effects_plg077StretchedClosedRing, vs_effect_meteorLv1_0,
+    vs_effects_plg077TiledClosedRing, vs_effects_plg077Grid, vs_effects_plg077RepeatingSurface,
+    vs_effects_plg077StretchedClosedRing, NULL, NULL, vs_effect_tornado_0, vs_effect_tornado_1, vs_effect_tornado_2,
+    vs_effect_thunderbolt_0, vs_effect_thunderbolt_1, vs_effect_thunderbolt_2, vs_effect_solidShock_0,
+    vs_effect_explosionLv1_0, vs_effect_explosionLv1_1, vs_effect_acidFlow_0, vs_effect_acidFlow_1,
+    vs_effect_judgment_0, vs_effect_judgment_1, vs_effect_judgment_2, vs_effect_judgment_3, vs_effect_apocalypse_0,
+    vs_effect_apocalypse_1, vs_effect_apocalypse_2, vs_effect_apocalypse_3, vs_effect_apocalypse_4,
+    vs_effect_lightningBolt_0, vs_effect_numbingNeedle_0, vs_effect_numbingNeedle_1, vs_effect_bloodySin_0,
+    vs_effect_bloodySin_1, vs_effect_bloodySin_2, vs_effect_bloodySin_3, vs_effect_bloodySin_4, NULL,
+    vs_effect_bloodySin_5, vs_effect_bloodySin_6, vs_effect_lastAscension_0, NULL, vs_effect_lastAscension_1,
+    vs_effect_lastAscension_2, vs_effect_lastAscension_3, vs_effect_lastAscension_4, vs_effect_solidShock_0,
+    vs_effect_solidShock_0, vs_effect_wyrmScorn_0, vs_effect_wyrmScorn_1, NULL, vs_effect_rendingGale_0, NULL,
+    vs_effect_rendingGale_1, vs_effect_explosionLv1_0, vs_effect_explosionLv1_1, vs_effect_cherryRonde_0,
+    vs_effect_cherryRonde_1, vs_effect_cherryRonde_2, vs_effect_cherryRonde_3, vs_effect_papillonReel_0,
+    vs_effect_papillonReel_1, vs_effect_papillonReel_2, vs_effect_papillonReel_3, vs_effect_sunder_0,
+    vs_effect_sunder_1, vs_effect_lightningBolt_0, vs_effect_swallowSlash_0, vs_effect_adventSign_0,
+    vs_effect_adventSign_1, vs_effect_adventSign_2, vs_effect_adventSign_3, vs_effect_mistralEdge_0,
+    vs_effect_mistralEdge_1, vs_effect_solidShock_0, vs_effect_solidShock_0, vs_effect_blackNebula_0,
+    vs_effect_blackNebula_1, vs_effect_blackNebula_2, vs_effect_blackNebula_3, vs_effect_blackNebula_4,
+    vs_effect_bearClaw_0, vs_effect_bearClaw_1, vs_effect_accursedUmbra_0, vs_effect_accursedUmbra_1,
+    vs_effect_ironRipper_0, vs_effect_emeticBomb_0, vs_effect_emeticBomb_1, vs_effect_emeticBomb_2,
+    vs_effect_emeticBomb_3, vs_effect_vulcanLance_0, vs_effect_riskbreak_0, vs_effect_riskbreak_1,
+    vs_effect_riskbreak_2, NULL, vs_effect_gravisAether_0, vs_effect_gravisAether_1, vs_effect_gravisAether_2,
+    vs_effect_trinityPulse_0, vs_effect_trinityPulse_1, vs_effect_sunder_0, vs_effect_sunder_1,
+    vs_effect_quickshock_0, NULL, vs_effect_quickshock_1, vs_effect_ironRipper_0, vs_effect_hexFlux_0,
+    vs_effect_hexFlux_1, vs_effect_hexFlux_2, vs_effect_hexFlux_3, vs_effect_sunder_0, vs_effect_sunder_1,
+    vs_effect_scytheWind_0, vs_effect_scytheWind_1, NULL, vs_effect_gigaTempest_0, vs_effect_gigaTempest_1,
+    vs_effect_gigaTempest_2, vs_effect_gigaTempest_3, vs_effect_gigaTempest_4, NULL, vs_effect_spiralScourge_0,
+    vs_effect_spiralScourge_1, vs_effect_spiralScourge_2, vs_effect_spiralScourge_3, vs_effect_lightningBolt_0,
+    vs_effect_deathWail_0, NULL, vs_effect_deathWail_1, vs_effect_deathWail_2, vs_effect_deathWail_3,
+    vs_effect_sanctusFlare_0, vs_effect_sanctusFlare_1, vs_effect_sanctusFlare_2, vs_effect_sanctusFlare_3, NULL,
+    vs_effect_lotusPalm_0, vs_effect_lotusPalm_1, vs_effect_lotusPalm_2, NULL, vs_effect_vertigo_0,
+    vs_effect_vertigo_1, vs_effect_vertigo_2, vs_effect_vermillionAura_0, NULL, vs_effect_vermillionAura_1,
+    vs_effect_vermillionAura_2, vs_effect_retribution_0, vs_effect_retribution_1, vs_effect_retribution_2,
+    vs_effect_retribution_3, vs_effect_retribution_4, vs_effect_retribution_5, vs_effect_hpUp_0, vs_effect_hpUp_0,
+    vs_effect_sunder_0, vs_effect_sunder_1, vs_effects_plg224UpdateLineParticles, vs_effect_plg232_0,
+    vs_effect_plg236_0, vs_effect_plg236_1, vs_effect_plg236_2, vs_effect_plg236_3,
+    vs_effects_plg224UpdateLineParticles, vs_effects_plg224UpdateLineParticles, vs_effect_plg242_0,
+    vs_effect_plg242_1, vs_effect_plg242_2, NULL, NULL, vs_effect_swallowSlash_0, vs_effect_exorcism_0, NULL, NULL,
+    vs_effect_246_0, NULL, NULL, vs_effect_tornado_0, vs_effect_tornado_1, vs_effect_tornado_2,
+    vs_effect_vulcanLance_0, vs_effect_plg250_0, vs_effect_plg250_1, vs_effect_vulcanLance_0,
+    vs_effects_plg255UpdateFivePointTrail, vs_effects_plg255UpdateLineParticles, vs_effect_vulcanLance_0,
+    vs_effect_exorcism_0, vs_effect_plg260_0, NULL, vs_effect_plg263_0, vs_effect_plg263_1, vs_effect_plg263_2,
+    vs_effect_plg263_3, vs_effect_plg265_0, vs_effect_plg265_1, vs_effect_plg265_2, vs_effect_plg265_3,
+    vs_effect_plg266_0, vs_effect_plg266_1, vs_effect_plg266_2, NULL, NULL, vs_effect_swallowSlash_0,
+    vs_effects_plg255UpdateFivePointTrail, vs_effects_plg255UpdateLineParticles, vs_effect_plg272_0,
+    vs_effect_plg272_1, vs_effect_plg272_2, vs_effect_plg273_0, vs_effect_thunderbolt_0, vs_effect_thunderbolt_1,
+    vs_effect_thunderbolt_2, vs_effect_lightningBolt_0, vs_effect_plg291_0, vs_effect_plg291_1, vs_effect_plg291_2,
+    vs_effect_plg297_0, vs_effect_plg297_1, vs_effect_plg297_2, vs_effect_plg297_3, vs_effect_plg300_0,
+    vs_effect_plg300_1, vs_effect_plg300_2, vs_effect_plg300_3, vs_effect_plg301_0, NULL, vs_effect_plg301_1 };
 
 #endif
 
-#define PLG(x) { VS_PLG##x##_BIN_LBA - VS_E000_P_LBA, VS_PLG##x##_BIN_SIZE }
-#define PLG_NONE { 0x0000, 0x0000 }
+#define PLG(x) { VS_PLG##x##_BIN_ASSET, VS_PLG##x##_BIN_SIZE }
+#define PLG_NONE { VS_E000_P_ASSET, 0x0000 } /* (no file: its read of no bytes was at E000.P's sector) */
 
 static _loadFileContext _plgFiles[] = { PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE,
     PLG(005), PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE,
@@ -582,332 +473,6 @@ static _loadFileContext _plgFiles[] = { PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE, 
     PLG_NONE, PLG_NONE, PLG_NONE, PLG_NONE, PLG(297), PLG_NONE, PLG_NONE, PLG(300),
     PLG(301) };
 
-#ifndef ROOD_PC
-/**
- * Invokes all effect entry points.
- * Probably a dev artifact, calling this in-game will presumably crash.
- */
-int func_800F9800(func_800D4910_t* arg0, u_int arg1, int arg2) __attribute__((unused));
-int func_800F9800(func_800D4910_t* arg0, u_int arg1, int arg2)
-{
-    func_800F9818(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FB320(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    vs_spiritSurge_renderTrails(NULL, 2, 0);
-    func_800FBA00(NULL, 2, 0);
-    func_800FC624(NULL, 2, 0);
-    func_800FD51C(NULL, 2, 0);
-    func_800F98E0(NULL, 2, 0);
-    func_800FC0E4(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800FB4E0(NULL, 2, 0);
-    func_800FD354(NULL, 2, 0);
-    func_800FF46C(NULL, 2, 0);
-    func_800FB4E0(NULL, 2, 0);
-    func_800FD354(NULL, 2, 0);
-    func_800FF46C(NULL, 2, 0);
-    func_800FB4E0(NULL, 2, 0);
-    func_800FD354(NULL, 2, 0);
-    func_800FF46C(NULL, 2, 0);
-    func_800FB4E0(NULL, 2, 0);
-    func_800FD354(NULL, 2, 0);
-    func_800FF46C(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA3B0(NULL, 2, 0);
-    func_800FAF00(NULL, 2, 0);
-    func_800FBB24(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA3B0(NULL, 2, 0);
-    func_800FAF00(NULL, 2, 0);
-    func_800FBB24(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA3B0(NULL, 2, 0);
-    func_800FAF00(NULL, 2, 0);
-    func_800FBB24(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA3B0(NULL, 2, 0);
-    func_800FAF00(NULL, 2, 0);
-    func_800FBB24(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7B0(NULL, 2, 0);
-    func_800FB71C(NULL, 2, 0);
-    func_800FD6C0(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7B0(NULL, 2, 0);
-    func_800FB71C(NULL, 2, 0);
-    func_800FD6C0(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7B0(NULL, 2, 0);
-    func_800FB71C(NULL, 2, 0);
-    func_800FD6C0(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7B0(NULL, 2, 0);
-    func_800FB71C(NULL, 2, 0);
-    func_800FD6C0(NULL, 2, 0);
-    func_800F98E0(NULL, 2, 0);
-    func_800FBFCC(NULL, 2, 0);
-    func_800FC50C(NULL, 2, 0);
-    func_800F98E0(NULL, 2, 0);
-    func_800FBFCC(NULL, 2, 0);
-    func_800FC50C(NULL, 2, 0);
-    func_800F98E0(NULL, 2, 0);
-    func_800FBFCC(NULL, 2, 0);
-    func_800FC50C(NULL, 2, 0);
-    func_800F98E0(NULL, 2, 0);
-    func_800FBFCC(NULL, 2, 0);
-    func_800FC50C(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7F0(NULL, 2, 0);
-    func_800FCFEC(NULL, 2, 0);
-    func_800FD534(NULL, 2, 0);
-    func_800FE3EC(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7F0(NULL, 2, 0);
-    func_800FCFEC(NULL, 2, 0);
-    func_800FD534(NULL, 2, 0);
-    func_800FE3EC(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7F0(NULL, 2, 0);
-    func_800FCFEC(NULL, 2, 0);
-    func_800FD534(NULL, 2, 0);
-    func_800FE3EC(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7F0(NULL, 2, 0);
-    func_800FCFEC(NULL, 2, 0);
-    func_800FD534(NULL, 2, 0);
-    func_800FE3EC(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA324(NULL, 2, 0);
-    func_800FB294(NULL, 2, 0);
-    func_800FBDE4(NULL, 2, 0);
-    func_800FC97C(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA324(NULL, 2, 0);
-    func_800FB294(NULL, 2, 0);
-    func_800FBDE4(NULL, 2, 0);
-    func_800FC97C(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA324(NULL, 2, 0);
-    func_800FB294(NULL, 2, 0);
-    func_800FBDE4(NULL, 2, 0);
-    func_800FC97C(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA324(NULL, 2, 0);
-    func_800FB294(NULL, 2, 0);
-    func_800FBDE4(NULL, 2, 0);
-    func_800FC97C(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA6B8(NULL, 2, 0);
-    func_800FB2DC(NULL, 2, 0);
-    func_800FB338(NULL, 2, 0);
-    func_800FB5CC(NULL, 2, 0);
-    func_800FC11C(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA868(NULL, 2, 0);
-    func_800FB720(NULL, 2, 0);
-    func_800FDE48(NULL, 2, 0);
-    func_800F99F0(NULL, 2, 0);
-    func_800FA588(NULL, 2, 0);
-    func_800FB4F8(NULL, 2, 0);
-    func_800FDC20(NULL, 2, 0);
-    func_800FF4E8(NULL, 2, 0);
-    func_800FB320(NULL, 2, 0);
-    func_800FB418(NULL, 2, 0);
-    func_800FCA2C(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA490(NULL, 2, 0);
-    func_800FB400(NULL, 2, 0);
-    func_800FC2BC(NULL, 2, 0);
-    func_800FCE0C(NULL, 2, 0);
-    func_800FDEC4(NULL, 2, 0);
-    func_800FFFA8(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA424(NULL, 2, 0);
-    func_800FAF30(NULL, 2, 0);
-    func_800FBAC8(NULL, 2, 0);
-    func_800FC6EC(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FB4B8(NULL, 2, 0);
-    func_800FBA00(NULL, 2, 0);
-    func_800F98E0(NULL, 2, 0);
-    func_800FC42C(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FBFDC(NULL, 2, 0);
-    func_800FC524(NULL, 2, 0);
-    func_800FD074(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA6D0(NULL, 2, 0);
-    func_800FB2F4(NULL, 2, 0);
-    func_800FBE44(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA710(NULL, 2, 0);
-    func_800FB320(NULL, 2, 0);
-    func_800FB4B8(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800FB2D8(NULL, 2, 0);
-    func_800FBEFC(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA6F8(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F99D8(NULL, 2, 0);
-    func_800FA8D0(NULL, 2, 0);
-    func_800FC8C4(NULL, 2, 0);
-    func_800FCB38(NULL, 2, 0);
-    func_800FF334(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FB89C(NULL, 2, 0);
-    func_800FB4B8(NULL, 2, 0);
-    func_800FBA00(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA710(NULL, 2, 0);
-    func_800FB260(NULL, 2, 0);
-    func_800FBDF8(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9928(NULL, 2, 0);
-    func_800FBE88(NULL, 2, 0);
-    func_800FC11C(NULL, 2, 0);
-    func_800F9910(NULL, 2, 0);
-    func_800FA41C(NULL, 2, 0);
-    func_800FCA50(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA30C(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA710(NULL, 2, 0);
-    func_800FB338(NULL, 2, 0);
-    func_800FB5CC(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA398(NULL, 2, 0);
-    func_800FB00C(NULL, 2, 0);
-    func_800FBF7C(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA710(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA6F8(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7B0(NULL, 2, 0);
-    func_800FCFB4(NULL, 2, 0);
-    func_800FD4F4(NULL, 2, 0);
-    func_800FE044(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA740(NULL, 2, 0);
-    func_800FB5F8(NULL, 2, 0);
-    func_800FC21C(NULL, 2, 0);
-    func_800FB320(NULL, 2, 0);
-    func_800FB4D8(NULL, 2, 0);
-    func_800FBA18(NULL, 2, 0);
-    func_800FC8D0(NULL, 2, 0);
-    func_800FD420(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA6B8(NULL, 2, 0);
-    func_800FB32C(NULL, 2, 0);
-    func_800FC29C(NULL, 2, 0);
-    func_800F98E0(NULL, 2, 0);
-    func_800FA84C(NULL, 2, 0);
-    func_800FD2E4(NULL, 2, 0);
-    func_800FB5D0(NULL, 2, 0);
-    func_800FCE90(NULL, 2, 0);
-    func_800FD104(NULL, 2, 0);
-    func_800FB4C0(NULL, 2, 0);
-    func_800FBA00(NULL, 2, 0);
-    func_800FC624(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA48C(NULL, 2, 0);
-    func_800FB348(NULL, 2, 0);
-    func_800FBF6C(NULL, 2, 0);
-    func_800FCABC(NULL, 2, 0);
-    func_800FD654(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA710(NULL, 2, 0);
-    func_800FAC78(NULL, 2, 0);
-    func_800FB4C0(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA770(NULL, 2, 0);
-    func_800FB62C(NULL, 2, 0);
-    func_800FC56C(NULL, 2, 0);
-    func_800FAC78(NULL, 2, 0);
-    func_800FAC78(NULL, 2, 0);
-    func_800F98F8(NULL, 2, 0);
-    func_800FA7F0(NULL, 2, 0);
-    func_800FCF18(NULL, 2, 0);
-    func_800FB4B8(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA6B8(NULL, 2, 0);
-    func_800FB2DC(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FA6BC(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FB5B0(NULL, 2, 0);
-    func_800FCE78(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800F9910(NULL, 2, 0);
-    func_800FA4A8(NULL, 2, 0);
-    func_800FB0CC(NULL, 2, 0);
-    func_800FDA1C(NULL, 2, 0);
-    func_800F9AE8(NULL, 2, 0);
-    func_800FBD60(NULL, 2, 0);
-    func_800FDBAC(NULL, 2, 0);
-    func_800FFB04(NULL, 2, 0);
-    func_800FB4F8(NULL, 2, 0);
-    func_800FCB0C(NULL, 2, 0);
-    func_800FE958(NULL, 2, 0);
-    func_800FB4B8(NULL, 2, 0);
-    func_800FB5B0(NULL, 2, 0);
-    func_800FCE78(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA368(NULL, 2, 0);
-    func_800FB2D8(NULL, 2, 0);
-    func_800F9800(NULL, 2, 0);
-    func_800FB338(NULL, 2, 0);
-    func_800FB5CC(NULL, 2, 0);
-    func_800FC11C(NULL, 2, 0);
-    func_800FB320(NULL, 2, 0);
-    func_800FB4D0(NULL, 2, 0);
-    func_800FBA18(NULL, 2, 0);
-    func_800FC568(NULL, 2, 0);
-    func_800F9818(NULL, 2, 0);
-    func_800FA48C(NULL, 2, 0);
-    func_800FB3FC(NULL, 2, 0);
-    func_800FBF4C(NULL, 2, 0);
-    func_800F9910(NULL, 2, 0);
-    func_800FBF94(NULL, 2, 0);
-    func_800FC228(NULL, 2, 0);
-    func_800FD198(NULL, 2, 0);
-    func_800FB320(NULL, 2, 0);
-    return func_800FB5B4(NULL, 2, 0);
-}
-
-#endif
-
 static void _configureFb(void);
 static void _configurePlg(void);
 
@@ -919,10 +484,10 @@ void vs_effpurge_exec(void)
     vs_battle_pFileLoadContext = _pFiles[vs_effects_actionRequest.effectId];
     vs_effects_acquireParticlePool(255);
     vs_effects_package->block9Data = NULL;
-    D_800F56C8.curveBlock = NULL;
-    D_800F56C8.block11Data = NULL;
-    D_800F56C8.block12Data = NULL;
-    D_800F56C8.block13Data = NULL;
+    vs_effects_actionPackage.curveBlock = NULL;
+    vs_effects_actionPackage.block11Data = NULL;
+    vs_effects_actionPackage.block12Data = NULL;
+    vs_effects_actionPackage.block13Data = NULL;
 }
 
 static void _configureFb(void)
@@ -931,7 +496,7 @@ static void _configureFb(void)
     int texCount;
     u_char* a2;
 
-    int new_var = D_800FAE4C[vs_effects_actionRequest.effectId];
+    int new_var = vs_effects_fbcClutRows[vs_effects_actionRequest.effectId];
     int var_s2 = 0;
 
     for (i = 0; i < vs_effects_actionRequest.effectId; ++i) {
@@ -944,11 +509,11 @@ static void _configureFb(void)
 
     a2 = &_fbcSlots[vs_effects_actionRequest.effectId];
 
-    vs_battle_configureEffectFbLoad(_fbcFiles[vs_effects_actionRequest.effectId].lba,
+    vs_battle_configureEffectFbLoad(_fbcFiles[vs_effects_actionRequest.effectId].asset,
         _fbcFiles[vs_effects_actionRequest.effectId].size, *a2, 1, 0);
 
     for (i = 0; i < texCount; ++i) {
-        vs_battle_configureEffectFbLoad(_fbtFiles[var_s2 + i].lba,
+        vs_battle_configureEffectFbLoad(_fbtFiles[var_s2 + i].asset,
             _fbtFiles[var_s2 + i].size, _fbtSlots[var_s2 + i], 0, i + 1);
     }
 }
@@ -960,13 +525,12 @@ static void _configurePlg(void)
     int count = _effectEntryPointIndices[vs_effects_actionRequest.effectId + 1] - firstindex;
 
     vs_battle_configurePlg(
-        _plgFiles[vs_effects_actionRequest.effectId].lba, _plgFiles[vs_effects_actionRequest.effectId].size, count);
+        _plgFiles[vs_effects_actionRequest.effectId].asset, _plgFiles[vs_effects_actionRequest.effectId].size, count);
 
-#ifdef ROOD_PC
     /* PLG addresses are overlay-relative: a shared address is not a shared
      * function. build_boot.py generates the native entry for each one. */
     for (i = 0; i < count; ++i) {
-        extern void* pc_plg_entry_points[];
+        extern void* const pc_plg_entry_points[];
         extern void pc_effect_plugin_unimplemented(unsigned);
         void* entry = pc_plg_entry_points[firstindex + i];
         if (entry == NULL) {
@@ -974,11 +538,6 @@ static void _configurePlg(void)
         }
         vs_battle_setEffectExec((effectExec)entry, i);
     }
-#else
-    for (i = 0; i < count; ++i) {
-        vs_battle_setEffectExec(_effectEntryPoints[firstindex + i], i);
-    }
-#endif
 
     if (count != 0) {
         vs_battle_setPlgLoadState(1);

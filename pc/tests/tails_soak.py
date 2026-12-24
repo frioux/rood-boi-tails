@@ -311,7 +311,7 @@ class Soak:
     def check(self, room, ran):
         """What must hold whenever the game is paused between moves."""
         t = self.call("tails")
-        field = (self.value("D_800F196C") == 1 and self.value("vs_event_playbackPhase") == 0
+        field = (self.value("vs_battle_execMode") == 1 and self.value("vs_event_playbackPhase") == 0
                  and self.value("vs_battle_menuState.currentMenu") & 0x3F == 0x3F
                  and self.value("vs_battle_screenTransitionStep") == 0)
         self.field_frames = self.field_frames + ran if field and self.connected and self.enabled else 0
@@ -402,7 +402,7 @@ class Soak:
             self.play(room, self.args.vsyncs)
             entry["outcome"] = "ok"
             t = self.call("tails")
-            entry["helper"], entry["heap_room"] = t["state"], t.get("heap_room")
+            entry["helper"] = t["state"]
         finally:
             entry.setdefault("outcome", "stopped")
             self.record(entry)

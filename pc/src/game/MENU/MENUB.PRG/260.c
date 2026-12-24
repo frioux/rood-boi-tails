@@ -1,3 +1,4 @@
+#include "pc/src/item_catalog.h"
 #ifdef ROOD_PC
 #include "pc/src/widescreen.h"
 #endif
@@ -13,6 +14,13 @@
 #include <stddef.h>
 #include <memory.h>
 
+#ifdef ROOD_PC
+/* the Organize menu's third row, a plugin's (menu_ext.h menu.loot_organize), beside the original's 30 and 31: menu item 29 (32 on
+ * are the loot's rows) */
+#define EXT_MENU_ITEM 29
+#include "pc/src/ui/menu_effects.h"
+#include "pc/src/ui/menu_ext.h"
+#endif
 #include "pc/src/game/MENU/items0.h"
 
 enum lootItemState {
@@ -27,7 +35,7 @@ enum lootItemState {
 typedef struct {
     char itemCategory;
     u_char itemIndex;
-    char unk2;
+    char slideStep;
     char state;
 } _lootListItem;
 
@@ -45,7 +53,7 @@ static u_char _lootLeftEdge;
 static char _selectedLoot;
 static u_char _lootListOffset;
 static u_char _lootListCount;
-static char D_8010A6B7;
+static char vs_menu_lootPreviewRow;
 static char _lootClaimed;
 
 /* items1.h declares these two as externs, and _toggleUi.h redeclares them static after it: the original's
@@ -74,7 +82,7 @@ static int _topLevelMenuTransition(int category)
     vs_battle_menuItem_t* menuItem;
 
     if (category != 0) {
-        vs_menu_frameworkMenuMemory.unk3A.currentItemCategory = category;
+        vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory = category;
         _showInventory = 0;
         _showLoot = 0;
         state = init;
@@ -177,7 +185,7 @@ static int _topLevelMenuTransition(int category)
 
     if ((_secondaryTitleAnimationStep != 0) && (_selectedItemCategoryIconOnTop == 0)) {
 
-        int itemCategory = (vs_menu_frameworkMenuMemory.unk3A.currentItemCategory - 1) & 7;
+        int itemCategory = (vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory - 1) & 7;
 
         vs_battle_menuItem_t* menuItem =
             vs_battle_setMenuItem(31, stepValue + 180, 34, 140, 8,
@@ -216,11 +224,11 @@ static int _topLevelMenuTransition(int category)
 
     if (_statusCommandAnimationStep != 0) {
 #ifdef ROOD_PC
-        int pcSlideFirst = pc_frame_count(); /* slides while stepValue is not 0 (PC_ANCHOR_SLIDE) */
+        int pcSlideFirst = pc_frame_count(); /* slides while stepValue is not 0 */
         /* PC_CLASSIC (classic_hook.h): the STATUS strip (MENU3's, 16C.c, copied here),
          * from its slide and its state. */
         pc_classic_items_status_button pcStatus = { stepValue, _statusCommandState };
-        PC_CLASSIC(PC_CLASSIC_SITE_ITEMS_STATUS_BUTTON, &pcStatus, 0, 0, {
+        PC_CLASSIC_LAYER(PC_CLASSIC_SITE_ITEMS_STATUS_BUTTON, &pcStatus, 0, 0, PC_LAYER_MENU_LEFT, {
 #endif
         vs_mainmenu_renderButtonBackground(0x10 - stepValue, 0x26, 0x58, 10);
         vs_mainmenu_renderButton(buttonIdSquare, 8 - stepValue, 0x24, NULL);
@@ -229,7 +237,7 @@ static int _topLevelMenuTransition(int category)
 #ifdef ROOD_PC
         });
         if (stepValue != 0)
-            pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+            pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #endif
     }
 
@@ -254,7 +262,7 @@ static int _disassembleItem(int itemIndex)
     static char cursorMemory = 0;
 
     static char state;
-    static char D_8010A683;
+    static char vs_menu_lootDisassemblyYesNoChoice;
     static char lootCount;
     static u_char targetItemIndex;
     static char disassembleItemCategory;
@@ -274,7 +282,7 @@ static int _disassembleItem(int itemIndex)
         disassembleItemCategory = _lootList[targetItemIndex].itemCategory;
         _selectedLoot = 0;
         _lootListOffset = 0;
-        D_8010A683 = 0;
+        vs_menu_lootDisassemblyYesNoChoice = 0;
         state = init;
 
         return 0;
@@ -350,7 +358,7 @@ static int _disassembleItem(int itemIndex)
         menuItem->targetPosition0 = 0xC2;
         vs_battle_stringContext.strings[0] = disassembleItemCategory == 0
                 ? _inventory->weapons[i].name
-                : vs_mainMenu_itemNames[_inventory->shields[i].base.id];
+                : pc_item_name_text(_inventory->shields[i].base.id);
         vs_battle_initInformationTextBox(1);
         vs_mainmenu_setInformationMessage(
             (char*)&_menuText[VS_menuText_OFFSET_disassembleConfirm]);
@@ -362,14 +370,14 @@ static int _disassembleItem(int itemIndex)
         break;
 
     case processCommand:
-        vs_battle_getMenuItem(30 + D_8010A683)->selected = 1;
-        vs_battle_getMenuItem(31 - D_8010A683)->selected = 0;
+        vs_battle_getMenuItem(30 + vs_menu_lootDisassemblyYesNoChoice)->selected = 1;
+        vs_battle_getMenuItem(31 - vs_menu_lootDisassemblyYesNoChoice)->selected = 0;
 
         if (vs_main_buttonsPressed.all & (PADRright | PADRdown)) {
             vs_mainMenu_menuItemFlyoutRight(30);
             vs_mainMenu_menuItemFlyoutRight(31);
             _showLoot = 0;
-            if ((D_8010A683 != 0) || (vs_main_buttonsPressed.all & PADRdown)) {
+            if ((vs_menu_lootDisassemblyYesNoChoice != 0) || (vs_main_buttonsPressed.all & PADRdown)) {
                 vs_battle_playMenuLeaveSfx();
                 state = finalize;
             } else {
@@ -384,10 +392,10 @@ static int _disassembleItem(int itemIndex)
 
         if (vs_main_buttonRepeat & (PADLup | PADLdown)) {
             vs_battle_playMenuChangeSfx();
-            D_8010A683 = (1 - D_8010A683);
+            vs_menu_lootDisassemblyYesNoChoice = (1 - vs_menu_lootDisassemblyYesNoChoice);
         }
 
-        cursorMemory = vs_battle_drawCursor(cursorMemory, D_8010A683 + 8);
+        cursorMemory = vs_battle_drawCursor(cursorMemory, vs_menu_lootDisassemblyYesNoChoice + 8);
         break;
 
     case disassemble:
@@ -462,7 +470,7 @@ static int _consolidateMiscItems(int lootIndex)
     static u_short amountToAdd;
     static u_short itemId;
     static char state;
-    static char D_8010A68F;
+    static char vs_menu_lootStackConsolidationYesNoChoice;
     static u_char lootCount;
 
     _lootListItem* loot;
@@ -483,7 +491,7 @@ static int _consolidateMiscItems(int lootIndex)
         itemId = _inventory->misc[_lootList[lootIndex - 1].itemIndex].id;
         _selectedLoot = 0;
         _lootListOffset = 0;
-        D_8010A68F = 0;
+        vs_menu_lootStackConsolidationYesNoChoice = 0;
         state = 0;
         return 0;
     }
@@ -541,7 +549,7 @@ static int _consolidateMiscItems(int lootIndex)
                 loot = &_lootList[_lootListCount++];
                 loot->itemCategory = itemCategoryMisc;
                 loot->itemIndex = i;
-                loot->unk2 = 0;
+                loot->slideStep = 0;
                 _inventory->misc[i].id = itemId;
                 loot->state = amountToAdd != 0;
 
@@ -583,7 +591,7 @@ static int _consolidateMiscItems(int lootIndex)
             31, 320, 162, 0x7E, 0, (char*)&_menuText[VS_menuText_OFFSET_optionNo]);
         menuItem->state = 2;
         menuItem->targetPosition0 = 194;
-        vs_battle_stringContext.strings[0] = vs_mainMenu_itemNames[itemId];
+        vs_battle_stringContext.strings[0] = pc_item_name_text(itemId);
 
         vs_battle_initInformationTextBox(1);
         vs_mainmenu_setInformationMessage(
@@ -597,8 +605,8 @@ static int _consolidateMiscItems(int lootIndex)
         break;
 
     case 4:
-        vs_battle_getMenuItem(30 + D_8010A68F)->selected = 1;
-        vs_battle_getMenuItem(31 - D_8010A68F)->selected = 0;
+        vs_battle_getMenuItem(30 + vs_menu_lootStackConsolidationYesNoChoice)->selected = 1;
+        vs_battle_getMenuItem(31 - vs_menu_lootStackConsolidationYesNoChoice)->selected = 0;
 
         if (vs_main_buttonsPressed.all & 0x60) {
 
@@ -607,7 +615,7 @@ static int _consolidateMiscItems(int lootIndex)
 
             _showLoot = 0;
 
-            if ((D_8010A68F != 0) || (vs_main_buttonsPressed.all & PADRdown)) {
+            if ((vs_menu_lootStackConsolidationYesNoChoice != 0) || (vs_main_buttonsPressed.all & PADRdown)) {
                 vs_battle_playMenuLeaveSfx();
                 state = 6;
             } else {
@@ -626,10 +634,10 @@ static int _consolidateMiscItems(int lootIndex)
 
         if (vs_main_buttonRepeat & (PADLup | PADLdown)) {
             vs_battle_playMenuChangeSfx();
-            D_8010A68F = 1 - D_8010A68F;
+            vs_menu_lootStackConsolidationYesNoChoice = 1 - vs_menu_lootStackConsolidationYesNoChoice;
         }
 
-        cursorMemory = vs_battle_drawCursor(cursorMemory, D_8010A68F + 8);
+        cursorMemory = vs_battle_drawCursor(cursorMemory, vs_menu_lootStackConsolidationYesNoChoice + 8);
         break;
 
     case 5:
@@ -670,7 +678,7 @@ static int _consolidateMiscItems(int lootIndex)
             loot = &_lootListWorkingCopy[lootCount++];
             loot->itemCategory = itemCategoryMisc;
             loot->itemIndex = j;
-            loot->unk2 = 0;
+            loot->slideStep = 0;
             loot->state = _lootList[i].state;
             item = &_inventoryBackup->misc[j];
             item->id = itemId;
@@ -900,7 +908,7 @@ static void _addLootToList(int itemCategory, int itemIndex)
     _lootListItem* item = &_lootList[_lootListCount++];
     item->itemCategory = itemCategory;
     item->itemIndex = itemIndex - 1;
-    item->unk2 = 0;
+    item->slideStep = 0;
 }
 
 static char* _itemCategoryHeaders[] = { "WEAPON", "BLADE", "GRIP", "SHIELD", "ARMOR",
@@ -965,14 +973,14 @@ void _displayInventoryCapacities(int edgeX)
     item = NULL;
     var_fp = 1;
 
-    if (D_8010A6B7 != 0) {
+    if (vs_menu_lootPreviewRow != 0) {
 
         item = (_lootListItem*)1;
 
-        if (D_8010A6B7 & 0xF) {
+        if (vs_menu_lootPreviewRow & 0xF) {
 
             var_fp = 0;
-            item = &_lootList[_lootListOffset + D_8010A6B7 - 1];
+            item = &_lootList[_lootListOffset + vs_menu_lootPreviewRow - 1];
 
             for (i = 0; i < _lootListCount; ++i) {
                 var_fp += _lootList[i].state;
@@ -995,7 +1003,7 @@ void _displayInventoryCapacities(int edgeX)
             pcLoot.incoming[i] =
                 pcLoot.looking == 2 ? _itemIncludesItemsInCategory(i, item) : 0;
         }
-        PC_CLASSIC(PC_CLASSIC_SITE_LOOT_CAPACITIES, &pcLoot, 0, 0, {
+        PC_CLASSIC_LAYER(PC_CLASSIC_SITE_LOOT_CAPACITIES, &pcLoot, 0, 0, PC_LAYER_MENU_RIGHT, {
 #endif
     vs_battle_renderTextRaw("GADGET BAG", (edgeX + 176) | (12 << 16), NULL);
 
@@ -1173,7 +1181,7 @@ static void _displayCurrentLoot(int x)
         case itemCategoryBlade: {
             vs_main_inventoryBlade* blade2 = &_inventory->blades[index];
             menuItem = vs_battle_setMenuItem(
-                32 + i, 24 - x, 50 + i * 16, 152, 0, vs_mainMenu_itemNames[blade2->id]);
+                32 + i, 24 - x, 50 + i * 16, 152, 0, pc_item_name_text(blade2->id));
             menuItem->rowIcon = blade2->category;
             menuItem->material = blade2->material;
             break;
@@ -1181,14 +1189,14 @@ static void _displayCurrentLoot(int x)
         case itemCategoryGrip: {
             vs_main_inventoryGrip* grip = &_inventory->grips[index];
             menuItem = vs_battle_setMenuItem(
-                32 + i, 24 - x, 50 + i * 16, 152, 0, vs_mainMenu_itemNames[grip->id]);
+                32 + i, 24 - x, 50 + i * 16, 152, 0, pc_item_name_text(grip->id));
             menuItem->rowIcon = grip->category + 10;
             break;
         }
         case itemCategoryShield: {
             vs_main_inventoryShield* shield = &_inventory->shields[index];
             menuItem = vs_battle_setMenuItem(32 + i, 24 - x, 50 + i * 16, 152, 0,
-                vs_mainMenu_itemNames[shield->base.id]);
+                pc_item_name_text(shield->base.id));
             menuItem->rowIcon = 15;
             menuItem->material = shield->base.material;
             break;
@@ -1196,7 +1204,7 @@ static void _displayCurrentLoot(int x)
         case itemCategoryArmor: {
             vs_main_inventoryArmor* armor = &_inventory->armor[index];
             menuItem = vs_battle_setMenuItem(
-                32 + i, 24 - x, 50 + i * 16, 152, 0, vs_mainMenu_itemNames[armor->id]);
+                32 + i, 24 - x, 50 + i * 16, 152, 0, pc_item_name_text(armor->id));
             menuItem->rowIcon = armor->category + 0xE;
             menuItem->material = armor->material;
             break;
@@ -1204,14 +1212,14 @@ static void _displayCurrentLoot(int x)
         case itemCategoryGem: {
             vs_main_inventoryGem* gem = &_inventory->gems[index];
             menuItem = vs_battle_setMenuItem(
-                32 + i, 24 - x, 50 + i * 16, 152, 0, vs_mainMenu_itemNames[gem->id]);
+                32 + i, 24 - x, 50 + i * 16, 152, 0, pc_item_name_text(gem->id));
             menuItem->rowIcon = 22;
             break;
         }
         case itemCategoryMisc: {
             vs_main_inventoryMisc* misc = &_inventory->misc[index];
             menuItem = vs_battle_setMenuItem(
-                32 + i, 24 - x, 50 + i * 16, 152, 0, vs_mainMenu_itemNames[misc->id]);
+                32 + i, 24 - x, 50 + i * 16, 152, 0, pc_item_name_text(misc->id));
             menuItem->count = misc->count;
             menuItem->fontColor = (misc->id < 458) ^ 1;
             break;
@@ -1221,10 +1229,10 @@ static void _displayCurrentLoot(int x)
         menuItem->gradientState = gradientStates[i + _lootListOffset];
         menuItem->unselectable = loot->state == 0;
 
-        if (loot->unk2 != 0) {
-            menuItem->x -= loot->unk2 * 48;
-            ++loot->unk2;
-            if (loot->unk2 == 4) {
+        if (loot->slideStep != 0) {
+            menuItem->x -= loot->slideStep * 48;
+            ++loot->slideStep;
+            if (loot->slideStep == 4) {
                 menuItem->gradientState = 0;
             }
         }
@@ -1311,7 +1319,7 @@ static int _discardItems(int init)
     static char cursorAnimStep = 0;
 
     static char state;
-    static char D_8010A692;
+    static char vs_menu_lootLeaveConfirmationYesNoChoice;
     static char _ __attribute__((unused));
     static char* itemName;
 
@@ -1320,7 +1328,7 @@ static int _discardItems(int init)
     if (init != 0) {
         int i;
 
-        D_8010A692 = 1;
+        vs_menu_lootLeaveConfirmationYesNoChoice = 1;
         state = 0;
 
         if (_lootListCount == 0) {
@@ -1337,7 +1345,7 @@ static int _discardItems(int init)
             if ((_lootList[i].itemCategory == itemCategoryMisc)
                 && (_inventory->misc[_lootList[i].itemIndex].id > 457)) {
                 itemName =
-                    vs_mainMenu_itemNames[_inventory->misc[_lootList[i].itemIndex].id];
+                    pc_item_name_text(_inventory->misc[_lootList[i].itemIndex].id);
                 state = 6;
             }
         }
@@ -1371,8 +1379,8 @@ static int _discardItems(int init)
         break;
 
     case 3:
-        vs_battle_getMenuItem(30 + D_8010A692)->selected = 1;
-        vs_battle_getMenuItem(31 - D_8010A692)->selected = 0;
+        vs_battle_getMenuItem(30 + vs_menu_lootLeaveConfirmationYesNoChoice)->selected = 1;
+        vs_battle_getMenuItem(31 - vs_menu_lootLeaveConfirmationYesNoChoice)->selected = 0;
 
         if (vs_main_buttonsPressed.all & (PADRright | PADRdown)) {
 
@@ -1383,7 +1391,7 @@ static int _discardItems(int init)
                 vs_mainMenu_dismissInformationBox();
             }
 
-            if ((D_8010A692 == 0) && !(vs_main_buttonsPressed.all & PADRdown)) {
+            if ((vs_menu_lootLeaveConfirmationYesNoChoice == 0) && !(vs_main_buttonsPressed.all & PADRdown)) {
                 int var_v1;
                 vs_main_playSfxDefault(0x7E, 0x1C);
                 var_v1 = 1;
@@ -1400,10 +1408,10 @@ static int _discardItems(int init)
 
         if (vs_main_buttonRepeat & (PADLup | PADLdown)) {
             vs_battle_playMenuChangeSfx();
-            D_8010A692 = (1 - D_8010A692);
+            vs_menu_lootLeaveConfirmationYesNoChoice = (1 - vs_menu_lootLeaveConfirmationYesNoChoice);
         }
 
-        cursorAnimStep = vs_battle_drawCursor(cursorAnimStep, D_8010A692 + 8);
+        cursorAnimStep = vs_battle_drawCursor(cursorAnimStep, vs_menu_lootLeaveConfirmationYesNoChoice + 8);
         break;
 
     case 4:
@@ -1431,6 +1439,10 @@ static int _discardItems(int init)
     return 0;
 }
 
+#ifdef ROOD_PC
+static pc_ext_def _organizeExt; /* the plugin's Organize row of the loot row being organized (its id for the run) */
+#endif
+
 static int _organizeInventory(_lootListItem* loot)
 {
     static char cursorAnimState = 0;
@@ -1439,6 +1451,9 @@ static int _organizeInventory(_lootListItem* loot)
     static char itemCategory;
     static char selectedRow;
     static char availableAction;
+#ifdef ROOD_PC
+    static char storable; /* a plugin's row is offered (a third row, its query said yes for this loot row) */
+#endif
 
     vs_battle_menuItem_t* menuItem;
 
@@ -1449,6 +1464,15 @@ static int _organizeInventory(_lootListItem* loot)
         state = 0;
         selectedRow = 0;
         availableAction = 0;
+#ifdef ROOD_PC
+        {
+            pc_ext_status st;
+
+            storable = pc_ext_defs(PC_EXT_ORGANIZE, &_organizeExt, 1) > 0
+                && pc_ext_state(PC_EXT_ORGANIZE, _organizeExt.id, _inventory, loot->itemCategory, loot->itemIndex, &st) != 0
+                && st.enabled;
+        }
+#endif
 
         if (itemCategory == itemCategoryWeapon) {
             availableAction = 1;
@@ -1477,6 +1501,13 @@ static int _organizeInventory(_lootListItem* loot)
             (char*)&_menuText[VS_menuText_OFFSET_organizeInventory]);
         menuItem->state = 2;
         menuItem->targetPosition0 = 0xC2;
+#ifdef ROOD_PC
+        if (storable) {
+            menuItem = vs_battle_setMenuItem(EXT_MENU_ITEM, 0x140, 0xB2, 0x7E, 0, pc_ext_classic_label(0, _organizeExt.label, 0));
+            menuItem->state = 2;
+            menuItem->targetPosition0 = 0xC2;
+        }
+#endif
         state = 1;
         break;
 
@@ -1485,13 +1516,28 @@ static int _organizeInventory(_lootListItem* loot)
         break;
 
     case 2:
+#ifdef ROOD_PC
+        {
+            int row;
+
+            for (row = 0; row < 3; ++row) {
+                vs_battle_getMenuItem(row == 2 ? EXT_MENU_ITEM : 30 + row)->selected = row == selectedRow;
+            }
+        }
+#else
         vs_battle_getMenuItem(30 + selectedRow)->selected = 1;
         vs_battle_getMenuItem(31 - selectedRow)->selected = 0;
+#endif
 
         if (vs_main_buttonsPressed.all & (PADRright | PADRdown)) {
 
             vs_mainMenu_menuItemFlyoutRight(30);
             vs_mainMenu_menuItemFlyoutRight(31);
+#ifdef ROOD_PC
+            if (storable) {
+                vs_mainMenu_menuItemFlyoutRight(EXT_MENU_ITEM);
+            }
+#endif
 
             if (vs_main_buttonsPressed.all & PADRdown) {
                 vs_battle_playMenuLeaveSfx();
@@ -1500,6 +1546,11 @@ static int _organizeInventory(_lootListItem* loot)
 
             vs_battle_playMenuSelectSfx();
 
+#ifdef ROOD_PC
+            if (selectedRow == 2) {
+                return 4; /* the plugin's row */
+            }
+#endif
             if (selectedRow == 0) {
                 selectedRow = availableAction + 1;
             }
@@ -1507,6 +1558,22 @@ static int _organizeInventory(_lootListItem* loot)
             return selectedRow;
         }
 
+#ifdef ROOD_PC
+        /* the rows on offer (the first action if any, Organize inventory, the plugin's if it is on offer): Up and Down walk them,
+         * as the original's two-row toggle does with two */
+        if (((availableAction != 0) + storable) != 0 && (vs_main_buttonRepeat & (PADLup | PADLdown))) {
+            int step = (vs_main_buttonRepeat & PADLdown) ? 1 : 2;
+
+            vs_battle_playMenuChangeSfx();
+            do {
+                selectedRow = (selectedRow + step) % 3;
+            } while ((selectedRow == 0 && availableAction == 0) || (selectedRow == 2 && !storable));
+        }
+
+        if (selectedRow == 2) {
+            vs_mainmenu_setInformationMessage(pc_ext_classic_help(0, _organizeExt.help));
+        } else
+#else
         if (availableAction != 0) {
             if (vs_main_buttonRepeat & (PADLup | PADLdown)) {
                 vs_battle_playMenuChangeSfx();
@@ -1514,6 +1581,7 @@ static int _organizeInventory(_lootListItem* loot)
             }
         }
 
+#endif
         if (selectedRow != 0) {
             vs_mainmenu_setInformationMessage(
                 (char*)&_menuText[VS_menuText_OFFSET_organizeInventoryInfo]);
@@ -1533,6 +1601,231 @@ static int _organizeInventory(_lootListItem* loot)
 
 static void _setKeyFlag(int arg0);
 
+#ifdef ROOD_PC
+static pc_ext_ref _left[160];         /* the rows Take all leaves behind (menu_ext.h's take_all_hook) */
+static unsigned char _leftRow[160];   /* their places in _lootList */
+static unsigned char _leftStored[160];
+static char _overflowQuestion[160];   /* the hook's question (UTF-8) */
+
+/* The rows Take all would leave behind: the claim loop run on a copy of the bag. Returns how many. */
+static int _lootLeft(void)
+{
+    static vs_main_inventory_t bagCopy;
+    int i;
+    int left = 0;
+
+    vs_battle_memcpy(&bagCopy, &vs_main_inventory, sizeof bagCopy);
+
+    for (i = 0; i < _lootListCount && left < 160; ++i) {
+        _lootListItem* loot = &_lootList[i];
+
+        if (vs_mainMenu_copyItem(loot->itemCategory | copyItemFlagsWrite, &bagCopy, loot->itemIndex, _inventory) == 0) {
+            _left[left].category = loot->itemCategory;
+            _left[left].index = loot->itemIndex;
+            _leftRow[left] = i;
+            ++left;
+        }
+    }
+
+    return left;
+}
+
+/* Take all (the claim loop of processInput's Square, taken out so the question can come first): every row copied into the bag that
+ * fits at its turn, keys' flags set; with `hook` the rows left over go to the plugin's Take all hook, which the container takes them
+ * with (the rows it stored are claimed as a Take claims them). Returns how many rows were claimed. */
+static int _takeAllLoot(int hook)
+{
+    int i;
+    int claimed = _lootClaimed;
+
+    for (i = 0; i < _lootListCount; ++i) {
+        _lootListItem* loot = &_lootList[i];
+
+        if (vs_mainMenu_copyItem(loot->itemCategory | copyItemFlagsWrite, &vs_main_inventory,
+                loot->itemIndex, _inventory)
+            != 0) {
+            if (loot->itemCategory == itemCategoryMisc) {
+
+                int miscId = _inventory->misc[loot->itemIndex].id;
+
+                if (miscId > 457) {
+                    _setKeyFlag(miscId);
+                }
+            }
+
+            loot->slideStep = 1;
+            ++_lootClaimed;
+        }
+    }
+
+    if (hook) {
+        int left = 0;
+
+        for (i = 0; i < _lootListCount && left < 160; ++i) {
+            _lootListItem* loot = &_lootList[i];
+
+            if (loot->slideStep == 0) {
+                _left[left].category = loot->itemCategory;
+                _left[left].index = loot->itemIndex;
+                _leftRow[left] = i;
+                ++left;
+            }
+        }
+
+        pc_ext_take_all_apply(_inventory, _left, left, _leftStored);
+
+        for (i = 0; i < left; ++i) {
+            if (_leftStored[i]) {
+                _lootList[_leftRow[i]].slideStep = 1;
+                ++_lootClaimed;
+            }
+        }
+    }
+
+    return _lootClaimed - claimed;
+}
+
+/* Whether Take all would leave rows behind that a plugin's hook wants to ask about (its question in _overflowQuestion). */
+static int _lootOverflow(void)
+{
+    int left = _lootLeft();
+
+    return left > 0 && pc_ext_take_all_ask(_inventory, _left, left, _overflowQuestion, (int)sizeof _overflowQuestion) != 0;
+}
+
+/* Take all's question (a plugin's hook, in the discard question's frame: MENUB's Yes / No rows and its information box). Returns 0 while it
+ * waits, 1 Yes (the plugin's hook acts on the rest), 2 No (only what fits is taken), -1 backed out (nothing taken). */
+static int _overflowPrompt(int init)
+{
+    static char cursorAnimStep = 0;
+
+    static char state;
+    static char selected;
+
+    vs_battle_menuItem_t* menuItem;
+
+    if (init != 0) {
+        state = 0;
+        selected = 0;
+        return 0;
+    }
+
+    switch (state) {
+    case 0:
+        menuItem = vs_battle_setMenuItem(
+            30, 0x140, 0x92, 0x7E, 0, (char*)&_menuText[VS_menuText_OFFSET_optionYes]);
+        menuItem->state = 2;
+        menuItem->targetPosition0 = 0xC2;
+        state = 1;
+        break;
+
+    case 1: {
+        char* question = pc_ext_classic_question(_overflowQuestion);
+
+        menuItem = vs_battle_setMenuItem(
+            31, 0x140, 0xA2, 0x7E, 0, (char*)&_menuText[VS_menuText_OFFSET_optionNo]);
+        menuItem->state = 2;
+        menuItem->targetPosition0 = 0xC2;
+
+        vs_battle_initInformationTextBox(1);
+        vs_mainmenu_setInformationMessage(question);
+        state = 2;
+        break;
+    }
+
+    case 2:
+        state = (state + vs_mainmenu_ready());
+        break;
+
+    case 3:
+        vs_battle_getMenuItem(30 + selected)->selected = 1;
+        vs_battle_getMenuItem(31 - selected)->selected = 0;
+
+        if (vs_main_buttonsPressed.all & (PADRright | PADRdown)) {
+
+            vs_mainMenu_menuItemFlyoutRight(30);
+            vs_mainMenu_menuItemFlyoutRight(31);
+
+            if (vs_main_settings.information == 0) {
+                vs_mainMenu_dismissInformationBox();
+            }
+
+            if (vs_main_buttonsPressed.all & PADRdown) {
+                vs_battle_playMenuLeaveSfx();
+                return -1;
+            }
+
+            vs_battle_playMenuSelectSfx();
+            return selected + 1;
+        }
+
+        if (vs_main_buttonRepeat & (PADLup | PADLdown)) {
+            vs_battle_playMenuChangeSfx();
+            selected = 1 - selected;
+        }
+
+        cursorAnimStep = vs_battle_drawCursor(cursorAnimStep, selected + 8);
+        break;
+    }
+
+    return 0;
+}
+#endif
+
+/* The loot list's cursor a row up (Up): `wrap` (a fresh press, not a repeat) takes it from the first row to the last. */
+static void _lootRowUp(int wrap)
+{
+    if (_lootListCount < 9) {
+        if (_selectedLoot == 0) {
+            _selectedLoot = _lootListCount - 1;
+        } else {
+            --_selectedLoot;
+        }
+    } else {
+        if (_lootListOffset == 0) {
+            if (_selectedLoot == 0) {
+                if (wrap) {
+                    _selectedLoot = 7;
+                    _lootListOffset = _lootListCount - 8;
+                }
+            } else {
+                --_selectedLoot;
+            }
+        } else {
+            if (_selectedLoot == 1) {
+                --_lootListOffset;
+            } else {
+                --_selectedLoot;
+            }
+        }
+    }
+}
+
+/* The loot list's cursor a row down (Down): `wrap` takes it from the last row to the first. */
+static void _lootRowDown(int wrap)
+{
+    if (_lootListCount < 9) {
+        if (_selectedLoot == (_lootListCount - 1)) {
+            _selectedLoot = 0;
+        } else {
+            ++_selectedLoot;
+        }
+    } else if (_lootListOffset == (_lootListCount - 8)) {
+        if (_selectedLoot == 7) {
+            if (wrap) {
+                _selectedLoot = 0;
+                _lootListOffset = 0;
+            }
+        } else {
+            ++_selectedLoot;
+        }
+    } else if (_selectedLoot == 6) {
+        ++_lootListOffset;
+    } else {
+        ++_selectedLoot;
+    }
+}
+
 int _processLootMenu(int initialize)
 {
     enum state {
@@ -1545,7 +1838,10 @@ int _processLootMenu(int initialize)
         consolidateItems,
         waitForInput,
         waitForTopMenu,
-        updateLoot
+        updateLoot,
+#ifdef ROOD_PC
+        overflowPrompt,
+#endif
     };
 
     static char cursorMemory = 0;
@@ -1592,6 +1888,17 @@ int _processLootMenu(int initialize)
 
         } else if (vs_main_buttonsPressed.all & PADRleft) {
 
+#ifdef ROOD_PC
+            if (_lootOverflow() != 0) { /* some rows would stay behind, and a plugin's hook wants to ask */
+                _controlsEnabled = 0;
+                _overflowPrompt(1);
+                state = overflowPrompt;
+                break;
+            }
+
+            temp_s2 = _lootClaimed;
+            _takeAllLoot(0);
+#else
             temp_s2 = _lootClaimed;
 
             for (i = 0; i < _lootListCount; ++i) {
@@ -1610,10 +1917,11 @@ int _processLootMenu(int initialize)
                         }
                     }
 
-                    loot->unk2 = 1;
+                    loot->slideStep = 1;
                     ++_lootClaimed;
                 }
             }
+#endif
 
             if (temp_s2 != _lootClaimed) {
 
@@ -1655,7 +1963,7 @@ int _processLootMenu(int initialize)
                 vs_mainMenu_copyItem(loot->itemCategory | 0x10, &vs_main_inventory,
                     loot->itemIndex, _inventory);
 
-                loot->unk2 = 1;
+                loot->slideStep = 1;
                 updateLootDelay = 3;
                 ++_lootClaimed;
                 state = updateLoot;
@@ -1664,54 +1972,24 @@ int _processLootMenu(int initialize)
             i = lootIndex;
 
             if (vs_main_buttonRepeat & PADLup) {
-                if (_lootListCount < 9) {
-                    if (_selectedLoot == 0) {
-                        _selectedLoot = _lootListCount - 1;
-                    } else {
-                        --_selectedLoot;
-                    }
-                } else {
-                    if (_lootListOffset == 0) {
-                        if (_selectedLoot == 0) {
-                            if (vs_main_buttonsPressed.all & PADLup) {
-                                _selectedLoot = 7;
-                                _lootListOffset = _lootListCount - 8;
-                            }
-                        } else {
-                            --_selectedLoot;
-                        }
-                    } else {
-                        if (_selectedLoot == 1) {
-                            --_lootListOffset;
-                        } else {
-                            --_selectedLoot;
-                        }
-                    }
-                }
+                _lootRowUp(vs_main_buttonsPressed.all & PADLup);
             }
 
             if (vs_main_buttonRepeat & PADLdown) {
-                if (_lootListCount < 9) {
-                    if (_selectedLoot == (_lootListCount - 1)) {
-                        _selectedLoot = 0;
-                    } else {
-                        ++_selectedLoot;
-                    }
-                } else if (_lootListOffset == (_lootListCount - 8)) {
-                    if (_selectedLoot == 7) {
-                        if (vs_main_buttonsPressed.all & PADLdown) {
-                            _selectedLoot = 0;
-                            _lootListOffset = 0;
-                        }
-                    } else {
-                        ++_selectedLoot;
-                    }
-                } else if (_selectedLoot == 6) {
-                    ++_lootListOffset;
-                } else {
-                    ++_selectedLoot;
+                _lootRowDown(vs_main_buttonsPressed.all & PADLdown);
+            }
+#ifdef ROOD_PC
+            {
+                int to = pc_mainMenu_pageTarget(_selectedLoot + _lootListOffset, _lootListCount);
+
+                while ((_selectedLoot + _lootListOffset) < to) {
+                    _lootRowDown(0);
+                }
+                while ((_selectedLoot + _lootListOffset) > to) {
+                    _lootRowUp(0);
                 }
             }
+#endif
 
             if (i != (_selectedLoot + _lootListOffset)) {
                 vs_battle_playMenuChangeSfx();
@@ -1766,10 +2044,54 @@ int _processLootMenu(int initialize)
 
                 state = consolidateItems;
                 break;
+
+#ifdef ROOD_PC
+            case 4: /* the plugin's row: its action asks the core to store the row, which is claimed as a Take claims it */
+                pc_ext_run(PC_EXT_ORGANIZE, _organizeExt.id, _inventory, _lootList[temp_s2].itemCategory,
+                    _lootList[temp_s2].itemIndex);
+
+                if (pc_effect_loot_stored(_lootList[temp_s2].itemCategory, _lootList[temp_s2].itemIndex)) {
+                    vs_main_playSfxDefault(0x7E, 0xD);
+                    _lootList[temp_s2].slideStep = 1;
+                    updateLootDelay = 3;
+                    ++_lootClaimed;
+                    _controlsEnabled = 1;
+                    state = updateLoot;
+                } else {
+                    vs_battle_playInvalidSfx();
+                    state = init;
+                }
+                break;
+#endif
             }
         }
 
         break;
+
+#ifdef ROOD_PC
+    case overflowPrompt:
+        i = _overflowPrompt(0);
+
+        if (i != 0) {
+            if (i < 0) {
+                state = waitForTopMenu; /* backed out: nothing taken */
+                break;
+            }
+
+            temp_s2 = _lootClaimed;
+            _takeAllLoot(i == 1);
+            _controlsEnabled = 1;
+
+            if (temp_s2 != _lootClaimed) {
+                vs_main_playSfxDefault(0x7E, 0xD);
+                state = updateLoot;
+            } else {
+                vs_battle_playInvalidSfx();
+                state = init;
+            }
+        }
+        break;
+#endif
 
     case topMenu:
         var_v0_4 = _topLevelMenuTransition(0);
@@ -1819,7 +2141,7 @@ int _processLootMenu(int initialize)
 
             while (1) {
                 for (i = 0; i < _lootListCount; ++i) {
-                    if (_lootList[i].unk2 != 0) {
+                    if (_lootList[i].slideStep != 0) {
                         break;
                     }
                 }
@@ -1851,7 +2173,7 @@ int _processLootMenu(int initialize)
         break;
     }
 
-    D_8010A6B7 = (state & 7) == 1 ? _selectedLoot + 1 : -128;
+    vs_menu_lootPreviewRow = (state & 7) == 1 ? _selectedLoot + 1 : -128;
 
     return 0;
 }
@@ -1864,7 +2186,7 @@ int vs_menuB_exec(u_char* state)
     int i;
     void* buf;
 
-    D_8010A6B7 = 0;
+    vs_menu_lootPreviewRow = 0;
 
     switch (*state) {
     case 0:
@@ -1937,13 +2259,13 @@ int vs_menuB_exec(u_char* state)
     case 3:
         i = _processLootMenu(0);
         if (i != 0) {
-            vs_menu_frameworkActionSelection.unk2 = i == 1;
+            vs_menu_frameworkActionSelection.selectionKind = i == 1;
             *state = 5;
         }
         break;
 
     case 4:
-        if ((vs_battle_textBoxes[7].flags.done)
+        if ((vs_battle_textBoxes[7].flags.frame.done)
             && (vs_main_buttonsPressed.pad[0].low != 0)) {
             *state = 5;
         }
@@ -1987,7 +2309,7 @@ int vs_menuB_exec(u_char* state)
         _displayInventoryCapacities(i);
 #ifdef ROOD_PC
         if (i != 0)
-            pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+            pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #endif
     }
 
@@ -2011,11 +2333,11 @@ int vs_menuB_exec(u_char* state)
         _displayCurrentLoot(i);
 #ifdef ROOD_PC
         if (i != 0)
-            pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+            pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #endif
 
-        if (D_8010A6B7 & 0xF) {
-            vs_battle_getMenuItem(D_8010A6B7 + 31)->selected = 1;
+        if (vs_menu_lootPreviewRow & 0xF) {
+            vs_battle_getMenuItem(vs_menu_lootPreviewRow + 31)->selected = 1;
         }
     }
 

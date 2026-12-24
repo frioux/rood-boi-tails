@@ -1,13 +1,13 @@
 /* Fast travel, game side (fast_travel.h; the rules: fast_travel_rules.c;
  * pc/docs/Fast_Travel.md). Compiled with the game headers (battle builds).
  * The src hooks (ROOD_PC) call:
- *   MENU0 15AC.c     pc_fast_travel_unlock (for unkB5), _cost, _mask,
+ *   MENU0 15AC.c     pc_fast_travel_unlock (for teleportationState), _cost, _mask,
  *                    _blocked; vs_battle_shortcutInvoked PC_SHORTCUT_TRAVEL
  *   BATTLE 5BF94.c   vs_menu_frameworkUpdateMainMenuSelection: pc_fast_travel_menu_bits, _mask
  *   BATTLE 146C.c    vs_field_dispatchBattleActionMenuResult case 10: pc_fast_travel_begin
  * and room_warp.c calls pc_fast_travel_poll from its field poll (vs_battle_exec
  * case 1, after the event trigger, before doors and Triangle) and
- * pc_fast_travel_room_loaded from its room hook. Nothing here writes unkB5,
+ * pc_fast_travel_room_loaded from its room hook. Nothing here writes teleportationState,
  * menuFlags, savePointStates or magicUsed. */
 #include "common.h"
 #include "../../pc/src/game/BATTLE/BATTLE.PRG/146C.h"
@@ -18,12 +18,12 @@
 #include "room_warp.h"
 
 extern char vs_event_playbackPhase; /* an event script is running */
-extern u_int D_800F196C; /* the field loop's mode (1: Ashley walks, 5: a menu) */
+extern u_int vs_battle_execMode; /* the field loop's mode (1: Ashley walks, 5: a menu) */
 extern short vs_event_roomChangeState; /* a script room change is pending */
 extern char vs_main_locationZoneMapIds[1024]; /* 512 x (zone, room) */
 void vs_field_beginBattleActionMenu(int arg0, int arg1);
 u_int vs_actors_actorStateFlags(int actorId); /* (as room_warp.c declares it) */
-int VSync(int mode);
+int vs_main_frameCount(void);
 int pc_window_travel_held(void);        /* boot_window.c: the Travel binding is held (focused) */
 unsigned pc_window_travel_shared(void); /* boot_window.c: PS1 buttons on the same key or pad element */
 
@@ -44,7 +44,7 @@ float pc_fast_travel_prompt_stroke HOST;
  * qol_fast_travel_prompt_hold vsyncs (8). */
 #define PRESS_VSYNCS 240
 static int held_before HOST;
-static int rpc_press HOST; /* RPC fast_travel {press}: VSync(-1) + 1 when asked */
+static int rpc_press HOST; /* RPC fast_travel {press}: vs_main_frameCount() + 1 when asked */
 static unsigned presses HOST, opened HOST, ignored HOST;
 static int prompt_ok HOST, prompt_vsync HOST;
 static struct {
@@ -78,10 +78,10 @@ void pc_fast_travel_reset(void) { room_live = 0, trip.pending = 0; } /* (a trip 
 
 static vs_battle_actor2* ashley(void)
 {
-    if (!room_live || vs_battle_roomData.unk0 != 1 || vs_battle_roomData.collisionMapSection == NULL
+    if (!room_live || vs_battle_roomData.isLoaded != 1 || vs_battle_roomData.collisionMapSection == NULL
         || vs_battle_characterState == NULL || vs_battle_actors[0] == NULL)
         return NULL;
-    return vs_battle_characterState->unk3C;
+    return vs_battle_actorStats(vs_battle_characterState);
 }
 
 static void fill(pc_ft_state* s)
@@ -89,10 +89,10 @@ static void fill(pc_ft_state* s)
     vs_battle_actor2* a = ashley();
     int i, phase = pc_room_warp_phase ? pc_room_warp_phase() : 0;
     u_int status = a ? vs_actors_actorStateFlags(0) : 0;
-    s->game = vs_main_stateFlags.unkB5;
+    s->game = vs_main_stateFlags.teleportationState;
     s->intro = vs_main_stateFlags.introState;
     s->warped = (pc_room_warp_warped && pc_room_warp_warped(NULL, NULL)) || (phase >= 1 && phase <= 3);
-    s->no_save = vs_main_stateFlags.unkA7 != 0;
+    s->no_save = vs_main_stateFlags.saveDisabled != 0;
     s->circle = a ? vs_field_currentSavePointId() : 0;
     s->here = a ? pc_ft_here(vs_battle_getCurrentRoomId()) : PC_FT_POINTS;
     s->event = vs_event_playbackPhase != 0 || vs_event_roomChangeState != 0 || vs_battle_screenTransitionStep != 0
@@ -193,7 +193,7 @@ static void arrival(void)
     pc_ft_log_arrival(&last);
 }
 
-void pc_fast_travel_press(void) { rpc_press = VSync(-1) + 1; }
+void pc_fast_travel_press(void) { rpc_press = vs_main_frameCount() + 1; }
 
 /* room_warp.c's field poll (vs_battle_exec case 1): the arrival check, the
  * prompt's state, the Travel button. 1: the field loop breaks out (as after a
@@ -204,7 +204,7 @@ int pc_fast_travel_poll(void)
     pc_ft_settings c = settings();
     pc_ft_state s;
     const char* why;
-    int held = pc_window_travel_held(), now = VSync(-1);
+    int held = pc_window_travel_held(), now = vs_main_frameCount();
     int pressed = (held && !held_before) || (rpc_press && now - (rpc_press - 1) <= PRESS_VSYNCS);
     held_before = held;
     rpc_press = 0;
@@ -225,7 +225,7 @@ int pc_fast_travel_poll(void)
     /* as an L2 shortcut opens a school's list (vs_battle_validateShortcutSelection,
      * then vs_field_beginBattleActionMenu): MENU0 straight into _teleportMenu (15AC.c handleShortcut) */
     vs_battle_shortcutInvoked = PC_SHORTCUT_TRAVEL;
-    D_800F4FDB = 1;
+    vs_menu_frameworkStateOpened_without_main_menu = 1;
     vs_field_beginBattleActionMenu(0, 0);
     vs_main_buttonsPressed.all &= ~pc_window_travel_shared(); /* Select's zoom does not toggle too */
     ++opened;
@@ -243,8 +243,8 @@ int pc_fast_travel_prompt(void)
     /* (the field still: no menu opened since the poll) */
     int hold = pc_qol_fast_travel_prompt_hold < 1 ? 1 : pc_qol_fast_travel_prompt_hold > 600 ? 600
                                                                                               : pc_qol_fast_travel_prompt_hold;
-    int offered = prompt_forced || (pc_qol_fast_travel_prompt && prompt_ok && VSync(-1) - prompt_vsync <= hold);
-    return offered && D_800F196C == 1 && vs_battle_menuState.currentMenu == 0x3F;
+    int offered = prompt_forced || (pc_qol_fast_travel_prompt && prompt_ok && vs_main_frameCount() - prompt_vsync <= hold);
+    return offered && vs_battle_execMode == 1 && vs_battle_menuState.currentMenu == 0x3F;
 }
 
 /* ---- RPC fast_travel ---- */

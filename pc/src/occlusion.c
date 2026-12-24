@@ -24,6 +24,7 @@
  * subjects in the camera's view space; per instance whether it is a
  * character (never faded; a subject's own meshes get its silhouette). */
 #include "occlusion.h"
+#include "gameplay_walls.h" /* gameplay_walls circle: the fade */
 #include "dev_state.h"
 #include "render.h"
 #include "scene_capture.h"
@@ -33,7 +34,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-int pc_occlusion = PC_OCCLUSION_FADE;
+int pc_occlusion = PC_OCCLUSION_OFF;
 float pc_occlusion_visibility = 0.35f;
 float pc_occlusion_radius = 96;
 float pc_occlusion_aspect = 1.3f;
@@ -41,6 +42,12 @@ float pc_occlusion_softness = 0.45f;
 float pc_occlusion_ease = 0.2f;
 float pc_occlusion_hold = 0.25f;
 int pc_occlusion_dither = 0;
+int pc_occlusion_style = PC_OCCLUSION_DITHER;
+const char* const pc_occlusion_style_names[2] = { "dither", "soft" };
+float pc_occlusion_dither_scale = 1;
+float pc_occlusion_dither_density = 1;
+int pc_occlusion_dither_animate = 0;
+float pc_occlusion_silhouette_brightness = 1;
 int pc_occlusion_subjects = 1 | 2 | 4 | 8;
 float pc_occlusion_enemy_range = 640;
 int pc_occlusion_props = 1;
@@ -50,7 +57,12 @@ float pc_occlusion_silhouette_enemy = 0.45f;
 float pc_occlusion_silhouette_rim = 0.6f;
 float pc_occlusion_tint_ashley[3] = { 0.42f, 0.50f, 0.60f }; /* cool neutral, a little lighter than the stone */
 float pc_occlusion_tint_enemy[3] = { 0.58f, 0.26f, 0.22f }; /* muted rust */
-const char* const pc_occlusion_names[4] = { "off", "fade", "fade_silhouette", "silhouette" };
+const char* const pc_occlusion_names[2] = { "off", "silhouette" };
+
+int pc_occlusion_fades(void)
+{
+    return pc_gameplay_walls == PC_WALLS_CIRCLE;
+}
 
 extern unsigned pc_vsync_count(void) __attribute__((weak));
 extern int pc_battle_event_running(void) __attribute__((weak));
@@ -59,7 +71,7 @@ extern int pc_room_drawn_groups(unsigned char* out, int max, unsigned* facing) _
 
 #define SLOTS 17
 #define HEIGHT 150.0f /* Ashley's height, world units (gameplay_walls.c: feet to head) */
-#define BODY 28.0f /* her body's half width */
+#define BODY 28.0f /* his body's half width */
 
 typedef struct {
     int wanted; /* a subject this frame */
@@ -82,6 +94,7 @@ static int updated;
 static unsigned last_vsync;
 static int have_vsync, scene_serial = -1;
 static float ashley_radius = 0;
+static int battle_now; /* this frame: Ashley's weapon drawn or BATTLE's action state */
 
 /* ---- rays against the drawn room ---- */
 typedef struct {
@@ -253,17 +266,25 @@ void pc_occlusion_frame(int free_camera)
             ashley_weapon = actors[i].weapon_drawn;
         }
     }
-    int mode = pc_occlusion;
-    if (mode != PC_OCCLUSION_OFF) {
+    int fades = pc_occlusion_fades(), silhouettes = pc_occlusion == PC_OCCLUSION_SILHOUETTE;
+    struct pc_dev_camera cam;
+    memset(&cam, 0, sizeof cam);
+    /* Battle: Ashley's weapon drawn, or BATTLE's action state (targeting, an action). */
+    int action_state = pc_dev_battle_camera && pc_dev_battle_camera(&cam) && cam.state == 2;
+    int battle = action_state || ashley_weapon;
+    battle_now = battle;
+    for (int k = 1; k < SLOTS; k++) {
+        slot_state* s = &slots[k];
+        if (s->seen && slots[0].seen) {
+            float dx = s->feet[0] - slots[0].feet[0], dz = s->feet[2] - slots[0].feet[2];
+            s->distance = sqrtf(dx * dx + dz * dz);
+        }
+    }
+    if (fades || silhouettes) {
         if (pc_occlusion_subjects & 1)
             want(0);
-        struct pc_dev_camera cam;
         struct pc_dev_action act;
-        memset(&cam, 0, sizeof cam);
         memset(&act, 0, sizeof act);
-        /* Battle: Ashley's weapon drawn, or BATTLE's action state (targeting, an action). */
-        int action_state = pc_dev_battle_camera && pc_dev_battle_camera(&cam) && cam.state == 2;
-        int battle = action_state || ashley_weapon;
         if (action_state) {
             if ((pc_occlusion_subjects & 2) && cam.candidate)
                 want(cam.candidate_actor);
@@ -281,8 +302,6 @@ void pc_occlusion_frame(int free_camera)
                     s->wanted = 1;
                 continue;
             }
-            float dx = s->feet[0] - slots[0].feet[0], dz = s->feet[2] - slots[0].feet[2];
-            s->distance = sqrtf(dx * dx + dz * dz);
             if (battle && (pc_occlusion_subjects & 8) && s->distance <= pc_occlusion_enemy_range)
                 s->wanted = 1;
         }
@@ -306,8 +325,6 @@ void pc_occlusion_frame(int free_camera)
         drawn_count = pc_room_drawn_groups ? pc_room_drawn_groups(drawn, 4096, &facing) : 0;
     }
 
-    int fades = mode == PC_OCCLUSION_FADE || mode == PC_OCCLUSION_FADE_SILHOUETTE;
-    int silhouettes = mode == PC_OCCLUSION_FADE_SILHOUETTE || mode == PC_OCCLUSION_SILHOUETTE;
     float ease = pc_occlusion_ease > 0.001f ? pc_occlusion_ease : 0.001f;
     for (int k = 0; k < SLOTS; k++) {
         slot_state* s = &slots[k];
@@ -359,7 +376,7 @@ void pc_occlusion_frame(int free_camera)
         s->hidden = smooth01(s->hidden_linear);
     }
 
-    /* The subjects drawn: Ashley first, then the wanted ones nearest her,
+    /* The subjects drawn: Ashley first, then the wanted ones nearest him,
      * then the ones still easing out. */
     subject_count = 0;
     for (int pass = 0; pass < 3 && subject_count < PC_OCCLUSION_SUBJECTS; pass++) {
@@ -423,6 +440,37 @@ int pc_occlusion_subjects_get(const pc_occlusion_subject** out)
     return subject_count;
 }
 
+int pc_occlusion_bodies(pc_occlusion_body* out, int max, int enemies)
+{
+    if (!updated || (uint32_t)(render_frame_serial() - updated_serial) > 2 || photo_camera() || !slots[0].seen)
+        return 0;
+    int n = 0, taken[SLOTS] = { 0 };
+    while (n < max) {
+        int best = -1;
+        for (int k = 0; k < SLOTS; k++) {
+            const slot_state* s = &slots[k];
+            if (taken[k] || !s->seen || !s->has_previous)
+                continue;
+            if (k && (!enemies || !battle_now || s->distance > pc_occlusion_enemy_range))
+                continue;
+            if (best < 0 || k == 0 || (best != 0 && s->distance < slots[best].distance))
+                best = k;
+        }
+        if (best < 0)
+            break;
+        taken[best] = 1;
+        const slot_state* s = &slots[best];
+        float scale = scale_of(s, best);
+        pc_occlusion_body* b = &out[n++];
+        b->slot = best;
+        b->scale = scale;
+        b->height = HEIGHT * scale;
+        memcpy(b->center, s->center, sizeof b->center);
+        memcpy(b->previous, s->previous, sizeof b->previous);
+    }
+    return n;
+}
+
 int pc_occlusion_character(const float p[3], int* subject)
 {
     *subject = -1;
@@ -463,6 +511,9 @@ static const tunable tunables[] = {
     { "occlusion_ease", NULL, &pc_occlusion_ease, 1, 0, 5 },
     { "occlusion_hold", NULL, &pc_occlusion_hold, 1, 0, 5 },
     { "occlusion_dither", &pc_occlusion_dither, NULL, 0, 0, 1 },
+    { "occlusion_dither_scale", NULL, &pc_occlusion_dither_scale, 1, 1, 16 },
+    { "occlusion_dither_density", NULL, &pc_occlusion_dither_density, 1, 0, 2 },
+    { "occlusion_dither_animate", &pc_occlusion_dither_animate, NULL, 0, 0, 1 },
     { "occlusion_subjects", &pc_occlusion_subjects, NULL, 0, 0, 15 },
     { "occlusion_enemy_range", NULL, &pc_occlusion_enemy_range, 1, 0, 8192 },
     { "occlusion_props", &pc_occlusion_props, NULL, 0, 0, 1 },
@@ -472,12 +523,13 @@ static const tunable tunables[] = {
     { "occlusion_silhouette_rim", NULL, &pc_occlusion_silhouette_rim, 1, 0, 1 },
     { "occlusion_tint_ashley", NULL, pc_occlusion_tint_ashley, 3, 0, 1 },
     { "occlusion_tint_enemy", NULL, pc_occlusion_tint_enemy, 3, 0, 1 },
+    { "occlusion_silhouette_brightness", NULL, &pc_occlusion_silhouette_brightness, 1, 0, 4 },
 };
 #define TUNABLES ((int)(sizeof tunables / sizeof tunables[0]))
 
-static int mode_from(const char* text)
+/* The first word of a value (quotes and blanks around it left out). */
+static void word_of(const char* text, char word[32])
 {
-    char word[32] = "";
     int n = 0;
     while (*text == ' ' || *text == '\t' || *text == '"')
         text++;
@@ -485,15 +537,26 @@ static int mode_from(const char* text)
         && *text != '}' && n < 31)
         word[n++] = *text++;
     word[n] = 0;
-    for (int k = 0; k < 4; k++)
+}
+
+static int mode_from(const char* text)
+{
+    char word[32];
+    word_of(text, word);
+    for (int k = 0; k < 2; k++)
         if (!strcmp(word, pc_occlusion_names[k]))
             return k;
-    if (n == 1 && word[0] >= '0' && word[0] <= '3')
-        return word[0] - '0';
     if (!strcmp(word, "true"))
-        return PC_OCCLUSION_FADE;
+        return PC_OCCLUSION_SILHOUETTE;
     if (!strcmp(word, "false"))
         return PC_OCCLUSION_OFF;
+    /* The retired modes (the fade is gameplay_walls circle now): fade | fade_silhouette, or 0..3 as they were. */
+    if (!strcmp(word, "fade"))
+        return PC_OCCLUSION_OFF;
+    if (!strcmp(word, "fade_silhouette"))
+        return PC_OCCLUSION_SILHOUETTE;
+    if (word[0] >= '0' && word[0] <= '3' && !word[1])
+        return word[0] >= '2' ? PC_OCCLUSION_SILHOUETTE : PC_OCCLUSION_OFF;
     return -1;
 }
 
@@ -527,6 +590,14 @@ int pc_occlusion_setting(const char* key, const char* value)
             pc_occlusion = m;
         return 1;
     }
+    if (!strcmp(key, "occlusion_style")) {
+        char word[32];
+        word_of(value, word);
+        for (int k = 0; k < 2; k++)
+            if (!strcmp(word, pc_occlusion_style_names[k]) || (word[0] == '0' + k && !word[1]))
+                pc_occlusion_style = k;
+        return 1;
+    }
     for (int i = 0; i < TUNABLES; i++) {
         const tunable* t = &tunables[i];
         if (strcmp(key, t->key))
@@ -548,7 +619,8 @@ int pc_occlusion_setting(const char* key, const char* value)
 
 void pc_occlusion_settings_write(FILE* f)
 {
-    fprintf(f, "occlusion %s\n", pc_occlusion_names[pc_occlusion & 3]);
+    fprintf(f, "occlusion %s\n", pc_occlusion_names[pc_occlusion & 1]);
+    fprintf(f, "occlusion_style %s\n", pc_occlusion_style_names[pc_occlusion_style & 1]);
     for (int i = 0; i < TUNABLES; i++) {
         const tunable* t = &tunables[i];
         if (t->i)
@@ -562,12 +634,13 @@ void pc_occlusion_settings_write(FILE* f)
 
 const char* pc_occlusion_key(int index)
 {
-    return index == 0 ? "occlusion" : index - 1 < TUNABLES ? tunables[index - 1].key : NULL;
+    return index == 0 ? "occlusion" : index == 1 ? "occlusion_style" : index - 2 < TUNABLES ? tunables[index - 2].key : NULL;
 }
 
-int pc_occlusion_json(char* out, int size)
+int pc_occlusion_json_fields(char* out, int size)
 {
-    int used = snprintf(out, (size_t)size, "{\"occlusion\":\"%s\"", pc_occlusion_names[pc_occlusion & 3]);
+    int used = snprintf(out, (size_t)size, "\"occlusion\":\"%s\",\"occlusion_fades\":%d,\"occlusion_style\":\"%s\"",
+        pc_occlusion_names[pc_occlusion & 1], pc_occlusion_fades(), pc_occlusion_style_names[pc_occlusion_style & 1]);
     for (int i = 0; i < TUNABLES && used < size - 96; i++) {
         const tunable* t = &tunables[i];
         if (t->i)
@@ -577,6 +650,15 @@ int pc_occlusion_json(char* out, int size)
         else
             used += snprintf(out + used, (size_t)(size - used), ",\"%s\":[%g,%g,%g]", t->key, t->f[0], t->f[1], t->f[2]);
     }
+    return used;
+}
+
+int pc_occlusion_json(char* out, int size)
+{
+    if (size < 2)
+        return 0;
+    out[0] = '{';
+    int used = 1 + pc_occlusion_json_fields(out + 1, size - 1);
     const pc_occlusion_subject* s;
     int n = pc_occlusion_subjects_get(&s);
     if (used < size - 32)

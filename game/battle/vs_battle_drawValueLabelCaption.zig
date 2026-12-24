@@ -1,4 +1,5 @@
 //! Builds a text box's frame quads (a body and a tail) into the ordering table and returns the box width (pc/src/game/BATTLE/BATTLE.PRG/2842C.c).
+const foreground = @import("battle_foreground_slots.zig");
 const common = @import("common");
 const psx = common.psx;
 const v = @import("views_2842C");
@@ -17,13 +18,12 @@ fn uv(u: c_int, w: c_int) c_int {
 pub fn vs_battle_drawValueLabelCaption(x0: c_int, y: c_int, p: ?*v.D_800F1BAC_t) callconv(.c) c_int {
     const q = p.?;
     const scratch = common.scratch.get();
-    const idx: c_int = @as(c_int, q.unkE) -% 3;
-    const rect = psx.at(v.g.vs_battle_labelCaptionRects(), psx.at(v.g.D_800E861C(), idx).*);
-    var sign: c_int = q.unkC;
+    const idx: c_int = @as(c_int, q.colorFlags) -% 3;
+    const rect = psx.at(v.g.vs_battle_labelCaptionRects(), psx.at(v.g.vs_battle_valueCaptionRectIndices(), idx).*);
+    var sign: c_int = q.value;
     const width: c_int = @divTrunc(@as(c_int, q.displayTextLen) *% 6 +% @as(c_int, rect.w) +% 12, 2);
     var x = x0 -% width;
-    // The slot 20 bytes before the table the scratchpad names.
-    const ot: ?*anyopaque = @ptrFromInt(@intFromPtr(psx.get(scratch.unk4).?) -% 20);
+    const ot = &foreground.before(psx.get(scratch.depthOt).?).actorValueLabels;
 
     // The label (raw texels) and, past it, a sign.
     const rx: c_int = rect.x;

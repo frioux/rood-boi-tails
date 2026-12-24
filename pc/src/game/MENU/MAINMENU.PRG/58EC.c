@@ -13,6 +13,8 @@
 #include <libetc.h>
 #ifdef ROOD_PC
 #include "pc/src/classic/classic_hook.h"
+#include "pc/src/menu_edges.h"
+#include "pc/src/list_paging.h"
 #endif
 
 typedef struct {
@@ -35,8 +37,8 @@ static char _itemActionCount = 0;
 static char _itemActionListOffset = 0;
 
 char _rangeRiskData[8];
-short D_80102488[4];
-char D_80102490[8];
+short vs_menu_equipmentComparisonValues[4];
+char vs_menu_equipmentComparisonBaseline[8];
 short vs_menu_frameworkComparisonAccessoryStats[4];
 
 char _menuActionsPageOffset;
@@ -48,7 +50,6 @@ u_char vs_mainMenu_selectedStatusViewElement;
 char vs_mainMenu_itemStatPage;
 char bss_3[6] __attribute__((unused));
 short vs_mainMenu_equipmentStats[64];
-u_short* vs_mainMenu_itemHelp;
 char vs_mainMenu_enabledStatPages;
 char vs_mainMenu_equipmentSubtype;
 char bss_4[18] __attribute__((unused)); // Garbage, patched in MAINMENU_PRG.py
@@ -450,11 +451,12 @@ static void _renderMenuCommand(void)
         PC_CLASSIC(PC_CLASSIC_SITE_MENU_COMMAND, &pcCommand, 0, 0, {
 #endif
     if (action != 0) {
-        vs_battle_spriteItem(NULL, (1 << 8) | 128,
-            (312 - (menuActionRenderPostitions[action] & 0xFF)) | ((actionYPos - 4) << 16),
-            menuActionRenderPostitions[action],
-            vs_getTpage(768, 0, clut4Bit, semiTransparencyFull, ditheringOff),
-            menuActionUvs[action] | vs_getUV0Clut(0, 0, 848, 223));
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, /* (the title ends 8 pixels from the screen's right edge) */
+            vs_battle_spriteItem(NULL, (1 << 8) | 128,
+                (312 - (menuActionRenderPostitions[action] & 0xFF)) | ((actionYPos - 4) << 16),
+                menuActionRenderPostitions[action],
+                vs_getTpage(768, 0, clut4Bit, semiTransparencyFull, ditheringOff),
+                menuActionUvs[action] | vs_getUV0Clut(0, 0, 848, 223)));
     }
 #ifdef ROOD_PC
         });
@@ -497,7 +499,7 @@ void vs_mainmenu_setInformationMessage(char* message)
 #pragma vsstring(end)
 
     vs_battle_memcpy(&infoMessage[2], message, 96);
-    vs_battle_textBoxes[7].flags.unk0_24 = 32;
+    vs_battle_textBoxes[7].flags.frame.speakerTexture = 32;
     vs_battle_setTextBox(7, infoMessage);
 }
 
@@ -505,7 +507,7 @@ void vs_mainmenu_renderButton(
     enum vs_mainMenu_buttonIDs buttonId, int x, int y, u_long* before)
 {
     if (before == NULL) {
-        before = vs_scratch.unk8;
+        before = vs_scratch_menu()->overlayOrderingTable;
     }
 
     vs_battle_spriteItem(before, 128, vs_getXY_2(x, y), vs_getWH(16, 16), VS_SPRITE_PAGE,
@@ -519,7 +521,7 @@ int vs_mainMenu_renderCursor(u_int animStep, int xy)
 #ifdef ROOD_PC
     /* PC_CLASSIC (classic_hook.h): the hand, from its step, place and colour. */
     pc_classic_menu_cursor pcCursor = { cursorAnimStep, xy, vs_mainMenu_cursorColor };
-    void* pcCursorFirst = vs_scratch.unk0;
+    void* pcCursorFirst = vs_scratch_menu()->primitiveCursor;
     int pcCursorItems = pc_frame_count();
 #endif
 
@@ -529,14 +531,15 @@ int vs_mainMenu_renderCursor(u_int animStep, int xy)
         clut = vs_getUV0Clut(32, 48, 928, 223);
     }
 
-    vs_battle_spriteItem(NULL, vs_battle_cursorBrightnessAnimation[cursorAnimStep], xy,
-        vs_getWH(16, 16), VS_SPRITE_PAGE, clut);
+    PC_MENU_VIEW_LAYER(pc_menu_cursor_edge((short)xy, xy >> 16),
+        vs_battle_spriteItem(NULL, vs_battle_cursorBrightnessAnimation[cursorAnimStep], xy,
+            vs_getWH(16, 16), VS_SPRITE_PAGE, clut));
     vs_mainMenu_cursorColor = 0;
 #ifdef ROOD_PC
     if (pc_classic_site) {
         pc_frame_site(pcCursorItems, pc_frame_count());
         pc_classic_site(PC_CLASSIC_SITE_MENU_CURSOR, &pcCursor, (short)xy, xy >> 16,
-            pcCursorFirst, vs_scratch.unk0);
+            pcCursorFirst, vs_scratch_menu()->primitiveCursor);
     }
 #endif
 
@@ -651,10 +654,10 @@ void vs_mainMenu_renderMenuRowIcon(int icon, int x, int y)
 
     if (fade == 0) {
         if (icon >= 23) {
-            vs_battle_spriteItem(vs_scratch.unk8 + 4, 64 << brightness, vs_getXY_2(x, y) - 12,
+            vs_battle_spriteItem(vs_scratch_menu()->overlayOrderingTable + 4, 64 << brightness, vs_getXY_2(x, y) - 12,
                 vs_getWH(16, 16), VS_SPRITE_PAGE, vs_getUV0Clut(iconUvs[icon], 0, 976, 223));
         } else {
-            vs_battle_spriteItem(vs_scratch.unk8 + 4, 64 << brightness, vs_getXY_2(x, y),
+            vs_battle_spriteItem(vs_scratch_menu()->overlayOrderingTable + 4, 64 << brightness, vs_getXY_2(x, y),
                 vs_getWH(16, 16), VS_SPRITE_PAGE, vs_getUV0Clut(iconUvs[icon], 0, 992, 223));
         }
 
@@ -664,7 +667,7 @@ void vs_mainMenu_renderMenuRowIcon(int icon, int x, int y)
         }
 
         _renderFeatheredIcon(fade, vs_getXY_2(x, y),
-            vs_getUV0Clut(iconUvs[icon], 0, 992, 223), vs_scratch.unk8 + 4);
+            vs_getUV0Clut(iconUvs[icon], 0, 992, 223), vs_scratch_menu()->overlayOrderingTable + 4);
     }
 }
 
@@ -685,7 +688,7 @@ static void _renderAbilityCost(void)
 {
     static u_char animState = 8;
 
-    u_long* scratch = vs_scratch.unk4 - 4;
+    u_long* scratch = vs_scratch_menu()->orderingTable - 4;
 
     if (vs_mainMenu_displayActionCost != 0) {
         if (animState != 0) {
@@ -704,26 +707,28 @@ static void _renderAbilityCost(void)
         int x0;
         int x1 = -vs_battle_rowAnimationSteps[animState];
 #ifdef ROOD_PC
-        int pcSlideFirst = pc_frame_count(); /* the cost element slides in from the left while x1 is not 0 (PC_ANCHOR_SLIDE) */
+        int pcSlideFirst = pc_frame_count(); /* the cost element slides in from the left while x1 is not 0 */
 #endif
 
-        for (i = 0; i < 2; ++i) {
-            vs_battle_renderTextRawColor(_textHeaders[i].text,
-                ((x1 + _textHeaders[i].x) & 0xFFFF) | (160 << 16),
-                vs_getRGB888(128, 128, 128) >> _textHeaders[i].disabled, NULL);
-        }
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_LEFT, { /* (the cost strip, RISK, holds the left edge: its text stays at the bar's end) */
+            for (i = 0; i < 2; ++i) {
+                vs_battle_renderTextRawColor(_textHeaders[i].text,
+                    ((x1 + _textHeaders[i].x) & 0xFFFF) | (160 << 16),
+                    vs_getRGB888(128, 128, 128) >> _textHeaders[i].disabled, NULL);
+            }
 
-        x0 = x1 & 0xFFFF;
+            x0 = x1 & 0xFFFF;
 
-        vs_menu_g4_after(vs_menu_depth(scratch), vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOn),
-            vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOff), vs_getRGB0(primPolyG4, 8, 8, 32),
-            x0 | (160 << 16), vs_getRGB888(64, 48, 102), (x1 + 80) | (160 << 16), vs_getRGB888(8, 8, 32),
-            x0 | (171 << 16), vs_getRGB888(64, 48, 102), (x1 + 80) | (171 << 16));
+            vs_menu_g4_after(vs_menu_depth(scratch), vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOn),
+                vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOff), vs_getRGB0(primPolyG4, 8, 8, 32),
+                x0 | (160 << 16), vs_getRGB888(64, 48, 102), (x1 + 80) | (160 << 16), vs_getRGB888(8, 8, 32),
+                x0 | (171 << 16), vs_getRGB888(64, 48, 102), (x1 + 80) | (171 << 16));
 
-        vs_battle_tileFlatItem(scratch, 0, 0, x0 | (162 << 16), vs_getWH(82, 11));
+            vs_battle_tileFlatItem(scratch, 0, 0, x0 | (162 << 16), vs_getWH(82, 11));
+        });
 #ifdef ROOD_PC
         if (x1 != 0)
-            pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+            pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #endif
     }
 }
@@ -758,7 +763,7 @@ void vs_mainMenu_unpackMenubg(u_int* buf)
     int var_a2;
     int i;
     u_int var_v1;
-    /* The background follows MAINMENU.PRG in the same read (the main menu's load is 0xF000 bytes into slot 1,
+    /* The background follows MAINMENU.PRG in the same load (the main menu's load is 0xF000 bytes into slot 1,
      * 0x9000 of them its file): the bytes the original found at the submenu slot's start. */
     void* data = (char*)vs_overlay_slots[1] + 0x9000;
     u_int* temp_t1 = data + 0x200;
@@ -777,28 +782,95 @@ void vs_mainMenu_unpackMenubg(u_int* buf)
     }
 
     vs_render_reserveTexturePages(0x1A, 3, 6);
-    ClearImage(&rects[0], 0, 0, 0);
-    ClearImage(&rects[1], 0, 0, 0);
+    pc_surface_clear(&rects[0], 0, 0, 0);
+    pc_surface_clear(&rects[1], 0, 0, 0);
 
     if (((vs_battle_menuState.currentMenu & 0x3F) == 7) && (vs_menu_frameworkActionRestrictions & 0x200)
         && (vs_main_stateFlags.gameOver == 1)) {
-        vs_battle_renderImage(vs_getXY(640, 511), data, vs_getWH(256, 1));
+        vs_battle_renderImage(vs_getXY(640, 511), data, vs_getWH(256, 1), PC_IMAGE_PALETTE, "menu.game_over_palette");
     } else {
         vs_main_loadClut((u_short*)data, 3, 0, 256);
     }
 
-    vs_battle_renderImage(vs_getXY(672, 256), buf, vs_getWH(96, 240));
+    vs_battle_renderImage(vs_getXY(672, 256), buf, vs_getWH(96, 240), PC_IMAGE_TEXTURE, "menu.background");
     vs_mainMenu_setBackgroundRenderPriority(-4, 128);
 }
 
 char vs_mainMenu_itemsListRow = 0;
+#ifdef ROOD_PC
+/* A list that lets Square pick the highlighted row the way Circle does, and says it was Square (the quick misc list's
+ * Sort: C48.c sets the first, reads and clears the second). Zero for every other list. */
+char vs_mainMenu_itemsListSquare = 0;
+char vs_mainMenu_itemsListSquared = 0;
+static char _squareList; /* the list on screen takes Square: vs_mainMenu_itemsListSquare as vs_mainmenu_setMenuRows found it */
+/* A list whose menu reads L1 / R1 itself sets this before vs_mainmenu_setMenuRows (58EC.h PC_LIST_SHOULDERS_*): OWN
+ * (Status' character) never pages; CATEGORY (the Items and Storage categories) pages while list paging is on, its
+ * menu switching the category with L2 / R2 then (list_paging.h). Zero for every other list: it pages. */
+char vs_mainMenu_itemsListShoulders = 0;
+static char _shoulderList; /* vs_mainMenu_itemsListShoulders as vs_mainmenu_setMenuRows found it */
+#endif
 static u_short* _itemsText = NULL;
 static int _selectedRow = 0;
 static u_char _subMenuId = 0;
 static char _subMenuRowInfo = 0;
-static char _subMenuPage = 0;
+static short _subMenuPage = 0; /* (a char in the original: a list of 999 rows has a page past 255) */
 static char _menuRowYOffset = 0;
 static u_short _subMenuRowCount = 0;
+
+#ifdef ROOD_PC
+/* A list's text (128 bytes a row) is host memory: the game's heap is a megabyte shared with everything, and the Container's
+ * lists run to 999 rows. */
+enum { PC_LIST_ROWS = 999 };
+
+void* pc_snapshot_main_menu_list_text(void)
+{
+    return &_itemsText;
+}
+
+void* pc_snapshot_main_menu_sort_text(void)
+{
+    return &_sortItemsTextBuf;
+}
+static u_short _pcItemsText[PC_LIST_ROWS * 64];
+static u_short* _allocItemsText(int rowCount)
+{
+    return rowCount <= PC_LIST_ROWS ? _pcItemsText : vs_main_allocHeapR(rowCount * 128);
+}
+static void _freeItemsText(void)
+{
+    if (_itemsText != _pcItemsText) {
+        vs_main_freeHeapR(_itemsText);
+    }
+}
+/* The cursor memory (vs_menu_frameworkMenuMemory.cursorMemories) holds a list's row and page in bytes; a page past 255 is
+ * also kept here, by sub-menu, and trusted while the byte is its low half. */
+static short _pcPageMemory[96];
+static void _storeCursorMemory(void)
+{
+    vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2] = _selectedRow;
+    vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2 + 1] = _subMenuPage;
+    if (_subMenuId < 96) {
+        _pcPageMemory[_subMenuId] = _subMenuPage;
+    }
+}
+int pc_mainMenu_rememberedPage(int subMenuId, int bytePage)
+{
+    return subMenuId < 96 && _pcPageMemory[subMenuId] > 255 && (u_char)_pcPageMemory[subMenuId] == (u_char)bytePage
+        ? _pcPageMemory[subMenuId]
+        : bytePage;
+}
+void pc_mainMenu_setCursorMemory(int subMenu, int row, int page)
+{
+    vs_menu_frameworkMenuMemory.cursorMemories[subMenu * 2] = row;
+    vs_menu_frameworkMenuMemory.cursorMemories[subMenu * 2 + 1] = page;
+    if (subMenu < 96) {
+        _pcPageMemory[subMenu] = page;
+    }
+}
+#else
+static u_short* _allocItemsText(int rowCount) { return vs_main_allocHeapR(rowCount * 128); }
+static void _freeItemsText(void) { vs_main_freeHeapR(_itemsText); }
+#endif
 
 void vs_mainmenu_setMenuRows(int rowCount, int rowInfo, char* strings[], int rowTypes[])
 {
@@ -809,6 +881,12 @@ void vs_mainmenu_setMenuRows(int rowCount, int rowInfo, char* strings[], int row
     int i = 0;
     int page = 0;
     int subMenuId = rowInfo & 0xFF;
+#ifdef ROOD_PC
+    _squareList = vs_mainMenu_itemsListSquare;
+    vs_mainMenu_itemsListSquare = 0;
+    _shoulderList = vs_mainMenu_itemsListShoulders;
+    vs_mainMenu_itemsListShoulders = 0;
+#endif
     _menuRowYOffset = (rowInfo >> 0xC);
     _subMenuId = subMenuId;
     rowInfo = (rowInfo >> 8) & 0xF;
@@ -816,6 +894,9 @@ void vs_mainmenu_setMenuRows(int rowCount, int rowInfo, char* strings[], int row
     if (vs_main_settings.cursorMemory != 0) {
         i = vs_menu_frameworkMenuMemory.cursorMemories[subMenuId * 2];
         page = vs_menu_frameworkMenuMemory.cursorMemories[subMenuId * 2 + 1];
+#ifdef ROOD_PC
+        page = pc_mainMenu_rememberedPage(subMenuId, page);
+#endif
     }
 
     temp_v1_2 = 10;
@@ -863,7 +944,7 @@ void vs_mainmenu_setMenuRows(int rowCount, int rowInfo, char* strings[], int row
     _subMenuRowInfo = rowInfo;
     vs_mainMenu_itemsListRow = 0;
 
-    _itemsText = vs_main_allocHeapR(rowCount * 128);
+    _itemsText = _allocItemsText(rowCount);
 
     for (i = 0; i < rowCount; ++i) {
         char* text;
@@ -896,14 +977,26 @@ void vs_mainmenu_setMenuRows(int rowCount, int rowInfo, char* strings[], int row
 
 int vs_mainMenu_storeCursor(void)
 {
-    vs_main_freeHeapR(_itemsText);
+    _freeItemsText();
 
     _itemsText = NULL;
-    vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2] = _selectedRow;
-    vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2 + 1] = _subMenuPage;
+    _storeCursorMemory();
 
     return (_selectedRow + _subMenuPage) | ((_selectedRow + (_subMenuRowInfo * 10)) << 8);
 }
+
+#ifdef ROOD_PC
+/* vs_mainMenu_storeCursor for a list of more than 255 rows (the Container's): the row (the page and the cursor's) is returned
+ * whole and the cursor's screen row separately, not packed into the same 16 bits. */
+int pc_mainMenu_storeCursor(int* screenRow)
+{
+    int row = _selectedRow + _subMenuPage;
+
+    vs_mainMenu_storeCursor();
+    *screenRow = _selectedRow + (_subMenuRowInfo * 10);
+    return row;
+}
+#endif
 
 int vs_mainMenu_getConfirmedRow(void) { return _selectedRow + _subMenuPage; }
 
@@ -964,6 +1057,89 @@ static vs_battle_menuItem_t* _initItemRow(int row, int x)
     return menuItem;
 }
 
+/* The list's cursor a row up (Up): `wrap` (a fresh press, not a repeat) takes it from the first row to the last. */
+static void _listRowUp(int wrap)
+{
+    if (_subMenuRowCount <= (10 - _subMenuRowInfo)) {
+
+        if (_selectedRow == 0) {
+            _selectedRow = _subMenuRowCount - 1;
+        } else {
+            --_selectedRow;
+        }
+
+    } else if (_subMenuPage == 0) {
+
+        if (_selectedRow == 0) {
+            if (wrap) {
+                _selectedRow = 9 - _subMenuRowInfo;
+                _subMenuPage = _subMenuRowInfo + (_subMenuRowCount - 10);
+            }
+        } else {
+            --_selectedRow;
+        }
+
+    } else if (_selectedRow == 1) {
+        --_subMenuPage;
+    } else {
+        --_selectedRow;
+    }
+}
+
+/* The list's cursor a row down (Down): `wrap` takes it from the last row to the first. */
+static void _listRowDown(int wrap)
+{
+    if (_subMenuRowCount <= (10 - _subMenuRowInfo)) {
+
+        if (_selectedRow == (_subMenuRowCount - 1)) {
+            _selectedRow = 0;
+        } else {
+            ++_selectedRow;
+        }
+
+    } else if (_subMenuPage == (_subMenuRowCount + (_subMenuRowInfo - 10))) {
+
+        if (_selectedRow == (9 - _subMenuRowInfo)) {
+
+            if (wrap) {
+                _selectedRow = 0;
+                _subMenuPage = 0;
+            }
+
+        } else {
+            ++_selectedRow;
+        }
+
+    } else if (_selectedRow == (8 - _subMenuRowInfo)) {
+        ++_subMenuPage;
+    } else {
+        ++_selectedRow;
+    }
+}
+
+#ifdef ROOD_PC
+int pc_mainMenu_pageTarget(int row, int count)
+{
+    int dir = 0;
+    int to;
+
+    if ((vs_main_buttonsState & (PADL1 | PADR1)) == (PADL1 | PADR1)) {
+        return row;
+    }
+    if (vs_main_buttonRepeat & PADR1) {
+        ++dir;
+    }
+    if (vs_main_buttonRepeat & PADL1) {
+        --dir;
+    }
+    to = pc_list_page_target(row, count, dir);
+    if ((to == row) && (dir != 0) && (pc_list_page_step > 0) && (vs_main_buttonsPressed.all & (PADL1 | PADR1))) {
+        vs_battle_playInvalidSfx(); /* at the list's end: as the game's own L1 / R1 paging that changes nothing */
+    }
+    return to;
+}
+#endif
+
 void vs_mainMenu_renderItemsList(void)
 {
     static char cursorAnimStep = 0;
@@ -978,7 +1154,7 @@ void vs_mainMenu_renderItemsList(void)
     if (_subMenuRowCount == 0) {
 
         if (_itemsText != NULL) {
-            vs_main_freeHeapR(_itemsText);
+            _freeItemsText();
             _itemsText = NULL;
         }
 
@@ -1026,15 +1202,31 @@ void vs_mainMenu_renderItemsList(void)
             if (vs_main_buttonsPressed.all & PADRup) {
 
                 vs_battle_playMenuLeaveSfx();
-                vs_main_freeHeapR(_itemsText);
+                _freeItemsText();
 
                 _itemsText = NULL;
-                vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2] = _selectedRow;
-                vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2 + 1] = _subMenuPage;
+                _storeCursorMemory();
                 _selectedRow = -3;
 
                 return;
             }
+
+#ifdef ROOD_PC
+            if (_squareList && (vs_main_buttonsPressed.all & PADRleft)) {
+
+                menuItem->selected = 1;
+
+                vs_battle_playMenuSelectSfx();
+                _freeItemsText();
+
+                _itemsText = NULL;
+                _storeCursorMemory();
+                _selectedRow = absRow;
+                vs_mainMenu_itemsListSquared = 1;
+
+                return;
+            }
+#endif
 
             if (vs_main_buttonsPressed.all & PADRright) {
                 if (menuItem->unselectable == 0) {
@@ -1042,11 +1234,10 @@ void vs_mainMenu_renderItemsList(void)
                     menuItem->selected = 1;
 
                     vs_battle_playMenuSelectSfx();
-                    vs_main_freeHeapR(_itemsText);
+                    _freeItemsText();
 
                     _itemsText = NULL;
-                    vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2] = _selectedRow;
-                    vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2 + 1] = _subMenuPage;
+                    _storeCursorMemory();
                     _selectedRow = absRow;
 
                     return;
@@ -1060,73 +1251,34 @@ void vs_mainMenu_renderItemsList(void)
             if (vs_main_buttonsPressed.all & PADRdown) {
 
                 vs_battle_playMenuLeaveSfx();
-                vs_main_freeHeapR(_itemsText);
+                _freeItemsText();
 
                 _itemsText = NULL;
-                vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2] = _selectedRow;
-                vs_menu_frameworkMenuMemory.cursorMemories[_subMenuId * 2 + 1] = _subMenuPage;
+                _storeCursorMemory();
                 _selectedRow = -2;
 
                 return;
             }
 
             if (vs_main_buttonRepeat & PADLup) {
-
-                if (_subMenuRowCount <= (10 - _subMenuRowInfo)) {
-
-                    if (_selectedRow == 0) {
-                        _selectedRow = _subMenuRowCount - 1;
-                    } else {
-                        --_selectedRow;
-                    }
-
-                } else if (_subMenuPage == 0) {
-
-                    if (_selectedRow == 0) {
-                        if (vs_main_buttonsPressed.all & PADLup) {
-                            _selectedRow = 9 - _subMenuRowInfo;
-                            _subMenuPage = _subMenuRowInfo + (_subMenuRowCount + 246);
-                        }
-                    } else {
-                        --_selectedRow;
-                    }
-
-                } else if (_selectedRow == 1) {
-                    --_subMenuPage;
-                } else {
-                    --_selectedRow;
-                }
+                _listRowUp(vs_main_buttonsPressed.all & PADLup);
             }
 
             if (vs_main_buttonRepeat & PADLdown) {
+                _listRowDown(vs_main_buttonsPressed.all & PADLdown);
+            }
+#ifdef ROOD_PC
+            if (!_shoulderList || ((_shoulderList == PC_LIST_SHOULDERS_CATEGORY) && (pc_list_page_step > 0))) {
+                int to = pc_mainMenu_pageTarget(_selectedRow + _subMenuPage, _subMenuRowCount);
 
-                if (_subMenuRowCount <= (10 - _subMenuRowInfo)) {
-
-                    if (_selectedRow == (_subMenuRowCount - 1)) {
-                        _selectedRow = 0;
-                    } else {
-                        ++_selectedRow;
-                    }
-
-                } else if (_subMenuPage == (_subMenuRowCount + (_subMenuRowInfo - 10))) {
-
-                    if (_selectedRow == (9 - _subMenuRowInfo)) {
-
-                        if (vs_main_buttonsPressed.all & PADLdown) {
-                            _selectedRow = 0;
-                            _subMenuPage = 0;
-                        }
-
-                    } else {
-                        ++_selectedRow;
-                    }
-
-                } else if (_selectedRow == (8 - _subMenuRowInfo)) {
-                    ++_subMenuPage;
-                } else {
-                    ++_selectedRow;
+                while ((_selectedRow + _subMenuPage) < to) {
+                    _listRowDown(0);
+                }
+                while ((_selectedRow + _subMenuPage) > to) {
+                    _listRowUp(0);
                 }
             }
+#endif
 
             if (absRow != (_selectedRow + _subMenuPage)) {
 
@@ -1188,13 +1340,13 @@ void vs_mainMenu_renderItemsList(void)
 static void _anchorPicture(int first)
 {
 #ifdef ROOD_PC
-    pc_frame_anchor(first, pc_frame_count(), PC_ANCHOR_CENTRE | PC_ANCHOR_EXACT);
+    pc_frame_view_layer(first, PC_LAYER_CENTERED_IMAGE);
 #else
     (void)first;
 #endif
 }
 /* The background picture's ordering-table slot. */
-static u_long* _backgroundSlot(void) { return vs_scratch.unk4 + _backgroundOtOffset * 4; }
+static u_long* _backgroundSlot(void) { return vs_scratch_menu()->orderingTable + _backgroundOtOffset * 4; }
 
 #ifdef ROOD_PC
 /* The picture is opaque over the whole 4:3 screen (fade 16) and the original draws nothing outside it. In 16:9 the 2D the game keeps
@@ -1202,17 +1354,22 @@ static u_long* _backgroundSlot(void) { return vs_scratch.unk4 + _backgroundOtOff
  * in the view's sides, sliced where the picture begins. A black tile in the picture's slot, spread over the whole view, covers
  * them (submitted after the picture, drawn before it: the items of a slot draw in the opposite order). Outside the classic site,
  * so the Lua background (rood.classic, which places its picture in the 4:3 screen) and the game's own draw alike get it. */
-static void _coverViewBehindPicture(int fadeStep)
+extern void pc_battle_view_matte(unsigned* ot);
+static void _coverViewBehindPicture(int fadeStep, int dim)
 {
     int first;
     u_long* before = _backgroundSlot();
 
     if (fadeStep != 16) {
+        /* The black dip owns the view once its backing is fully opaque.
+         * The producer submits it for both the classic claim and fallback. */
+        if (dim == 256)
+            pc_battle_view_matte(before);
         return;
     }
     first = pc_frame_count();
     vs_battle_tileFlatItem(before, 0, 0, 0, vs_getWH(320, 240));
-    pc_frame_anchor(first, pc_frame_count(), PC_ANCHOR_COVER);
+    pc_frame_view_layer(first, PC_LAYER_VIEW_PIXELS);
 }
 #endif
 
@@ -1220,6 +1377,8 @@ static void _coverViewBehindPicture(int fadeStep)
  * black tile at an opacity, then the menu's picture at an opacity over it, from black (the same eight game frames; no
  * subtraction, no previous screen blended in). The classic Lua's menu_background draws the same from the same levels. */
 extern int pc_menu_fade_levels(int step, int* dim, int* open) __attribute__((weak));
+/* hud_bridge.c: the background as a published level, drawn by the renderer at each image's step (ui_damage.h pc_ui_menu_background) */
+extern void pc_ui_menu_background_publish(int first, int end, int step, int before, int brightness, int plain);
 static int _plainFadeLevels(int fadeStep, int* dim, int* open)
 {
     return fadeStep < 16 && pc_menu_fade_levels != NULL && pc_menu_fade_levels(fadeStep, dim, open);
@@ -1261,12 +1420,8 @@ static void _renderBackground(int brightness)
     int first = 0;
     u_long* prim;
 
-    int uCoord = 0;
+    int shown = vs_main_frameBuf == 0 ? PC_FRAME_1 : PC_FRAME_0; /* the other buffer: the frame shown */
     u_long* before = _backgroundSlot();
-
-    if (vs_main_frameBuf == 0) {
-        uCoord = 320;
-    }
 
     {
         int dim, open;
@@ -1296,16 +1451,13 @@ static void _renderBackground(int brightness)
     _anchorPicture(first);
 
     if (!opaque) {
-        int new_var = 288;
         brightness = (256 | 128) - brightness;
 
         /* (no texel word: the packet's was whatever the buffer held; these sprites copy the frame buffer, whose CLUT is unused) */
         vs_battle_spriteItem(before, brightness, 0, vs_getWH(256, 240),
-            (((u_int)uCoord >> 6) | new_var
-                | vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOff)), 0);
+            VS_MODE_E1 | pc_frames_page(shown, 0, 0, semiTransparencyFull), 0);
         vs_battle_spriteItem(before, brightness, 256, vs_getWH(64, 240),
-            (((uCoord + 256) >> 6) | new_var
-                | vs_getTpage(0, 0, clut4Bit, semiTransparencyHalf, ditheringOff)), 0);
+            VS_MODE_E1 | pc_frames_page(shown, 256, 0, semiTransparencyFull), 0);
     }
 }
 
@@ -1313,9 +1465,14 @@ static void _renderBackground(int brightness)
 /* ui_text_layout line (pc/src/ui_text.c): each character this printer sets. */
 extern void pc_text_glyph(void* const* commands, int count, int glyph, int x, int y,
     int next_x, int advance) __attribute__((weak));
+extern void pc_text_align_hint(int hint) __attribute__((weak));
+/* Each character a row label sets (the list's end rows, MENU9's rows): a row's label always starts 6 pixels from the row's left, so it
+ * says left (ui_text.h PC_TEXT_ALIGN_LEFT) rather than have line layout guess it from the label's gaps to the rectangles about it. */
 static void pc_text_char(
     void* const* commands, int count, int glyph, int x, int y, int advance)
 {
+    if (pc_text_align_hint)
+        pc_text_align_hint(1 /* PC_TEXT_ALIGN_LEFT */);
     if (pc_text_glyph)
         pc_text_glyph(
             commands, count, glyph, x << 16, y << 16, (x + advance) << 16, advance);
@@ -1408,7 +1565,7 @@ void vs_mainMenu_renderTabNavigation(int mode)
     {
         pc_classic_menu_tabs pcTabs = { mode, arrowAnimState,
             color != vs_getRGB888(64, 64, 64) };
-        PC_CLASSIC(PC_CLASSIC_SITE_MENU_TABS, &pcTabs, 0, 0, {
+        PC_CLASSIC(PC_CLASSIC_SITE_MENU_TABS, &pcTabs, 0, 0, PC_MENU_VIEW_LAYER(mode != 0 ? PC_LAYER_MENU_RIGHT : PC_LAYER_MENU_LEFT, {
 #endif
 
     if (mode != 0) {
@@ -1430,7 +1587,7 @@ void vs_mainMenu_renderTabNavigation(int mode)
 
     vs_battle_spriteItem(NULL, 128, i + xy, vs_getWH(16, 16), VS_SPRITE_PAGE, clut | vs_getUV(16, 48));
 #ifdef ROOD_PC
-        });
+        }));
     }
 #endif
 }
@@ -1447,7 +1604,7 @@ static void _renderScrollableRow(vs_battle_menuItem_t* menuItem)
     static char animState = 0;
 
     int wh;
-    u_int sp14;
+    int shown;
     int gradientState;
     int backgroundWidth;
     int scroll;
@@ -1460,14 +1617,10 @@ static void _renderScrollableRow(vs_battle_menuItem_t* menuItem)
     u_long* before;
 
     char* ptr = &menuItem->text[0];
-    sp14 = 0;
-
-    if (vs_main_frameBuf == 0) {
-        sp14 = 320;
-    }
+    shown = vs_main_frameBuf == 0 ? PC_FRAME_1 : PC_FRAME_0; /* the other buffer: the frame shown */
 
     xy = *(int*)&menuItem->x;
-    before = vs_scratch.unk8 + 8;
+    before = vs_scratch_menu()->overlayOrderingTable + 8;
     wh = menuItem->w;
     gradientState = menuItem->gradientState;
     scroll = menuItem->isScrollable - 1;
@@ -1520,8 +1673,8 @@ static void _renderScrollableRow(vs_battle_menuItem_t* menuItem)
      * hard bands of the background showing through). The arrow above is the game's. */
     if (pc_menu_end_fade > 0.0f && wh != 0) {
         int first = pc_frame_count();
-        int length = pc_menu_end_fade_length < 1.0f ? 1 : (int)pc_menu_end_fade_length;
-        int outer = (int)(255.0f * (1.0f - pc_menu_end_fade * 12.0f / (float)length));
+        float length = pc_menu_end_fade_length < 1.0f ? 1.0f : pc_menu_end_fade_length;
+        int outer = (int)(255.0f * (1.0f - pc_menu_end_fade * 12.0f / length));
         outer = outer < 0 ? 0 : outer;
         vs_battle_renderMenuItem(menuItem);
         /* the top row (scroll 0) fades up, the bottom row down: whole at the edge next to the list, `outer` at the far one */
@@ -1583,8 +1736,7 @@ static void _renderScrollableRow(vs_battle_menuItem_t* menuItem)
             temp_v1_2 = (xy - var_s3);
             temp_a0 = xy >> 0x10;
             vs_battle_spriteItem(before, scroll == 0 ? 120 - i * 8 : i * 8 + 32, xy, wh,
-                ((sp14 + var_s3) >> 6)
-                    | vs_getTpage(0, 0, semiTransparencySubtract, semiTransparencyFull, ditheringOff),
+                VS_MODE_E1 | pc_frames_page(shown, var_s3, 0, semiTransparencyFull),
                 (temp_v1_2 & 0xFF) | (temp_a0 << 8));
             xy += vs_getXY(0, 1);
         }
@@ -1596,6 +1748,47 @@ static void _renderMenuItem(vs_battle_menuItem_t* menuItem);
 /* The classic look's copy of a row (pc/src/hud/hud_bridge.c: d.menu_row): the row's emit
  * (below) on a copy of its record; nothing of the live rows is written. */
 void pc_mainmenu_render_row(vs_battle_menuItem_t* copy) { _renderMenuItem(copy); }
+
+/* menu_edges (pc/src/menu_edges.h): the edge a row holds, from its resting extent; where each row rested is kept so a row sliding out is
+ * drawn where it was. The classic look reads the same (lua_api_hud.cpp: a row's `edge`). */
+static unsigned char _rowEdgeRested[40] __attribute__((section(".data.rood_host"))); /* (host-only memory of the layout: not game state, not snapshotted or state-compared) */
+pc_view_layer pc_menu_row_edge(int id, const void* item)
+{
+    const vs_battle_menuItem_t* row = item;
+    pc_view_layer edge;
+    if (id < 0 || id >= 40) /* (a row of another array: no memory of where it rested) */
+        return pc_menu_row_edge_of(row->state, row->x, row->w, row->targetPosition0, PC_LAYER_DEFAULT);
+    edge = pc_menu_row_edge_of(row->state, row->x, row->w, row->targetPosition0, _rowEdgeRested[id]);
+    if (row->state != menuItemStateDismiss)
+        _rowEdgeRested[id] = (unsigned char)edge;
+    return edge;
+}
+
+/* The hand holds the edge of the row it points at (the nearest row to it), else the extent rule on its own 16 pixels; a screen whose hand
+ * points at something that is no row (the rename grid's characters) names the edge for the hand it draws (pc_menu_cursor_hold). */
+static pc_view_layer _cursorHeld __attribute__((section(".data.rood_host"))); /* (host-only, set and cleared around one draw) */
+void pc_menu_cursor_hold(pc_view_layer layer)
+{
+    _cursorHeld = layer;
+}
+pc_view_layer pc_menu_cursor_edge(int x, int y)
+{
+    const vs_battle_menuItem_t* row = vs_battle_menuItems;
+    int best = -1, bestDistance = 1 << 30, i;
+    if (_cursorHeld)
+        return _cursorHeld;
+    for (i = 0; i < 40; ++i, ++row) {
+        int dx = x - row->x, dy = y - (row->y - 2), distance;
+        if (row->state == 0 || row->x >= 320 || dx < -40 || dx > 30 || dy < -10 || dy > 10)
+            continue;
+        distance = (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy) * 4;
+        if (distance < bestDistance)
+            best = i, bestDistance = distance;
+    }
+    if (best >= 0 && _rowEdgeRested[best])
+        return _rowEdgeRested[best];
+    return pc_menu_edge_of(x, x + 16);
+}
 #endif
 
 static void _renderMenuItems(void)
@@ -1785,9 +1978,16 @@ static void _renderMenuItems(void)
             _Static_assert(sizeof(vs_battle_menuItem_t) == PC_CLASSIC_MENU_ITEM_BYTES, "menu item record");
             pcRow.row = menuItem;
             pcRow.id = i;
+            pcRow.scroll = pcRow.first = pcRow.slots = 0;
+            if (i >= 32 && _sortItemsTextBuf != NULL && _itemActionCount > 7) {
+                pcRow.scroll = _itemActionListOffset, pcRow.first = 32, pcRow.slots = 7;
+            } else if (i >= _subMenuRowInfo * 10 && i < _subMenuRowInfo * 10 + 10 && _itemsText != NULL
+                && _subMenuRowCount > 10 - _subMenuRowInfo) {
+                pcRow.scroll = _subMenuPage, pcRow.first = _subMenuRowInfo * 10, pcRow.slots = 10 - _subMenuRowInfo;
+            }
             vs_battle_memcpy(pcRow.item, menuItem, sizeof pcRow.item);
             PC_CLASSIC(PC_CLASSIC_SITE_MENU_ROW, &pcRow, menuItem->x, menuItem->y,
-                _renderMenuItem(menuItem));
+                PC_MENU_VIEW_LAYER(pc_menu_row_edge(i, menuItem), _renderMenuItem(menuItem)));
         }
     }
 }
@@ -1801,7 +2001,7 @@ static void _renderMenuItem(vs_battle_menuItem_t* menuItem)
     {
 #endif
         j = menuItem->max;
-        before = vs_scratch.unk8 + 8;
+        before = vs_scratch_menu()->overlayOrderingTable + 8;
 
         if (j != 0) {
             int xy;
@@ -1879,6 +2079,9 @@ static void _renderMenuItem(vs_battle_menuItem_t* menuItem)
 void vs_mainMenu_renderScreen(void)
 {
     int fadeStep = vs_mainMenu_backgroundFadeStep;
+#ifdef ROOD_PC
+    int previousFadeStep = fadeStep;
+#endif
 
     if (_itemsText != NULL) {
         vs_mainMenu_renderItemsList();
@@ -1901,20 +2104,29 @@ void vs_mainMenu_renderScreen(void)
 
     vs_mainMenu_backgroundFadeStep = fadeStep;
 
-    if (fadeStep != 0) {
 #ifdef ROOD_PC
-        /* PC_CLASSIC (classic_hook.h): the background, from its fade step and its slot.
-         */
+    if (fadeStep != 0 || previousFadeStep != 0) {
         pc_classic_menu_background pcBackground = { fadeStep, _backgroundBrightness,
             _backgroundOtOffset, vs_main_frameBuf, -1, -1 };
+        int first = pc_frame_count(), dim, open;
         _plainFadeLevels(fadeStep, &pcBackground.dim, &pcBackground.open);
-        PC_CLASSIC(PC_CLASSIC_SITE_MENU_BACKGROUND, &pcBackground, 0, 0,
-            _renderBackground(fadeStep));
-        _coverViewBehindPicture(fadeStep);
+        PC_CLASSIC(PC_CLASSIC_SITE_MENU_BACKGROUND, &pcBackground, 0, 0, {
+            if (fadeStep != 0)
+                _renderBackground(fadeStep);
+        });
+        if (fadeStep == 0) {
+            /* The fade's last step draws nothing; its place among the draws is the background's slot, where the renderer draws the step
+             * going out (a tile of no size: nothing drawn) */
+            vs_battle_tileFlatItem(_backgroundSlot(), 0, 0, 0, 0);
+        }
+        pc_ui_menu_background_publish(first, pc_frame_count(), fadeStep, previousFadeStep, _backgroundBrightness,
+            pc_menu_fade_levels != NULL && pc_menu_fade_levels(0, &dim, &open));
+        _coverViewBehindPicture(fadeStep, pcBackground.dim);
+    }
 #else
+    if (fadeStep != 0)
         _renderBackground(fadeStep);
 #endif
-    }
 
     if (vs_battle_shortcutInvoked == 0) {
         _renderMenuCommand();

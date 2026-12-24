@@ -37,6 +37,16 @@ extern int pc_camera_stick_keys; /* keyboard J/L turn, I/K zoom, O resets */
  * stick turns the camera, space separated ("none": nowhere); the default
  * (the menus that leave the scene in view) is pc_camera_stick_menus_default. */
 extern char pc_camera_stick_menus[256];
+/* During an action (camera_stick.c "the free view during an action"): the orbit's speed (degrees per second at full
+ * deflection), the zoom's range (x the action camera's own arm) and the release's time (seconds: the view easing back to
+ * the game's where the follow camera does not take it over). */
+extern float pc_camera_stick_action_speed;
+extern float pc_camera_stick_action_zoom_min, pc_camera_stick_action_zoom_max;
+extern float pc_camera_stick_action_release;
+/* The orbit and zoom stop where the view would see past the room's built geometry more than the game's own view does:
+ * the border samples' place (1 the screen's edge) and how many more of the 12 may see past. */
+extern float pc_camera_stick_action_edge_inset;
+extern int pc_camera_stick_action_edge_slack;
 extern const char* const pc_camera_stick_menus_default;
 
 /* BATTLE vs_field_updateCameraOrbitInput (the L1/R1 handler), once per game frame wherever the
@@ -58,7 +68,7 @@ unsigned pc_camera_stick_buttons(unsigned buttons);
  * behind the camera_stick switch: the stick has nothing else to do there. */
 void pc_camera_stick_first_person(int* yaw, int* pitch);
 /* vs_battle_exec, once per game frame before the camera is derived (ROOD_PC
- * hook): the field mode (D_800F196C), the camera mode and
+ * hook): the field mode (vs_battle_execMode), the camera mode and
  * vs_battle_menuState.currentMenu. In a menu context camera_stick_menus
  * lists, the stick turns and zooms the camera; 1 when it moved, and the
  * caller places the camera again from its spherical values. */
@@ -77,6 +87,60 @@ int pc_camera_stick_menus_set(const char* list);
 int pc_camera_stick_menu_known(const char* name, int length);
 /* Whether context `name` is in camera_stick_menus. */
 int pc_camera_stick_menu_listed(const char* name);
+/* vs_render_buildCameraViewMatrix, each view the game builds: action 1 while an action runs (field mode 2, camera modes
+ * 4-11; mode 4). 1 when the view drawn is the stick's free view: position and look-at (VECTOR, 20.12) moved; then the
+ * builder hands the game's own matrix and the one drawn to pc_camera_stick_keep_game_view (NULL, NULL when not). */
+int pc_camera_stick_view(int action, int* position, int* look_at);
+void pc_camera_stick_keep_game_view(const void* game, const void* drawn);
+/* The game's own view matrix (MATRIX) of the last build when it drew the free view, NULL otherwise: what the game
+ * composes with (its reads of its view, compute_step_and_displacement.zig; the actors' poses, battle_exec.zig). */
+const void* pc_camera_stick_game_view(void);
+/* The matrix drawn then (the free view), NULL otherwise: the camera the native renderers draw from (actor_native.c). */
+const void* pc_camera_stick_drawn_view(void);
+/* A MATRIX composed on the game's own view (an actor's bone) as the view drawn composes it, into `out`: 1 when the free
+ * view is drawn and `current` (the view in force) is it (a bone's screen place, project_bone_point.zig), else 0. */
+int pc_camera_stick_to_drawn(const void* in, void* out, const void* current);
+/* The last build drew the free view; its yaw from the game's, 4096 to the turn (0 when not): the cutaway walls' facing
+ * (scene_submit.zig), the MPD view triggers and the sky's scroll take it. */
+int pc_camera_stick_free_view(void);
+int pc_camera_stick_view_yaw(void);
+/* The eye view (camera_stick.c "the eye view"): a plugin's (rood.follow_camera.eye, the optional rood.fps_camera)
+ * first-person view from Ashley's head, his body drawn and his head hidden; eased in and out over the game's camera, which
+ * it replaces whatever moves it (an action's camera too).
+ * engaged 0 (the default): nothing changes. Lengths in world units, angles in degrees, times in seconds. */
+typedef struct {
+    int engaged; /* the plugin wants it; menus, the targeting sphere, events, photo mode suspend it here */
+    float up, forward; /* the eye: from the middle of his head, up and ahead along the view */
+    float fov; /* the lens drawn (fixed: an action's zoom is not applied); 0: the game's own */
+    float bob; /* 0..1: how much of the head bone's motion the eye keeps (1 all, 0 none: its long average only) */
+    float smoothing; /* the head's motion is followed with this time constant */
+    float body_lag; /* standing, Ashley's body turns to the view's yaw with this time constant (0: at once) */
+    float pitch_up, pitch_down; /* the view's pitch limits */
+    float turn_speed; /* degrees per second at full right stick */
+    float radius; /* collision: the sphere kept clear of room geometry from his body's middle to the eye */
+    float near; /* the near plane drawn in this view (world units; 0: the game's own) */
+    float ease_in, ease_out;
+    int hide_head; /* his head's polygons hidden from this view (1, default) */
+    float head_depth; /* his head: the bones whose vertices' middles stand within this of the highest (hair, head, neck) */
+} pc_camera_eye;
+void pc_camera_eye_set(const pc_camera_eye* settings); /* copied; NULL: the defaults, released */
+void pc_camera_eye_get(pc_camera_eye* out);
+extern const pc_camera_eye pc_camera_eye_defaults;
+int pc_camera_eye_json(char* out, int size);
+/* actor_native.c, Ashley's body draw: the world middle of each bone's vertices (x, y, z each; NAN: a bone with none)
+ * this game frame; returns the bones to hide from the view drawn (bit b: bone b; his head's, while the eye view is
+ * drawn), else 0. */
+unsigned long long pc_camera_eye_pose(const float* bones, int count);
+/* scene_submit.zig: 0 while the eye view is drawn (the view is from inside the room: no cutaway), else 1. */
+int pc_camera_stick_cutaway(void);
+/* 1 while the eye view is drawn (its weight at least half): the first-person views' rules apply (no cutaway, its near
+ * plane, post_profile.cpp's first-person depth of field). */
+int pc_camera_eye_drawn(void);
+/* room_render.c: the room's nearest bucket, the eye view's near plane while it is drawn (else game_bucket). */
+int pc_camera_stick_near_bucket(int game_bucket);
+/* The lens drawn (camera_stick.c "the lens"): the projection distance the view is drawn with (vs_gte_screen_current)
+ * for the game's own `game_h` (vs_gte_screen_game); `game_h` unless a view here sets a field of view. */
+int pc_camera_lens_h(int game_h);
 /* Reset now (R3, the editor's button, RPC). */
 void pc_camera_stick_reset(void);
 /* RPC camera_stick: the state as a JSON object. */
@@ -92,6 +156,10 @@ float pc_camera_stick_ray_triangle(const float origin[3], const float direction[
  * L1/R1 animation that gets there: *direction 0 (already there), 1
  * (decreasing, as R1) or 2 (increasing, as L1). */
 int pc_camera_stick_reset_target(int yaw, int* direction);
+/* see_player.c (see_player.h): a camera that draws its own view and wants Ashley seen through what stands in front
+ * of him (see_player auto) calls this each time it builds the view, with its weight in the view drawn (0..1). Weak:
+ * the probes that link a camera without the renderer have none (`if (pc_see_player_camera) ...`). */
+void pc_see_player_camera(float weight) __attribute__((weak));
 
 #ifdef __cplusplus
 }

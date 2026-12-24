@@ -11,14 +11,14 @@
 #ifdef ROOD_PC
 /* Fast travel (pc/src/fast_travel.c, pc/docs/Fast_Travel.md): Teleportation
  * offered from the first Circle of Magic (the port's unlock beside the game's
- * unkB5), its cost mode, the port's refusals greying the row, the Travel
+ * teleportationState), its cost mode, the port's refusals greying the row, the Travel
  * button's entry straight into the destinations list. */
 #include "pc/src/fast_travel.h"
 #define TELEPORT_UNLOCK pc_fast_travel_unlock()
 #define TELEPORT_COST(cost) pc_fast_travel_cost(cost)
 #define TELEPORT_MASK pc_fast_travel_mask(0xB7)
 #else
-#define TELEPORT_UNLOCK vs_main_stateFlags.unkB5
+#define TELEPORT_UNLOCK vs_main_stateFlags.teleportationState
 #define TELEPORT_COST(cost) (cost)
 #define TELEPORT_MASK 0xB7
 #endif
@@ -54,7 +54,7 @@ static int _teleportMenu(int init)
     if (init != 0) {
         vs_mainMenu_flyoutMenuRightAndHoistSelection(4, 1);
         state = initTeleport;
-        currentMp = vs_battle_characterState->unk3C->currentMP;
+        currentMp = vs_battle_actorStats(vs_battle_characterState)->currentMP;
         return 0;
     }
 
@@ -496,7 +496,7 @@ int vs_menu0_exec(u_char* state)
         }
 
         if (i > 0) {
-            vs_menu_frameworkActionSelection.unk2 = 0xA;
+            vs_menu_frameworkActionSelection.selectionKind = 0xA;
             vs_menu_frameworkActionSelection.executeAbility.s32 = i - 1;
             *state = exit;
         } else {
@@ -522,7 +522,7 @@ int vs_menu0_exec(u_char* state)
 
     case executeMagic:
         if (vs_mainmenu_ready() != 0) {
-            vs_menu_frameworkActionSelection.unk2 = 7;
+            vs_menu_frameworkActionSelection.selectionKind = 7;
             vs_battle_menuState.returnState = vs_battle_menuState.currentMenu;
             vs_battle_menuState.currentMenu = 1;
             *state = none;

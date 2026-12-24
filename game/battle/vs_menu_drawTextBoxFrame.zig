@@ -1,49 +1,43 @@
 //! Draws a text box's speech-bubble frame (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c).
 const common = @import("common");
-const pad = @import("common").pad;
 const psx = common.psx;
 const v = @import("views_5BF94");
 const c = @import("c_5BF94");
 const sprite_item = common.sprite_item;
+const bubble_item = common.bubble_item;
 
-const BubbleFace = *const fn ([*c]c_uint, c_int, c_int, [*]const c_int, [*]const c_int) callconv(.c) void;
-const BubbleShadow = *const fn ([*c]c_uint, c_int, [*]const c_int) callconv(.c) void;
+const ItemCount = *const fn () callconv(.c) c_int;
+const DialogueFrame = *const fn (c_int, [*]const u8, c_int, c_int, c_int, c_int, *const [4]c_int, c_int) callconv(.c) void;
 const BubbleFrame = *const fn (c_int, *const c_uint, *const [4]i16, ?*const anyopaque, ?*const anyopaque, ?*const anyopaque) callconv(.c) void;
-
-/// The bubble's projected points: 16-bit x, y pairs in the scratchpad, read back as words.
-const points: [*]c_int = @ptrCast(pad.ptr(c_int, 0x88));
-
-fn px(k: c_int) c_int {
-    return @as(*const [2]i16, @ptrCast(psx.at(points, k))).*[0];
-}
-
-fn py(k: c_int) c_int {
-    return @as(*const [2]i16, @ptrCast(psx.at(points, k))).*[1];
-}
 
 /// orig: vs_menu_drawTextBoxFrame (pc/src/game/BATTLE/BATTLE.PRG/5BF94.c)
 /// Box `index`'s bubble shape (vs_event_textBoxFrameStyles, by its shape number): its outline points scaled into the box (the
-/// tail part's points relative to its anchor), the outline as tiles (through the tail when shown), and its
+/// tail part's points relative to its anchor), the outline as edges (through the tail when shown), and its
 /// textured faces with their shadows. ROOD_PC: the talk bubble's frame hook.
 pub fn vs_menu_drawTextBoxFrame(index: c_int) callconv(.c) void {
+    const first = if (psx.weak(ItemCount, "pc_frame_count")) |count| count() else 0;
     const scratch = v.g.vs_scratch();
-    const frame_start = psx.get(scratch.unk0);
+    const frame_start = psx.get(scratch.nextPrim);
     const box = psx.at(v.g.textBoxes(), index);
-    var x: c_int = box.unk24;
-    var y: c_int = box.unk26;
-    var w: c_int = box.unk28;
-    var h: c_int = box.unk2A;
-    var verts: ?[*]align(1) u16 = @ptrCast(psx.at(v.g.vs_event_textBoxFrameStyles(), psx.getBits(&box.flags, "unk0_8")).*);
+    const x: c_int = box.frameX;
+    const y: c_int = box.frameY;
+    const rect = [4]c_int{ x, y, box.frameWidth, box.frameHeight };
+    var w = rect[2];
+    var h = rect[3];
+    var verts: ?[*]align(1) u16 = @ptrCast(psx.at(v.g.vs_event_textBoxFrameStyles(), psx.getBits(&box.flags.frame, "frameShape")).*);
     // vs_menu_activeTextBoxOrderingTable + index * 4: computed before the shape test, read only after it.
-    const ot_base: usize = if (v.g.vs_menu_activeTextBoxOrderingTable().*) |p| @intFromPtr(p) else 0;
-    const ot: [*c]c_uint = @ptrFromInt(ot_base +% @as(usize, @bitCast(@as(isize, index) * 16)));
+    const table: [*c]c_uint = @ptrCast(v.g.vs_menu_activeTextBoxOrderingTable().*);
+    const ot = table + @as(usize, @bitCast(@as(isize, index) * 4));
     if (verts == null) {
         return;
     }
-    var out: [*]i16 = pad.many(i16, 0x88);
-    var flip: c_int = psx.getBits(&box.flags, "unk0_6");
+    var projected: [256]c_int = undefined; // The style header and its point indices are bytes.
+    const points: [*]c_int = &projected;
+    var out: [*]i16 = @ptrCast(&projected);
+    const shape_flip: c_int = psx.getBits(&box.flags.frame, "alignment");
+    var flip = shape_flip;
     const shape: [*]u8 = @ptrCast(verts.?);
-    const tail: c_int = psx.getBits(&box.flags, "unk0_12");
+    const tail: c_int = psx.getBits(&box.flags.frame, "framePart");
     var part: c_uint = @bitCast(psx.at(@as([*]align(1) const c_int, @ptrCast(shape)), tail).*);
     verts = @ptrCast(shape + (@as(usize, shape[1]) + 1) * 4);
     const count: u8 = shape[2];
@@ -53,15 +47,15 @@ pub fn vs_menu_drawTextBoxFrame(index: c_int) callconv(.c) void {
     var n: c_int = undefined;
     var k: c_int = undefined;
     while (i < count) : (i += 1) {
-        v_ = c.func_800CD3A0(verts.?[@intCast(i)], flip);
+        v_ = c.vs_menu_flipTextBoxShapePoint(verts.?[@intCast(i)], flip);
         out[0] = psx.conv(i16, x +% (((v_ & 0xFF) *% w) >> 8));
         out[1] = psx.conv(i16, y +% (((v_ >> 8) *% h) >> 8));
         out += 2;
     }
     if (psx.conv(c_uint, tail - 1) < @as(c_uint, @bitCast((header >> 8) & 0xFF))) {
-        v_ = c.func_800CD3A0(verts.?[part & 0xFF], flip);
+        v_ = c.vs_menu_flipTextBoxShapePoint(verts.?[part & 0xFF], flip);
         while (i < (header & 0xFF)) : (i += 1) {
-            n = c.func_800CD3A0(verts.?[@intCast(i)], flip);
+            n = c.vs_menu_flipTextBoxShapePoint(verts.?[@intCast(i)], flip);
             k = n >> 8;
             n &= 0xFF;
             if (n >= 0x80) {
@@ -89,15 +83,15 @@ pub fn vs_menu_drawTextBoxFrame(index: c_int) callconv(.c) void {
             }
             k = 0;
             while (k < shape[@intCast(tail * 4 + 2)]) : (k += 1) {
-                sprite_item.lineFlat(ot + 2, false, 0x303030, psx.at(points, n).*, psx.at(points, v_ + k).*);
+                bubble_item.edge(psx.at(points, n).*, psx.at(points, v_ + k).*);
                 n = v_ + k;
             }
             v_ = n;
             n = @intCast((part >> 8) & 0xFF);
-            sprite_item.lineFlat(ot + 2, false, 0x303030, psx.at(points, n).*, psx.at(points, v_).*);
+            bubble_item.edge(psx.at(points, n).*, psx.at(points, v_).*);
         }
         v_ = @rem(n + 1, i);
-        sprite_item.lineFlat(ot + 2, false, 0x303030, psx.at(points, n).*, psx.at(points, v_).*);
+        bubble_item.edge(psx.at(points, n).*, psx.at(points, v_).*);
         n = n + 1;
     }
     sprite_item.drawModeWindow(ot + 2, -1, 0); // the texture window reset (GP0 E2) alone
@@ -117,39 +111,25 @@ pub fn vs_menu_drawTextBoxFrame(index: c_int) callconv(.c) void {
             w = face[2];
             h = face[3];
             verts = verts.? + 2;
-            x = px(v_);
-            if (px(i) < x) x = px(i);
-            if (px(w) < x) x = px(w);
-            y = py(v_);
-            if (py(i) < y) y = py(i);
-            if (py(w) < y) y = py(w);
             const quad: c_int = @as(c_int, @intFromBool(h != 0xFF)) * 2;
-            if (quad != 0) {
-                if (px(h) < x) x = px(h);
-                if (py(h) < y) y = py(h);
-            } else {
-                h = 0;
-            }
-            x = (x >> 6) << 6;
-            y = (y >> 6) << 6;
-            // The face (a textured polygon, its texels the corners' offsets from the top left of the 64 grid) and its shadow
-            // (two pixels over and down: a black polygon and its outline), as draw items.
+            if (quad == 0) h = 0;
+            // The face cell's corners (its texels, its shadow and their outline are the renderer's: bubble_native.inc).
             const corners = [4]c_int{ v_, i, w, h };
             var xy: [4]c_int = undefined;
-            var uv: [4]c_int = undefined;
-            var shadow: [4]c_int = undefined;
             var m: usize = 0;
             while (m < 4) : (m += 1) {
                 xy[m] = psx.at(points, corners[m]).*;
-                uv[m] = ((px(corners[m]) - x) & 0xFF) | (((py(corners[m]) - y) << 8) & 0xFF00);
-                shadow[m] = ((px(corners[m]) + 2) & 0xFFFF) | ((py(corners[m]) + 2) << 16);
             }
-            const verts_n: c_int = if (quad != 0) 4 else 3;
-            if (psx.weak(BubbleFace, "vs_battle_bubbleFace")) |face_item| face_item(ot + 2, verts_n, flip, &xy, &uv);
-            if (psx.weak(BubbleShadow, "vs_battle_bubbleShadow")) |shadow_item| shadow_item(ot + 1, verts_n, &shadow);
+            bubble_item.cell(if (quad != 0) 4 else 3, &xy);
         }
     }
+    bubble_item.items(ot + 2, ot + 1, flip); // the box's faces (slot 2) and shadows (slot 1) as two items
     sprite_item.drawModeWindow(ot + 2, 0x17, 0x318); // the draw mode (GP0 E1) and the 64-texel tile window (E2) the frame leaves set
+    if (psx.weak(DialogueFrame, "pc_dialogue_frame")) |publish| {
+        var size: c_int = (@as(c_int, shape[1]) + 1) * 4 + @as(c_int, shape[0]) * 2;
+        for (0..@as(usize, shape[1]) + 1) |j| size += @as(c_int, shape[j * 4 + 3]) * 4;
+        publish(index, shape, size, tail, shape_flip, flip, &rect, first);
+    }
     // ROOD_PC: the talk bubble's frame.
-    if (psx.weak(BubbleFrame, "pc_bubble_frame")) |hook| hook(index, @ptrCast(&box.flags), @ptrCast(&box.unk24), shape, frame_start, psx.get(scratch.unk0));
+    if (psx.weak(BubbleFrame, "pc_bubble_frame")) |hook| hook(index, @ptrCast(&box.flags), @ptrCast(&box.frameX), shape, frame_start, psx.get(scratch.nextPrim));
 }

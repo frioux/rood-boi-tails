@@ -10,32 +10,36 @@ const c = @import("c_44F14");
 const Tail = enum { next, reload, done };
 
 fn word5AC(actor: *v.D_800F4538_t) c_int {
-    return psx.bitsAt(c_int, &actor._bits_unk5AC_0, 0).*;
+    return psx.bitsAt(c_int, &actor._bits_routePhase, 0).*;
 }
 
 const TailsMute = *const fn (c_int) callconv(.c) c_int;
 
 /// ROOD_PC: the second player's clone and the enemy that lunges at it (pc/src/tails.c) play their attack, hit and fall animations without
-/// their effects: the hit frame (op 2: func_8006C84C) and the effect tracks (12, 63) apply the action state's effects to its targets, which for
-/// them are Ashley's last action's, not their own blow. (The weapon trail, ops 14 and 15, reads only the actor's weapon bone points: it plays.)
+/// their effects: the hit frame (op 2: vs_effects_queueActionImpactEffects) and the effect tracks (12, 63) apply the action state's effects
+/// to its targets, which for them are Ashley's last action's, not their own blow. (The weapon trail, ops 14 and 15, reads only the actor's
+/// weapon bone points: it plays.)
 fn effectsMuted(id: c_int) bool {
     if (psx.weak(TailsMute, "pc_tails_mute")) |muted| return muted(id) != 0;
     return false;
 }
 
-/// The vertex word `which` of vertex `index` in the actor's model (`(short*)(vertexOffset + index * 8)`).
-fn vertexWord(actor: *v.D_800F4538_t, index: c_int, which: c_int) *align(1) i16 {
-    const model = psx.get(actor.unk0.model).?;
-    const base: [*]u8 = @ptrFromInt(@intFromPtr(model) +% model.vertexOffset);
-    return psx.byteAt(i16, base, @as(isize, index) * 8 + @as(isize, which) * 2);
+/// The model's editable vertex array begins at its vertex table offset.
+fn modelVertex(actor: *v.D_800F4538_t, index: c_int) *align(1) v.SVECTOR {
+    const model = psx.get(actor.instance.model).?;
+    const model_bytes: [*]u8 = @ptrCast(model);
+    const vertices: [*]align(1) v.SVECTOR = @ptrCast(model_bytes + model.vertexOffset);
+    return psx.at(vertices, index);
 }
 
 /// The sound pan of `target` (cases 5, 7, 8): 0x80 when it is a spectator, else from its position.
 fn targetPan(id: c_int, target: *v.D_800F4538_t) c_int {
-    if (psx.bitsAt(c_int, &target.unk0._bits_skip, 0).* & 0x3F9F00 != 0x8000) {
-        _ = c.vs_actors_targetPoint(id, 0xFF, @ptrCast(&target.unk6FC), 0);
+    if (psx.bitsAt(c_int, &target.instance._bits_skip, 0).* & 0x3F9F00 != 0x8000) {
+        _ = c.vs_actors_targetPoint(id, 0xFF, @ptrCast(&target.soundPosition), 0);
     }
-    return c.vs_main_computeSfxPan(psx.fieldAt(c_int, &target.unk6FC, 0).*, target.unk6FC.vz);
+    const point = target.soundPosition;
+    const packed_xy: c_int = @bitCast([2]i16{ point.vx, point.vy });
+    return c.vs_main_computeSfxPan(packed_xy, point.vz);
 }
 
 /// `delta << 8 | lo` minus `base`, as the motion fields take it.
@@ -46,8 +50,8 @@ fn target16(script: [*]const u8, at: usize, base: c_int) i16 {
 
 /// The heading delta wrapped to a half turn.
 fn wrapHalf(motion: *v.D_800F4538_unk1864) void {
-    if (motion.unkA < -0x800) motion.unkA = psx.conv(i16, @as(c_int, motion.unkA) +% 0x1000);
-    if (motion.unkA > 0x800) motion.unkA = psx.conv(i16, @as(c_int, motion.unkA) -% 0x1000);
+    if (motion.levelDelta < -0x800) motion.levelDelta = psx.conv(i16, @as(c_int, motion.levelDelta) +% 0x1000);
+    if (motion.levelDelta > 0x800) motion.levelDelta = psx.conv(i16, @as(c_int, motion.levelDelta) -% 0x1000);
 }
 
 fn applyTranslation(motion: *v.D_800F4538_unk1864, arg: c_int) void {
@@ -55,23 +59,23 @@ fn applyTranslation(motion: *v.D_800F4538_unk1864, arg: c_int) void {
         motion.radiusExpandRate = psx.conv(u16, @as(c_int, motion.radiusExpandRate) +% motion.radiusExpandDelta);
         motion.radiusShrinkRate = psx.conv(u16, @as(c_int, motion.radiusShrinkRate) +% motion.radiusShrinkDelta);
     }
-    motion.unk5 = psx.conv(u8, arg);
+    motion.radiusFrames = psx.conv(u8, arg);
 }
 
 /// One command (the C's second switch). `arg` is the C's function-wide `arg`.
 fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id: c_int, op: c_int, script: *[*]u8, arg: *c_int) Tail {
     const s = script.*;
-    const motion = &actor.unk1864;
+    const motion = &actor.shadowBlend;
     var sfx0: c_int = undefined;
     var sfx1: c_int = undefined;
     switch (op) {
-        14 => c.func_8006C480(id, s[1]),
-        15 => c.func_8006C4A4(id, s[1]),
+        14 => c.vs_effects_makeWeaponTrailRequest(id, s[1]),
+        15 => c.vs_effects_fadeWeaponTrails(id, s[1]),
         29 => {
-            psx.setBits(actor, "unk5AC_21", 1);
-            actor.unk1802[0] = 0;
-            psx.setBits(actor, "unk5AC_22", 0);
-            actor.unk1802[1] = 0x20;
+            psx.setBits(actor, "isSwaying", 1);
+            actor.textureAnimationFrames[0] = 0;
+            psx.setBits(actor, "swayReturning", 0);
+            actor.textureAnimationFrames[1] = 0x20;
         },
         44 => c.vs_actors_textureOverlayMove(id, s),
         28 => c.vs_field_applyGimmickInteractionCommand(@ptrCast(actor), s[1]),
@@ -103,12 +107,12 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             sfx0 = s[1];
             while (arg.* < 20) : (arg.* += 1) {
                 const weapon = v.g.vs_battle_wepModels()[@intCast(arg.*)] orelse continue;
-                if (weapon.nBones != 0 and weapon.unkD != 0 and psx.getBits(weapon, "actorId") == id) {
+                if (weapon.nBones != 0 and weapon.attachmentBone != 0 and psx.getBits(weapon, "actorId") == id) {
                     if (op == 26) {
-                        if (c.vs_event_eventPlaybackState() != 4 and psx.getBits(&actor.unk0, "weaponDrawn") == 0) {
+                        if (c.vs_event_eventPlaybackState() != 4 and psx.getBits(&actor.instance, "weaponDrawn") == 0) {
                             return .next;
                         }
-                        psx.setBits(weapon, "unk8_4", 1);
+                        psx.setBits(weapon, "shown", 1);
                         weapon.scale = 0;
                         weapon.scaleTarget = 0x40;
                     } else {
@@ -121,26 +125,26 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
         },
         21 => {
             _ = c.vs_actors_playActorAnimation(id, s[1], 0, 0);
-            psx.setBits(actor, "unk5AC_16", 0);
+            psx.setBits(actor, "animationEventFlag", 0);
             return .reload;
         },
         22 => {
             arg.* = s[1];
             sfx0 = s[2];
             _ = c.vs_actors_playActorAnimation(id, arg.*, 0, sfx0);
-            psx.setBits(actor, "unk5AC_16", 0);
+            psx.setBits(actor, "animationEventFlag", 0);
             return .reload;
         },
         4 => {
             arg.* = s[1];
             if (arg.* == 0x58) {
-                if (actor.unk5B1 == 0 or psx.getBits(&actor.unk0, "weaponDrawn") == 0) {
-                    arg.* = v.g.D_800E92DC()[0];
+                if (actor.sequenceModelId == 0 or psx.getBits(&actor.instance, "weaponDrawn") == 0) {
+                    arg.* = v.g.vs_actors_drawnWeaponSoundIds()[0];
                 } else {
-                    arg.* = v.g.D_800E92DC()[actor.unk5B1];
+                    arg.* = v.g.vs_actors_drawnWeaponSoundIds()[actor.sequenceModelId];
                 }
             }
-            if (actor.unk0.position.vy < 3000) {
+            if (actor.instance.position.vy < 3000) {
                 c.vs_audio_playActorSoundPair(@ptrCast(actor), arg.*, 0);
             }
         },
@@ -148,11 +152,11 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             arg.* = s[1];
             const target = psx.at(v.g.vs_actors_actorRecords(), id).*.?;
             sfx1 = s[2];
-            if (target.unk17E4.unk0 == 2) {
+            if (target.actorSoundOverride.sfxOverride.mode == 2) {
                 sfx0 = 0x80;
             } else {
                 sfx0 = targetPan(id, target) >> 16;
-                if (target.unk17E4.unk1 != 0) sfx0 = target.unk17E4.unk1;
+                if (target.actorSoundOverride.sfxOverride.pan != 0) sfx0 = target.actorSoundOverride.sfxOverride.pan;
             }
             if (sfx1 != 0) {
                 c.vs_main_playSfx(if (op == 5) 0x7E else 0xFF000, arg.*, sfx0, sfx1);
@@ -161,15 +165,15 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
         7 => {
             arg.* = s[1];
             const target = psx.at(v.g.vs_actors_actorRecords(), id).*.?;
-            if (target.unk17E4.unk0 == 2) {
+            if (target.actorSoundOverride.sfxOverride.mode == 2) {
                 sfx0 = 0x80;
                 sfx1 = 0;
             } else {
                 const value = targetPan(id, target);
                 sfx0 = value >> 16;
-                if (target.unk17E4.unk1 != 0) sfx0 = target.unk17E4.unk1;
+                if (target.actorSoundOverride.sfxOverride.pan != 0) sfx0 = target.actorSoundOverride.sfxOverride.pan;
                 sfx1 = value & 0xFFFF;
-                if (target.unk17E4.unk2 != 0) sfx1 = target.unk17E4.unk2;
+                if (target.actorSoundOverride.sfxOverride.volume != 0) sfx1 = target.actorSoundOverride.sfxOverride.volume;
             }
             if (sfx1 != 0) {
                 c.vs_main_playSfx(0xFF000, arg.*, sfx0, sfx1);
@@ -180,22 +184,22 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
         11 => c.vs_audio_playActorSurfaceContactSound(id, @ptrCast(actor), op),
         1 => {
             c.vs_actors_initializeActorAnimationPose(actor, state);
-            psx.setBits(actor, "unk5AC_16", 1);
+            psx.setBits(actor, "animationEventFlag", 1);
             return .reload;
         },
         12 => {
             if (word5AC(actor) & 0x10000 == 0 and !effectsMuted(id)) _ = c.vs_effects_startEffectTrack(s[1]);
         },
         13 => {
-            if (v.g.D_800F1868().* == 1 and word5AC(actor) & 0x40000 == 0) {
+            if (v.g.vs_effects_effectBusyFlags().* == 1 and word5AC(actor) & 0x40000 == 0) {
                 c.vs_actors_initializeActorAnimationPose(actor, state);
-                psx.setBits(actor, "unk5AC_16", 1);
+                psx.setBits(actor, "animationEventFlag", 1);
                 return .reload;
             }
-            psx.setBits(actor, "unk5AC_18", 0);
+            psx.setBits(actor, "advanceRequested", 0);
         },
         2 => {
-            if (!effectsMuted(id) and c.func_8006C84C(id) == 0) {
+            if (!effectsMuted(id) and c.vs_effects_queueActionImpactEffects(id) == 0) {
                 sfx0 = 1;
                 _ = c.vs_actors_playActorAnimation(id, sfx0, 0, arg.*);
                 return .reload;
@@ -209,9 +213,15 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             packed_ >>= 9;
             delta = packed_;
             if (mode == 2) delta = psx.conv(i16, -%@as(c_int, packed_));
-            const w = vertexWord(actor, arg.*, op - 36);
+            const vertex = modelVertex(actor, arg.*);
+            const w = switch (op) {
+                36 => &vertex.vx,
+                37 => &vertex.vy,
+                38 => &vertex.vz,
+                else => unreachable,
+            };
             w.* = psx.conv(i16, @as(c_int, w.*) +% delta);
-            psx.setBits(actor, "unk5AC_23", 1);
+            psx.setBits(actor, "verticesDisplaced", 1);
         },
         39 => {
             const delta: i16 = s[1];
@@ -221,9 +231,10 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             packed_ >>= 9;
             const dy: c_int = @as(i8, @bitCast(s[3]));
             const dz: c_int = @as(i8, @bitCast(s[4]));
-            const w0 = vertexWord(actor, arg.*, 0);
-            const w1 = vertexWord(actor, arg.*, 1);
-            const w2 = vertexWord(actor, arg.*, 2);
+            const vertex = modelVertex(actor, arg.*);
+            const w0 = &vertex.vx;
+            const w1 = &vertex.vy;
+            const w2 = &vertex.vz;
             if (mode == 2) {
                 w0.* = psx.conv(i16, @as(c_int, w0.*) -% packed_);
                 w1.* = psx.conv(i16, @as(c_int, w1.*) -% dy);
@@ -233,28 +244,28 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
                 w1.* = psx.conv(i16, @as(c_int, w1.*) +% dy);
                 w2.* = psx.conv(i16, @as(c_int, w2.*) +% dz);
             }
-            psx.setBits(actor, "unk5AC_23", 1);
+            psx.setBits(actor, "verticesDisplaced", 1);
         },
         30, 31 => {
             arg.* = op - 30;
-            const i: usize = @intCast(arg.* * 4); // 0 or 4: inside unk1802[10]
-            actor.unk1802[i + 2] = s[1];
-            actor.unk1802[i + 3] = s[2];
-            actor.unk1802[i + 4] = s[3];
-            actor.unk1802[i + 5] = s[4];
+            const i: usize = @intCast(arg.* * 4); // 0 or 4: inside textureAnimationFrames[10]
+            actor.textureAnimationFrames[i + 2] = s[1];
+            actor.textureAnimationFrames[i + 3] = s[2];
+            actor.textureAnimationFrames[i + 4] = s[3];
+            actor.textureAnimationFrames[i + 5] = s[4];
         },
         32 => _ = c.vs_actors_setTextureAnimation(id, 1, 1, 1),
         33 => _ = c.vs_actors_setTextureAnimation(id, 1, 1, 0),
         34 => _ = c.vs_actors_setTextureAnimation(id, 1, 0, 1),
         35 => _ = c.vs_actors_setTextureAnimation(id, 1, 0, 0),
         // Unprototyped in the unit: the C passes the script pointer.
-        40 => @as(*const fn ([*]u8) callconv(.c) void, @ptrCast(&c.func_800AE46C))(s),
+        40 => @as(*const fn ([*]u8) callconv(.c) void, @ptrCast(&c.vs_actors_animationEvent40Nop))(s),
         41 => {
-            @as(*const fn ([*]u8) callconv(.c) void, @ptrCast(&c.func_800AE474))(s);
+            @as(*const fn ([*]u8) callconv(.c) void, @ptrCast(&c.vs_actors_animationEvent41Nop))(s);
             script.* = s + 5;
         },
-        10 => c.vs_audio_playActorModelSound(@ptrCast(&actor.unk0), s[1]),
-        25 => psx.setBits(actor, "unk5AC_20", 1),
+        10 => c.vs_audio_playActorModelSound(@ptrCast(&actor.instance), s[1]),
+        25 => psx.setBits(actor, "actionLocked", 1),
         51 => {
             motion.radiusExpandDelta = target16(s, 1, motion.radiusExpandRate);
             arg.* = s[3];
@@ -272,51 +283,51 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
             applyTranslation(motion, arg.*);
         },
         54 => {
-            motion.unkA = target16(s, 1, motion.unk8);
+            motion.levelDelta = target16(s, 1, motion.level);
             wrapHalf(motion);
             arg.* = s[3];
             if (arg.* == 0) {
-                motion.unk8 = psx.conv(u16, (@as(c_int, motion.unk8) +% motion.unkA) & 0xFFF);
+                motion.level = psx.conv(u16, (@as(c_int, motion.level) +% motion.levelDelta) & 0xFFF);
             }
-            motion.unk4 = psx.conv(u8, arg.*);
+            motion.levelFrames = psx.conv(u8, arg.*);
         },
         56, 57 => c.vs_actors_setActorBonePoseLock(@ptrCast(actor), s[1], op - 56),
         58 => {
-            psx.setBits(&actor.unk0, "unk9_0", 2);
+            psx.setBits(&actor.instance, "actionAnimationState", 2);
             if (actor.companionSlot >= 2) {
-                psx.setBits(&psx.at(v.g.vs_actors_actorRecords(), actor.companionSlot).*.?.unk0, "unk9_0", 2);
+                psx.setBits(&psx.at(v.g.vs_actors_actorRecords(), actor.companionSlot).*.?.instance, "actionAnimationState", 2);
             }
         },
         59 => {
-            actor.unk0.unk34.vy = 3;
-            psx.setBits(&actor.unk0, "unkA_0", 3);
-            psx.setBits(&actor.unk0, "unkA_3", 0);
-            psx.setBits(&actor.unk0, "unk9_6", 0);
+            actor.instance.rootMotion.vy = 3;
+            psx.setBits(&actor.instance, "movementMode", 3);
+            psx.setBits(&actor.instance, "locomotionState", 0);
+            psx.setBits(&actor.instance, "movementPending", 0);
         },
-        61 => psx.setBits(actor, "unk5B0_3", 0),
-        62 => psx.setBits(actor, "unk5B0_3", 1),
+        61 => psx.setBits(actor, "fastAnimation", 0),
+        62 => psx.setBits(actor, "fastAnimation", 1),
         60 => {
             arg.* = s[1];
-            const point: [*]const u16 = @as([*]const u16, @ptrCast(&v.g.D_800E9A28()[0])) + @as(usize, @intCast(arg.*)) * 4;
+            const point: [*]const u16 = @as([*]const u16, @ptrCast(&v.g.vs_actors_animationEventPoints()[0])) + @as(usize, @intCast(arg.*)) * 4;
             motion.radiusExpandDelta = psx.conv(i16, @as(c_int, point[0]) -% motion.radiusExpandRate);
             motion.radiusShrinkDelta = psx.conv(i16, @as(c_int, point[1]) -% motion.radiusShrinkRate);
-            if (motion.unk5 == 0) {
+            if (motion.radiusFrames == 0) {
                 motion.radiusExpandRate = psx.conv(u16, @as(c_int, motion.radiusExpandRate) +% motion.radiusExpandDelta);
                 motion.radiusShrinkRate = psx.conv(u16, @as(c_int, motion.radiusShrinkRate) +% motion.radiusShrinkDelta);
             }
             const delta: i16 = @bitCast(point[2]);
-            motion.unkA = psx.conv(i16, @as(c_int, delta) -% motion.unk8);
+            motion.levelDelta = psx.conv(i16, @as(c_int, delta) -% motion.level);
             wrapHalf(motion);
-            if (motion.unk4 == 0) {
-                motion.unk8 = psx.conv(u16, (@as(c_int, motion.unk8) +% motion.unkA) & 0xFFF);
+            if (motion.levelFrames == 0) {
+                motion.level = psx.conv(u16, (@as(c_int, motion.level) +% motion.levelDelta) & 0xFFF);
             }
         },
         63 => {
-            if (word5AC(actor) & 0x10000 == 0 and !effectsMuted(id)) c.func_800CF8BC();
+            if (word5AC(actor) & 0x10000 == 0 and !effectsMuted(id)) c.vs_effects_makeSourceActorEffect();
         },
-        64 => psx.setBits(actor, "unk5AC_20", 0),
+        64 => psx.setBits(actor, "actionLocked", 0),
         else => {
-            state.unk542 = 0xFFFF;
+            state.nextEventFrame = 0xFFFF;
             return .done;
         },
     }
@@ -328,8 +339,8 @@ fn execute(actor: *v.D_800F4538_t, state: *v.D_800F4538_unkC54, mode: c_int, id:
 pub fn vs_actors_runAnimationEvents(actor: ?*v.D_800F4538_t, state: ?*v.D_800F4538_unkC54, mode: c_int) callconv(.c) c_int {
     const a = actor.?;
     const st = state.?;
-    const id: c_int = a.unk0.slot;
-    var script: [*]u8 = @ptrCast(psx.get(st.unk544).?);
+    const id: c_int = a.instance.slot;
+    var script: [*]u8 = @ptrCast(psx.get(st.eventScript).?);
     // Uninitialised in the original until the first command sets it; read by
     // command 2's animation call when it comes first (0 here).
     var arg: c_int = 0;
@@ -343,7 +354,7 @@ pub fn vs_actors_runAnimationEvents(actor: ?*v.D_800F4538_t, state: ?*v.D_800F45
             2 => @as(c_uint, @bitCast(op -% 0x24)) < 4,
             3 => blk: {
                 if (op != 2) break :blk false;
-                return st.unk542;
+                return st.nextEventFrame;
             },
             else => true,
         };
@@ -359,16 +370,16 @@ pub fn vs_actors_runAnimationEvents(actor: ?*v.D_800F4538_t, state: ?*v.D_800F45
                 } else {
                     script += 1;
                 }
-                st.unk542 = psx.conv(u16, arg);
-                psx.put(&st.unk544, &script[0]);
+                st.nextEventFrame = psx.conv(u16, arg);
+                psx.put(&st.eventScript, &script[0]);
             },
             .reload => {
-                arg = st.unk542;
-                script = @ptrCast(psx.get(st.unk544).?);
+                arg = st.nextEventFrame;
+                script = @ptrCast(psx.get(st.eventScript).?);
                 st.frame = 0;
             },
         }
-        const counter: c_int = if (mode >= 2) @as(u16, @bitCast(a.unk5BC)) else @as(i16, @bitCast(st.frame));
+        const counter: c_int = if (mode >= 2) @as(u16, @bitCast(a.animationLength)) else @as(i16, @bitCast(st.frame));
         if (!(counter < arg)) continue;
         return 0;
     }

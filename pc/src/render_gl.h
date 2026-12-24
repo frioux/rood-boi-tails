@@ -6,7 +6,7 @@
 #include "render.h"
 
 typedef struct {
-    int scale; /* the target's internal resolution multiple */
+    int scale_x, scale_y; /* the target's internal resolution multiples */
     int clip[4]; /* drawing area (native VRAM pixels) */
     int ox, oy; /* drawing offset */
     unsigned window; /* texture window */
@@ -32,6 +32,7 @@ typedef struct {
      * depth pass 1 drew into a multisampled surface (NULL: nothing to do). */
     void (*surface_sync)(void);
     const render_camera* camera; /* NULL: the list's own (frame interpolation passes one) */
+    int interp_effects; /* evaluate changed model vertices at the image's phase */
     float t; /* palette blend from `previous` (0) to the current palette (1) */
     int count_stats; /* the live frame (not a replay) */
 } render_target;

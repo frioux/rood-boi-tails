@@ -21,14 +21,14 @@ void vs_battle_aiForgetAiActionTarget(vs_battle_aiState* arg0);
 void vs_battle_aiReleaseActorAiReservations(vs_battle_aiState*);
 extern vs_battle_aiState* vs_battle_aiActorAiStates[];
 extern D_800F58BC_t* vs_battle_aiRoomAiState;
-extern D_800F5920_t* D_800F5920;
+extern D_800F5920_t* vs_battle_aiArenaOrbit;
 void vs_battle_aiSetTemporaryAwarenessIndicator(vs_battle_aiState* arg0, int arg1, int arg2);
 
 int vs_battle_aiDestinationOccupancy(vs_battle_aiState*, unsigned int);
 
 int vs_core_mathSquaredDistanceWithHeightOffsets(short*, short*, int, int);
-extern int D_800F58E0;
-extern int D_800F16F4;
+extern int vs_battle_aiCandidateEngagedThisUpdate;
+extern int vs_battle_aiFrameTickBudget;
 
 int vs_battle_aiCanApproachEngagedTarget(vs_battle_aiState*, actionCandidateEntry*);
 int vs_field_groundHeightAtWorldPosition(int, int);
@@ -78,7 +78,7 @@ int vs_battle_aiCanExecuteActionCandidate(vs_battle_aiState*, func_800DCAA0_t*);
 int vs_battle_aiIsEngagementReady(vs_battle_aiState*);
 int vs_battle_aiDoesActionRequireCooldown(vs_battle_aiState*, func_800DCAA0_t*);
 int vs_battle_aiNextActorRandomMasked(int);
-extern int D_800F58E0;
+extern int vs_battle_aiCandidateEngagedThisUpdate;
 
 int vs_battle_aiTryExecuteActionCandidate(vs_battle_aiState* context, func_800DCAA0_t* action);
 
@@ -91,9 +91,9 @@ typedef struct actionDispatchModel {
     short status;
     short position[3];
 } actionDispatchModel;
-extern int D_800F16F4;
+extern int vs_battle_aiFrameTickBudget;
 void vs_battle_aiDispatchMovementBehavior(vs_battle_aiState*);
-void func_800DB7B4(vs_battle_aiState*);
+void vs_battle_aiUpdateActorLocomotionMode(vs_battle_aiState*);
 int vs_battle_aiTryExecutePlannedActions(vs_battle_aiState* state);
 
 void vs_battle_aiUpdateActorDecisions(void);

@@ -10,7 +10,7 @@ fn abs(x: c_int) c_int {
 
 /// orig: vs_field_interpolatedFloorHeight (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// The floor height (the map's base unk4 less twice the tile's 7-bit height, times 8) of the tile under (x, z),
-/// blended by NormalClip weights with the x and z neighbours on the point's side of the tile (a neighbour
+/// blended with the x and z neighbours on the point's side of the tile (a neighbour
 /// outside the map or 0x40 or more away counts as the tile itself); bit 7 of the tile goes to bit 15.
 /// -0x8000 outside the map; 0x8000 with no map.
 pub fn vs_field_interpolatedFloorHeight(x_arg: c_int, z_arg: c_int) callconv(.c) i16 {
@@ -29,14 +29,14 @@ pub fn vs_field_interpolatedFloorHeight(x_arg: c_int, z_arg: c_int) callconv(.c)
             return -0x8000;
         }
         tile = c.vs_field_sampleCollisionHeightCode(psx.conv(c_uint, x), z, 0);
-        var height: c_int = (@as(c_int, map.unk4) -% ((tile & 0x7F) *% 2)) *% 8;
+        var height: c_int = (@as(c_int, map.heightOrigin) -% ((tile & 0x7F) *% 2)) *% 8;
         var side_x: c_int = if (fx < 0x10) x -% 1 else x +% 1;
         var side_z: c_int = z -% 1;
         if (fz >= 0x10) {
             side_z = z +% 1;
         }
         if (psx.conv(c_uint, side_x >> 2) < psx.conv(c_uint, @as(c_int, map.width))) {
-            side_x = (@as(c_int, map.unk4) -% ((c.vs_field_sampleCollisionHeightCode(psx.conv(c_uint, side_x), z, 0) & 0x7F) *% 2)) *% 8;
+            side_x = (@as(c_int, map.heightOrigin) -% ((c.vs_field_sampleCollisionHeightCode(psx.conv(c_uint, side_x), z, 0) & 0x7F) *% 2)) *% 8;
             if (abs(side_x -% height) >= 0x40) {
                 side_x = height;
             }
@@ -44,16 +44,15 @@ pub fn vs_field_interpolatedFloorHeight(x_arg: c_int, z_arg: c_int) callconv(.c)
             side_x = height;
         }
         if (psx.conv(c_uint, side_z >> 2) < psx.conv(c_uint, @as(c_int, map.height))) {
-            side_z = (@as(c_int, map.unk4) -% ((c.vs_field_sampleCollisionHeightCode(psx.conv(c_uint, x), side_z, 0) & 0x7F) *% 2)) *% 8;
+            side_z = (@as(c_int, map.heightOrigin) -% ((c.vs_field_sampleCollisionHeightCode(psx.conv(c_uint, x), side_z, 0) & 0x7F) *% 2)) *% 8;
             if (abs(side_z -% height) >= 0x40) {
                 side_z = height;
             }
         } else {
             side_z = height;
         }
-        const offsets = abs(fx -% 0x10) | (abs(fz -% 0x10) << 0x10);
-        const weight_z = c.NormalClip(0, 0x20, offsets);
-        const weight_x = c.NormalClip(0, offsets, 0x200000);
+        const weight_x = abs(fx - 16) * 32;
+        const weight_z = abs(fz - 16) * 32;
         var weight = 0x400 -% weight_x;
         weight -%= weight_z;
         if (weight >= 0) {

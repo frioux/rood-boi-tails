@@ -8,6 +8,15 @@ const v = @import("views_146C");
 const c = @import("c_146C");
 const sprite_item = common.sprite_item;
 
+const ItemCount = *const fn () callconv(.c) c_int;
+const DialogueFade = *const fn (c_int, c_int, c_int, c_int) callconv(.c) void;
+fn publishFade(first: c_int, white: bool) void {
+    if (psx.weak(DialogueFade, "pc_screen_fade")) |publish| publish(first, alpha(), @intFromBool(white), 0);
+}
+fn itemCount() c_int {
+    return if (psx.weak(ItemCount, "pc_frame_count")) |count| count() else -1;
+}
+
 /// orig: _drawScreenTransition (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Draws the current screen transition effect into the ordering table, then advances its alpha and step.
 pub fn drawScreenTransition(ot: ?*anyopaque) callconv(.c) void {
@@ -45,10 +54,10 @@ fn alpha() c_int {
     return v.g.vs_battle_screenTransitionAlpha().*;
 }
 
-/// `ot + 4` as the C computes it on a void pointer.
+/// The transition's drawing slot is one word after the table's start.
 fn otPlus4(ot: ?*anyopaque) ?*anyopaque {
-    const base: usize = if (ot) |q| @intFromPtr(q) else 0;
-    return @ptrFromInt(base +% 4);
+    const table: [*c]u32 = @ptrCast(@alignCast(ot));
+    return @ptrCast(table + 1);
 }
 
 /// A corner as x low, y high.
@@ -70,13 +79,17 @@ const screen = [4]c_int{ 0, 320, 240 << 16, 320 | (240 << 16) };
 
 /// Fade to black: a semi-transparent full-screen quad.
 fn fadeBlack(ot: ?*anyopaque) void {
-    sprite_item.flat(otPlus4(ot), 4, true, grey(), &screen);
+    const first = itemCount();
+    sprite_item.screen(otPlus4(ot), true, grey(), &screen);
+    publishFade(first, false);
     drawMode(ot, 64);
 }
 
 /// Fade to white: a full-screen quad, opaque only at full alpha.
 fn fadeWhite(ot: ?*anyopaque) void {
-    sprite_item.flat(otPlus4(ot), 4, alpha() != 255, grey(), &screen);
+    const first = itemCount();
+    sprite_item.screen(otPlus4(ot), alpha() != 255, grey(), &screen);
+    publishFade(first, true);
     drawMode(ot, 32);
 }
 
@@ -105,8 +118,8 @@ fn wipe(ot: ?*anyopaque) void {
     screenCenter.vx = 160;
     screenCenter.vy = 120;
     screenCenter.vz = 0;
-    _ = c.RotMatrix_gte(psx.cptr(c.SVECTOR, &zRotation), psx.cptr(c.MATRIX, &rotTransMatrix));
-    _ = c.TransMatrix(psx.cptr(c.MATRIX, &rotTransMatrix), psx.cptr(c.VECTOR, &screenCenter));
+    gte.rotationXYZ(&zRotation, &rotTransMatrix);
+    rotTransMatrix.t = .{ screenCenter.vx, screenCenter.vy, screenCenter.vz };
     const view = gte.viewOf(&rotTransMatrix, gte.no_screen);
 
     wipeEdgePos.vz = 0;

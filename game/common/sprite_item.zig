@@ -9,6 +9,15 @@ const Command = *const fn (c_int) callconv(.c) ?*const anyopaque;
 pub const page: c_int = @bitCast(@as(c_uint, 0xE100000C));
 
 /// The draw mode (GP0 E1 word) of texture page `bits`: what the item makers take as a mode (0: the GPU's).
+pub fn texturePageKey(depth: c_uint, blend: c_int, x: c_int, y: c_int) c_int {
+    return @as(c_int, @intCast(depth & 3)) << 7 | (blend & 3) << 5 |
+        (y & 0x100) >> 4 | (x & 0x3ff) >> 6 | (y & 0x200) << 2;
+}
+
+pub fn paletteKey(x: c_int, y: c_int) u16 {
+    return @truncate(@as(c_uint, @bitCast((y << 6) | ((x >> 4) & 0x3f))));
+}
+
 pub fn pageMode(bits: c_uint) c_int {
     return @bitCast(bits | (@as(c_uint, 0xE1) << 24));
 }
@@ -18,7 +27,7 @@ pub fn rgbCode(rgb: c_uint, code: c_uint) c_uint {
     return rgb | (code << 24);
 }
 
-/// A sprite at `ot` (null: vs_scratch.unk8): `brightness` (bit 8: semi-transparent), place (x low, y high), size, draw mode as
+/// A sprite at `ot` (null: vs_scratch.frontOt): `brightness` (bit 8: semi-transparent), place (x low, y high), size, draw mode as
 /// an E1 word (0: the GPU's), texels and CLUT. Returns the item.
 pub fn sprite(ot: ?*anyopaque, brightness: c_int, xy: c_int, wh: c_int, mode: c_int, uv_clut: c_int) c_int {
     return psx.weak(Item, "vs_battle_spriteItem").?(ot, brightness, xy, wh, mode, uv_clut);
@@ -54,6 +63,7 @@ pub fn drawMode(ot: ?*anyopaque, e1: c_int) void {
 }
 
 const Flat = *const fn (?*anyopaque, c_int, c_int, c_int, [*]const c_int) callconv(.c) void;
+const Screen = *const fn (?*anyopaque, c_int, c_int, [*]const c_int) callconv(.c) void;
 const Shaded = *const fn (?*anyopaque, c_int, c_int, [*]const c_int, [*]const c_int) callconv(.c) void;
 const DrawModeWindow = *const fn (?*anyopaque, c_int, c_int) callconv(.c) void;
 const Mask = *const fn (?*anyopaque, c_int) callconv(.c) void;
@@ -61,6 +71,12 @@ const Mask = *const fn (?*anyopaque, c_int) callconv(.c) void;
 /// A flat polygon (`verts` 3 or 4) at `ot`, `rgb` 0xBBGGRR, corners x low and y high.
 pub fn flat(ot: ?*anyopaque, verts: c_int, semi: bool, rgb: c_int, xy: []const c_int) void {
     psx.weak(Flat, "vs_battle_flatItem").?(ot, verts, @intFromBool(semi), rgb, xy.ptr);
+}
+
+/// A screen quad (a fade, a tint or a flash over the whole view, four corners): the renderer composes it after lighting in display values; the
+/// draw mode item after it says how it blends.
+pub fn screen(ot: ?*anyopaque, semi: bool, rgb: c_int, xy: []const c_int) void {
+    psx.weak(Screen, "vs_battle_screenItem").?(ot, @intFromBool(semi), rgb, xy.ptr);
 }
 
 /// A shaded polygon: a colour per corner.
@@ -116,7 +132,7 @@ pub fn bracketed(item: c_int) void {
 
 const Gt4 = *const fn (c_int, c_int, c_int, c_int, [*]const c_int, [*]const c_int, [*]const c_int) callconv(.c) void;
 
-/// An effect trail's textured Gouraud quad at slot `depth` of the table vs_scratch.unk4, bracketed by the default draw mode as the
+/// An effect trail's textured Gouraud quad at slot `depth` of the table vs_scratch.depthOt, bracketed by the default draw mode as the
 /// effect plugins' packets were: its page word and CLUT, a colour, corner (x low, y high) and texel (u low, v high) each.
 pub fn gt4(depth: c_int, semi: bool, tpage: c_int, clut: c_int, rgb: []const c_int, xy: []const c_int, uv: []const c_int) void {
     psx.weak(Gt4, "vs_battle_gt4Item").?(depth, @intFromBool(semi), tpage, clut, rgb.ptr, xy.ptr, uv.ptr);
@@ -149,6 +165,22 @@ const WireClear = *const fn () callconv(.c) void;
 /// Drops the ends `wireNext` set if no line item took them.
 pub fn wireClear() void {
     psx.weak(WireClear, "pc_frame_wire_clear").?();
+}
+
+const SphereBegin = *const fn (c_int, c_int, c_int, [*]const i16, [*]const i16, [*]const i16, c_int, c_int, c_uint) callconv(.c) c_int;
+
+/// The battle targeting sphere's shape `shape` (0 or 1) of this game frame, for the renderer to draw as a world object (pc/src/draw_items.h): its `count` points
+/// (8 bytes each: x, y, z, flags), the nine shorts of the matrix that turns them (4.12), the three of the place they are moved to, the intensity's depth rule
+/// (`divisor`, `bias`) and the colour (0xBBGGRR, scaled by the intensity). True when the renderer takes it: each line is then named by `sphereNext`.
+pub fn sphereBegin(shape: usize, kind: c_int, count: c_int, points: [*]const i16, matrix: [*]const i16, origin: [*]const i16, divisor: c_int, bias: c_int, colour: c_uint) bool {
+    return psx.weak(SphereBegin, "pc_sphere_begin").?(@intCast(shape), kind, count, points, matrix, origin, divisor, bias, colour) != 0;
+}
+
+const SphereNext = *const fn (c_int, c_int, c_int) callconv(.c) void;
+
+/// The line item `lineMode` makes next is the segment of `shape` that ends at its point `point`, at the intensity `intensity`.
+pub fn sphereNext(shape: usize, point: usize, intensity: c_int) void {
+    psx.weak(SphereNext, "pc_frame_sphere_next").?(@intCast(shape), @intCast(point), intensity);
 }
 
 const LineMode = *const fn (?*anyopaque, c_int, c_int, c_int, c_int, c_int) callconv(.c) c_int;

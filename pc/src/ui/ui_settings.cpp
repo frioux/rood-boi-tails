@@ -18,11 +18,15 @@ extern "C" {
 }
 #include "button_prompts.h"
 #include "camera_stick.h"
+#include "cursor_autohide.h"
 #include "fast_travel.h"
 #include "gameplay_walls.h"
+extern "C" int pc_vk_active __attribute__((weak)); /* vk_core.h: see-through cut walls are Vulkan only */
 #include "lighting_quality.h"
 #include "occlusion.h"
+#include "see_player.h"
 #include "ui_bubbles.h"
+#include "hud_figure.h"
 #include "ui_text.h"
 #include "ui_upscale.h"
 #include <cctype>
@@ -34,8 +38,9 @@ extern "C" {
 #include <vector>
 
 extern "C" {
-extern int pc_hw_active, pc_hw_scale_setting, pc_gl_filter, pc_gl_aspect, pc_gte_widescreen, pc_hw_perspective,
-    pc_hw_subpixel, pc_hw_interpolate, pc_hw_texture_filter, pc_present_rate;
+extern int pc_hw_active, pc_hw_scale_setting, pc_gl_filter, pc_gl_aspect, pc_view_mode, pc_hw_perspective,
+    pc_hw_subpixel, pc_hw_interpolate, pc_hw_texture_filter, pc_present_rate,
+    pc_present_pacing;
 int pc_hw_set_scale(int scale);
 extern int pc_env_global;        /* environment.cpp: the rooms' sun and sky */
 extern float pc_emissive;        /* emissive.cpp: glowing surfaces' strength, 0 off */
@@ -53,8 +58,13 @@ extern int pc_analog_move, pc_analog_dead_zone, pc_analog_run, pc_rumble_strengt
 extern int pc_tails_mode;         /* project_settings.cpp; tails.c */
 extern int pc_qol_map_controls;                   /* project_settings.cpp; map_pad.h */
 extern int pc_qol_confirm_cross, pc_qol_field_cross_attack; /* project_settings.cpp; button_roles.c */
+extern int pc_shortcut_menu; /* project_settings.cpp; battle_exec.zig */
 extern int pc_ui_menus;          /* project_settings.cpp; ui_shell */
+extern int pc_ui_container_split; /* project_settings.cpp; container_bridge.c */
+extern int pc_list_page_step;    /* project_settings.cpp; list_paging.h */
 extern float pc_ui_menu_opacity; /* project_settings.cpp; ui_theme.cpp theme() */
+extern int pc_ui_scale;          /* project_settings.cpp; ui_draw.cpp pc_ui_layout_scale */
+extern float pc_ui_text_min;
 void pc_settings_save(void);
 void pc_settings_touched(const char* key) __attribute__((weak)); /* project_settings.cpp: the user's now */
 int pc_aa_msaa_max(void) __attribute__((weak)); /* gpu_hw.c */
@@ -82,6 +92,7 @@ const char* pc_fullscreen_mode_value(int i) __attribute__((weak));
 int pc_fullscreen_mode_current(void) __attribute__((weak));
 void pc_fullscreen_mode_choose(const char* value) __attribute__((weak));
 int pc_vsync_get(void) __attribute__((weak));
+int pc_vsync_held(void) __attribute__((weak));
 void pc_vsync_set(int on) __attribute__((weak));
 int pc_window_remember_get(void) __attribute__((weak));
 void pc_window_remember_set(int on) __attribute__((weak));
@@ -146,11 +157,14 @@ struct Row {
     bool on_release = false; // slider: a pointer drag previews the number, the value applies when it ends
     float def = 0;       // hook row: the value shown while greyed (choice index or slider value)
     bool confirm = false; // a risky display change: "Keep these settings?" (display_confirm.h), unsaved until kept
-    bool preview = false; // the Option screens offer a preview (hold Square: the live 3D view; option_peek.h)
+    // The Option screens offer every value row a preview (hold Square: the menu steps aside for the live game;
+    // option_peek.h). no_preview: this row's change shows nowhere in the game behind the menu (the menus' own look,
+    // the next start).
+    bool no_preview = false;
     const char* home = nullptr;  // its page in the page model ("rood.options/display"), set by build()
     int where = PC_UI_WHERE_ALL; // the Option screens that show it
     Row grey(Why w) const { Row r = *this; r.why = w; return r; }
-    Row peek() const { Row r = *this; r.preview = true; return r; }
+    Row nopeek() const { Row r = *this; r.no_preview = true; return r; }
     Row when(Shown s) const { Row r = *this; r.shown = s; return r; }
     Row choices_why(ChoiceWhy c) const { Row r = *this; r.choice_why = c; return r; }
     Row unsaved() const { Row r = *this; r.saved = false; return r; }
@@ -182,6 +196,33 @@ Row choice(const char* id, const char* label, const char* help, int* var, const 
 {
     Row r = base(id, label, help, PC_UI_SET_CHOICE);
     r.ivar = var, r.names = names, r.count = count;
+    return r;
+}
+// A silhouette's colour (occlusion.h tints, 0..1 each): a few presets, Custom when the settings file or the developer
+// panel set another (shown; choosing it changes nothing).
+const char* const SILHOUETTE_COLOURS[] = {"Cool", "Rust", "Pale", "Gold", "Green", "Violet", "Custom"};
+const float SILHOUETTE_RGB[6][3] = {{0.42f, 0.50f, 0.60f}, {0.58f, 0.26f, 0.22f}, {0.80f, 0.84f, 0.90f},
+    {0.85f, 0.68f, 0.32f}, {0.36f, 0.72f, 0.44f}, {0.62f, 0.42f, 0.86f}};
+Row silhouette_colour(const char* id, const char* label, const char* help, float* tint)
+{
+    Row r = base(id, label, help, PC_UI_SET_CHOICE);
+    r.fvar = tint, r.names = SILHOUETTE_COLOURS, r.count = 7;
+    r.get = [](const Row& row) {
+        for (int i = 0; i < 6; i++)
+            if (std::fabs(row.fvar[0] - SILHOUETTE_RGB[i][0]) < 1e-3f && std::fabs(row.fvar[1] - SILHOUETTE_RGB[i][1]) < 1e-3f
+                && std::fabs(row.fvar[2] - SILHOUETTE_RGB[i][2]) < 1e-3f)
+                return i;
+        return 6;
+    };
+    r.set = [](const Row& row, int i) {
+        if (i >= 0 && i < 6)
+            for (int k = 0; k < 3; k++)
+                row.fvar[k] = SILHOUETTE_RGB[i][k];
+    };
+    r.swatch = [](const Row& row, unsigned char* rgb) {
+        for (int k = 0; k < 3; k++)
+            rgb[k] = (unsigned char)std::lround(std::fmin(std::fmax(row.fvar[k], 0.0f), 1.0f) * 255.0f);
+    };
     return r;
 }
 // A lighting quality key: read from its variable, written with pc_lighting_set.
@@ -257,11 +298,13 @@ const char* need_prompts(const Row& r)
 // the C++ fallback pages and rood.options build theirs from these) and the
 // rood.settings page names (lua_api_settings.cpp). Not the System screen's
 // pages: those are the page model's (pc_ui_settings_pages below).
-enum { HOME_GRAPHICS, HOME_DISPLAY, HOME_AUDIO, HOME_INTERFACE, HOME_CONTROLS, HOME_BINDINGS, HOME_GAMEPLAY, HOMES };
+enum { HOME_GRAPHICS, HOME_DISPLAY, HOME_AUDIO, HOME_INTERFACE, HOME_CONTROLS, HOME_BINDINGS, HOME_GAMEPLAY, HOME_SEE_PLAYER,
+    HOME_WALLS_CUT, HOME_WALLS_FADE, HOME_WALLS_CIRCLE, HOMES };
 const char* const HOME_IDS[HOMES] = {"rood.options/graphics", "rood.options/display", "rood.options/audio",
-    "rood.options/interface", "rood.options/controls", "rood.options/bindings", "rood.options/gameplay"};
+    "rood.options/interface", "rood.options/controls", "rood.options/bindings", "rood.options/gameplay",
+    "rood.options/see_player", "rood.options/walls_cut", "rood.options/walls_fade", "rood.options/walls_circle"};
 const char* const HOME_TITLES[HOMES] = {"Graphics", "Display", "Audio", "Interface", "Controls", "Bindings",
-    "Gameplay"};
+    "Gameplay", "Hole around Ashley", "Cut whole walls", "Fade whole walls", "See-through circle"};
 std::vector<Row> homes[HOMES];
 std::vector<const Row*> catalog; // every row, home by home (pc_ui_settings_catalog_*)
 // Rows another module provides ("plugin:<id>/<name>", "<kind>/<field>": lua_api_settings.cpp),
@@ -402,44 +445,42 @@ void build()
                         .grey(need_hw));
     }
     {
-        // Occlusion in play (occlusion.h): both looks (it is the 3D view's).
-        static const char* const occlusion[] = {"Off", "Fade", "Fade + silhouettes", "Silhouettes"};
-        g.push_back(choice("occlusion", "See-through walls",
-            "Walls and props between the camera and Ashley (in battle also her target and the enemies near her) fade "
-            "in a soft circle around her while they hide her. Silhouettes: what still hides a character shows its "
-            "shape faintly. Off: as the PS1 drew them. To preview it here, stand behind something first.",
-            &pc_occlusion, occlusion, 4)
+        // Silhouettes (occlusion.h): what still hides a character shows its shape. Their look (soft or dither) is the
+        // See-through circle's (its page under Gameplay: gameplay_walls circle).
+        static const char* const silhouette_modes[] = {"Off", "On"};
+        g.push_back(choice("occlusion", "Silhouettes",
+            "What hides Ashley (in battle also his target and the enemies near him) shows his shape faintly through "
+            "it. Its look is set on Gameplay > See-through circle. To preview it here, stand behind something first.",
+            &pc_occlusion, silhouette_modes, 2)
                         .grey(need_hw));
-        auto fades = [](const Row& r) -> const char* {
+        auto silhouettes = [](const Row& r) -> const char* {
             if (const char* why = need_hw(r))
                 return why;
-            return pc_occlusion == PC_OCCLUSION_FADE || pc_occlusion == PC_OCCLUSION_FADE_SILHOUETTE ? nullptr
-                                                                                                      : "Needs See-through walls to fade";
+            return pc_occlusion == PC_OCCLUSION_SILHOUETTE ? nullptr : "Needs Silhouettes";
         };
-        g.push_back(fslider("occlusion_visibility", "See-through amount",
-            "How much of a faded wall stays at the circle's middle. Lower: you see more of what it hides.",
-            &pc_occlusion_visibility, 0, 0.9f, 0.05f, "%.2f")
-                        .grey(fades));
-        g.push_back(fslider("occlusion_radius", "See-through size",
-            "How wide the see-through circle is around Ashley (world units at her; larger enemies get larger ones).",
-            &pc_occlusion_radius, 32, 320, 8, "%.0f")
-                        .grey(fades));
-        g.push_back(fslider("occlusion_softness", "See-through softness",
-            "How gradually the circle's edge turns back to solid wall. Low: a crisp edge; high: a long soft one.",
-            &pc_occlusion_softness, 0.05f, 1, 0.05f, "%.2f")
-                        .grey(fades));
+        g.push_back(fslider("occlusion_silhouette_ashley", "Silhouette strength",
+            "How strongly Ashley's silhouette shows through what hides him.", &pc_occlusion_silhouette_ashley, 0, 1,
+            0.05f, "%.2f")
+                        .grey(silhouettes));
+        g.push_back(fslider("occlusion_silhouette_brightness", "Silhouette brightness",
+            "The silhouettes' colours brighter or darker.", &pc_occlusion_silhouette_brightness, 0.25f, 3, 0.05f,
+            "%.2f")
+                        .grey(silhouettes));
+        g.push_back(silhouette_colour("occlusion_tint_ashley", "Silhouette colour", "Ashley's silhouette's colour.",
+            pc_occlusion_tint_ashley)
+                        .grey(silhouettes));
+        g.push_back(silhouette_colour("occlusion_tint_enemy", "Enemy silhouette",
+            "The colour of the silhouettes of enemies hidden in battle.", pc_occlusion_tint_enemy)
+                        .grey(silhouettes));
     }
-    // Every Graphics row changes the 3D picture: the Option screens offer a preview of it.
-    for (Row& r : g)
-        r.preview = true;
-
     // Display
     static const char* const aspects[] = {"Keep aspect", "Stretch to window", "Integer scale"};
+    static const char* const view_aspects[] = {"4:3", "16:9", "Auto"};
     static const char* const filters[] = {"Nearest", "Bilinear", "Box"};
     static const char* const window_modes[] = {"Windowed", "Borderless", "Fullscreen"};
     std::vector<Row>& d = homes[HOME_DISPLAY];
-    d.push_back(toggle("widescreen", "Widescreen 16:9", "The 3D view widens to 16:9; menus and HUD stay in place.",
-        &pc_gte_widescreen));
+    d.push_back(choice("view_aspect", "Aspect ratio", "The picture's shape: 4:3 as made, 16:9, or Auto to fit the window. The 3D view widens.",
+        &pc_view_mode, view_aspects, 3));
     d.push_back(choice("aspect", "Scaling", "How the picture fills the window.", &pc_gl_aspect, aspects, 3));
     d.push_back(choice("filter", "Filter", "How the picture is scaled to the window's pixels.", &pc_gl_filter, filters, 3));
     d.push_back(toggle("interpolate", "Frame interpolation",
@@ -456,6 +497,14 @@ void build()
         r.ichoices = rate_values;
         r.shown = [](const Row&) { return pc_hw_active && pc_hw_interpolate; };
         d.push_back(r);
+    }
+    {
+        // settings present_pacing: 0 classic, 1 display. Display pacing follows the display's vblank, so it holds Vertical sync on.
+        static const char* const pacings[] = {"Classic", "Display"};
+        d.push_back(choice("present_pacing", "Frame pacing",
+            "Display: the screen's refresh times each image, so Vertical sync stays on. Classic: a 59.94 Hz timer, which "
+            "lets Vertical sync be turned off.",
+            &pc_present_pacing, pacings, 2));
     }
     {
         Row r = choice("window_mode", "Window", "Windowed, borderless (fills the screen) or exclusive fullscreen.",
@@ -507,10 +556,13 @@ void build()
         Row r = base("vsync", "Vertical sync",
             "Each image waits for the display's refresh: no tearing, a little more latency.", PC_UI_SET_TOGGLE);
         r.names = OFF_ON, r.count = 2;
-        r.get = [](const Row&) { return pc_vsync_get(); };
+        r.get = [](const Row&) { return pc_vsync_get ? pc_vsync_get() : 0; }; // (greyed while held on: it still shows On)
         r.set = [](const Row&, int i) { pc_vsync_set(i); };
-        r.hook = true, r.def = 0;
-        d.push_back(r.grey([](const Row&) { return pc_vsync_get && pc_vsync_set ? nullptr : COMING; }));
+        d.push_back(r.grey([](const Row&) -> const char* {
+            if (!pc_vsync_get || !pc_vsync_set)
+                return COMING;
+            return pc_vsync_held && pc_vsync_held() ? "Held on by Frame pacing: Display" : nullptr;
+        }));
     }
     {
         Row r = base("remember_window", "Remember window",
@@ -528,7 +580,7 @@ void build()
         r.getf = [](const Row&) { return (float)pc_brightness_get(); };
         r.setf = [](const Row&, float v) { pc_brightness_set((int)v); };
         r.integer = true, r.hook = true, r.def = 50;
-        d.push_back(r.grey([](const Row&) { return pc_brightness_get && pc_brightness_set ? nullptr : COMING; }).peek());
+        d.push_back(r.grey([](const Row&) { return pc_brightness_get && pc_brightness_set ? nullptr : COMING; }));
     }
     {
         Row r = base("renderer", "Renderer",
@@ -572,10 +624,32 @@ void build()
     static const char* const styles[] = {"Solid", "Outline", "Colour solid", "Colour outline"};
     std::vector<Row>& u = homes[HOME_INTERFACE];
     u.push_back(choice("ui_menus", "Menus", "The modern menus or the game's own, from the next time the menu opens.",
-        &pc_ui_menus, menus, 2));
+        &pc_ui_menus, menus, 2)
+                    .nopeek()); // the menus' own look (hidden by the preview) from their next opening
+    static const char* const containers[] = {"Original steps", "Side by side"};
+    u.push_back(choice("ui_container_split", "Container",
+        "The modern menus' save-room container: the bag and the container side by side, one button moving an item across, "
+        "or the original's steps (choose a direction, mark items, confirm). From the next time it opens.",
+        &pc_ui_container_split, containers, 2)
+                    .nopeek()); // a menu's layout
+    u.push_back(islider("list_page_step", "List paging",
+        "L1 and R1 move the cursor this many rows in lists: the loot list, the Container, and in the game's own menus "
+        "also Items, Storage, the workshop's items, the quick item list, Score, the map's areas and Magick. Items, "
+        "Storage and the Container then change their category with L2 and R2. 0: off.",
+        &pc_list_page_step, 0, 30, "%d")
+                    .nopeek()); // the lists' cursor
     u.push_back(fslider("ui_menu_opacity", "Menu opacity",
         "How much the modern menus' backdrop and panels hide the game behind them. 1 is solid.",
-        &pc_ui_menu_opacity, 0, 1, 0.02f, "%.2f"));
+        &pc_ui_menu_opacity, 0, 1, 0.02f, "%.2f")
+                    .nopeek()); // the menus' panels
+    u.push_back(islider("ui_scale", "Interface size",
+        "The modern menus and HUD larger, for a TV across the room (and the battle pop-ups with them). Screens that "
+        "would no longer fit grow as far as they fit; the Map screen keeps its size.",
+        &pc_ui_scale, 100, 175, "%d%%"));
+    u.push_back(fslider("ui_text_min", "Smallest text",
+        "No text in the modern menus smaller than this share of the picture's height (0: as designed).",
+        &pc_ui_text_min, 0, 3, 0.1f, "%.1f%%")
+                    .nopeek()); // the menus' text
     {
         Row r = choice("ui_menu_tint", "Menu tint",
             "The colour of the modern menus' backdrop and panels, and of the game's own menus' panels. Le\xc3\xa1 Monde (Original with the game's own menus) leaves the colours as they are; the others recolour the panels; Custom is the "
@@ -586,7 +660,7 @@ void build()
             pc_ui_tint_effective(c);
             pc_ui_tint_swatch(c, rgb);
         };
-        u.push_back(r);
+        u.push_back(r.nopeek()); // the menus' panels: the page itself shows the tint
         static const char* const channel_ids[3] = {"ui_menu_tint_r", "ui_menu_tint_g", "ui_menu_tint_b"};
         static const char* const channel_labels[3] = {"Tint red", "Tint green", "Tint blue"};
         static const char* const channel_help[3] = {
@@ -612,12 +686,20 @@ void build()
                 }
                 pc_ui_menu_tint_custom[r.arg] = (int)std::lround(v);
             };
-            u.push_back(s);
+            u.push_back(s.nopeek());
         }
     }
     u.push_back(choice("ui_text", "Text", "The game's text drawn from modern fonts at full resolution.", &pc_ui_text,
         text, 2)
                     .grey(need_hw));
+    {
+        Row r = fslider("ui_text_stem_darkening", "Small text weight",
+            "Small lettering's strokes thickened by this many screen pixels, so thin strokes read as ink, not grey. "
+            "The most at small sizes, fading to none for large text (a small window or the smallest text).",
+            &pc_ui_text_stem_darkening, 0, 1.5f, 0.05f, "%.2f px");
+        r.zero = "Off";
+        u.push_back(r.grey(need_hw));
+    }
     u.push_back(choice("ui_upscale", "2D textures",
         "How the HUD, menus and icons are enlarged. MMPX rebuilds smooth curves from the pixels.", &pc_ui_upscale,
         upscale, 2)
@@ -640,6 +722,13 @@ void build()
     u.push_back(choice("ui_bubbles", "Talk bubbles", "Vector: each bubble drawn as one smooth shape.", &pc_ui_bubbles,
         bubbles, 2)
                     .grey(need_hw));
+    {
+        static const char* const figure[] = { "Auto", "Sprite", "Model" };
+        u.push_back(choice("hud_figure", "Battle figure",
+            "Ashley's body-part figure in the lower left: the game's sprites, or his shaded model tinted by each limb's condition (Vulkan). Auto: the model with the modern menus on.",
+            &pc_hud_figure_mode, figure, 3)
+                        .grey(need_hw));
+    }
     u.push_back(choice("button_prompts", "Button prompts",
         "The buttons the game shows, as the keys or gamepad buttons you use. Auto follows the last device used.",
         &pc_button_prompts, prompts, PC_PROMPTS_MODES)
@@ -712,6 +801,11 @@ void build()
     c.push_back(toggle("qol_field_cross_attack", "Cross attacks",
         "In the field Cross draws the weapon and attacks; Circle interacts and sheathes.",
         &pc_qol_field_cross_attack));
+    static const char* const SHORTCUT_MENU[] = { "Hold", "Tap" };
+    c.push_back(choice("shortcut_menu", "Shortcut menu",
+        "Hold: the L2 shortcut menu shows while L2 is held. Tap: L2 opens it and it stays open; L2 again, a "
+        "shortcut, or Cross with nothing on its slot closes it. While it is open, R2 held counts as L2 + R2.",
+        &pc_shortcut_menu, SHORTCUT_MENU, 2));
     c.push_back(toggle("analog_move", "Analog movement",
         "Ashley walks and runs at any angle by the left stick instead of the D-pad's eight directions. Off: the "
         "original. The D-pad and the keyboard always work as before.",
@@ -721,13 +815,13 @@ void build()
     c.push_back(islider("analog_dead_zone", "Analog dead zone", "How far the stick moves before Ashley does.",
         &pc_analog_dead_zone, 0, 60, "%d%%")
                     .grey(need_analog));
-    c.push_back(toggle("analog_pace", "Analog speed by pressure",
-        "How hard the stick is pushed is how fast Ashley goes, and her stride keeps pace. Off: the original's two "
+    c.push_back(toggle("analog_pace", "Pressure sets speed",
+        "How hard the stick is pushed is how fast Ashley goes, and his stride keeps pace. Off: the original's two "
         "paces, a walk and a run.",
         &pc_analog_pace)
                     .grey(need_analog));
     c.push_back(islider("analog_run", "Analog run from",
-        "With two paces: the stick's travel at which Ashley runs; below it she walks (the pace R2 held gives).",
+        "With two paces: the stick's travel at which Ashley runs; below it he walks (the pace R2 held gives).",
         &pc_analog_run, 10, 100, "%d%%")
                     .grey(need_analog));
     c.push_back(islider("analog_curve", "Analog pressure curve",
@@ -735,22 +829,28 @@ void build()
         "%d%%")
                     .grey(need_analog));
     c.push_back(islider("analog_min_speed", "Analog slowest speed",
-        "Her speed at the edge of the dead zone, as a share of the run.", &pc_analog_min_speed, 0, 50, "%d%%")
+        "His speed at the edge of the dead zone, as a share of the run.", &pc_analog_min_speed, 0, 50, "%d%%")
                     .grey(need_analog));
-    c.push_back(islider("analog_anim_rate", "Analog stride follows speed",
-        "How much her stride's playback follows her speed, so her feet do not slide: 0 is the original's fixed "
+    c.push_back(islider("analog_anim_rate", "Stride follows speed",
+        "How much his stride's playback follows his speed, so his feet do not slide: 0 is the original's fixed "
         "rate.",
         &pc_analog_anim_rate, 0, 100, "%d%%")
                     .grey(need_analog));
-    c.push_back(islider("anim_blend", "Analog stride smoothing",
-        "Her slowed stride is drawn between its animation steps, so her feet move smoothly at a light push (0: the "
+    c.push_back(islider("anim_blend", "Stride smoothing",
+        "His slowed stride is drawn between its animation steps, so his feet move smoothly at a light push (0: the "
         "original's stepped poses).",
         &pc_anim_blend, 0, 100, "%d%%")
                     .grey(need_analog));
-    c.push_back(islider("analog_hysteresis", "Analog interaction hold",
-        "Degrees past the diagonal her facing must turn before chests, doors and blocks pick the other side.",
+    c.push_back(islider("analog_hysteresis", "Interaction hold",
+        "Degrees past the diagonal his facing must turn before chests, doors and blocks pick the other side.",
         &pc_analog_hysteresis, 0, 44, "%d")
                     .grey(need_analog));
+    {
+        static const char* const cursor_modes[PC_CURSOR_MODES] = {"Always shown", "Hide after gamepad"};
+        c.push_back(choice("cursor_autohide", "Mouse cursor",
+            "Hide after gamepad: the cursor disappears while the gamepad was the last thing used, and returns when the mouse moves or a key is pressed.",
+            &pc_cursor_autohide, cursor_modes, PC_CURSOR_MODES));
+    }
     c.push_back(islider("rumble_strength", "Rumble strength",
         "The gamepad's motors, from what the game asks for (its Vibration option below decides whether it asks).",
         &pc_rumble_strength, 0, 100, "%d%%"));
@@ -814,11 +914,17 @@ void build()
     photo.arg = PC_BIND_PHOTO;
     photo.why = [](const Row&) { return pc_ui_capture_begin ? nullptr : COMING; };
     b.push_back(photo);
+    // The first-person camera's toggle (a Lua event: the optional plugin rood.fps_camera).
+    Row fps = base("bind_fps_camera", "First-person camera",
+        "Turns the first-person view on and off (the First-person camera plugin, when it is on). Circle to change.",
+        PC_UI_SET_BINDING);
+    fps.arg = PC_BIND_FPS;
+    fps.why = [](const Row&) { return pc_ui_capture_begin ? nullptr : COMING; };
+    b.push_back(fps);
     b.push_back(action("bind_reset", "Reset to defaults", "Every key and gamepad button back to its default.",
         [](const Row&) { pc_bindings_reset(); }));
 
     // Gameplay
-    static const char* const walls[] = {"Original", "Smart"};
     static const char* const map[] = {"Frame", "Simple", "Off"};
     std::vector<Row>& p = homes[HOME_GAMEPLAY];
     p.push_back(toggle("qol_weapon_slots", "Weapon quick slots",
@@ -840,7 +946,7 @@ void build()
         &pc_qol_skip_charging_name, 0, 2, 0.1f, "%.1f s")
                     .grey([](const Row&) -> const char* { return pc_qol_skip_charging ? nullptr : "Needs Battle charging"; }));
     p.push_back(fslider("qol_skip_charging_hold_mine", "Skip: my wind-up",
-        "How much of Ashley's own charging still plays before the skip, in seconds, once the camera reaches her. "
+        "How much of Ashley's own charging still plays before the skip, in seconds, once the camera reaches him. "
         "0 skips it all; never longer than the original's.",
         &pc_qol_skip_charging_hold_mine, 0, 1.5f, 0.05f, "%.2f s")
                     .grey([](const Row&) -> const char* { return pc_qol_skip_charging ? nullptr : "Needs Battle charging"; }));
@@ -878,19 +984,211 @@ void build()
     // the Travel button and its prompt work whatever that setting says)
     p.push_back(toggle("qol_fast_travel_prompt", "Travel prompt",
         "Show the Travel button on a Circle of Magic when you can travel.", &pc_qol_fast_travel_prompt));
-    p.push_back(choice("gameplay_walls", "Cutaway walls",
-        "Smart: walls facing the camera stay unless they hide Ashley. Original: the PS1's (best with See-through walls).", &pc_gameplay_walls, walls,
-        2)
+    // Walls (gameplay_walls.h): one way at a time to keep walls in the way out of it; Classic, the game's own cutaway,
+    // by default. Each other way has its page under Gameplay (rood.options/walls_cut, walls_fade, see_player,
+    // walls_circle); its numbers grey out while another is chosen.
+    static const char* const walls_modes[] = {"Classic", "Cut whole walls", "Fade whole walls", "Hole around Ashley",
+        "See-through circle"};
+    static const auto need_vk = [](const Row& r) -> const char* {
+        if (const char* why = need_hw(r))
+            return why;
+        return &pc_vk_active && pc_vk_active ? nullptr : "Needs the Vulkan renderer";
+    };
+    p.push_back(choice("gameplay_walls", "Walls",
+        "How walls between the camera and Ashley get out of the way. Classic: the original's cutaway, by the camera's "
+        "direction. Cut whole walls: only walls in the way go, whole. Fade whole walls: those fade instead. Hole "
+        "around Ashley: a soft hole opens around him. See-through circle: what hides him fades in a circle. Each has "
+        "its own page below.",
+        &pc_gameplay_walls, walls_modes, PC_WALLS_MODES)
                     .grey(need_hw));
-    p.push_back(toggle("gameplay_walls_ghost", "Ghost walls", "Walls in the way stay as a see-through ghost.",
-        &pc_gameplay_walls_ghost)
-                    .grey([](const Row& r) {
+    p.push_back(fslider("gameplay_walls_angle", "Cutaway angle",
+        "How eagerly walls the original cuts away go as the camera turns. 45 is the original's angle; smaller keeps "
+        "a wall until you look nearer straight at it; 0 keeps them all. With Cut or Fade whole walls, only walls in "
+        "the way go, always whole.",
+        &pc_gameplay_walls_angle, 0, 45, 1, "%.0f deg")
+                    .grey(need_hw));
+    // Cut whole walls (gameplay_walls cut): wall pieces (gameplay_walls.c).
+    std::vector<Row>& wc = homes[HOME_WALLS_CUT];
+    wc.push_back(fslider("gameplay_walls_near", "Cut near the camera",
+        "Zoomed in, a wall top or beam this near the camera goes while it covers Ashley or the middle of the screen, "
+        "whatever the angle. 0 is off. Also with Fade whole walls.",
+        &pc_gameplay_walls_near, 0, 1000, 20, "%.0f")
+                    .grey([](const Row& r) -> const char* {
                         if (const char* why = need_hw(r))
                             return why;
-                        return pc_gameplay_walls ? nullptr : "Needs Smart cutaway walls";
+                        return pc_gameplay_walls == PC_WALLS_CUT || pc_gameplay_walls == PC_WALLS_FADE
+                            ? nullptr
+                            : "Needs Walls: Cut or Fade whole walls";
                     }));
+    // Fade whole walls (gameplay_walls fade: see-through cut walls, gameplay_walls.h): Vulkan only.
+    std::vector<Row>& wf = homes[HOME_WALLS_FADE];
+    static const auto need_see = [](const Row& r) -> const char* {
+        if (const char* why = need_vk(r))
+            return why;
+        return pc_gameplay_walls == PC_WALLS_FADE ? nullptr : "Needs Walls: Fade whole walls";
+    };
+    wf.push_back(fslider("gameplay_walls_see_whole", "Whole wall opacity",
+        "How much of a wall in the way stays as it fades, all over. 1: only the window around Ashley.",
+        &pc_gameplay_walls_see_whole, 0, 1, 0.05f, "%.2f")
+                    .grey(need_see));
+    wf.push_back(fslider("gameplay_walls_see_radius", "Window size", "How wide the window through the walls is around Ashley.",
+        &pc_gameplay_walls_see_radius, 40, 400, 10, "%.0f")
+                    .grey(need_see));
+    wf.push_back(fslider("gameplay_walls_see_softness", "Window edge", "How far the window's edge fades to the solid wall.",
+        &pc_gameplay_walls_see_softness, 0.05f, 1, 0.05f, "%.2f")
+                    .grey(need_see));
+    wf.push_back(fslider("gameplay_walls_see_opacity", "Wall opacity",
+        "How much of the wall stays in the middle of the window. 0 is a clear hole.", &pc_gameplay_walls_see_opacity, 0, 0.9f,
+        0.05f, "%.2f")
+                    .grey(need_see));
+    static const char* const see_looks[] = {"Soft", "Dither"};
+    wf.push_back(choice("gameplay_walls_see_style", "Window look",
+        "Soft: the wall blends smoothly over what it hides. Dither: a fine screen-door pattern of the wall.",
+        &pc_gameplay_walls_see_style, see_looks, 2)
+                    .grey(need_see));
+    static const auto need_see_dither = [](const Row& r) -> const char* {
+        if (const char* why = need_see(r))
+            return why;
+        return pc_gameplay_walls_see_style == PC_WALLS_SEE_DITHER ? nullptr : "Needs the Dither look";
+    };
+    wf.push_back(fslider("gameplay_walls_see_dither_scale", "Window dither size",
+        "How large the dither's dots are (internal pixels). 1 is the finest.", &pc_gameplay_walls_see_dither_scale, 1, 8, 1,
+        "%.0f px")
+                    .grey(need_see_dither));
+    static const char* const see_patterns[] = {"Ordered", "Noise"};
+    wf.push_back(choice("gameplay_walls_see_dither_noise", "Window dither pattern",
+        "Ordered: a regular grid of dots. Noise: an even scatter with no grid.", &pc_gameplay_walls_see_dither_noise,
+        see_patterns, 2)
+                    .grey(need_see_dither));
+    wf.push_back(toggle("gameplay_walls_see_enemies", "Enemy windows",
+        "In battle, a window around each enemy near Ashley too.", &pc_gameplay_walls_see_enemies)
+                    .grey(need_see));
+    // See-through circle (gameplay_walls circle: occlusion.h's fade); its look is the silhouettes' too (Graphics).
+    std::vector<Row>& wo = homes[HOME_WALLS_CIRCLE];
+    {
+        auto fades = [](const Row& r) -> const char* {
+            if (const char* why = need_hw(r))
+                return why;
+            return pc_gameplay_walls == PC_WALLS_CIRCLE ? nullptr : "Needs Walls: See-through circle";
+        };
+        // the circle shapes the fade, and in the Soft look the silhouettes too
+        auto shaped = [](const Row& r) -> const char* {
+            if (const char* why = need_hw(r))
+                return why;
+            bool soft_silhouette = pc_occlusion_style == PC_OCCLUSION_SOFT && pc_occlusion == PC_OCCLUSION_SILHOUETTE;
+            return pc_gameplay_walls == PC_WALLS_CIRCLE || soft_silhouette ? nullptr : "Needs Walls: See-through circle";
+        };
+        auto occluding = [](const Row& r) -> const char* {
+            if (const char* why = need_hw(r))
+                return why;
+            return pc_gameplay_walls == PC_WALLS_CIRCLE || pc_occlusion == PC_OCCLUSION_SILHOUETTE
+                ? nullptr
+                : "Needs Walls: See-through circle, or Silhouettes";
+        };
+        auto dithers = [](const Row& r) -> const char* {
+            if (const char* why = need_hw(r))
+                return why;
+            if (pc_gameplay_walls != PC_WALLS_CIRCLE && pc_occlusion != PC_OCCLUSION_SILHOUETTE)
+                return "Needs Walls: See-through circle, or Silhouettes";
+            return pc_occlusion_style == PC_OCCLUSION_DITHER ? nullptr : "Needs the Dither look";
+        };
+        wo.push_back(fslider("occlusion_visibility", "See-through amount",
+            "How much of a faded wall stays at the circle's middle. Lower: you see more of what it hides.",
+            &pc_occlusion_visibility, 0, 0.9f, 0.05f, "%.2f")
+                         .grey(fades));
+        wo.push_back(fslider("occlusion_radius", "See-through size",
+            "How wide the see-through circle is around Ashley (world units at him; larger enemies get larger ones).",
+            &pc_occlusion_radius, 32, 320, 8, "%.0f")
+                         .grey(shaped));
+        wo.push_back(fslider("occlusion_softness", "See-through softness",
+            "How gradually the circle's edge turns back to solid wall (in the Soft look, also how a silhouette fades "
+            "toward it). Low: a crisp edge; high: a long soft one.",
+            &pc_occlusion_softness, 0.05f, 1, 0.05f, "%.2f")
+                         .grey(shaped));
+        static const char* const looks[] = {"Dither", "Soft"};
+        wo.push_back(choice("occlusion_style", "See-through look",
+            "Dither: a fine screen-door pattern leaves part of the wall out. Soft: real see-through, smooth to the "
+            "circle's edge: what the wall hides blends over it, in the game's own order. The silhouettes' look too.",
+            &pc_occlusion_style, looks, 2)
+                         .grey(occluding));
+        wo.push_back(fslider("occlusion_dither_scale", "Dither size",
+            "How large the dither's dots are (internal pixels). 1 is the finest.", &pc_occlusion_dither_scale, 1, 8, 1,
+            "%.0f px")
+                         .grey(dithers));
+        wo.push_back(fslider("occlusion_dither_density", "Dither density",
+            "How much of the wall the dither leaves out (and of a silhouette it fills), times this.",
+            &pc_occlusion_dither_density, 0, 2, 0.05f, "%.2f")
+                         .grey(dithers));
+        wo.push_back(toggle("occlusion_dither_animate", "Animated dither",
+            "The dither moves every frame instead of staying fixed on the screen.", &pc_occlusion_dither_animate)
+                         .grey(dithers));
+    }
+    // Seeing Ashley through walls (see_player.h): its own page under Gameplay (rood.options/see_player); Vulkan only;
+    // its numbers grey out while it is off.
+    std::vector<Row>& h = homes[HOME_SEE_PLAYER];
+    static const auto need_vulkan = need_vk;
+    static const auto need_hole = [](const Row& r) -> const char* {
+        if (const char* why = need_vulkan(r))
+            return why;
+        return pc_gameplay_walls == PC_WALLS_HOLE || pc_see_player != PC_SEE_PLAYER_OFF ? nullptr
+                                                                                       : "Needs Walls: Hole around Ashley";
+    };
+    static const char* const hole_modes[] = {"Off", "On"};
+    h.push_back(choice("see_player", "With other cameras",
+        "The hole with a camera that asks for it (the third-person camera), whatever Walls is set to. With Walls: "
+        "Hole around Ashley it opens with every camera, the game's own too.",
+        &pc_see_player, hole_modes, 2)
+                    .grey(need_vulkan));
+    h.push_back(fslider("see_player_radius", "Hole size", "How wide the hole is (world units; Ashley is about 150 tall).",
+        &pc_see_player_radius, 20, 300, 5, "%.0f")
+                    .grey(need_hole));
+    h.push_back(fslider("see_player_taper", "Hole taper",
+        "How the hole narrows toward the camera. 0: as wide all the way; 1: the same circle on the screen however near "
+        "what is cut.", &pc_see_player_taper, 0, 1, 0.05f, "%.2f")
+                    .grey(need_hole));
+    h.push_back(fslider("see_player_behind", "Hole only in front",
+        "How far behind a surface Ashley must be for it to be cut, so a wall he walks along or leans on stays.",
+        &pc_see_player_behind, 0, 100, 2, "%.0f")
+                    .grey(need_hole));
+    h.push_back(fslider("see_player_softness", "Hole edge", "How far the hole's edge fades back to the solid surface.",
+        &pc_see_player_softness, 0.05f, 1, 0.05f, "%.2f")
+                    .grey(need_hole));
+    h.push_back(fslider("see_player_opacity", "Hole opacity",
+        "How much of what is cut stays in the middle of the hole. 0 is a clear hole.", &pc_see_player_opacity, 0, 0.9f,
+        0.05f, "%.2f")
+                    .grey(need_hole));
+    static const char* const hole_looks[] = {"Soft", "Dither"};
+    h.push_back(choice("see_player_style", "Hole look",
+        "Soft: what is cut blends smoothly to its edge. Dither: a fine screen-door pattern of it instead.",
+        &pc_see_player_style, hole_looks, 2)
+                    .grey(need_hole));
+    h.push_back(fslider("see_player_height", "Hole height",
+        "Where on Ashley the hole aims, above his feet (100: his chest).", &pc_see_player_height, 0, 200, 5, "%.0f")
+                    .grey(need_hole));
+    h.push_back(fslider("see_player_floor", "Hole floor",
+        "Nothing lower than this above his feet is cut, so the floor stays under him.", &pc_see_player_floor, -50, 150,
+        2, "%.0f")
+                    .grey(need_hole));
+    h.push_back(fslider("see_player_stop", "Hole ends before him",
+        "How far in front of him the hole stops (world units), so what is right at or behind him stays.",
+        &pc_see_player_stop, 0, 200, 5, "%.0f")
+                    .grey(need_hole));
+    static const auto need_hole_dither = [](const Row& r) -> const char* {
+        if (const char* why = need_hole(r))
+            return why;
+        return pc_see_player_style == PC_SEE_PLAYER_DITHER ? nullptr : "Needs the Dither look";
+    };
+    h.push_back(fslider("see_player_dither_scale", "Hole dither size",
+        "How large the dither's dots are (internal pixels). 1 is the finest.", &pc_see_player_dither_scale, 1, 8, 1,
+        "%.0f px")
+                    .grey(need_hole_dither));
+    h.push_back(choice("see_player_dither_noise", "Hole dither pattern",
+        "Ordered: a regular grid of dots. Noise: an even scatter with no grid.", &pc_see_player_dither_noise,
+        see_patterns, 2)
+                    .grey(need_hole_dither));
     p.push_back(toggle("skip_intro", "Skip intro",
-        "Start at the title, without the logos and the opening movie. From the next start.", &pc_skip_intro));
+        "Start at the title, without the logos and the opening movie. From the next start.", &pc_skip_intro)
+                    .nopeek()); // the next start
     p.push_back(toggle("save_states", "Save states",
         "Save and load the whole game at any moment, as an emulator does (keys in Bindings: F5 saves, F9 loads, "
         "F6 and F7 choose the slot). Separate from your memory card saves; a state loads only in the version of "
@@ -1177,6 +1475,11 @@ void json_text(std::string& s, const char* text)
 
 // ---- one catalog row: shown state and changes (builtin or a provider's) ----
 
+// The Option screens' preview (option_peek.h) is every value row's: a choice, toggle or slider changes the game behind
+// the menu, so holding Square shows it. Not offered: actions, bindings and read-outs (nothing to dial in), a risky
+// display change (its "Keep these settings?" needs the menu), and a row that says no_preview.
+static bool previews(int kind) { return kind == PC_UI_SET_CHOICE || kind == PC_UI_SET_TOGGLE || kind == PC_UI_SET_SLIDER; }
+
 // A row's shown state; `previewing`: a drag on it is in progress (pc_ui_settings_preview).
 static void fill(const Row* r, bool previewing, pc_ui_setting_row* out)
 {
@@ -1191,7 +1494,9 @@ static void fill(const Row* r, bool previewing, pc_ui_setting_row* out)
     out->home = r->home;
     out->where = r->where;
     out->confirm = r->confirm;
-    out->preview = r->preview;
+    out->preview = previews(r->kind) && !r->confirm && !r->no_preview;
+    // The Interface page's rows change the HUD and the 2D text: their preview keeps the HUD drawn.
+    out->hud = out->preview && r->home && !std::strcmp(r->home, HOME_IDS[HOME_INTERFACE]);
     if (!row_shown(*r)) // not shown now: its metadata only (its getters may be missing: game options)
         return;
     if (r->swatch) {
@@ -1252,6 +1557,7 @@ static bool fill(Target t, pc_ui_setting_row* out)
     std::memset(out, 0, sizeof *out);
     if (t.ext < 0 || !provider.row(t.ext, out))
         return false;
+    out->preview = out->preview >= 0 && previews(out->kind) && !out->confirm; // (a provider's -1: none)
     out->where = out->where ? out->where : PC_UI_WHERE_ALL;
     out->help = out->help ? out->help : "";
     return true;

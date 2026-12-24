@@ -198,16 +198,15 @@ def run(out, card):
             """The groups a free camera's whole room has: not a black shell, not hidden by the room's own
             flag 0x100 (its event scripts), not the alternate set the room draws without (flag 0x8000 with
             vs_render_drawRoomGeometry's mode bit 0); the camera's hide list (0x1000) and facing cutaway count."""
-            mode = int.from_bytes(g.data("D_800F19C8", 4), "little") & 1
+            mode = int.from_bytes(g.data("vs_field_roomGeometryDrawMode", 4), "little") & 1
             gs = groups()
             shown = [x for x in gs if not x["black"] and not x["flags"] & 0x100 and not (x["flags"] >> 15 & mode)]
             listed = [i for i, x in enumerate(gs) if x["flags"] & 0x1000]
             return len(shown), listed
 
         def whole_room(what):
-            """The render's room list holds every group the room has (room_groups' drawn record is the
-            game's, rewound to the held moment's; the renderer's count of the list's instances is the
-            render's)."""
+            """The render's room list holds every group the room has (room_groups' drawn record is the game's original draw; the renderer's
+            instance count reports the retained redraw)."""
             expected, _ = room_shows()
             stats = g.call("render_stats")
             return check(stats["instances"] == expected,
@@ -278,15 +277,45 @@ def run(out, card):
         check([x["drawn"] for x in after] == [x["drawn"] for x in play],
               "resumed: the game's own culling again (the same groups drawn as before the session)")
 
+        # Catch the start of a real zone transition while the previous room is still displayed.
+        outgoing_groups, _ = room_shows()
+        g.call("room_goto", zone=OUTDOOR[0], room=OUTDOOR[1], hold=True)
+        step = 0
+        for _ in range(16):
+            g.run(1)
+            step = int.from_bytes(g.data("vs_battle_screenTransitionStep", 4), "little")
+            if step:
+                break
+        if check(step in (1, 2), "outgoing room transition began"):
+            transition = digest()
+            rendered("assert(rood.game.pause()) assert(rood.camera.begin()) return true", "transition camera begins")
+            check(photo()["phase"] == "held", "the transition is held at the current vsync")
+            rendered("return rood.camera.orbit(18, 0)", "transition camera moves")
+            check(g.call("render_stats")["instances"] == outgoing_groups, "the camera draws the whole outgoing room")
+            check(digest() == transition, "transition camera leaves the held state intact")
+            rendered("rood.camera.finish() return true", "transition camera finishes")
+            value("rood.game.resume() return true")
+            g.run(6)
+            refusal = value("local ok, why = rood.game.pause() if ok then rood.game.resume() end return why or ''")
+            check(refusal in ("cannot pause now: a room transition without a complete pre-transition presentation",
+                              "cannot pause now: loading (no room)"),
+                  f"entry is refused once the outgoing presentation is unavailable ({refusal})")
+        for _ in range(90):
+            g.run(20)
+            if g.call("room_goto", action="status")["phase"] in (0, 4):
+                break
+        g.run(60)
+
         # ---- outdoors: the sky ----
-        if check(warp(*OUTDOOR), f"warped to zone {OUTDOOR[0]} room {OUTDOOR[1]} (Rue Vermillion)"):
+        st = g.state()
+        if check((st["zone"], st["room"]) == OUTDOOR, f"warped to zone {OUTDOOR[0]} room {OUTDOOR[1]} (Rue Vermillion)"):
             check(value("rood.game.pause()") is True, "held outdoors")
             rendered("rood.ui.hide()", "hidden")
             rendered("assert(rood.camera.begin()) return true", "camera.begin")
             pose = value("return rood.camera.get()")
             t = pose["target"]
             rendered(f"return rood.camera.set {{ position = {{ {t['x']}, {t['y'] - 100}, {t['z']} }}, yaw = 0, "
-                     f"pitch = 88 }}", "from her head, looking up")
+                     f"pitch = 88 }}", "from his head, looking up")
             up = image(shot("sky")).astype(np.int32)
             r, gr, b = up[..., 0], up[..., 1], up[..., 2]
             sky = ((b > 120) & (b > r + 15) & (gr > r)).mean()

@@ -8,32 +8,32 @@
 #include "pc/src/widescreen.h"
 #endif
 
-void func_8009DF3C(int, int);
-int func_800A152C(int, int, int);
-int func_800A17BC(int, int, void*, int*);
-int func_800A1C10(int arg0, int arg1, u_short* arg2, int arg3);
-MATRIX* func_800A1DE8(int, int, MATRIX*);
+void vs_battle_setEnemyCombatPose(int, int);
+int vs_actors_findBoneIndex(int, int, int);
+int vs_actors_readBoneMatrixAndArmature(int, int, void*, int*);
+int vs_actors_computeBoneEndpoint(int arg0, int arg1, u_short* arg2, int arg3);
+MATRIX* vs_actors_resolveBoneMatrix(int, int, MATRIX*);
 void vs_actors_turnActorToAtRate(int, int, int);
 
-extern MATRIX D_800F49B8;
+extern MATRIX vs_actors_boneMatrixScratch;
 
-int func_800A141C(int arg0, int arg1, void* arg2, int arg3);
+int vs_actors_getBoneScreenPosition(int arg0, int arg1, void* arg2, int arg3);
 
-int func_800A152C(int arg0, int arg1, int arg2);
+int vs_actors_findBoneIndex(int arg0, int arg1, int arg2);
 
 int vs_actors_boneTagValue(int arg0, int arg1, int arg2);
 
-int func_800A1720(int arg0, int arg1, int* arg2, int* arg3);
+int vs_actors_readAttachmentMatrix(int arg0, int arg1, int* arg2, int* arg3);
 
-int func_800A17BC(int arg0, int arg1, void* arg2, int* arg3);
+int vs_actors_readBoneMatrixAndArmature(int arg0, int arg1, void* arg2, int* arg3);
 
 int vs_actors_anchorPoint(int arg0, int arg1, SVECTOR* arg2, int arg3);
 
-int func_800A1AF8(int arg0, int arg1, u_short* arg2, int arg3);
+int vs_actors_getBoneEndpointByIndex(int arg0, int arg1, u_short* arg2, int arg3);
 
-int func_800A1B9C(int arg0, int arg1, u_short* arg2, int arg3);
+int vs_actors_getBoneEndpointByLimb(int arg0, int arg1, u_short* arg2, int arg3);
 
-int func_800A1C10(int actorId, int bone, u_short* result, int endpoint);
+int vs_actors_computeBoneEndpoint(int actorId, int bone, u_short* result, int endpoint);
 
 typedef struct {
     char prefix[0x4C];
@@ -46,9 +46,9 @@ typedef struct {
 void vs_actors_transformRootOffset(D_800F4538_t*);
 void vs_core_mathMultiplyMatrixIntoRight(MATRIX*, MATRIX*);
 
-MATRIX* func_800A1DE8(int actorId, int bone, MATRIX* unused);
+MATRIX* vs_actors_resolveBoneMatrix(int actorId, int bone, MATRIX* unused);
 
-SVECTOR* func_800A4A24(int);
+SVECTOR* vs_field_findMovingPlatformById(int);
 int vs_field_actorSupportHeight(int, int);
 void vs_audio_playActorModelSound(vs_actors_ModelInstance*, int);
 void vs_actors_playActorAnimation(int, int, int, int);
@@ -60,7 +60,7 @@ void vs_actors_beginActorJumpToTile(D_800F4538_t* actor, u_char* target, int spe
 
 void vs_actors_playActorTurnAnimation(int arg0, int arg1);
 
-void func_800A2574(int arg0, short arg1);
+void vs_battle_finishEnemyCombatPose(int arg0, short arg1);
 
 int vs_field_sampleActorSupportHeight(SVECTOR*, int, int, int);
 void* vs_field_findCollisionCellAtPosition(SVECTOR*, int);

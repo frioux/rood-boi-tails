@@ -80,7 +80,7 @@ try:
 
     # refusals: no such symbol, member or index, a null pointer, a scalar's member, a write of the wrong size
     for bad in ["no_such_symbol_xyz", "heapA.nothing", "heapA[1]", "randIndex.x", "heapA->prev->next->nothing",
-                "vs_battle_actors[99]", "vs_battle_actors[0]->unk3C"]:
+                "vs_battle_actors[99]", "vs_battle_actors[0]->stats"]:
         try:
             game.field(bad)
             raise AssertionError(f"{bad} should fail")
@@ -97,7 +97,7 @@ try:
     game.pause()
     game.mark()
     game.rewind()
-    masks = [{"path": "randIndex"}, {"path": "vs_scratch.unk0"},
+    masks = [{"path": "randIndex"}, {"path": "vs_scratch.nextPrim"},
              {"path": "vs_render_legacyPrimitiveBuffers[0]", "deref": True, "size": 0x20000}, {"path": "heapA", "size": 8}]
     assert game.digest("record", ticks=10, masks=masks)["error"] == 0
     game.run(2)

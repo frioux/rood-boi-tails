@@ -1,4 +1,5 @@
-/* Native translation of BATTLE/4B16C.s func_800B4B14: the three-ring
+#include "pc/src/fixed_angle.h"
+/* Native translation of BATTLE/4B16C.s vs_render_drawActorGroundShadow: the three-ring
  * Gouraud shadow follows nearby terrain, then enters the original PSX OT. */
 #include "common.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/146C.h"
@@ -8,19 +9,20 @@
 #include <sys/types.h>
 #include <libgte.h>
 #include "gte_value.h"
+#include "photo_actor_pose.h"
 extern int vs_field_sampleActorSupportHeight(SVECTOR*, int, int, int);
-extern MATRIX* RotMatrixYXZ_gte(SVECTOR*, MATRIX*);
+extern MATRIX* vs_core_mathRotationYXZ(SVECTOR*, MATRIX*);
 extern MATRIX* vs_core_mathPremultiplyRotationMatrix(MATRIX*, MATRIX*);
 extern MATRIX* vs_core_mathScaleMatrixColumns(MATRIX*, VECTOR*);
-extern int D_800F49F4; /* the platform contact: its index plus two, 0 for none */
-extern unsigned D_800E9A68[], D_800E9AD4[];
+extern int vs_actors_platformContactId; /* the platform contact: its index plus two, 0 for none */
+extern unsigned vs_render_shadowDiscVertices[], vs_render_shadowDiscFaces[];
 extern void pc_unimplemented(const char*);
 /* Native drop shadows (effect_native.c; absent in unit probes): the kept
- * triangles (index into D_800E9AD4, ordering-table bucket) of this shadow,
+ * triangles (index into vs_render_shadowDiscFaces, ordering-table bucket) of this shadow,
  * at packet `start`; returns the packet pointer past its markers, NULL when it takes none (the triangles are then draw items). */
 extern unsigned* pc_shadow_native(const void* actor, const void* matrix, int light, const unsigned char* faces,
     const unsigned short* buckets, int count, unsigned* start, unsigned* ot, const unsigned* disc,
-    const unsigned* disc_faces) __attribute__((weak));
+    const unsigned* disc_faces, const photo_bone_pose pose[2]) __attribute__((weak));
 extern void pc_shadow_items(const void* start, const void* end) __attribute__((weak));
 /* Drop-shadow mode (lights panel): 0 auto, 1 original, 2 contact only, 3
  * off. Auto: off while the path tracer shadows the baked light around
@@ -42,7 +44,7 @@ static short slope_angle(int a, int b, unsigned radius)
 {
     unsigned aa = a < 0 ? 0u - (unsigned)a : (unsigned)a;
     unsigned ab = b < 0 ? 0u - (unsigned)b : (unsigned)b;
-    int angle = ratan2(aa <= ab ? a : b, radius);
+    int angle = vs_core_mathAtan2Angle(aa <= ab ? a : b, radius);
     return angle >= -640 && angle < 640 ? angle : 0;
 }
 /* photo.h (rood.ui.hide{actors}), dev_state.c: a hidden character casts no drop shadow either. */
@@ -58,7 +60,7 @@ void pc_actor_shadow(D_800F4538_t* actor)
         if (slot >= 0 && (pc_photo_hide_actors & (slot == 0 ? 1 : 2)))
             return;
     }
-    SVECTOR* position = &actor->unk0.position;
+    SVECTOR* position = &actor->instance.position;
     int floor = vs_field_sampleActorSupportHeight(position, 0, 0, 3);
     if (position->vy > floor)
         floor = position->vy;
@@ -71,21 +73,21 @@ void pc_actor_shadow(D_800F4538_t* actor)
     if (mode == 2)
         size = size * 9 / 16; /* contact: a small, faint disc right under the feet */
     SVECTOR slope = { 0 };
-    if (D_800F49F4 > 0)
+    if (vs_actors_platformContactId > 0)
         goto flat;
     int plus = vs_field_sampleActorSupportHeight(position, radius, 0, 3);
-    if (D_800F49F4 > 0)
+    if (vs_actors_platformContactId > 0)
         goto flat;
     int minus = vs_field_sampleActorSupportHeight(position, -radius, 0, 3);
-    if (D_800F49F4 > 0)
+    if (vs_actors_platformContactId > 0)
         goto flat;
     if (plus != minus)
         slope.vz = slope_angle(floor - minus, plus - floor, radius);
     minus = vs_field_sampleActorSupportHeight(position, 0, -radius, 3);
-    if (D_800F49F4 > 0)
+    if (vs_actors_platformContactId > 0)
         goto flat;
     plus = vs_field_sampleActorSupportHeight(position, 0, radius, 3);
-    if (D_800F49F4 > 0)
+    if (vs_actors_platformContactId > 0)
         goto flat;
     if (plus != minus)
         slope.vx = slope_angle(floor - plus, minus - floor, radius);
@@ -95,17 +97,19 @@ flat:
 transform:;
     MATRIX terrain = { 0 }, rotation = { 0 };
     MATRIX* camera = &vs_view.viewMatrix;
-    RotMatrixYXZ_gte(&slope, &terrain);
+    vs_core_mathRotationYXZ(&slope, &terrain);
+    const MATRIX local_terrain = terrain;
     vs_core_mathPremultiplyRotationMatrix(camera, &terrain);
-    SVECTOR angles = *(SVECTOR*)&actor->unk0.rotationX; /* unk24, facing, unk28, unk2A */
-    angles.vy += (short)actor->unk1864.unk8;
-    RotMatrixYXZ_gte(&angles, &rotation);
+    SVECTOR angles = *(SVECTOR*)&actor->instance.rotationX; /* unk24, facing, unk28, unk2A */
+    angles.vy += (short)vs_actors_recordAppearance(actor)->shadowBlend.level;
+    vs_core_mathRotationYXZ(&angles, &rotation);
+    const MATRIX local_rotation = rotation;
     vs_core_mathPremultiplyRotationMatrix(&terrain, &rotation);
-    unsigned scale_x = (unsigned)(int)(short)actor->unk1864.radiusExpandRate >> 1;
-    unsigned scale_z = (unsigned)(int)(short)actor->unk1864.radiusShrinkRate >> 1;
-    VECTOR scale = { (((size * (unsigned short)actor->unk0.scaleY) >> 12) * scale_z) >> 12,
-        *(unsigned*)&actor->unk0.scaleZ, /* unk30 and unk32 */
-        (((size * (unsigned short)actor->unk0.scaleX) >> 12) * scale_x) >> 12, 0 };
+    unsigned scale_x = (unsigned)(int)(short)vs_actors_recordAppearance(actor)->shadowBlend.radiusExpandRate >> 1;
+    unsigned scale_z = (unsigned)(int)(short)vs_actors_recordAppearance(actor)->shadowBlend.radiusShrinkRate >> 1;
+    VECTOR scale = { (((size * (unsigned short)actor->instance.scaleY) >> 12) * scale_z) >> 12,
+        *(unsigned*)&actor->instance.scaleZ, /* unk30 and unk32 */
+        (((size * (unsigned short)actor->instance.scaleX) >> 12) * scale_x) >> 12, 0 };
     vs_core_mathScaleMatrixColumns(&rotation, &scale);
     vs_gte_screen screen = vs_gte_screen_current();
     vs_gte_view camera_view = vs_gte_view_of(camera, screen);
@@ -116,17 +120,17 @@ transform:;
     unsigned* depth = VS_XFORM(vs_xform_shadow_t)->depth;
     for (unsigned i = 0; i < 18; i += 3) {
         for (unsigned j = 0; j < 3; ++j) {
-            SVECTOR vertex = { (short)(D_800E9A68[i + j] & 0xffff), 0, (short)(D_800E9A68[i + j] >> 16), 0 };
+            SVECTOR vertex = { (short)(vs_render_shadowDiscVertices[i + j] & 0xffff), 0, (short)(vs_render_shadowDiscVertices[i + j] >> 16), 0 };
             vs_gte_result r = vs_gte_project(&view, &vertex);
             xy[i + j] = r.sxy;
             depth[i + j] = r.sz;
         }
     }
-    *(unsigned*)&actor->unk6FC.vx = xy[0];
-    *(unsigned*)&actor->unk6FC.vz = depth[0];
-    unsigned rgb = actor->unk1864.unk0;
+    *(unsigned*)&actor->soundPosition.vx = xy[0];
+    *(unsigned*)&actor->soundPosition.vz = depth[0];
+    unsigned rgb = vs_actors_recordAppearance(actor)->shadowBlend.color;
     int light = (((rgb & 255) + ((rgb >> 8) & 255) * 2 + (rgb >> 16)) >> 2) + 64
-              - (signed char)actor->unk6F2 * 4;
+              - (signed char)vs_actors_recordAppearance(actor)->fadeRed * 4;
     if (light < 0)
         light = 0;
     if (light > 255)
@@ -137,8 +141,8 @@ transform:;
         return; /* off: the anchor above is still recorded, as the game uses it */
     unsigned center = (unsigned)light * 0x010101;
     unsigned edge = (unsigned)(light >> 1) * 0x010101;
-    unsigned* packet = vs_scratch.unk0;
-    unsigned* ot = vs_scratch.unk4;
+    unsigned* packet = vs_scratch.nextPrim;
+    unsigned* ot = vs_scratch.depthOt;
     unsigned* start = packet;
     unsigned char kept[24];
     unsigned short kept_bucket[24];
@@ -155,7 +159,7 @@ transform:;
             edge = center;
             center = 0;
         }
-        unsigned face = D_800E9AD4[i], indices[3];
+        unsigned face = vs_render_shadowDiscFaces[i], indices[3];
         unsigned nearest = 65535;
         for (unsigned j = 0; j < 3; ++j) {
             unsigned offset = (face >> (j * 8)) & 255;
@@ -177,9 +181,20 @@ transform:;
     }
     /* The native list takes the kept triangles (no draw items); when it does not, they are items, each a semi-transparent Gouraud
      * triangle in the mode B-F placed in its bucket by a marker. */
-    unsigned* native = pc_shadow_native ? pc_shadow_native(actor, &rotation, base_light, kept, kept_bucket, kept_count, start, ot,
-                                              D_800E9A68, D_800E9AD4)
-                                        : NULL;
+    unsigned* native = NULL;
+    if (pc_shadow_native) {
+        photo_bone_pose pose[2] = {
+            { .translation = {origin.vx, origin.vy, origin.vz},
+                .scale = {{4096, 4096, 4096}, {4096, 4096, 4096}}, .draw_scale = {4096, 4096, 4096},
+                .translation_parent = PHOTO_POSE_VIEW, .rotation_parent = PHOTO_POSE_VIEW },
+            { .scale = {{scale.vx, scale.vy, scale.vz}, {4096, 4096, 4096}}, .draw_scale = {4096, 4096, 4096},
+                .translation_parent = 0, .rotation_parent = 0 },
+        };
+        memcpy(pose[0].rotation, local_terrain.m, sizeof pose[0].rotation);
+        memcpy(pose[1].rotation, local_rotation.m, sizeof pose[1].rotation);
+        native = pc_shadow_native(actor, &rotation, base_light, kept, kept_bucket, kept_count, start, ot,
+            vs_render_shadowDiscVertices, vs_render_shadowDiscFaces, pose);
+    }
     if (native)
         packet = native;
     else {
@@ -200,5 +215,5 @@ transform:;
         if (pc_shadow_items)
             pc_shadow_items(start, packet);
     }
-    vs_scratch.unk0 = packet;
+    vs_scratch.nextPrim = packet;
 }

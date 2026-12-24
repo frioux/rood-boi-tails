@@ -5,7 +5,7 @@
 
 .section .text, "ax"
 
-glabel func_800E4FE0
+glabel vs_battle_aiBeginAiMovementTowardPoint
     lw      $t0, 0x17C($a0)
     addu    $t9, $ra, $zero
     addu    $t8, $a0, $zero
@@ -55,7 +55,7 @@ alabel L800E5030
     addiu   $a1, $zero, 0x0
     addiu   $a1, $zero, 0x0
     addu    $a2, $zero, $zero
-endlabel func_800E4FE0
+endlabel vs_battle_aiBeginAiMovementTowardPoint
 
 glabel vs_battle_aiDispatchAiLocomotionMode
     lbu     $a3, 0x125($a0)
@@ -68,12 +68,12 @@ glabel vs_battle_aiDispatchAiLocomotionMode
     lw      $t0, 0x0($t0)
     addu    $a1, $a2, $zero
     jr      $t0
-    lui     $t1, %hi(D_800F58D4)
-    addiu   $t1, $t1, %lo(D_800F58D4)
+    lui     $t1, %hi(vs_battle_aiSecondPerceptionTarget)
+    addiu   $t1, $t1, %lo(vs_battle_aiSecondPerceptionTarget)
     lw      $a3, 0x0($t1)
     addiu   $v1, $zero, 0x1
-    lui     $a2, %hi(D_800F590C)
-    lw      $a2, %lo(D_800F590C)($a2)
+    lui     $a2, %hi(vs_battle_aiAttributeActorMask)
+    lw      $a2, %lo(vs_battle_aiAttributeActorMask)($a2)
 .L800E50E0:
     addiu   $a3, $a3, 0x1
     andi    $a3, $a3, 0xF
@@ -92,9 +92,9 @@ glabel vs_battle_aiDispatchAiLocomotionMode
     jr      $ra
 endlabel vs_battle_aiDispatchAiLocomotionMode
 
-glabel func_800E511C
-    lui     $a3, %hi(D_800F58B8)
-    lw      $a3, %lo(D_800F58B8)($a3)
+glabel vs_battle_aiRunActorAiUpdateStages
+    lui     $a3, %hi(vs_battle_aiTileFlagMap)
+    lw      $a3, %lo(vs_battle_aiTileFlagMap)($a3)
     addiu   $sp, $sp, -0x30
     sw      $ra, 0x18($sp)
     sw      $s0, 0x10($sp)
@@ -107,15 +107,15 @@ glabel func_800E511C
     ori     $ra, $ra, (0x800E513C & 0xFFFF)
     jr      $t0
     addiu   $s0, $s0, 0x4
-endlabel func_800E511C
+endlabel vs_battle_aiRunActorAiUpdateStages
 
 glabel vs_battle_aiActorNavigationOverrideStatus
     addiu   $a3, $zero, 0x1
 endlabel vs_battle_aiActorNavigationOverrideStatus
 
 glabel vs_battle_aiHasActorNavigationState
-    lui     $a1, %hi(D_800F58B8)
-    lw      $a1, %lo(D_800F58B8)($a1)
+    lui     $a1, %hi(vs_battle_aiTileFlagMap)
+    lw      $a1, %lo(vs_battle_aiTileFlagMap)($a1)
     lui     $a2, %hi(vs_battle_aiActorAiStates)
     addiu   $a2, $a2, %lo(vs_battle_aiActorAiStates)
     sll     $v0, $a0, 2
@@ -301,8 +301,8 @@ glabel vs_battle_aiUpdateActorNavigationOverrides
     sw      $t2, 0x34($s2)
     sw      $t3, 0x4C($s2)
     sw      $t4, 0x50($s2)
-    lui     $t6, %hi(D_800F58B8)
-    lw      $t6, %lo(D_800F58B8)($t6)
+    lui     $t6, %hi(vs_battle_aiTileFlagMap)
+    lw      $t6, %lo(vs_battle_aiTileFlagMap)($t6)
     sll     $t5, $t2, 8
     srl     $t5, $t5, 24
     andi    $t2, $t2, 0xFF

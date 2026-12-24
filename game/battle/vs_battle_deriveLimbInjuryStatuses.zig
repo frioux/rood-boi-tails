@@ -1,6 +1,7 @@
 //! Applies a hit's status effects to the target, decided by the limb HP after the hit (pc/src/game/BATTLE/BATTLE.PRG/146C.c).
 const common = @import("common");
 const psx = common.psx;
+const rules = @import("status_rules.zig");
 const v = @import("views_146C");
 const c = @import("c_146C");
 
@@ -12,10 +13,10 @@ pub fn vs_battle_deriveLimbInjuryStatuses(arg0: ?*v._hitEntity_t) callconv(.c) v
 
     var a2: u16 = undefined;
     var a1: i16 = undefined;
-    const tu34 = psx.getBits(target, "unk34");
-    const tu35 = psx.getBits(target, "unk35");
+    const tu34 = psx.getBits(target, "mobilityLimb0");
+    const tu35 = psx.getBits(target, "mobilityLimb1");
 
-    // unk34/unk35 are 8-bit indices into 6-entry limb arrays: the C does not bound them.
+    // mobilityLimb0/mobilityLimb1 are 8-bit indices into 6-entry limb arrays: the C does not bound them.
     switch (psx.getBits(hit, "hpEffect")) {
         2 => {
             a2 = psx.conv(u16, psx.conv(c_uint, psx.at(&target.limbs, tu34).hp) +%
@@ -82,18 +83,19 @@ pub fn vs_battle_deriveLimbInjuryStatuses(arg0: ?*v._hitEntity_t) callconv(.c) v
                     a2 = psx.conv(u16, target.limbs[li].hp);
                 },
             }
-            const param = v.g.vs_main_statusEffectParams()[v.g.D_800E8200()[li]][0];
+            const injury_status: c_int = @intCast(rules.pc_status_catalog_rules().limb_injury_status[li]);
+            const param = rules.rule(injury_status).subject_mask;
             if ((target.statuses & param) == 0) {
                 const shifted: c_int = @bitCast(@as(c_uint, a2) << 16);
                 const v1: c_int = @intFromBool(0x10000 < shifted);
                 if (v1 == 0) {
-                    _ = c._setApplicableStatuses(@as(c_int, v.g.D_800E8200()[li]), @ptrCast(arg0));
+                    _ = c._setApplicableStatuses(injury_status, @ptrCast(arg0));
                 }
             } else {
                 const shifted: c_int = @bitCast(@as(c_uint, a2) << 16);
                 const v1: c_int = @intFromBool(shifted > 0x10000);
                 if (v1 != 0) {
-                    _ = c._setInflictedStatuses(@as(c_int, v.g.D_800E8200()[li]), @ptrCast(arg0));
+                    _ = c._setInflictedStatuses(injury_status, @ptrCast(arg0));
                 }
             }
         }

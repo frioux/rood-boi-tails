@@ -1,3 +1,4 @@
+#include "pc/src/item_catalog.h"
 #include "16C.h"
 #ifdef ROOD_PC
 #include "pc/src/widescreen.h"
@@ -30,6 +31,41 @@ typedef struct {
 } _itemsText_t;
 
 static char* _itemsText;
+
+#ifdef ROOD_PC
+void* pc_snapshot_inventory_menu_text(void)
+{
+    return &_itemsText;
+}
+
+/* The item category strip of the Items screens (_renderItemCategory: the eight icons, the selected one lit, the L1 / R1 triangles
+ * once it is in) for the workshop screen a plugin draws (rood.game.workshop_screen.category): `category` the lit one
+ * (itemCategory + 1), 0 to slide it out. One call a frame, from MENUC's state 12 (it steps the slide as the Items screens do). */
+static int craftCategoryStep;
+
+/* The strip is out (the screen was left or opens anew): its next slide starts from nothing, never from where it was. */
+void pc_craft_category_reset(void) { craftCategoryStep = 0; }
+
+void pc_craft_category_frame(int category)
+{
+    int step = craftCategoryStep;
+    char* current = &vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory;
+    char kept = *current;
+
+    if (category != 0 && step < 4) {
+        ++step;
+    } else if (category == 0 && step != 0) {
+        --step;
+    }
+    craftCategoryStep = step;
+    if (step == 0)
+        return;
+    if (category != 0)
+        *current = (char)category;
+    _renderItemCategory(step, 0);
+    *current = kept;
+}
+#endif
 static int _selectedItemRow;
 static u_char state;
 static char _menuRowCount;
@@ -113,7 +149,7 @@ static int _getSelectedItemRow(void)
  */
 static void _processEquipSubMenu(int hasSfx)
 {
-    static char D_80109620 = 0;
+    static char vs_menu_inventoryEquipmentChoicesCursorAnimation = 0;
 
     int temp_s0;
     int temp_s4;
@@ -306,7 +342,7 @@ static void _processEquipSubMenu(int hasSfx)
             i -= 0xE;
         }
 
-        D_80109620 = vs_mainMenu_renderCursor(D_80109620, i);
+        vs_menu_inventoryEquipmentChoicesCursorAnimation = vs_mainMenu_renderCursor(vs_menu_inventoryEquipmentChoicesCursorAnimation, i);
         break;
     }
 }
@@ -818,7 +854,7 @@ static int _equipShieldMenu(int initialize)
                     &vs_main_inventory.shields[_equippedItem - 1];
                 shield->isEquipped = 1;
 
-                actor = vs_battle_characterState->unk3C;
+                actor = vs_battle_actorStats(vs_battle_characterState);
                 wepId = shield->base.wepId;
                 material = shield->base.material;
 
@@ -1248,7 +1284,7 @@ int vs_menu3_exec(u_char* state)
         quitToBattle
     };
 
-    static char D_80109649 = 0;
+    static char vs_menu_inventoryRestoreItemCursor = 0;
     static char vs_menu_inventoryCloseDelay;
 
     int category;
@@ -1266,7 +1302,7 @@ int vs_menu3_exec(u_char* state)
         _statusCommandAnimationStep = 0;
         _selectedItemCategoryIconOnTop = 0;
 
-        if (vs_mainMenu_itemNames == NULL) {
+        if (vs_mainMenu_menu12Text == NULL) {
             vs_mainMenu_loadItemText(1);
         }
 
@@ -1281,9 +1317,9 @@ int vs_menu3_exec(u_char* state)
         vs_battle_hudSlideOffset = 0x200000;
 
         _renderAshley(1);
-        _itemNavigation(D_80109649 + 1);
+        _itemNavigation(vs_menu_inventoryRestoreItemCursor + 1);
 
-        D_80109649 = 0;
+        vs_menu_inventoryRestoreItemCursor = 0;
         *state = loadItemNamesWait;
         // Fallthrough
 
@@ -1472,7 +1508,7 @@ int vs_menu3_exec(u_char* state)
         if ((vs_mainMenu_backgroundFadeStep == 0)
             && vs_mainMenu_ensureItemTextUnloaded()) {
 
-            vs_menu_frameworkActionSelection.unk2 = 8;
+            vs_menu_frameworkActionSelection.selectionKind = 8;
             temp_a1_2 = vs_battle_menuState.currentMenu;
             vs_battle_menuState.currentMenu = 4;
             vs_battle_menuState.returnState = temp_a1_2;
@@ -1484,7 +1520,7 @@ int vs_menu3_exec(u_char* state)
         break;
 
     case 13:
-        D_80109649 = 1;
+        vs_menu_inventoryRestoreItemCursor = 1;
         *state = none;
 
         break;
@@ -1504,7 +1540,7 @@ int vs_menu3_exec(u_char* state)
 
     if ((_secondaryTitleAnimationStep != 0) && (_selectedItemCategoryIconOnTop == 0)) {
 
-        int category = (vs_menu_frameworkMenuMemory.unk3A.currentItemCategory - 1) & 7;
+        int category = (vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory - 1) & 7;
 
         vs_battle_menuItem_t* menuitem = vs_battle_setMenuItem(
             31, row + 180, 34, 140, 8, (char*)&_menuText[_menuText[category]]);
@@ -1542,10 +1578,10 @@ int vs_menu3_exec(u_char* state)
 
     if (_statusCommandAnimationStep != 0) {
 #ifdef ROOD_PC
-        int pcSlideFirst = pc_frame_count(); /* the strip slides in from the screen's left edge while `row` is not 0 (PC_ANCHOR_SLIDE) */
+        int pcSlideFirst = pc_frame_count(); /* the strip slides in from the screen's left edge while `row` is not 0 */
         /* PC_CLASSIC (classic_hook.h): the STATUS strip, from its slide and its state. */
         pc_classic_items_status_button pcStatus = { row, _statusCommandState };
-        PC_CLASSIC(PC_CLASSIC_SITE_ITEMS_STATUS_BUTTON, &pcStatus, 0, 0, {
+        PC_CLASSIC_LAYER(PC_CLASSIC_SITE_ITEMS_STATUS_BUTTON, &pcStatus, 0, 0, PC_LAYER_MENU_LEFT, {
 #endif
         vs_mainmenu_renderButtonBackground(16 - row, 38, 88, 10);
         vs_mainmenu_renderButton(buttonIdSquare, 8 - row, 36, NULL);
@@ -1554,7 +1590,7 @@ int vs_menu3_exec(u_char* state)
 #ifdef ROOD_PC
         });
         if (row != 0)
-            pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+            pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #endif
     }
 

@@ -9,7 +9,7 @@ or ROOD_RENDERER=vulkan). Comparisons use the same recorded frame drawn
 twice (RPC ui_upscale redraw), once with ui_text original and once with
 ui_text font, so nothing moves between the two images. Checks:
 
-- default: ui_text original, and while it is off nothing goes through the
+- default: ui_text font; with ui_text original set, nothing goes through the
   2D atlas (no lookups, no font regions): the original drawing path;
 - the opening's first talk bubble (dialogue), and with a card (a copy of
   it) the save room's HUD (digits, RISK ZERO) and the in-game menu (menu
@@ -26,8 +26,11 @@ ui_text font, so nothing moves between the two images. Checks:
   lines reports each laid-out glyph's ink row by row): only the lines
   change, neighbours' ink never comes within a quarter pixel on any row, the
   nearest approach between letters of a word deviates at most
-  SPACING_SPREAD, each line starts where the game's does (0.75 px) and never
-  runs past its end (1.5 px), descenders reach below the baseline drawn whole
+  SPACING_SPREAD, each string keeps the game's alignment on its own new width
+  (left strings start where the game's does, centred ones stay centred on its
+  centre, right-aligned ones end where its end: 0.75 px) and no ink is outside
+  its box (the window or bar drawn under it, else the room around the game's
+  ink; the string's width is the font's own, not the game's), descenders reach below the baseline drawn whole
   and deeper than in the cells; bubbles both left (ui_text_bubble_align left)
   and centred on the game's line (centre); a bubble typing out, each way,
   shows each glyph, frame
@@ -42,6 +45,9 @@ ui_text font, so nothing moves between the two images. Checks:
   other stay close (at most WORD_GAP) and each space it left stays a space
   (at least WORD_GAP), with the line checks above (descenders whole both
   ways: glyph by glyph no longer cuts them at the cell);
+- the title's Load list drawn by the shipped classic claim (the rood.classic file menu, as the game ships it: the title's own
+  printer is held back, the claim reports each character it draws): every glyph a string's, words whole, even letter spacing,
+  alignment and boxes as above (run_title_claim);
 - small-capital words (ui_text_info_words: the equip screen's WEAPON ...
   ACCESSORY, its weapon list's HUMAN ... EVIL, ATTACK/STR, ORG/EQP; RPC
   ui_text lines' words): in both layouts each word's letter gaps are the
@@ -61,8 +67,8 @@ ui_text font, so nothing moves between the two images. Checks:
   at 1x); 16:9 likewise; ui_text original holds nothing back and presents
   the same picture either way (frame-exact); in the save room with frame
   interpolation the HUD's held-back numbers present the same on every image;
-- emote bubbles over actors (BATTLE.PRG func_80095C18, pc/src/ui_emotes.c;
-  every kind forced on the opening's actors: D_800F2260, vs_battle_actorMarkersHidden): with
+- emote bubbles over actors (BATTLE.PRG vs_battle_drawActorMarker, pc/src/ui_emotes.c;
+  every kind forced on the opening's actors: vs_battle_actorMarkers, vs_battle_actorMarkersHidden): with
   ui_text font and ui_bubbles vector the same recorded frame changes only
   inside the regions the 2D path drew from shapes and fonts, the balloons,
   dots and marks are drawn again (RPC ui_bubbles emotes), and with both
@@ -247,6 +253,54 @@ DESCENT_ROWS = 6  # ui_text.c: rows below the 12-pixel cell a glyph may reach
 SPACING_SPREAD = 0.75  # PS1 pixels: the standard deviation of the gaps between letters of a word
 
 
+def check_layout(lines, what):
+    """The typography of laid-out lines (RPC ui_text lines): letters never touch, the gaps between a word's letters are even, each
+    string keeps the alignment the layout read off the game's placement and stays inside its box."""
+    # Neighbours' ink never meets (row by row: slanted letters may share columns), and the gaps
+    # between the letters of a word are even.
+    overlaps, gaps, starts, ends, widths, aligns = [], [], [], [], [], {}
+    for ln, gs in segments(lines):
+        k = ln["k"]
+        for p, q in zip(gs, gs[1:]):
+            left = {round(r[0] * 4): r[2] for r in p["rows"]}
+            shared = [r[1] - left[round(r[0] * 4)] for r in q["rows"] if round(r[0] * 4) in left]
+            if shared:
+                overlaps.append(min(shared) / k)
+            spaced = (q["x"] - p["x"]) / k - p["advance"] >= 2.5
+            if not spaced and shared:  # the nearest approach of a letter to the next
+                gaps.append(min(shared) / k)
+        l0, l1, o0, o1 = drawn_ink(gs[0])[0], drawn_ink(gs[-1])[1], gs[0]["ink"][0], gs[-1]["ink"][2]
+        # the alignment the layout read off the game's placement (ui_text.c fit_string) holds on the string's own new width
+        align, (room0, room1), box = gs[0]["align"], gs[0]["room"], gs[0]["box"]
+        if align == "centre":
+            starts.append(abs((l0 + l1) - (o0 + o1)) / 2 / k)
+        elif align == "right":
+            starts.append(abs(l1 - o1) / k)
+        else:
+            starts.append(abs(l0 - o0) / k)
+        aligns[align] = aligns.get(align, 0) + 1
+        # ... and no ink outside the string's box (the window or bar drawn under it, else the room around the game's ink)
+        past = max(room0 - l0, l1 - room1)
+        if box[2] > box[0]:
+            past = max(past, box[0] - l0, l1 - box[2])
+        ends.append(past / k)
+        widths.append(((l1 - l0) - (o1 - o0)) / k)
+    check(not overlaps or min(overlaps) >= 0.25,
+          f"{what}: letters never touch ({len(overlaps)} neighbours, narrowest gap "
+          f"{min(overlaps, default=0):.2f} PS1 pixels)")
+    if len(gaps) >= 4:
+        spread = float(np.std(gaps))
+        check(spread <= SPACING_SPREAD,
+              f"{what}: even spacing between letters (nearest approach {np.mean(gaps):.2f} PS1 pixels, "
+              f"deviation {spread:.2f}, at most {SPACING_SPREAD})")
+    check(max(starts) <= 0.75,
+          f"{what}: {len(starts)} lines keep the game's alignment (left starts, centred centres, right ends where its "
+          f"did; within {max(starts):.2f} PS1 pixels; {aligns})")
+    check(max(ends) <= 0.05,
+          f"{what}: no ink outside its string's box ({len(ends)} strings; furthest {max(ends):.2f} PS1 pixels past; "
+          f"widths {min(widths):+.1f}..{max(widths):+.1f} against the game's)")
+
+
 def compare_lines(game, work, name, shots, label, polarity, align="left"):
     """ui_text_layout line on one recorded frame, drawn original, glyph by
     glyph and as lines (the frame holds both kinds of quads): what the lines
@@ -255,7 +309,8 @@ def compare_lines(game, work, name, shots, label, polarity, align="left"):
     the game's does and never runs past its end."""
     game.call("graphics", ui_text="font", ui_text_layout="line", ui_text_bubble_align=align)
     game.run(6)
-    lines = [line for line in lines_report(game, work) if line["style"] in ("dialogue", "menu")]
+    everything = lines_report(game, work)
+    lines = [line for line in everything if line["style"] in ("dialogue", "menu")]
     if not check(bool(lines), f"{label} {name}: lines laid out ({len(lines)})"):
         return
 
@@ -299,38 +354,7 @@ def compare_lines(game, work, name, shots, label, polarity, align="left"):
     big = np.repeat(np.repeat(allowed, scale, axis=0), scale, axis=1)
     outside = int((np.any(b != c, axis=2) & ~big).sum())
     check(outside == 0, f"{label} {name}: nothing but the lines changes from glyph by glyph ({outside} pixels)")
-    # Neighbours' ink never meets (row by row: slanted letters may share columns), and the gaps
-    # between the letters of a word are even.
-    overlaps, gaps, starts, ends = [], [], [], []
-    for ln, gs in segments(lines):
-        k = ln["k"]
-        for p, q in zip(gs, gs[1:]):
-            left = {round(r[0] * 4): r[2] for r in p["rows"]}
-            shared = [r[1] - left[round(r[0] * 4)] for r in q["rows"] if round(r[0] * 4) in left]
-            if shared:
-                overlaps.append(min(shared) / k)
-            spaced = (q["x"] - p["x"]) / k - p["advance"] >= 2.5
-            if not spaced and shared:  # the nearest approach of a letter to the next
-                gaps.append(min(shared) / k)
-        l0, l1, o0, o1 = drawn_ink(gs[0])[0], drawn_ink(gs[-1])[1], gs[0]["ink"][0], gs[-1]["ink"][2]
-        if ln["style"] == "dialogue" and align == "centre":  # centred on the original's extent
-            starts.append(abs((l0 + l1) - (o0 + o1)) / 2 / k)
-            ends.append(max(o0 - l0, l1 - o1) / k)
-        else:
-            starts.append(abs(l0 - o0) / k)
-            ends.append((l1 - o1) / k)
-    check(not overlaps or min(overlaps) >= 0.25,
-          f"{label} {name}: letters never touch ({len(overlaps)} neighbours, narrowest gap "
-          f"{min(overlaps, default=0):.2f} PS1 pixels)")
-    if len(gaps) >= 4:
-        spread = float(np.std(gaps))
-        check(spread <= SPACING_SPREAD,
-              f"{label} {name}: even spacing between letters (nearest approach {np.mean(gaps):.2f} PS1 pixels, "
-              f"deviation {spread:.2f}, at most {SPACING_SPREAD})")
-    where = "are centred on the game's" if align == "centre" and label == "dialogue" else "start where the game's do"
-    check(max(starts) <= 0.75 and max(ends) <= 1.5,
-          f"{label} {name}: {len(starts)} lines {where} (within {max(starts):.2f} PS1 pixels) "
-          f"and never run past their ends (at most {max(ends):.2f} past; at most {-min(ends):.1f} shorter)")
+    check_layout(lines, f"{label} {name}")
     # Descenders below the baseline, drawn whole, as lines and glyph by glyph (no longer cut at the cell).
     ia, ib, ic = ink(a, polarity), ink(b, polarity), ink(c, polarity)
     found = deeper = whole = 0
@@ -375,13 +399,8 @@ LETTER_GAP = 2.25  # PS1 pixels: letters and digits of a word at most this far a
 WORD_GAP = 2.5  # and words at least this far
 
 
-def check_words(lines, label):
-    """Words stay whole: on each line (by x), letters and digits the game set
-    without a space between them (their gap after the printer's advance
-    under half a space) keep their ink within LETTER_GAP of each other (on
-    the rows they share, or between their ink boxes: an F's arm over an a;
-    punctuation, ' / : ., may stand further off); neighbours with a space at
-    least WORD_GAP apart on every row they share."""
+def word_gaps(lines):
+    """(widest gap inside a word, narrowest gap at a space, neighbour pairs) of laid-out lines (RPC ui_text lines): see check_words."""
     worst_word, worst_space, pairs = 0.0, 1e9, 0
     for ln in lines:
         k = ln["k"]
@@ -401,6 +420,17 @@ def check_words(lines, label):
                     worst_word = max(worst_word, min(gap, boxes))
             else:
                 worst_space = min(worst_space, gap)
+    return worst_word, worst_space, pairs
+
+
+def check_words(lines, label):
+    """Words stay whole: on each line (by x), letters and digits the game set
+    without a space between them (their gap after the printer's advance
+    under half a space) keep their ink within LETTER_GAP of each other (on
+    the rows they share, or between their ink boxes: an F's arm over an a;
+    punctuation, ' / : ., may stand further off); neighbours with a space at
+    least WORD_GAP apart on every row they share."""
+    worst_word, worst_space, pairs = word_gaps(lines)
     check(pairs > 0 and worst_word <= LETTER_GAP and (worst_space == 1e9 or worst_space >= WORD_GAP),
           f"{label}: words stay whole ({pairs} neighbours; widest gap in a word {worst_word:.2f}, narrowest space "
           f"{worst_space if worst_space < 1e9 else 0:.2f} PS1 pixels)")
@@ -412,7 +442,7 @@ SCREENS = [
     ("status", [("triangle", 90), ("pick", "STATUS", 120)]),
     ("equip", [("triangle", 90), ("pick", "ITEMS", 90), ("pick", "EQUIP", 120)]),
     ("equip-weapons", [("circle", 120)]),  # (continues the equip screen: the weapon list, CLASS/AFFINITY/TYPE)
-    ("load", [("triangle", 90), ("pick", "DATA", 90), ("pick", "LOAD", 150), ("pick", "MEMORYCARDslot1", 150)]),
+    ("load", [("triangle", 90), ("pick", "DATA", 90), ("pick", "LOAD", 150)]),  # (the list of saves comes straight up)
     ("manual", [("triangle", 90), ("pick", "QUICKMANUAL", 150)]),
     ("manual-page", [("pick", "BASICCONTROLS", 150)]),  # (continues the quick manual)
     ("workshop", ["warp", ("triangle", 90), ("pick", "ITEMS", 90), ("pick", "SETUP", 120)]),
@@ -426,6 +456,7 @@ def pick(game, work, row, settle):
     row reading `row` (RPC ui_text lines: each line's text and place), then
     Circle."""
     for _ in range(16):
+
         game.call("graphics", ui_text="font", ui_text_layout="line")
         game.run(2)
         lines = [ln for ln in lines_report(game, work) if ln["style"] == "menu" and ln["glyphs"]]
@@ -444,7 +475,9 @@ def pick(game, work, row, settle):
         near = np.zeros(hand.shape, bool)
         for buffer in (0, 320):
             near[:, max(int((buffer + x0 - 16) * scale), 0):int((buffer + x0) * scale)] = True
-        ys = np.where(hand & near)[0]
+        rows_of_area = np.zeros(hand.shape, bool)  # (the rest of the picture is VRAM's other pages)
+        rows_of_area[int(info["area"][1] * scale):int((info["area"][1] + info["area"][3]) * scale)] = True
+        ys = np.where(hand & near & rows_of_area)[0]
         if not len(ys):
             game.run(10)  # (no hand yet: the menu still sliding in)
             continue
@@ -473,6 +506,24 @@ def check_printers(game, work, name, shots):
           f"{name}: every glyph belongs to a printer's string ({report['unexplained']} unexplained; '{text[:120]}')")
     check_words(lines, name)
     compare_lines(game, work, name, shots, "menu", "bright", "left")
+    check_legacy_bound(game, work, name)
+
+
+def check_legacy_bound(game, work, name):
+    """ui_text_line_slack 1 (the old bound, a data setting): every string's ink ends at most that far (and a little: 1.5) after the game's,
+    each left-aligned; back at the default (-1) the strings are free of it again (the font's own widths)."""
+    try:
+        game.call("ui_text", line_slack=1.0)
+        game.run(6)
+        lines = [line for line in lines_report(game, work) if line["style"] in ("dialogue", "menu")]
+        past = [(drawn_ink(gs[-1])[1] - gs[-1]["ink"][2]) / ln["k"] for ln, gs in segments(lines)]
+        aligns = {gs[0]["align"] for _, gs in segments(lines)}
+        check(bool(past) and max(past) <= 1.5 and aligns <= {"left"},
+              f"{name}: ui_text_line_slack 1 keeps the old bound ({len(past)} strings end at most {max(past, default=0):.2f} PS1 pixels "
+              f"past the game's; alignments {sorted(aligns)})")
+    finally:
+        game.call("ui_text", line_slack=-1.0)
+        game.run(6)
 
 
 # (The other lanes compare how text is drawn INTO the target, mask against mask: they run with the overlay off, which a window that
@@ -514,8 +565,7 @@ def run_overlay(work, card, shots):
     try:
         game.call("graphics", interpolate=False, aa="off")
         game.press("start", vsyncs=4, settle=60)
-        game.press("circle", vsyncs=4, settle=120)
-        game.press("circle", vsyncs=4, settle=150)  # Continue > MEMORY CARD slot 1: its files
+        game.press("circle", vsyncs=4, settle=150)  # Continue: the list of saves
         check(game.call("graphics")["ui_text_overlay"] == "auto", "overlay: default ui_text_overlay auto")
         # Original: nothing held back, the same picture either way.
         game.call("graphics", ui_text="original", ui_text_overlay="auto")
@@ -630,13 +680,13 @@ def run_screens(work, card, shots):
         game.call("graphics", interpolate=False, aa="off", ui_text_overlay="off")
         game.call("ui_text", forget_signs=True)  # (only this screen's)
         game.press("start", vsyncs=4, settle=60)
-        game.press("circle", vsyncs=4, settle=120)
-        game.press("circle", vsyncs=4, settle=150)  # Continue > MEMORY CARD slot 1: its files
+        game.press("circle", vsyncs=4, settle=150)  # Continue: the list of saves
         check_printers(game, work, "title-load", shots)
         check_signs(game, "title-load")
     finally:
         game.close()
     log_clean(game, "title")
+    run_title_claim(work, card)
     game = None
     for name, steps in SCREENS:
         if not name.startswith(("manual-", "equip-")):  # (a page continues the screen before)
@@ -667,6 +717,40 @@ def run_screens(work, card, shots):
     if game:
         game.close()
         log_clean(game, "screens")
+
+
+def run_title_claim(work, card):
+    """The title's Load list as the game ships it: drawn by the classic claim (the rood.classic plugin's file menu, at display rate), not
+    by the title's own printer. Every glyph still belongs to a string (the claim reports each character it draws as a printer does:
+    the title overlay holds no advance table of BATTLE's, the strings come from the reports alone), the words stay whole, and the
+    letters of each word are evenly spaced, never touching, each string inside its bar (the saves' names, Game loaded., Empty)."""
+    copy = work / "card.mcd"
+    shutil.copyfile(card, copy)
+    plugins = work / "plugins"
+    plugins.mkdir(exist_ok=True)
+    game = launch(work, copy, "title-claim", checkpoint="title",
+                  extra={"ROOD_PLUGINS_SHIPPED": str(ROOT / "pc/plugins"), "ROOD_PLUGINS": str(plugins)})
+    try:
+        game.call("graphics", interpolate=False, aa="off", ui_text_overlay="off")
+        game.call("ui_text", forget_signs=True)
+        game.press("start", vsyncs=4, settle=60)
+        game.press("circle", vsyncs=4, settle=150)  # Continue: the list of saves
+        game.call("graphics", ui_text="font", ui_text_layout="line")
+        game.run(6)
+        path = work / "lines.json"
+        game.call("ui_text", lines=str(path))
+        report = json.loads(path.read_text())
+        path.unlink()
+        lines = [line for line in report["lines"] if line["style"] in ("dialogue", "menu")]
+        text = " / ".join("".join(chr(g["c"]) for g in sorted(line["glyphs"], key=lambda g: g["x"])) for line in lines)
+        check("Blackmarket" in text.replace(" ", ""), f"title load (claim): the file list is drawn ('{text[:100]}')")
+        check(bool(lines) and report["unexplained"] == 0,
+              f"title load (claim): every glyph belongs to a string ({report['unexplained']} unexplained)")
+        check_words(lines, "title load (claim)")
+        check_layout(lines, "title load (claim)")
+    finally:
+        game.close()
+    log_clean(game, "title-claim")
 
 
 def check_reveal(game, work, frames=90, align="centre"):
@@ -917,6 +1001,24 @@ def check_label_render(game, work):
     check(5.5 <= height <= 8.0, f"label HP: lettering {height:.1f} PS1 pixels tall (the original's 7)")
 
 
+def check_material_render(game, work):
+    """The item lists' material letters (7 x 7: W L B I H S D at (216 + 8 column, 200 + 8 row), the info
+    style): each drawn from the font with its lettering whole, inside the box's outline (top and bottom
+    included: it was once fitted to the 7 rows of the original's ink and cut there)."""
+    factor = 8
+    for i, letter in enumerate("WLBIHSD"):
+        u, v = 216 + i // 3 * 8, 200 + i % 3 * 8
+        texels = render(game, work, (UI_PAGE, (223 << 6) | (912 >> 4), u, v, u + 6, v + 6), factor)
+        if not check(texels is not None, f"material {letter}: drawn from the font"):
+            continue
+        ys, xs = np.where(bright(texels))
+        edge = factor // 2
+        check(len(ys) > 0 and ys.min() >= edge and ys.max() < texels.shape[0] - edge
+              and xs.min() >= edge and xs.max() < texels.shape[1] - edge,
+              f"material {letter}: the lettering stays inside the box's outline "
+              f"(rows {ys.min() / factor:.2f}..{(ys.max() + 1) / factor:.2f} of 7)")
+
+
 BATTLE_PAGE = 0x17  # the battle page (448, 256), 4-bit
 CLUT_CROSS = (220 << 6) | (976 >> 4)  # the L2 shortcut cross's labels and dots
 CROSS_WORDS = {"ITEMS", "DEFENSE", "CHAIN"}  # Break Arts may be locked on the card's save
@@ -986,7 +1088,7 @@ def run_emotes(work, shots):
         game.store_data("vs_battle_actorMarkersHidden", bytes(2))  # (the scene keeps them off)
         before = game.call("ui_bubbles")["emotes"]
         for kind in range(1, 8):
-            game.store_data("D_800F2260", bytes([0] + [kind] * 15))
+            game.store_data("vs_battle_actorMarkers", bytes([0] + [kind] * 15))
             game.call("graphics", ui_text="original", ui_bubbles="original")
             game.run(4)
             plain, info = redraw(game, work, "original", f"emote-{kind}-plain")
@@ -1013,7 +1115,7 @@ def run_emotes(work, shots):
             if shots:
                 Image.fromarray(np.concatenate([again[crop], drawn[crop]], axis=1)).save(shots / f"emote-{kind}.png")
             del plain
-        game.store_data("D_800F2260", bytes(16))
+        game.store_data("vs_battle_actorMarkers", bytes(16))
         after = game.call("ui_bubbles")["emotes"]
         check(after["balloons"] > before["balloons"] and after["dots"] > before["dots"]
               and after["marks"] > before["marks"], f"emotes: balloons, dots and marks drawn again ({after})")
@@ -1024,10 +1126,11 @@ def run_emotes(work, shots):
 
 def run_bubble(work, shots):
     """New Game: the opening's first talk bubble."""
+    (work / "settings.cfg").write_text("ui_text original\n")  # the default is font: the original path is checked from a start with it
     game = launch(work, None, "bubble", checkpoint="first_bubble")  # New Game, Circle, 2200 vsyncs
     try:
         g = game.call("graphics")
-        check(g.get("ui_text") == "original", f"bubble: default ui_text original ({g.get('ui_text')})")
+        check(g.get("ui_text") == "original", f"bubble: ui_text original from the settings file ({g.get('ui_text')})")
         check(g.get("ui_text_layout") == "line", f"bubble: default ui_text_layout line ({g.get('ui_text_layout')})")
         check(g.get("ui_text_bubble_align") == "centre",
               f"bubble: default ui_text_bubble_align centre ({g.get('ui_text_bubble_align')})")
@@ -1058,6 +1161,7 @@ def run_save(work, card, shots):
     """The save room: HUD, then the in-game menu."""
     copy = work / "card.mcd"
     shutil.copyfile(card, copy)
+    (work / "settings.cfg").write_text("ui_text original\n")  # the default is font: the original path is checked from a start with it
     game = launch(work, copy, "save", checkpoint="save_room")
     settings = work / "settings.cfg"
     try:
@@ -1073,6 +1177,7 @@ def run_save(work, card, shots):
             check_digit_shapes(game, work)
             check_label_render(game, work)
             check_colon_render(game, work)
+            check_material_render(game, work)
             check_cross(game, work, shots)
             game.press("triangle", vsyncs=3, settle=60)
             game.press("circle", vsyncs=3, settle=60)
@@ -1089,14 +1194,25 @@ def run_save(work, card, shots):
         after = game.call("ui_text", style="menu", stretch=before + 0.1)["styles"][1]["stretch"]
         check(abs(after - before - 0.1) < 1e-6, f"save: ui_text style override ({before} -> {after})")
         game.call("ui_text", style="menu", stretch=before)
-        # Settings persist (only the option; the style is back to its default).
-        game.call("graphics", ui_text="font")
+        # Every limit of the line layout is a setting: shown (RPC ui_text), settable, saved where it differs, with these defaults.
+        limits = {"line_slack": -1.0, "min_gap": 0.5, "box_margin": 1.0, "unboxed_room": 4.0, "align_tolerance": 1.5, "align_edge": 8.0}
+        shown = game.call("ui_text")["tunables"]
+        check(all(abs(shown.get(k, 99) - v) < 1e-6 for k, v in limits.items()), f"save: the line layout's limits and their defaults {limits} ({ {k: shown.get(k) for k in limits} })")
+        game.call("ui_text", **{k: v + 1.0 for k, v in limits.items()})
         game.call("settings", action="save")
         text = settings.read_text()
-        check("ui_text font" in text and "ui_text_menu_stretch" not in text, "save: ui_text saved")
-        game.call("graphics", ui_text="original")
+        check(all(f"ui_text_{k} {v + 1.0:g}" in text for k, v in limits.items()), "save: the line layout's limits saved where they differ")
+        game.call("ui_text", **limits)
+        game.call("settings", action="save")
+        check(not any(f"ui_text_{k} " in settings.read_text() for k in limits), "save: ... and not saved at their defaults")
+        # Settings persist (only the option; the style is back to its default).
+        game.call("graphics", ui_text="original")  # (font is the default: only the other value is written)
+        game.call("settings", action="save")
+        text = settings.read_text()
+        check("ui_text original" in text and "ui_text_menu_stretch" not in text, "save: ui_text saved")
+        game.call("graphics", ui_text="font")
         game.call("settings", action="load")
-        check(game.call("graphics")["ui_text"] == "font", "save: ui_text loads back")
+        check(game.call("graphics")["ui_text"] == "original", "save: ui_text loads back")
         game.call("graphics", ui_text_layout="glyph")
         game.call("settings", action="save")
         check("ui_text_layout glyph" in settings.read_text(), "save: ui_text_layout saved")
@@ -1122,9 +1238,9 @@ def run_save(work, card, shots):
 
 PTR = 8 if os.environ.get("ROOD_ARCH") == "64" else 4  # host pointers (the label pool)
 LABEL_SIZE = 24  # D_800F1BAC_t
-# Battle popups' regions as the game draws them (BATTLE.PRG): the status changes' words (func_80095258,
+# Battle popups' regions as the game draws them (BATTLE.PRG): the status changes' words (vs_battle_drawActorStatusLabel,
 # vs_battle_labelCaptionRects: x, y, w; 12 rows, battle page, CLUT (976, 220)), a stat change's word, sign and digits
-# (vs_battle_drawValueLabelCaption, func_80094B0C), the equipment class words and small digits (func_8009695C).
+# (vs_battle_drawValueLabelCaption, vs_battle_drawActorValueLabel), the equipment class words and small digits (vs_battle_drawEquipmentStatChange).
 POPUP_WORDS = [(0, 64, 24), (24, 64, 20), (44, 64, 24), (224, 64, 16), (212, 76, 32), (68, 64, 40), (108, 64, 30),
                (138, 64, 50), (188, 64, 36), (0, 76, 52), (52, 76, 30), (144, 88, 58), (120, 76, 60), (180, 76, 30),
                (104, 88, 32), (0, 88, 16), (20, 88, 20), (40, 88, 30), (72, 88, 32), (102, 76, 16), (220, 100, 18),
@@ -1184,11 +1300,25 @@ class Popups:
         self.g = game
         self.pool = "vs_battle_floatingLabels[0]"
 
+    def set(self, *records):
+        self.g.store_data(self.pool, b"".join(records))
+        self.g.store_data("vs_battle_floatingLabelCount", struct.pack("<h", len(records)))
+
     def show(self, *records, vsyncs=3):
         for _ in range(vsyncs):  # (each vsync: the records as written, drawn in the next frame)
-            self.g.store_data(self.pool, b"".join(records))
-            self.g.store_data("vs_battle_floatingLabelCount", struct.pack("<h", len(records)))
+            self.set(*records)
             self.g.run(1)
+
+    def show_in_both_buffers(self, *records):
+        target = self.g.status()["battle_frame"] + 2
+
+        def drawn():
+            if self.g.status()["battle_frame"] >= target:
+                return True
+            self.set(*records)
+            return False
+
+        self.g.until(drawn, step=1, guard=60, what="both game buffers redrawn")
 
     def clear(self):
         self.g.store("vs_battle_floatingLabelCount", 0)
@@ -1263,7 +1393,10 @@ def check_status_words(game, work, settings, shots):
     st = reloaded_style(game)
     check(abs(st["size"] - 1.5) < 1e-6 and abs(st["tracking"] - 0.12) < 1e-6,
           f"settings: the status style takes the settings file's values without a restart ({st})")
-    pop.show(slow, chains)
+    # Layout is reported when the back buffer is drawn. Wait for the next
+    # game frame as well so the presented picture uses the edited drawing.
+    pop.show_in_both_buffers(slow, chains)
+    game.wait_presents()
     bigger = status_words(game)
     big = np.asarray(Image.open(game.present_screenshot(work / "status-big.png")).convert("RGB")).astype(int)
     if check("SLOW!" in bigger, "settings: SLOW! set again"):

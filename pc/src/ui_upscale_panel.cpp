@@ -86,7 +86,7 @@ void hud_typography()
         snprintf(key, sizeof key, "ui_text_%s_outline", st.name);
         pc_ui_text_setting(key, outline ? "1" : "0");
     }
-    float word = pc_ui_text_word_space, margin = pc_ui_text_edge_margin, popup = pc_ui_text_scale();
+    float word = pc_ui_text_word_space, margin = pc_ui_text_edge_margin, popup = pc_ui_text_scale_stored();
     if (ImGui::SliderFloat("Word space", &word, 0.5f, 3.0f, "%.2f"))
         set("ui_text_word_space", word);
     if (ImGui::IsItemHovered())
@@ -106,6 +106,59 @@ void hud_typography()
         set("ui_text_popup_scale", popup);
     if (ImGui::IsItemHovered())
         ImGui::SetTooltip("ui_text_popup_scale: battle number popups (damage, heal, a stat change) x this");
+    float gap = pc_ui_text_word_gap;
+    if (ImGui::SliderFloat("Word gap", &gap, 0.0f, 6.0f, "%.2f px"))
+        set("ui_text_word_gap", gap);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_word_gap: PS1 pixels of blank ink a space the game left keeps at least (line layout):\n"
+                          "the font's capitals run wider than the game's, and a long word used to eat the space after it");
+    float darken = pc_ui_text_stem_darkening, full = pc_ui_text_darken_full, none = pc_ui_text_darken_none;
+    if (ImGui::SliderFloat("Stem darkening", &darken, 0.0f, 1.5f, darken <= 0.0f ? "off" : "%.2f px"))
+        set("ui_text_stem_darkening", darken);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_stem_darkening: output pixels small lettering's strokes grow by (half each side), so thin\n"
+                          "strokes on few pixels read as ink and not as grey; 0: off");
+    if (ImGui::SliderFloat("Darken fully at", &full, 1.0f, 256.0f, "%.0f px/em"))
+        set("ui_text_darken_full", full);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_darken_full: at this many output pixels per em and below, the whole stem darkening");
+    if (ImGui::SliderFloat("No darkening from", &none, 1.0f, 256.0f, "%.0f px/em"))
+        set("ui_text_darken_none", none);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_darken_none: from this many output pixels per em up, none (linear between):\n"
+                          "large text keeps the font's own weight");
+    float line_slack = pc_ui_text_line_slack;
+    if (ImGui::SliderFloat("Line slack", &line_slack, -1.0f, 8.0f, line_slack < 0.0f ? "off (box)" : "%.2f px"))
+        set("ui_text_line_slack", line_slack);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_line_slack: off (below 0): a string may end anywhere inside its own box and is condensed\n"
+                          "only where it would leave it. 0 and up: the old bound, letters end at most this many PS1 pixels\n"
+                          "after the game's");
+    float min_gap = pc_ui_text_min_gap, box_margin = pc_ui_text_box_margin, room = pc_ui_text_unboxed_room;
+    float tolerance = pc_ui_text_align_tolerance, edge = pc_ui_text_align_edge;
+    if (ImGui::SliderFloat("Letter gap", &min_gap, 0.0f, 2.0f, "%.2f px"))
+        set("ui_text_min_gap", min_gap);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_min_gap: PS1 pixels of blank ink kept between neighbouring letters on every row they share");
+    if (ImGui::SliderFloat("Box margin", &box_margin, 0.0f, 6.0f, "%.2f px"))
+        set("ui_text_box_margin", box_margin);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_box_margin: PS1 pixels a string's ink keeps from the edge of its window or bar");
+    if (ImGui::SliderFloat("Unboxed room", &room, 0.0f, 16.0f, "%.2f px"))
+        set("ui_text_unboxed_room", room);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_unboxed_room: PS1 pixels past the game's ink (each side) a string may reach where no\n"
+                          "box was drawn under it (talk bubbles)");
+    if (ImGui::SliderFloat("Centre tolerance", &tolerance, 0.0f, 6.0f, "%.2f px"))
+        set("ui_text_align_tolerance", tolerance);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_align_tolerance: a string whose gaps to its box's two sides differ by at most this\n"
+                          "many PS1 pixels is centred (and stays centred on its own new width)");
+    if (ImGui::SliderFloat("Right-edge reach", &edge, 0.0f, 24.0f, "%.2f px"))
+        set("ui_text_align_edge", edge);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("ui_text_align_edge: a string this near its box's right edge, and at least as far again from the\n"
+                          "left, is right-aligned (its end stays where the game's was)");
     bool words = pc_ui_text_info_words >= 0.5f;
     if (ImGui::Checkbox("Small-capital words", &words))
         set("ui_text_info_words", words ? 1.0f : 0.0f);
@@ -166,8 +219,9 @@ extern "C" void pc_ui_upscale_panel(void)
         ImGui::Combo("Text layout", &pc_ui_text_layout, layout_modes, 2);
         if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Lines: each line of dialogue and menu text set with the font's own spacing and\n"
-                              "kerning from where the game starts it, descenders below the line, never running\n"
-                              "past the game's own letters (tightened where the font is wider). Per glyph:\n"
+                              "kerning from where the game starts it, descenders below the line, keeping its\n"
+                              "alignment (left, centred, right) in its own box and condensed only where it would\n"
+                              "leave the box (Line slack below: the old bound). Per glyph:\n"
                               "each letter drawn inside the original's 12-pixel cell at the game's advance.");
         if (pc_ui_text_layout == PC_UI_TEXT_LAYOUT_LINE) {
             static const char* align_modes[] = { "Left (where the game starts them)", "Centred" };

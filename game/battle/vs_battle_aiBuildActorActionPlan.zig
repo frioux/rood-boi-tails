@@ -1,8 +1,10 @@
 //! Plans an AI actor's next actions: scores candidates at three look-ahead
 //! delays on a snapshot of every actor's stats, keeps a quota from each, and
 //! spreads their thresholds (pc/src/game/BATTLE/BATTLE.PRG/74088.c).
+const nextRandom15 = @import("common").nextRandom15;
 const common = @import("common");
 const psx = common.psx;
+const orbit = @import("arena_orbit.zig");
 const v = @import("views_74088");
 const c = @import("c_74088");
 
@@ -54,12 +56,12 @@ pub fn vs_battle_aiBuildActorActionPlan(state: ?*v.vs_battle_aiState) callconv(.
     var selected = [3]c_int{ 0, 0, 0 };
     const s = state.?;
     const stats = psx.get(s.stats.actor2);
-    const pass1 = psx.Global(?[*][16]v.actionCandidateEntry, "D_800F58EC").ptr();
-    const fallbacks = psx.Global(?[*]v.actionCandidateEntry, "D_800F58F8").ptr();
-    const used = psx.Global(?[*][256]u8, "D_800F5904").ptr();
+    const pass1 = psx.Global(?[*][16]v.actionCandidateEntry, "vs_battle_aiPlanningPassCandidates").ptr();
+    const fallbacks = psx.Global(?[*]v.actionCandidateEntry, "vs_battle_aiFallbackCandidates").ptr();
+    const used = psx.Global(?[*][256]u8, "vs_battle_aiCandidateExclusions").ptr();
 
-    psx.Global(c_int, "D_800F58F0").ptr().* = 0;
-    psx.Global(c_int, "D_800F58F4").ptr().* = 0;
+    psx.Global(c_int, "vs_battle_aiFallbackCandidateCount").ptr().* = 0;
+    psx.Global(c_int, "vs_battle_aiFallbackSlotMask").ptr().* = 0;
 
     var row: usize = 0;
     while (row < 6) : (row += 1) {
@@ -80,7 +82,7 @@ pub fn vs_battle_aiBuildActorActionPlan(state: ?*v.vs_battle_aiState) callconv(.
     if (snapshotActorStats() != 0) {
         const fromStats: c_int = @divTrunc(@as(c_int, psx.get(s.stats.actor2).?.actionRecoveryTimer), 35);
         const minDelay: c_int = if (@as(c_int, s.minDelay) < fromStats) fromStats else s.minDelay;
-        v.g.vs_battle_aiRoomAiState().*.?.unk18 = 0;
+        v.g.vs_battle_aiRoomAiState().*.?.readinessLevel = 0;
 
         var pass: usize = 0;
         while (pass < 3) : (pass += 1) {
@@ -130,18 +132,18 @@ pub fn vs_battle_aiBuildActorActionPlan(state: ?*v.vs_battle_aiState) callconv(.
 
             if (s.count470 == 0 and s.allowFallback != 0) {
                 var i: c_int = 0;
-                while (i < psx.Global(c_int, "D_800F58F0").ptr().*) : (i += 1) {
+                while (i < psx.Global(c_int, "vs_battle_aiFallbackCandidateCount").ptr().*) : (i += 1) {
                     const fallback = psx.at(&s.candidates, i);
                     c.vs_battle_aiCopyActionCandidate(@ptrCast(fallback), @ptrCast(psx.at(fallbacks.*.?, i)));
                     psx.setBits(fallback, "weight", 128);
                     psx.put(psx.at(&s.entries.candidates, i), fallback);
                 }
-                s.count470 = psx.Global(c_int, "D_800F58F0").ptr().*;
+                s.count470 = psx.Global(c_int, "vs_battle_aiFallbackCandidateCount").ptr().*;
                 planFn("vs_battle_aiSortActionCandidates")(s);
             }
         }
         restoreActorStats();
-        v.g.vs_battle_aiRoomAiState().*.?.unk18 = 0;
+        v.g.vs_battle_aiRoomAiState().*.?.readinessLevel = 0;
     } else {
         @extern(*const fn (?*anyopaque, c_int) callconv(.c) void, .{ .name = "vs_battle_aiEnumerateActionCandidates" })(s, 0);
         planFn("vs_battle_aiSortActionCandidates")(s);
@@ -163,7 +165,7 @@ pub fn vs_battle_aiBuildActorActionPlan(state: ?*v.vs_battle_aiState) callconv(.
             psx.setBits(entryAt(s, i), "threshold", psx.conv(u16, @as(c_int, psx.getBits(entryAt(s, 0), "threshold")) +% 80));
         }
         const e = entryAt(s, i);
-        psx.setBits(e, "threshold", psx.conv(u16, @as(c_int, psx.getBits(e, "threshold")) +% (c.rand() & 7)));
+        psx.setBits(e, "threshold", psx.conv(u16, @as(c_int, psx.getBits(e, "threshold")) +% (nextRandom15() & 7)));
     }
 
     _ = @extern(*const fn (?*anyopaque) callconv(.c) c_int, .{ .name = "vs_battle_aiRefreshActionCandidateReadiness" })(s);
@@ -173,13 +175,13 @@ pub fn vs_battle_aiBuildActorActionPlan(state: ?*v.vs_battle_aiState) callconv(.
         planFn("vs_battle_aiSelectActionMovementMode")(s);
     }
 
-    if (v.g.D_800F5920().* != null) {
+    if (orbit.state().*) |motion| {
         const self = psx.get(s.actor).?;
-        if (c.vs_battle_getStateFlag(0xA6) == 4 and self.unk9 == 24 and self.unkC == 4) {
+        if (c.vs_battle_getStateFlag(0xA6) == 4 and self.commandOpcode == 24 and self.commandArg0 == 4) {
             c.vs_battle_setStateFlag(0xA6, 5);
         }
-        if (v.g.D_800F5920().*.?.unk16 != 0 and @as(c_uint, @bitCast(@as(c_int, self.subType) -% 172)) < 2) {
-            v.g.D_800F5920().*.?.unk17 = psx.conv(u8, s.count470);
+        if (motion.planSaved != 0 and @as(c_uint, @bitCast(@as(c_int, self.subType) -% 172)) < 2) {
+            motion.savedPlanCount = psx.conv(u8, s.count470);
             s.count470 = 0;
         }
     }

@@ -44,24 +44,26 @@ enum {
 
 /* The MENUD port's modes (TRANSFER). */
 enum {
-    PC_UI_CTR_TOP,             /* func_801089BC: Remove / Store / End */
-    PC_UI_CTR_LIST,            /* func_80107490 state 2 (a list or its empty line) */
+    PC_UI_CTR_TOP,             /* vs_menu_containerUpdateTransferDirection: Remove / Store / End */
+    PC_UI_CTR_LIST,            /* vs_menu_containerUpdateItemList state 2 (a list or its empty line) */
     PC_UI_CTR_PICK2,           /* state 6: the second pick */
     PC_UI_CTR_ACTIONS,         /* state 9 */
     PC_UI_CTR_DISCARD_CONFIRM, /* _discardMenu's Yes / No */
     PC_UI_CTR_DISCARD_QTY,     /* _discardMenu's amount */
     PC_UI_CTR_SORT,            /* _displaySortMenu */
-    PC_UI_CTR_DETAIL,          /* func_80105008 */
-    PC_UI_CTR_COMMIT_CONFIRM,  /* func_801072B0 */
+    PC_UI_CTR_DETAIL,          /* vs_menu_containerUpdateItemDetails */
+    PC_UI_CTR_COMMIT_CONFIRM,  /* vs_menu_containerUpdateTransferConfirmation */
+    PC_UI_CTR_SPLIT,           /* the split view (setting ui_container_split): the bag | the container, one action moves */
     PC_UI_CTR_MODES
 };
 
-/* A row's marks (func_80106C64's row types): EQUIPPED 0xCA00 (worn, or a part of
+/* A row's marks (vs_menu_containerBuildItemRows's row types): EQUIPPED 0xCA00 (worn, or a part of
  * a worn weapon / shield), ATTACHED 0xCC00 (a part of an assembly or set in a shield),
  * LOCKED (tab 7's parts, 0xCC01: not selectable). */
 enum { PC_CTR_ROW_EQUIPPED = 1, PC_CTR_ROW_ATTACHED = 2, PC_CTR_ROW_LOCKED = 4 };
 
-enum { PC_UI_CTR_ROWS = 256, PC_UI_CTR_TABS = 8, PC_UI_CTR_NAME = 48, PC_UI_CTR_TEXT = 192, PC_UI_CTR_SORTS = 24 };
+enum { PC_UI_CTR_ROWS = 999, /* a category's slots (VS_MENU_CONTAINER_SLOTS: container_bridge.c checks) */
+     PC_UI_CTR_TABS = 8, PC_UI_CTR_NAME = 48, PC_UI_CTR_TEXT = 192, PC_UI_CTR_SORTS = 32 };
 
 /* A row of the list (tab 0..6: the source's category in its list order; 7:
  * the transfer list). */
@@ -104,7 +106,7 @@ typedef struct {
     int prompt_ready;          /* _promptYesNo's handleInput took this call (it drew its gated cursor) */
     char prompt_text[256];
     char wait_text[256];
-    int location;              /* D_800F4E6B */
+    int location;              /* vs_menu_saveLocationId */
     char location_name[64];
     unsigned gated, presses, busy_drops, rejected, requests;
     char hide_saved;           /* vs_mainMenu_hideMenu before the latch */
@@ -113,11 +115,11 @@ typedef struct {
     int settling;              /* its first ticks (the press that answered MENU7's Yes): input dropped */
     int handed_back;           /* this run's MENUD returned (MENU7 resumes at state 8) */
     int mode;                  /* PC_UI_CTR_* */
-    int dir;                   /* D_80109A7A: 0 Remove, 1 Store; -1 before the first choice */
-    int top;                   /* the top menu's cursor (vs_menu_frameworkMenuMemory.unk9E): 0 Remove, 1 Store, 2 End */
+    int dir;                   /* vs_menu_containerBrowsingGadgetBag: 0 Remove, 1 Store; -1 before the first choice */
+    int top;                   /* the top menu's cursor (vs_menu_frameworkMenuMemory.directionSelection): 0 Remove, 1 Store, 2 End */
     char top_label[3][32];     /* MENUD's REMOVE / STORE, and End */
     char top_desc[3][PC_UI_CTR_TEXT]; /* removeDesc, storeDesc, "End item transfer." */
-    int tab;                   /* (unkA0[0] - 1) & 7 */
+    int tab;                   /* (containerCursors[0] - 1) & 7 */
     int rows, cursor, page, sel; /* the list; cursor = sel + page (the original's 8-row window) */
     int list_active;           /* the row list takes input (else the empty line) */
     int picked;                /* PICK2: the first pick's row, -1 */
@@ -128,10 +130,18 @@ typedef struct {
     int tab_count[PC_UI_CTR_TABS], tab_cap[PC_UI_CTR_TABS];
     int bag_count[7], bag_cap[7], box_count[7], box_cap[7]; /* the summary table (TOP) */
     int dest_count[7], dest_staged[7], dest_cap[7];          /* the right panel: destination + staged / cap */
-    int misc_after, misc_cap;                                /* misc after stacking (D_80109A82) / 256 or 64 */
+    int misc_after, misc_cap;                                /* misc after stacking (vs_menu_containerTransferredMiscCount) / the container's limit or 64 */
     int misc_live;             /* the same for what is staged now (host scratch: the panel's live count) */
     pc_ui_ctr_card card;
     pc_ui_ctr_menu menu;       /* ACTIONS, SORT, the Yes / No's */
+    /* the split view (PC_UI_CTR_SPLIT, and the item menu's modes over it): row[] / rows / cursor are the focused side's
+     * (its list as the original's direction shows it), other_row[] the other side's in its display order */
+    int split;                 /* this session is the split view */
+    int side;                  /* the focused side: 0 the bag (Store), 1 the container (Remove) */
+    int other_rows, other_cursor;
+    pc_ui_ctr_row other_row[PC_UI_CTR_ROWS];
+    unsigned moves, refusals;  /* the moves made and refused this session */
+    char refusal[PC_UI_CTR_TEXT]; /* the last refused move's reason (the greyed Remove / Store's), until the next action */
     int discard_type, discard_count, discard_max, discard_step;
     char confirm_text[PC_UI_CTR_TEXT];
     int detail_index, detail_count, detail_slot, detail_category;
@@ -145,9 +155,10 @@ enum { PC_UI_CTR_STAY = 0, PC_UI_CTR_HANDED_BACK = 1 };
  * tick in order). PRESS a: PC_UI_* bits as a pad press of that frame; FOCUS
  * a = what (PC_UI_CTR_F_*), b = the index: the cursor moved there (the top
  * menu writes unk9E as Up / Down do); TAB a: the tab, walked one step a
- * press; GOAL a = PC_UI_CTR_G_*, b: MENU7's prompts and wait. */
+ * press; GOAL a = PC_UI_CTR_G_*, b: MENU7's prompts and wait. In the split view FOCUS PC_UI_CTR_F_SPLIT b = side << 16 | row
+ * moves the focus there (to the other side as Left / Right do) and TAB walks the categories 0..6. */
 enum { PC_UI_CTR_REQ_PRESS = 1, PC_UI_CTR_REQ_FOCUS, PC_UI_CTR_REQ_TAB, PC_UI_CTR_REQ_GOAL };
-enum { PC_UI_CTR_F_TOP, PC_UI_CTR_F_ROW, PC_UI_CTR_F_MENU };
+enum { PC_UI_CTR_F_TOP, PC_UI_CTR_F_ROW, PC_UI_CTR_F_MENU, PC_UI_CTR_F_SPLIT /* b: side << 16 | row */ };
 enum { PC_UI_CTR_G_YES = 1, PC_UI_CTR_G_NO, PC_UI_CTR_G_DISMISS };
 typedef struct {
     int kind, a, b;

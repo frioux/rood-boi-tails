@@ -13,6 +13,7 @@
 #define ROOD_BUTTON_PROMPTS_H
 #include <stdint.h>
 #include <stdio.h>
+#include "tex_provider.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -93,6 +94,8 @@ void pc_button_prompts_cross_override(int arms);
  * family PC_PROMPTS_PLAYSTATION .. PC_PROMPTS_KEYBOARD; variant 3/4/5 for
  * PlayStation generations, 360 for the Xbox 360 (Start / Back glyphs). */
 void pc_button_prompts_device(int family, int variant);
+/* A redraw of a recorded frame (gpu_hw.c): 0 while the frame was drawn with the PS1 glyphs, so none becomes an icon. */
+void pc_button_prompts_replay(int icons);
 /* The family drawn now (0: the original glyphs). */
 int pc_button_prompts_family(void);
 /* Whether any prompt is drawn from the icon fonts now. */
@@ -103,18 +106,18 @@ unsigned pc_button_prompts_generation(void);
 /* 2D region [u0, u1] x [v0, v1] of page `tpage` / CLUT `clut` is (part of) a
  * button pictograph or sprite the icons replace now; *key identifies what it
  * shows (for the 2D atlas's cache). */
-int pc_button_prompts_classify(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+int pc_button_prompts_classify(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     uint64_t* key);
 /* The region's texels at `factor` per texel (PS1 colours, 0 transparent, row
  * by row); `pixel` texels per drawn pixel (internal resolution 1: blocks of
  * the atlas's factor drawn as one). 0 when it cannot be drawn. */
-int pc_button_prompts_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+int pc_button_prompts_render(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     int factor, int scale, uint32_t* out);
 
 /* Tests (RPC button_prompts mask): which texels pc_button_prompts_render
  * draws (1) for that region now, row by row into `mask`; its size, 0 when
  * nothing is drawn from an icon there. */
-int pc_button_prompts_mask(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+int pc_button_prompts_mask(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     int factor, int scale, unsigned char* mask);
 
 /* Settings lines (project_settings.cpp): 1 when `key` was ours

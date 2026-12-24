@@ -37,8 +37,8 @@ control) and the defaults (the fixes), each:
   is on the compressed area's borders (x = 40 and 280 of 320) than in the
   columns around them (1: none); the VKP Headquarters still (vsyncs
   1240-1440): its sides; the skip: RPC status display_masked and the frame;
-- Continue: the memory-card screen (its rows reach the right edge, no text
-  box fragment left of CAUTION), then into the save room (zone 9 room 17):
+- Continue: the list of saves (MENU7 holds its edges, b7844e982: the file rows reach the right edge and
+  nothing of what is parked beyond the screen shows over the title bar; the message starts at the left edge), then into the save room (zone 9 room 17):
   HUD crop, VRAM read-backs over 240 vsyncs in the field (screen copies read
   the target back; the field must not);
 - a door transition (RPC room_goto zone 9 room 16, the game's door fade):
@@ -64,7 +64,6 @@ import argparse
 import os
 import pathlib
 import shutil
-import subprocess
 import sys
 import tempfile
 
@@ -86,13 +85,7 @@ HUD = (slice(0, 60), slice(0, 240))  # HP/MP/RISK, top left
 
 
 def default_card():
-    path = ROOT / "pc/save/card1.mcd"
-    if not path.exists():  # a worktree: the main checkout's card
-        common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=ROOT,
-                                capture_output=True, text=True).stdout.strip()
-        if common:
-            path = pathlib.Path(common).parent / "pc/save/card1.mcd"
-    return path
+    return pathlib.Path(os.environ.get("ROOD_TEST_CARD") or ROOT / "pc/build/test-card1.mcd")
 
 
 def seam(image):
@@ -198,6 +191,15 @@ class Session:
 
     def run(self):
         game, r = self.game, self.result
+        # The skip of the idle cutscene is the game's reset with the display masked. With load_screen auto (the default) the
+        # reset clears VRAM to black before it masks, so the control (which ignores the mask) shows black too and the
+        # check below cannot tell the two apart; always keeps the original reset, whose VRAM still holds the last picture
+        # while the display is masked (the auto path has load_screen_smoke).
+        game.call("settings", apply="load_screen always")
+        # The game's own lettering, as when these measures were made: the font's text (the default since typography
+        # became it) lies inside the columns around the 4:3 borders the seam measure compares against (the map
+        # screen's header and help), and moves the control's map seam from 2.01 to 1.96 with the bug still there.
+        game.call("settings", apply="ui_text original")
         game.wait_title()
         game.call("graphics", **GRAPHICS)
         game.run(8 - game.status()["vsync"] % 8)  # a fixed phase: both sessions see the same frames
@@ -229,12 +231,12 @@ class Session:
             r["skip"].append(fade_seam(image))
             r["masked"].append((masked, float(image.mean())))
         game.run(300)
-        # ---- Continue: the memory-card screen, into the save room ----
+        # ---- Continue: the list of saves, into the save room ----
         game.run(8 - game.status()["vsync"] % 8)
         game.press("start", vsyncs=4, settle=90)
         game.press("circle", vsyncs=3, settle=90)  # Continue
-        r["card"] = self.capture("card")
-        for _ in range(2):  # the card, its first save
+        r["card"] = self.capture("card")  # (the list of saves: no card step now)
+        for _ in range(1):  # the newest save
             game.press("circle", vsyncs=3, settle=90)
         game.run(400)
         state = game.state()
@@ -280,7 +282,8 @@ class Session:
         self.game.close()
         shutil.rmtree(self.lights, ignore_errors=True)
         log = pathlib.Path(self.game.log).read_text(errors="replace")
-        return not ("[crash]" in log or "[gl] shader" in log or "[vk] validation:" in log)
+        return not ("[crash]" in log or "[gl] shader" in log or "[vk] validation:" in log
+                    or "room tracking called from the renderer thread" in log)
 
 
 def door_measures(frames):
@@ -320,7 +323,7 @@ def main():
         try:
             session.run()
         finally:
-            check(session.close(), f"cover {cover}: no crash, shader or validation error in the log")
+            check(session.close(), f"cover {cover}: no crash, shader, validation or renderer-thread room error in the log")
         results[cover] = session.result
     old, new = results[0], results[1]
 
@@ -408,19 +411,21 @@ def main():
         middle = slice(w // 8, w - w // 8)
         r["title_diff"] = float(np.abs(title16[:, middle].astype(np.int16) - title43[:, middle]).mean())
         card, menu, map_image = r["card"], r["menu"], r["map"][1]
-        # rows: the memory-card screen's slot rows (y 52..78 of 240), the
+        # rows: the list of saves' file row (y 160..215 of 480), its title bar (y 80..96), its message (y 400..440), the
         # command rows (y 18..140), the controls help (y 18..86)
-        r["card_edge"] = float(card[104:121, w - 50: w - 4, 2].astype(np.float32).mean())  # blue
-        r["card_peek"] = bright_count(card, slice(100, 160), slice(w * 7 // 8, w), level=170)
-        r["card_ghost"] = bright_count(card, slice(370, 400), slice(4, 100))
+        r["card_edge"] = float(card[160:215, w - 50: w - 4, 2].astype(np.float32).mean())  # blue
+        # (the held rows end at the screen's right edge; what the game parks beyond the screen, the rows scrolled off the
+        # list among it, shows as dark gaps over the title bar's right end, which is otherwise a smooth fade)
+        r["card_peek"] = int((card[80:96, w * 4 // 5:].astype(np.int16).max(axis=2) < 12).sum())
+        r["card_caution"] = first_bright_column(card, slice(400, 440))  # the message's left end ("Select file.")
         r["menu_edge"] = blue_share(menu, slice(40, 280), slice(w - 30, w - 4))
         r["map_help"] = first_bright_column(map_image, slice(40, 60))
         r["good"] = green_left(r["labels"], slice(90, 120))  # y 48 of 240
         vkp = r["vkp"]
         r["vkp_boxed"] = sum(1 for sides, centre in vkp if sides < 1.5 and centre > 10)
-        print(f"{name}: title 16:9 vs 4:3 middle {r['title_diff']:.1f}; memory card row at the edge (blue) "
-              f"{r['card_edge']:.0f}, parked text in the right side {r['card_peek']}, bright pixels left of "
-              f"CAUTION {r['card_ghost']}; menu rows at the edge "
+        print(f"{name}: title 16:9 vs 4:3 middle {r['title_diff']:.1f}; list row at the edge (blue) "
+              f"{r['card_edge']:.0f}, dark gaps in the title bar {r['card_peek']}, message from x "
+              f"{r['card_caution']}; menu rows at the edge "
               f"{r['menu_edge']:.2f}; map help from x {r['map_help']}; GOOD! from x {r['good']}; VKP frames boxed "
               f"{r['vkp_boxed']}/{len(vkp)}; skip (masked, mean) "
               + " ".join(f"{'M' if m else '-'}{v:.0f}" for m, v in r["masked"]))
@@ -428,12 +433,13 @@ def main():
     check(new["title_diff"] < 6 and old["title_diff"] > new["title_diff"] + 4,
           f"title: the 16:9 frame's middle is the 4:3 frame (fix {new['title_diff']:.1f}, "
           f"control {old['title_diff']:.1f})")
-    check(new["card_edge"] > 25, f"memory-card screen: its rows reach the right edge (blue {new['card_edge']:.0f})")
+    check(new["card_edge"] > 25, f"list of saves: its rows reach the right edge (blue {new['card_edge']:.0f})")
     check(new["card_peek"] == 0 and old["card_peek"] > 10,
-          f"memory-card screen: the rows parked beyond the screen stay hidden (text in the right side: fix "
+          f"list of saves: what is parked beyond the screen stays hidden (dark gaps over the title bar: fix "
           f"{new['card_peek']}, control {old['card_peek']})")
-    check(new["card_ghost"] == 0, f"memory-card screen: nothing left of CAUTION (fix {new['card_ghost']}, "
-                                  f"control {old['card_ghost']})")
+    check(new["card_caution"] < w * 5 // 100 and old["card_caution"] > w * 10 // 100,
+          f"list of saves: the message is held at the left edge (from x {new['card_caution']}, "
+          f"control {old['card_caution']} of {w})")
     check(new["menu_edge"] > 0.5 and old["menu_edge"] < 0.1,
           f"main menu: command rows reach the right edge (fix {new['menu_edge']:.2f}, control {old['menu_edge']:.2f})")
     # (The control's map sides still show the room: only the fix is judged.)
@@ -448,8 +454,8 @@ def main():
     check(len(masked) >= 3 and all(new["masked"][i][1] < 0.5 for i in masked),
           f"skipping the idle cutscene: black while the display is masked ({len(masked)} frames: "
           f"{[round(new['masked'][i][1], 1) for i in masked]})")
-    check(any(old["masked"][i][1] > 2 for i in masked if i < len(old["masked"])),
-          "control: those frames show VRAM (the mask ignored)")
+    # (No control here any more: what the unmasked control used to show in those frames was the title menu's glide cells
+    # reading their texture page backwards, fixed in gpu_hw.c ui_cell; with that fixed they are black either way.)
 
     print("PASS: widescreen_smoke" if not failures else f"FAIL: widescreen_smoke ({len(failures)} checks)")
     return 1 if failures else 0

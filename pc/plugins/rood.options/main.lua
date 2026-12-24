@@ -19,15 +19,48 @@ M.pages = {
       "qol_skip_charging_hold_mine", "qol_skip_charging_hold_enemy",
       "qol_fast_travel", "qol_fast_travel_cost", "qol_fast_travel_flat", "qol_fast_travel_scale",
       "qol_fast_travel_prompt",
-      "gameplay_walls", "gameplay_walls_ghost",
+      -- Walls: one way at a time (Classic, the original's cutaway, by default); the classic screen reaches each other
+      -- way's page from here, the modern list shows them as entries
+      "gameplay_walls", "gameplay_walls_angle",
+      { page = "walls_cut", where = "classic" },
+      { page = "walls_fade", where = "classic" },
+      { page = "see_player", where = "classic" },
+      { page = "walls_circle", where = "classic" },
       "skip_intro",
       "save_states",
       -- the game's own options (saved with the game): the classic screen has its own rows for them
       "map", "ability_timing", "weapon_status", "armor_status", "cursor_memory", "information", "puzzle_mode",
     } },
+  { id = "walls_cut", title = "Cut whole walls",
+    help = "Walls go only while they are in the way, always whole.",
+    parent = "gameplay",
+    rows = { "gameplay_walls_near" } },
+  { id = "walls_fade", title = "Fade whole walls",
+    help = "Walls in the way fade instead of going, with a window around Ashley.",
+    parent = "gameplay",
+    rows = {
+      "gameplay_walls_see_whole", "gameplay_walls_see_radius", "gameplay_walls_see_softness", "gameplay_walls_see_opacity",
+      "gameplay_walls_see_style", "gameplay_walls_see_dither_scale", "gameplay_walls_see_dither_noise",
+      "gameplay_walls_see_enemies",
+    } },
+  { id = "see_player", title = "Hole around Ashley",
+    help = "A soft hole in what stands between the camera and Ashley, so you always see him.",
+    parent = "gameplay",
+    rows = {
+      "see_player", "see_player_radius", "see_player_taper", "see_player_behind", "see_player_softness", "see_player_opacity",
+      "see_player_style", "see_player_height", "see_player_floor", "see_player_stop", "see_player_dither_scale",
+      "see_player_dither_noise",
+    } },
+  { id = "walls_circle", title = "See-through circle",
+    help = "What hides Ashley fades in a soft circle around him.",
+    parent = "gameplay",
+    rows = {
+      "occlusion_visibility", "occlusion_radius", "occlusion_softness", "occlusion_style",
+      "occlusion_dither_scale", "occlusion_dither_density", "occlusion_dither_animate",
+    } },
   { id = "display", title = "Display", help = "Widescreen, scaling, the window and brightness.",
     rows = {
-      "widescreen", "aspect", "filter", "interpolate", "present_rate", "window_mode", "display", "fullscreen_mode",
+      "view_aspect", "aspect", "filter", "interpolate", "present_rate", "present_pacing", "window_mode", "display", "fullscreen_mode",
       "vsync", "remember_window", "brightness", "renderer",
     } },
   { id = "graphics", title = "Graphics", help = "Lighting, resolution, anti-aliasing and the 3D picture.",
@@ -35,16 +68,15 @@ M.pages = {
       "lighting_preset", "dynamic_lights", "gi_method", "shadows", "haze", "ao",
       "internal_resolution", "aa", "msaa", "ssaa", "aa_downsample",
       "perspective_textures", "subpixel", "smooth_textures", "environment", "emissive", "dust",
-      -- a preview while focused (hold Square: the live 3D view); every Graphics setting has one anyway
-      { setting = "occlusion", preview = true }, { setting = "occlusion_visibility", preview = true },
-      { setting = "occlusion_radius", preview = true }, { setting = "occlusion_softness", preview = true },
+      "occlusion", "occlusion_silhouette_ashley", "occlusion_silhouette_brightness", "occlusion_tint_ashley",
+      "occlusion_tint_enemy",
     } },
   { id = "audio", title = "Audio", help = "Volume and the game's sound output.",
     rows = { "master_volume", "sound" } },
   { id = "interface", title = "Interface", help = "Menus, text, 2D upscaling and button prompts.",
     rows = {
-      "ui_menus", "ui_menu_opacity", "ui_menu_tint", "ui_menu_tint_r", "ui_menu_tint_g", "ui_menu_tint_b",
-      "ui_text", "ui_upscale", "ui_lines", "ui_outline_boost", "ui_wire_width", "ui_bubbles",
+      "ui_menus", "ui_container_split", "list_page_step", "ui_menu_opacity", "ui_scale", "ui_text_min", "ui_menu_tint", "ui_menu_tint_r", "ui_menu_tint_g", "ui_menu_tint_b",
+      "ui_text", "ui_text_stem_darkening", "ui_upscale", "ui_lines", "ui_outline_boost", "ui_wire_width", "ui_bubbles", "hud_figure",
       "button_prompts", "button_prompts_style", "button_prompts_scale", "ui_subpixel",
     } },
   { id = "controls", title = "Controls", help = "The right stick camera and vibration.",
@@ -53,8 +85,9 @@ M.pages = {
       "camera_stick_zoom", "camera_stick_invert_y", "camera_stick_zoom_speed", "camera_stick_collision",
       "camera_stick_r3_reset", "camera_stick_idle_reset", "camera_stick_keys", "reset_camera",
       "qol_fp_invert_y", "qol_map_invert", "qol_map_controls", "qol_confirm_cross", "qol_field_cross_attack",
+      "shortcut_menu",
       "analog_move", "analog_dead_zone", "analog_pace", "analog_run", "analog_curve", "analog_min_speed",
-      "analog_anim_rate", "anim_blend", "analog_hysteresis", "rumble_strength",
+      "analog_anim_rate", "anim_blend", "analog_hysteresis", "cursor_autohide", "rumble_strength",
       "vibration",
       -- the classic screen reaches Bindings from here; the modern list shows it as an entry
       { page = "bindings", where = "classic" },
@@ -66,6 +99,7 @@ M.pages = {
       "bind_start", "bind_select", "bind_l3", "bind_r3", "bind_up", "bind_down", "bind_left", "bind_right",
       "bind_travel", "bind_travel_clear",
       "bind_state_save", "bind_state_load", "bind_state_slot_prev", "bind_state_slot_next", "bind_photo",
+      "bind_fps_camera",
       "bind_reset",
     } },
 }
@@ -99,6 +133,63 @@ end
 
 for _, page in ipairs(M.pages) do
   M.define(page)
+end
+
+-- The Plugins page: a switch for each optional plugin (the manifest's `optional`; the shipped core ones, rood.classic,
+-- rood.options and the like, are not listed and cannot be switched here). A switch writes settings.cfg's plugin_enabled
+-- through rood.plugins.set_enabled and the plugin loads or unloads at once. The rows are made from the plugin list when
+-- this plugin loads and again when a plugin appears or goes.
+local function slug(id)
+  return "on_" .. id:gsub("[^%w]", "_")
+end
+
+local function optional_plugins()
+  local list = {}
+  for _, p in ipairs(rood.plugins.list()) do
+    if p.optional then list[#list + 1] = p end
+  end
+  return list
+end
+
+local watching = {}
+
+function M.plugins_page()
+  local rows = {}
+  local list = optional_plugins()
+  for _, p in ipairs(list) do
+    local help = p.description ~= "" and p.description or "Turns " .. p.name .. " on or off."
+    -- (default off whatever the plugin is now: a define is fixed once made, and sync below gives the row its value)
+    rows[#rows + 1] = { define = slug(p.id), kind = "toggle", default = false, label = p.name,
+      help = help .. " Takes effect at once." }
+  end
+  if #rows == 0 then rows[1] = { help = "No optional plugins are installed." } end
+  return { id = "plugins", title = "Plugins", help = "Turn the optional plugins on or off.", rows = rows }, list
+end
+
+local function sync(p)
+  local id = "plugin:rood.options/" .. slug(p.id)
+  if rood.settings.get(id) ~= p.enabled then rood.settings.set(id, p.enabled) end
+end
+
+function M.refresh()
+  local page, list = M.plugins_page()
+  M.define(page)
+  for _, p in ipairs(list) do
+    sync(p)
+    if not watching[p.id] then
+      watching[p.id] = true
+      rood.settings.on_change("plugin:rood.options/" .. slug(p.id), function(value)
+        rood.plugins.set_enabled(p.id, value == true)
+      end)
+    end
+  end
+end
+
+if rood.plugins and rood.settings then -- (not in the Lua probes: no settings there)
+  M.refresh()
+  local function again() M.refresh() end
+  rood.on("plugin.loaded", again)
+  rood.on("plugin.unloaded", again)
 end
 
 return M

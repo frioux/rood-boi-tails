@@ -1,16 +1,19 @@
+#include "pc/src/fixed_angle.h"
+#include "pc/src/snapshot.h"
 #include "common.h"
 #include "pc/src/game/SLUS_010.40/main.h"
 #include "pc/src/game/SLUS_010.40/31724.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/146C.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/5BF94.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
 #include "gpu.h"
 #include "texture_t.h"
 #define PC_LEAF_TABLE 1 /* (the leaves' items are placed in the frame's ordering table: menufLeaf.h) */
 #include "pc/src/game/menufLeaf.h"
 #include <stdio.h>
 #include <libetc.h>
-#include <rand.h>
+#include "pc/src/game_random.h"
 #include <string.h>
 #include <abs.h>
 
@@ -59,9 +62,9 @@ int vs_menuF_exec(u_char* state)
 
 enum _disFileIndices { rankDis, timeDis, attackDis, iqDis, escDis };
 
-static vs_main_CdFile const _disFiles[] = { { VS_RANK_DIS_LBA, VS_RANK_DIS_SIZE },
-    { VS_TIME_DIS_LBA, VS_TIME_DIS_SIZE }, { VS_ATTACK_DIS_LBA, VS_ATTACK_DIS_SIZE },
-    { VS_IQ_DIS_LBA, VS_IQ_DIS_SIZE }, { VS_ESC_DIS_LBA, VS_ESC_DIS_SIZE } };
+static vs_main_AssetFile const _disFiles[] = { { VS_RANK_DIS_ASSET, VS_RANK_DIS_SIZE },
+    { VS_TIME_DIS_ASSET, VS_TIME_DIS_SIZE }, { VS_ATTACK_DIS_ASSET, VS_ATTACK_DIS_SIZE },
+    { VS_IQ_DIS_ASSET, VS_IQ_DIS_SIZE }, { VS_ESC_DIS_ASSET, VS_ESC_DIS_SIZE } };
 
 static int _initCongratulationsScreen(void);
 static int _initTimeAttackStart(void);
@@ -112,7 +115,7 @@ int _initMenu(void)
     return ret;
 }
 
-static void func_80103748(void);
+static void vs_menu_resultsQueueResultsMusic(void);
 static int _getTotalStrength(void);
 static int _getTotalIntelligence(void);
 static int _getTotalAgility(void);
@@ -135,6 +138,7 @@ int _initCongratulationsScreen(void)
 {
     static vs_main_CdQueueSlot* cdSlot;
     static void* timData;
+    PC_SNAPSHOT_POINTERS(timData, 1);
 
     int i;
 
@@ -143,14 +147,14 @@ int _initCongratulationsScreen(void)
         vs_render_reserveTexturePages(0x1D, 3, 5);
 
         timData = vs_main_allocHeapR(_disFiles[rankDis].size);
-        cdSlot = vs_main_allocateCdQueueSlot(&_disFiles[rankDis]);
+        cdSlot = vs_main_allocateAssetFileSlot(&_disFiles[rankDis]);
 
         vs_main_cdEnqueue(cdSlot, timData);
 
         ++vs_battle_submenuState;
 
     } else if (vs_battle_submenuState == 1) {
-        if (cdSlot->state == vs_main_CdQueueStateLoaded) {
+        if (vs_main_cdSlotLoaded(cdSlot)) {
 
             for (i = 0; i < 3; ++i) {
                 TIM_IMAGE tim;
@@ -162,7 +166,7 @@ int _initCongratulationsScreen(void)
                     tim.prect->y = 256;
                     tim.prect->h = 255;
 
-                    LoadImage(tim.prect, tim.paddr);
+                    pc_texture_upload(tim.prect, tim.paddr, "end_screen.congratulations");
                 }
 
                 if (i == 0) {
@@ -173,13 +177,13 @@ int _initCongratulationsScreen(void)
                         tim.crect->h = 1;
                         tim.caddr[0] = 0;
 
-                        LoadImage(tim.crect, tim.caddr);
+                        pc_palette_upload(tim.crect, tim.caddr, "end_screen.congratulations_palette");
                     }
                 }
             }
 
             vs_main_freeCdQueueSlot(cdSlot);
-            func_80103748();
+            vs_menu_resultsQueueResultsMusic();
 
             ++vs_battle_submenuState;
         }
@@ -192,13 +196,14 @@ int _initCongratulationsScreen(void)
 
         vs_audio_playMusicSlot(2, 0x7F, 0);
         vs_main_freeHeapR(timData);
+        timData = NULL;
 
         _onScreenMapCompletion = 0;
         _onScreenScore = 0;
         _screenTimer = 0;
         _screenState = 0;
         _elementAnimationState = 0;
-        _buffReelSelection = (rand() & 0xF0) | 8;
+        _buffReelSelection = (vs_main_nextRandom15() & 0xF0) | 8;
 
         strength = _getTotalStrength();
         intelligence = _getTotalIntelligence();
@@ -273,6 +278,7 @@ int _initTimeAttackEnd(void)
 {
     static vs_main_CdQueueSlot* cdSlot;
     static void* timData;
+    PC_SNAPSHOT_POINTERS(timData, 1);
 
     int i;
     int state = vs_battle_submenuState;
@@ -282,14 +288,14 @@ int _initTimeAttackEnd(void)
         vs_render_reserveTexturePages(0x1D, 1, 5);
 
         timData = vs_main_allocHeapR(_disFiles[timeDis].size);
-        cdSlot = vs_main_allocateCdQueueSlot(&_disFiles[1]);
+        cdSlot = vs_main_allocateAssetFileSlot(&_disFiles[1]);
 
         vs_main_cdEnqueue(cdSlot, timData);
 
         ++vs_battle_submenuState;
 
     } else if (state == 1) {
-        if (cdSlot->state == vs_main_CdQueueStateLoaded) {
+        if (vs_main_cdSlotLoaded(cdSlot)) {
             TIM_IMAGE tim;
 
             vs_battle_parseTim(timData, &tim);
@@ -299,7 +305,7 @@ int _initTimeAttackEnd(void)
                 tim.prect->y = 256;
                 tim.prect->h = 255;
 
-                LoadImage(tim.prect, tim.paddr);
+                pc_texture_upload(tim.prect, tim.paddr, "end_screen.time_attack_end");
             }
 
             if (tim.caddr != NULL) {
@@ -309,12 +315,12 @@ int _initTimeAttackEnd(void)
                 tim.crect->h = 1;
                 tim.caddr[0] = 0;
 
-                LoadImage(tim.crect, tim.caddr);
+                pc_palette_upload(tim.crect, tim.caddr, "end_screen.time_attack_end_palette");
                 vs_main_memcpy(_clutBuf, tim.caddr, sizeof _clutBuf);
             }
 
             vs_main_freeCdQueueSlot(cdSlot);
-            func_80103748();
+            vs_menu_resultsQueueResultsMusic();
 
             ++vs_battle_submenuState;
         }
@@ -379,6 +385,7 @@ int _initTimeAttackEnd(void)
         vs_battle_submenuState = 0;
 
         vs_main_freeHeapR(timData);
+        timData = NULL;
 
         return 1;
     }
@@ -389,19 +396,20 @@ int _initTimeAttackStart(void)
 {
     static vs_main_CdQueueSlot* cdSlot;
     static void* timData;
+    PC_SNAPSHOT_POINTERS(timData, 1);
 
     if (vs_battle_submenuState == 0) {
 
         vs_render_reserveTexturePages(0x1D, 2, 5);
 
         timData = vs_main_allocHeapR(_disFiles[attackDis].size);
-        cdSlot = vs_main_allocateCdQueueSlot(&_disFiles[attackDis]);
+        cdSlot = vs_main_allocateAssetFileSlot(&_disFiles[attackDis]);
 
         vs_main_cdEnqueue(cdSlot, timData);
 
         ++vs_battle_submenuState;
     } else if (vs_battle_submenuState == 1) {
-        if (cdSlot->state == vs_main_CdQueueStateLoaded) {
+        if (vs_main_cdSlotLoaded(cdSlot)) {
             int i;
             TIM_IMAGE tim;
 
@@ -413,7 +421,7 @@ int _initTimeAttackStart(void)
                     tim.prect->y = 256;
                     tim.prect->h = 255;
 
-                    LoadImage(tim.prect, tim.paddr);
+                    pc_texture_upload(tim.prect, tim.paddr, "end_screen.time_attack_start");
                 }
 
                 if (i == 0) {
@@ -424,7 +432,7 @@ int _initTimeAttackStart(void)
                         tim.crect->h = 1;
                         tim.caddr[0] = 0;
 
-                        LoadImage(tim.crect, tim.caddr);
+                        pc_palette_upload(tim.crect, tim.caddr, "end_screen.time_attack_start_palette");
                     }
                 }
             }
@@ -435,6 +443,7 @@ int _initTimeAttackStart(void)
         }
     } else {
         vs_main_freeHeapR(timData);
+        timData = NULL;
 
         _onScreenMapCompletion = 0;
         _onScreenScore = 0;
@@ -449,11 +458,11 @@ int _initTimeAttackStart(void)
     return 0;
 }
 
-void func_80103748(void)
+void vs_menu_resultsQueueResultsMusic(void)
 {
-    if ((vs_main_soundData.unk8 != 7)
-        && (((vs_main_soundData.unk8 - 31) < 9) || ((vs_main_soundData.unk8 - 45) < 5))) {
-        vs_main_loadMusicSlot(vs_main_soundData.unk8 + 100, 2);
+    if ((vs_main_soundData.currentMusicId != 7)
+        && (((vs_main_soundData.currentMusicId - 31) < 9) || ((vs_main_soundData.currentMusicId - 45) < 5))) {
+        vs_main_loadMusicSlot(vs_main_soundData.currentMusicId + 100, 2);
     } else {
         vs_main_loadMusicSlot(128, 2);
     }
@@ -778,6 +787,7 @@ static int _incrementingMapCompletion;
  * (before its own tests), with the _disMap entry it names (pc_classic_menuf; read by rood.classic's menuf). */
 static pc_classic_menuf _pcMenuF;
 static int _pcMenuFOn;
+static pc_view_layer _pcMenuFLayer;
 static void _pcMenuFCall(int op, int x, int y, int tex, int a, int b, P_CODE* colours)
 {
     pc_classic_menuf_call* c;
@@ -790,6 +800,7 @@ static void _pcMenuFCall(int op, int x, int y, int tex, int a, int b, P_CODE* co
     c = &_pcMenuF.call[_pcMenuF.count++];
     memset(c, 0, sizeof *c);
     c->op = op;
+    c->layer = (unsigned char)_pcMenuFLayer;
     c->tex = tex < 0 ? 0xFF : tex;
     if (tex >= 0) {
         c->u = _disMap[tex].x;
@@ -812,9 +823,20 @@ static void _pcMenuFCall(int op, int x, int y, int tex, int a, int b, P_CODE* co
     _pcMenuFCall(PC_CLASSIC_MENUF_##op, x, y, tex, a, b, colours)
 #define PC_MENUF_PROMPT(first, second) \
     (strncpy((char*)_pcMenuF.prompt[0], first, 7), strncpy((char*)_pcMenuF.prompt[1], second, 7))
+/* A call and the items it emits use the same viewport layer. */
+#define PC_MENUF_LAYER(layer, ...) \
+    do { \
+        pc_view_layer previous_layer = _pcMenuFLayer; \
+        _pcMenuFLayer = (layer); \
+        int first_item = pc_frame_count(); \
+        __VA_ARGS__; \
+        pc_frame_view_layer(first_item, _pcMenuFLayer); \
+        _pcMenuFLayer = previous_layer; \
+    } while (0)
 #else
 #define PC_MENUF_CALL(op, x, y, tex, a, b, colours)
 #define PC_MENUF_PROMPT(first, second)
+#define PC_MENUF_LAYER(layer, ...) __VA_ARGS__
 #endif
 
 int _renderCongratulationsScreen(void)
@@ -969,7 +991,7 @@ static void _renderAllStoredTimes(int arg0, int arg1, int arg2);
 
 int _renderTimeAttackEnd(void)
 {
-    int var_v0 = rsin(_elementAnimationState);
+    int var_v0 = vs_core_mathSineQ12(_elementAnimationState);
 
     _pulseTimeAttackEnd(ABS(var_v0) / 256);
 
@@ -986,11 +1008,11 @@ int _renderTimeAttackEnd(void)
         }
 
         _renderTimeAttackResultsHeader(160, 52, _screenTimer);
-        _renderHeaderAndIncrementalTime(16, 164, _screenTimer - 32);
-        _renderTimeAttackRatingWipe(16, 144, _screenTimer - 96);
+        PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderHeaderAndIncrementalTime(16, 164, _screenTimer - 32));
+        PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderTimeAttackRatingWipe(16, 144, _screenTimer - 96));
 
         if (_newTimeSlot == 0) {
-            _renderNewRecord(70, 184, _screenTimer - 128);
+            PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderNewRecord(70, 184, _screenTimer - 128));
         }
 
         if ((_screenTimer == 128) && (_newTimeSlot == 0)) {
@@ -1009,9 +1031,9 @@ int _renderTimeAttackEnd(void)
             vs_main_playSfxDefault(0x7E, 0x73);
         }
 
-        _renderStoredTime(304, 144, 0, _screenTimer - 160);
-        _renderStoredTime(304, 144, 1, _screenTimer - 168);
-        _renderStoredTime(304, 144, 2, _screenTimer - 176);
+        PC_MENUF_LAYER(PC_LAYER_MENU_RIGHT, _renderStoredTime(304, 144, 0, _screenTimer - 160));
+        PC_MENUF_LAYER(PC_LAYER_MENU_RIGHT, _renderStoredTime(304, 144, 1, _screenTimer - 168));
+        PC_MENUF_LAYER(PC_LAYER_MENU_RIGHT, _renderStoredTime(304, 144, 2, _screenTimer - 176));
 
         ++_screenTimer;
 
@@ -1025,14 +1047,14 @@ int _renderTimeAttackEnd(void)
     } else if (_screenState == 1) {
 
         _renderTimeAttackResultsHeader(160, 52, 64);
-        _renderHeaderAndTime(16, 164, 64);
-        _renderTimeAttackRating(16, 144, 64);
+        PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderHeaderAndTime(16, 164, 64));
+        PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderTimeAttackRating(16, 144, 64));
 
         if (_newTimeSlot == 0) {
-            _renderNewRecord(70, 184, 64);
+            PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderNewRecord(70, 184, 64));
         }
 
-        _renderAllStoredTimes(304, 144, 64);
+        PC_MENUF_LAYER(PC_LAYER_MENU_RIGHT, _renderAllStoredTimes(304, 144, 64));
 
         ++_screenTimer;
 
@@ -1048,14 +1070,14 @@ int _renderTimeAttackEnd(void)
     } else if (_screenState == 2) {
 
         _renderTimeAttackResultsHeader(160, 52, _screenTimer);
-        _renderHeaderAndTime(16, 164, _screenTimer);
-        _renderTimeAttackRating(16, 144, _screenTimer);
+        PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderHeaderAndTime(16, 164, _screenTimer));
+        PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderTimeAttackRating(16, 144, _screenTimer));
 
         if (_newTimeSlot == 0) {
-            _renderNewRecord(70, 184, _screenTimer);
+            PC_MENUF_LAYER(PC_LAYER_MENU_LEFT, _renderNewRecord(70, 184, _screenTimer));
         }
 
-        _renderAllStoredTimes(304, 144, _screenTimer);
+        PC_MENUF_LAYER(PC_LAYER_MENU_RIGHT, _renderAllStoredTimes(304, 144, _screenTimer));
 
         if (_screenTimer > 0) {
             --_screenTimer;
@@ -1079,7 +1101,7 @@ static void _renderStartCountdown(int arg0, int arg1, int arg2);
 int _renderTimeAttackStart(void)
 {
     static int countdownOffsets[] = { 121, 93, 67, 43, 25, 12, 3, 0 };
-    static vs_render_FramebufferEffectTranslation D_801096F0[3] = { { 0x1029, 0x1029, 0x1000 },
+    static vs_render_FramebufferEffectTranslation vs_menu_resultsCountdownScale[3] = { { 0x1029, 0x1029, 0x1000 },
         { 0x107A, 0x107A, 0x1000 } };
     static P_CODE colors[] = { { 220, 80, 64 }, { 64, 128, 220 }, { 128, 128, 128 } };
 
@@ -1123,9 +1145,9 @@ int _renderTimeAttackStart(void)
     } else if (_screenState == 2) {
         vs_state_selectTickSpeed(4);
         vs_render_setFramebufferEffectRoll(0);
-        vs_render_setFramebufferEffectScale(&D_801096F0[0]);
+        vs_render_setFramebufferEffectScale(&vs_menu_resultsCountdownScale[0]);
         vs_render_setFramebufferEffectTint(&colors[1]);
-        vs_render_setFramebufferEffectOffset((vs_render_FramebufferEffectTranslation*)(D_801096F0 + 2));
+        vs_render_setFramebufferEffectOffset((vs_render_FramebufferEffectTranslation*)(vs_menu_resultsCountdownScale + 2));
         vs_render_setFramebufferEffectBlendMode(0);
         vs_render_setFramebufferEffectDepth(0U);
         vs_render_setFramebufferEffectPreviousFrame(0);
@@ -1160,14 +1182,14 @@ int _renderTimeAttackStart(void)
 
             if (_screenTimer == 45) {
                 vs_render_setFramebufferEffectBlendMode(1);
-                vs_render_setFramebufferEffectScale(&D_801096F0[1]);
+                vs_render_setFramebufferEffectScale(&vs_menu_resultsCountdownScale[1]);
                 vs_render_setFramebufferEffectTint(&colors[0]);
             } else if (_screenTimer == 0x2E) {
                 vs_render_setFramebufferEffectBlendMode(0);
             } else if (_screenTimer == 0x37) {
                 vs_render_setFramebufferEffectTint(&colors[2]);
             } else if (_screenTimer == 0x3C) {
-                vs_render_setFramebufferEffectScale(&D_801096F0[0]);
+                vs_render_setFramebufferEffectScale(&vs_menu_resultsCountdownScale[0]);
             }
 
             x = 104 - _screenTimer;
@@ -1198,7 +1220,7 @@ int _renderTimeAttackStart(void)
 
     } else if (_screenState == 4) {
         vs_state_selectTickSpeed(2);
-        vs_render_setFramebufferEffectScale(&D_801096F0[2]);
+        vs_render_setFramebufferEffectScale(&vs_menu_resultsCountdownScale[2]);
         vs_render_setFramebufferEffectEnabled(0);
         vs_render_retireTexturePages(0x1D, 2, 5);
 
@@ -1353,7 +1375,7 @@ void _pulseTimeAttackEnd(int arg0)
 
     setRECT(&rect, 768, 511, 160, 1);
 
-    LoadImage(&rect, (u_long*)_clutBuf);
+    pc_palette_upload(&rect, (u_long*)_clutBuf, "end_screen.time_attack_end_palette");
 }
 
 void _pulseCubePuzzleEnd(int arg0)
@@ -1391,7 +1413,7 @@ void _pulseCubePuzzleEnd(int arg0)
 
     setRECT(&rect, 768, 511, 160, 1);
 
-    LoadImage(&rect, (u_long*)_clutBuf);
+    pc_palette_upload(&rect, (u_long*)_clutBuf, "end_screen.cube_puzzle_end_palette");
 }
 
 void _renderCongratulations(int x, int y, int timer)
@@ -2071,17 +2093,11 @@ void _renderStatWheel(int x, int y, int timer, int arg3)
         x += 2 + _disMap[26].w;
         new_var2 = 16;
         area = _leafItem(PC_ITEM_AREA, 0, 0);
-        _leafArea(area, &vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip);
-        PC_MENUF_CALL(AREA, vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip.x,
-            vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip.y, -1,
-            vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip.w,
-            vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip.h, NULL);
+        RECT other = vs_main_drawPlace(vs_main_frameBuf + 1);
+        _leafArea(area, &other);
+        PC_MENUF_CALL(AREA, other.x, other.y, -1, other.w, other.h, NULL);
 
-        if (vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip.x >= 320) {
-            sp18.x = 320;
-        } else {
-            sp18.x = 0;
-        }
+        sp18.x = other.x;
 
         sp18.y = y - (_elementAnimationState >> 3);
         sp18.w = 320;
@@ -2150,7 +2166,12 @@ void _renderStatWheel(int x, int y, int timer, int arg3)
     }
 }
 
+static void _renderPressButtonPromptDraw(int x, int y, int arg2, int arg3);
 void _renderPressButtonPrompt(int x, int y, int arg2, int arg3)
+{
+    PC_MENUF_LAYER(PC_LAYER_MENU_RIGHT, _renderPressButtonPromptDraw(x, y, arg2, arg3)); /* (it slides in from the right edge) */
+}
+static void _renderPressButtonPromptDraw(int x, int y, int arg2, int arg3)
 {
     pc_item* poly;
     int v1;
@@ -2263,6 +2284,7 @@ int _initCubePuzzleStart(void)
 {
     static vs_main_CdQueueSlot* _iqDisCdSlot;
     static void* _iqDisData;
+    PC_SNAPSHOT_POINTERS(_iqDisData, 1);
 
     vs_battle_room* room;
 
@@ -2278,14 +2300,14 @@ int _initCubePuzzleStart(void)
         vs_render_reserveTexturePages(0x1D, 2, 5);
 
         _iqDisData = vs_main_allocHeapR(_disFiles[iqDis].size);
-        _iqDisCdSlot = vs_main_allocateCdQueueSlot(&_disFiles[iqDis]);
+        _iqDisCdSlot = vs_main_allocateAssetFileSlot(&_disFiles[iqDis]);
 
         vs_main_cdEnqueue(_iqDisCdSlot, _iqDisData);
 
         ++vs_battle_submenuState;
 
     } else if (vs_battle_submenuState == 1) {
-        if (_iqDisCdSlot->state == vs_main_CdQueueStateLoaded) {
+        if (vs_main_cdSlotLoaded(_iqDisCdSlot)) {
             int i;
             TIM_IMAGE tim;
             for (i = 0; i < 2; ++i) {
@@ -2297,7 +2319,7 @@ int _initCubePuzzleStart(void)
                     tim.prect->y = 0x100;
                     tim.prect->h = 0xFF;
 
-                    LoadImage(tim.prect, (u_long*)tim.paddr);
+                    pc_texture_upload(tim.prect, (u_long*)tim.paddr, "end_screen.cube_puzzle_start");
                 }
 
                 if (i == 0) {
@@ -2308,7 +2330,7 @@ int _initCubePuzzleStart(void)
                         tim.crect->h = 1;
                         tim.caddr[0] = 0;
 
-                        LoadImage(tim.crect, tim.caddr);
+                        pc_palette_upload(tim.crect, tim.caddr, "end_screen.cube_puzzle_start_palette");
                         vs_main_memcpy(_clutBuf, tim.caddr, sizeof _clutBuf);
                     }
                 }
@@ -2334,6 +2356,7 @@ int _initCubePuzzleStart(void)
         }
     } else {
         vs_main_freeHeapR(_iqDisData);
+        _iqDisData = NULL;
 
         _onScreenMapCompletion = 0;
         _onScreenScore = 0;
@@ -2366,6 +2389,7 @@ int _initCubePuzzleQuit(void)
 {
     static vs_main_CdQueueSlot* _escDisCdSLot;
     static void* _escDisData;
+    PC_SNAPSHOT_POINTERS(_escDisData, 1);
 
     TIM_IMAGE tim;
     int i;
@@ -2375,14 +2399,14 @@ int _initCubePuzzleQuit(void)
         vs_render_reserveTexturePages(0x1D, 1, 5);
 
         _escDisData = vs_main_allocHeapR(_disFiles[escDis].size);
-        _escDisCdSLot = vs_main_allocateCdQueueSlot(&_disFiles[escDis]);
+        _escDisCdSLot = vs_main_allocateAssetFileSlot(&_disFiles[escDis]);
 
         vs_main_cdEnqueue(_escDisCdSLot, _escDisData);
 
         ++vs_battle_submenuState;
 
     } else if (vs_battle_submenuState == 1) {
-        if (_escDisCdSLot->state == vs_main_CdQueueStateLoaded) {
+        if (vs_main_cdSlotLoaded(_escDisCdSLot)) {
             for (i = 0; i <= 0; ++i) {
 
                 vs_battle_parseTim(_escDisData + i * 0x8220, &tim);
@@ -2392,7 +2416,7 @@ int _initCubePuzzleQuit(void)
                     tim.prect->y = 256;
                     tim.prect->h = 255;
 
-                    LoadImage(tim.prect, (u_long*)tim.paddr);
+                    pc_texture_upload(tim.prect, (u_long*)tim.paddr, "end_screen.cube_puzzle_quit");
                 }
 
                 if ((i == 0) && (tim.caddr != NULL)) {
@@ -2402,7 +2426,7 @@ int _initCubePuzzleQuit(void)
                     tim.crect->h = 1;
                     *tim.caddr = 0;
 
-                    LoadImage(tim.crect, tim.caddr);
+                    pc_palette_upload(tim.crect, tim.caddr, "end_screen.cube_puzzle_quit_palette");
                     vs_main_memcpy(_clutBuf, tim.caddr, sizeof _clutBuf);
                 }
             }
@@ -2413,6 +2437,7 @@ int _initCubePuzzleQuit(void)
         }
     } else {
         vs_main_freeHeapR(_escDisData);
+        _escDisData = NULL;
 
         _onScreenMapCompletion = 0;
         _onScreenScore = 0;
@@ -2483,7 +2508,7 @@ int _renderCubePuzzleEnd(void)
 
     int var_v0;
 
-    _pulseCubePuzzleEnd((rsin(_elementAnimationState) / 512) + 8);
+    _pulseCubePuzzleEnd((vs_core_mathSineQ12(_elementAnimationState) / 512) + 8);
 
     _elementAnimationState = (_elementAnimationState + 64) & 0xFFF;
 
@@ -2567,7 +2592,7 @@ static void _renderChicken(int arg0, int arg1);
 
 int _renderCubePuzzleQuit(void)
 {
-    _pulseCubePuzzleEnd((rsin(_elementAnimationState) / 512) + 8);
+    _pulseCubePuzzleEnd((vs_core_mathSineQ12(_elementAnimationState) / 512) + 8);
 
     _elementAnimationState = (_elementAnimationState + 64) & 0xFFF;
 
@@ -2881,91 +2906,96 @@ void _nop2(void) { }
 
 int _getTotalStrength(void)
 {
-    return vs_battle_characterState->unk3C->totalStrength;
+    return vs_battle_actorStats(vs_battle_characterState)->totalStrength;
 }
 
 int _getTotalIntelligence(void)
 {
-    return vs_battle_characterState->unk3C->totalIntelligence;
+    return vs_battle_actorStats(vs_battle_characterState)->totalIntelligence;
 }
 
 int _getTotalAgility(void)
 {
-    return vs_battle_characterState->unk3C->totalAgility;
+    return vs_battle_actorStats(vs_battle_characterState)->totalAgility;
 }
 
 void _raiseMaxStrength(int amount)
 {
-    vs_battle_characterState->unk3C->totalStrength += amount;
+    vs_battle_actor2* stats = vs_battle_actorStats(vs_battle_characterState);
+    stats->totalStrength += amount;
 
-    if (vs_battle_characterState->unk3C->totalStrength > 999) {
-        vs_battle_characterState->unk3C->totalStrength = 999;
+    if (stats->totalStrength > 999) {
+        stats->totalStrength = 999;
     }
 
-    vs_battle_characterState->unk3C->strength += amount;
+    stats->strength += amount;
 
-    if (vs_battle_characterState->unk3C->strength > 999) {
-        vs_battle_characterState->unk3C->strength = 999;
+    if (stats->strength > 999) {
+        stats->strength = 999;
     }
 }
 
 void _raiseMaxIntelligence(int amount)
 {
-    vs_battle_characterState->unk3C->totalIntelligence += amount;
+    vs_battle_actor2* stats = vs_battle_actorStats(vs_battle_characterState);
+    stats->totalIntelligence += amount;
 
-    if (vs_battle_characterState->unk3C->totalIntelligence > 999) {
-        vs_battle_characterState->unk3C->totalIntelligence = 999;
+    if (stats->totalIntelligence > 999) {
+        stats->totalIntelligence = 999;
     }
 
-    vs_battle_characterState->unk3C->intelligence += amount;
+    stats->intelligence += amount;
 
-    if (vs_battle_characterState->unk3C->intelligence > 999) {
-        vs_battle_characterState->unk3C->intelligence = 999;
+    if (stats->intelligence > 999) {
+        stats->intelligence = 999;
     }
 }
 
 void _raiseMaxAgility(int amount)
 {
-    vs_battle_characterState->unk3C->totalAgility += amount;
+    vs_battle_actor2* stats = vs_battle_actorStats(vs_battle_characterState);
+    stats->totalAgility += amount;
 
-    if (vs_battle_characterState->unk3C->totalAgility > 999) {
-        vs_battle_characterState->unk3C->totalAgility = 999;
+    if (stats->totalAgility > 999) {
+        stats->totalAgility = 999;
     }
 
-    vs_battle_characterState->unk3C->agility += amount;
+    stats->agility += amount;
 
-    if (vs_battle_characterState->unk3C->agility > 999) {
-        vs_battle_characterState->unk3C->agility = 999;
+    if (stats->agility > 999) {
+        stats->agility = 999;
     }
 }
 
 void _raiseMaxHP(int amount)
 {
-    vs_battle_characterState->unk3C->maxHP += amount;
+    vs_battle_actor2* stats = vs_battle_actorStats(vs_battle_characterState);
+    stats->maxHP += amount;
 
-    if (vs_battle_characterState->unk3C->maxHP > 999) {
-        vs_battle_characterState->unk3C->maxHP = 999;
+    if (stats->maxHP > 999) {
+        stats->maxHP = 999;
     }
 
-    vs_battle_characterState->unk3C->currentHP += amount;
+    stats->currentHP += amount;
 
-    if (vs_battle_characterState->unk3C->currentHP > 999) {
-        vs_battle_characterState->unk3C->currentHP = 999;
+    if (stats->currentHP > 999) {
+        stats->currentHP = 999;
     }
 }
 
 void _raiseMaxMP(int amount)
 {
-    vs_battle_characterState->unk3C->maxMP += amount;
+    vs_battle_actor2* stats = vs_battle_actorStats(vs_battle_characterState);
+    stats->maxMP += amount;
 
-    if (vs_battle_characterState->unk3C->maxMP > 999) {
-        vs_battle_characterState->unk3C->maxMP = 999;
+    if (stats->maxMP > 999) {
+        stats->maxMP = 999;
     }
 
-    vs_battle_characterState->unk3C->currentMP += amount;
+    stats->currentMP += amount;
 
-    if (vs_battle_characterState->unk3C->currentMP > 999) {
-        vs_battle_characterState->unk3C->currentMP = 999;
+    if (stats->currentMP > 999) {
+        stats->currentMP = 999;
     }
 }
 

@@ -199,6 +199,9 @@ const Entry* find_match(const std::string& key, int w, int h, const std::string&
  * the first variant that has one. One variant: find_match above. */
 const Entry* find_match(const std::string& key, int w, int h, const std::vector<std::string>& cluts, int zone,
     int room);
+/* The folder name (under the texture's key, after "@") an object entry's maps are read from: its object's text, and for a texture's entry
+ * for one palette "-c<palette key>" after it, so each palette of a model's texture keeps its own maps. */
+std::string entry_maps_object(const Entry& e);
 /* The object entries: the entry for a polygon of `obj` drawn with this texture (key, size, palette variants), in the
  * room, that is for that object (the last matching one), or nullptr: valid until the catalog is next read. It wins
  * over find_match for those polygons only. */
@@ -207,15 +210,22 @@ const Entry* find_object_match(const ObjectId& obj, const std::string& key, int 
 /* Whether the catalog has any object entry (then the draws are walked for their objects), and whether any names
  * no texture (every size and palette of its objects counts). */
 bool catalog_has_objects();
+/* Whether some object entry could match a texture with this key (it names the key, or names none): a key no object entry
+ * names changes nothing in the objects' variants. */
+bool catalog_object_key_possible(const std::string& key);
 /* Whether any entry names a texture of this size (and so its key is worth
  * hashing), and whether any entry needs the palette's key. */
 bool catalog_has_size(int w, int h);
+/* The texture sizes the generated entries (the shipped weapon materials, `where: weapon_materials`, kept apart from the instances) match. */
+std::vector<std::pair<int, int>> generated_sizes();
 /* Whether any entry matches by palette alone (no key): then every size counts. */
 bool catalog_has_palette_entries();
 /* Whether matching a texture of this key needs its palette's key (an entry
  * names the key with a palette, or a palette entry exists). Like
  * catalog_has_size, as of the catalog's last read (no stat calls). */
 bool catalog_needs_clut(const std::string& key);
+/* Whether some entry (object, generated or texture) names the palette with this CLUT key: a use whose palette shows no named key resolves as it does with none. */
+bool catalog_names_clut(const std::string& clut);
 /* Changes whenever the catalog does: either file changed on disk (checks
  * their stamps: two stat calls), an unsaved edit, a preview. */
 uint32_t catalog_generation();
@@ -247,12 +257,18 @@ bool put_user_entry(const Entry& e, std::string* error);
  * and the unsaved edits, live at once, never saved (empty: none). */
 void set_preview(const std::vector<Entry>& entries);
 std::vector<Entry> preview_entries();
+/* One temporary entry of the material layers editor (studio_layers): a model's texture with live maps (set_live) and no catalog entry of its
+ * own gets one in memory so the renderer reads the maps at once; never saved, apart from the review window's previews. By id; same entry
+ * again: nothing changes. */
+void set_live_entry(const Entry& e);
+void clear_live_entry(const std::string& id);
 bool remove_user_entry(const std::string& id, std::string* error);
 std::string entry_json(const Entry& e);
 
 struct Channel {
     int w = 0, h = 0;
-    std::vector<uint8_t> values; /* row-major, w * h: 0..255 */
+    int comp = 1;                /* bytes per texel: 3 for emissive_rgb, else 1 */
+    std::vector<uint8_t> values; /* row-major, w * h * comp: 0..255 */
     std::string path;
     bool shipped = false; /* from the shipped layer */
     bool baked = false;   /* from the baked layer (neither: the user's) */
@@ -273,8 +289,12 @@ std::string baked_dir();
 std::string export_dir();
 
 /* The channels the loader knows how to use (and the publish guard allows in
- * the shipped layer): "emissive", "roughness", "height", "metal". */
+ * the shipped layer): "emissive", "emissive_rgb", "roughness", "height", "metal". */
 bool known_channel(const std::string& name);
+/* Bytes per texel of a channel's map: 3 for "emissive_rgb" (the glow colour of each texel; absent = the emissive entry's colour; a
+ * painted black reads as the entry's colour too, so a map holds dark colours as 0,0,1), else 1. set_live and write_channel take
+ * w * h * that many bytes. */
+int channel_components(const std::string& name);
 /* A channel's neutral value (an exported blank template): roughness 255
  * (rough), height 128 (flat, room to carve down or raise), else 0. */
 uint8_t blank_value(const std::string& name);
@@ -326,6 +346,7 @@ bool export_reference(const std::string& key, int w, int h, const uint8_t* rgba,
 
 /* PNG files: 8-bit grayscale or RGBA out; anything SDL reads in (as
  * grayscale: the alpha when it is used, else the luminance). */
+bool read_png_rgb(const std::string& path, int* w, int* h, std::vector<uint8_t>& out, std::string* error);
 bool read_png_gray(const std::string& path, int* w, int* h, std::vector<uint8_t>& out, std::string* error);
 bool write_png(const std::string& path, int w, int h, int channels, const uint8_t* data, std::string* error);
 

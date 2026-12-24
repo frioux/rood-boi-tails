@@ -1,12 +1,15 @@
 //! Status effects per actor: ticks the status timers, applies the timed HP effects and reports the statuses still in effect (pc/src/game/BATTLE/BATTLE.PRG/146C.c).
 const common = @import("common");
 const psx = common.psx;
+const rules = @import("status_rules.zig");
 const v = @import("views_146C");
+const status_timings = @import("status_timings.zig");
 const c = @import("c_146C");
 
 /// orig: vs_battle_updateActorStatusTimers (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Ticks an actor's status timers, applies the timed poison and regen effects, and sets the statuses still in effect.
 pub fn vs_battle_updateActorStatusTimers(actor: ?*v.vs_battle_actor2) callconv(.c) void {
+    const timing = status_timings.pc_status_catalog_timings();
     const a = actor.?;
     var statuses: c_int = 0;
 
@@ -40,7 +43,7 @@ pub fn vs_battle_updateActorStatusTimers(actor: ?*v.vs_battle_actor2) callconv(.
         if (a.statusTimers[5] == 0) {
             if ((a.statuses & 0x4000) != 0) {
                 // poison: lose HP, the damage is flagged in the call's hp argument
-                a.statusTimers[5] = v.g.vs_battle_statusParams14TickInterval().*;
+                a.statusTimers[5] = timing.poison_pulse;
                 var hp: c_int = @divTrunc(@as(c_int, a.currentHP), 20) +% c.vs_main_getRand(6);
                 if (hp <= 0) hp = 1;
                 if (@as(c_int, a.currentHP) < hp) {
@@ -48,10 +51,10 @@ pub fn vs_battle_updateActorStatusTimers(actor: ?*v.vs_battle_actor2) callconv(.
                 } else {
                     a.currentHP = psx.conv(i16, @as(c_int, a.currentHP) -% hp);
                 }
-                c.func_80093B68(@as(c_int, a.actorId), 0, hp | @as(c_int, @bitCast(@as(c_uint, 0x8000_0000))), 0);
+                c.vs_battle_queueActorValueLabel(@as(c_int, a.actorId), 0, hp | @as(c_int, @bitCast(@as(c_uint, 0x8000_0000))), 0);
             } else if ((a.statuses & 0x20000) != 0) {
                 // regen: gain HP and heal every limb that is hurt
-                a.statusTimers[5] = v.g.vs_battle_statusParams17TickInterval().*;
+                a.statusTimers[5] = timing.regeneration_pulse;
                 const hp: c_int = @divTrunc(@as(c_int, a.maxHP), 20) -% 2 +% c.vs_main_getRandSmoothed(5);
                 a.currentHP = psx.conv(i16, @as(c_int, a.currentHP) +% hp);
                 if (a.maxHP < a.currentHP) a.currentHP = a.maxHP;
@@ -65,40 +68,33 @@ pub fn vs_battle_updateActorStatusTimers(actor: ?*v.vs_battle_actor2) callconv(.
                     }
                 }
 
-                c.func_80093B68(@as(c_int, a.actorId), 0, hp, 0);
+                c.vs_battle_queueActorValueLabel(@as(c_int, a.actorId), 0, hp, 0);
             }
         }
     }
 
     if ((a.statuses & 0x10) != 0) {
-        // unk34/unk35 index limbs past the six entries in the original: no bounds check
+        // mobilityLimb0/mobilityLimb1 index limbs past the six entries in the original: no bounds check
         var found: c_int = 0;
-        if (psx.getBits(a, "unk34") != 0) {
-            found = @intFromBool(psx.at(&a.limbs, psx.getBits(a, "unk34")).hp >= 2);
+        if (psx.getBits(a, "mobilityLimb0") != 0) {
+            found = @intFromBool(psx.at(&a.limbs, psx.getBits(a, "mobilityLimb0")).hp >= 2);
         }
-        if (psx.getBits(a, "unk35") != 0 and psx.at(&a.limbs, psx.getBits(a, "unk35")).hp >= 2) {
+        if (psx.getBits(a, "mobilityLimb1") != 0 and psx.at(&a.limbs, psx.getBits(a, "mobilityLimb1")).hp >= 2) {
             found = 1;
         }
         if (found != 0) statuses |= 0x10;
     }
 
     if (a.actorId == 0) {
-        if ((a.statuses & 0xF) != 0) {
-            for (0..4) |i| {
-                const flag = v.g.D_800E8204()[i];
-                if ((a.statuses & flag) != 0) {
-                    var found: c_int = 0;
-                    if (psx.getBits(a, "unk34") != 0) {
-                        found = @intFromBool(a.limbs[i].hp >= 2);
-                    }
-                    if (found != 0) statuses |= flag;
-                }
+        for (rules.pc_status_catalog_rules().limb_expiry_mask, 0..) |flag, i| {
+            if ((a.statuses & flag) != 0 and psx.getBits(a, "mobilityLimb0") != 0 and a.limbs[i].hp >= 2) {
+                statuses |= flag;
             }
         }
     }
 
     if (statuses != 0) {
-        c.func_80093FEC(@as(c_int, a.actorId), 0, statuses, 1);
+        c.vs_battle_queueActorStatusLabels(@as(c_int, a.actorId), 0, statuses, 1);
         c.vs_battle_removeActorStatuses(statuses, @ptrCast(a));
     }
 }

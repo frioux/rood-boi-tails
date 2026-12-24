@@ -15,27 +15,32 @@ layout(location = 5) flat in uint g_bias[];
 layout(location = 6) flat in uint g_effect[];
 layout(location = 7) flat in uint g_scope[];
 layout(location = 8) flat in uint g_variant[];
+layout(location = 9) in vec3 g_local[];
 layout(location = 0) noperspective centroid out vec3 v_color_affine;
 layout(location = 1) noperspective centroid out vec2 v_uv_affine;
 layout(location = 2) smooth centroid out vec3 v_color_persp;
 layout(location = 3) smooth centroid out vec2 v_uv_persp;
 layout(location = 4) smooth centroid out float v_z;
 layout(location = 5) flat out uvec4 v_state; // flags | material variant << 8, tpage, clut, effect | halved << 8 | emissive scope bits << 16
-layout(location = 6) flat out vec3 v_normal;
+layout(location = 6) out vec3 v_normal; // interpolated: a polygon whose vertices carry their own normals (render_polygon.vnormal) is shaded smooth; the rest have one normal at all its corners
 layout(location = 7) flat out uvec4 v_bounds;
 layout(location = 8) smooth centroid out vec3 v_view; // view space, rows' scales divided out (cutaway)
 layout(location = 9) flat out int v_cut; // bit 0: the polygon stands between the eye and the cutaway focus;
                                          // bits 1-3: the triangle's real edges (opposite corner 0, 1, 2);
                                          // bits 4-7: occlusion subjects the polygon stands in front of
 layout(location = 10) noperspective out vec3 v_bary; // the corner weights (a cutaway ghost's edges)
-layout(location = 11) flat out uint v_order; // room polygons: PS1 draw order key (bucket << 10 | sequence; smaller paints later); objects: their bucket
+layout(location = 11) flat out uint v_order;
+layout(location = 12) smooth centroid out vec3 v_local; // model space of the vertex's bone (material detail) // room polygons: PS1 draw order key (bucket << 10 | sequence; smaller paints later); objects: their bucket
 vec3 p[4];
+vec3 lcl[4]; // each corner in model space
 vec2 uv[4];
 vec3 col[4];
 vec2 s[4];
 uint tpage, clut, pcode;
 uint effect = 0u, halved = 0u;
 vec3 n;
+bool corner_normals = false;
+vec3 vertex_normal[4]; // each corner's normal (the polygon's own at all four unless it is smooth)
 float z_near = 0.0; // sprites: tested and written at their nearest point
 int cut = 0, occl_bits = 0;
 int tri_edges = 7, corner = 0; // a quad's diagonal is no edge
@@ -53,11 +58,12 @@ void emit(int i) {
     v_uv_affine = v_uv_persp = uv[i];
     v_z = q.z - z_near;
     v_state = uvec4((pcode & 7u) | (g_variant[0] << 8), tpage, clut, effect | (halved << 8) | (g_scope[0] << 16));
-    v_normal = n;
+    v_normal = corner_normals ? vertex_normal[i] : n;
     v_view = q * u.cut_scale.xyz;
     v_cut = cut | (tri_edges << 1) | (occl_bits << 4);
     v_bary = vec3(corner == 0 ? 1.0 : 0.0, corner == 1 ? 1.0 : 0.0, corner == 2 ? 1.0 : 0.0);
     v_order = order_key;
+    v_local = lcl[i];
     EmitVertex();
 }
 void triangle(int a, int b, int c) {
@@ -161,9 +167,9 @@ void objects_main(uint flags, bool quad, bool twosided) {
 // they were measured at over the centre's depth, all at the centre's depth;
 // tested against the surfaces at the sprite's nearest point.
 void sprite_main() {
-    vec3 c = floor(g_pos[0]);
+    vec3 c = u.vertex_snap != 0 ? floor(g_pos[0]) : g_pos[0];
     if (c.z < 1.0) return;
-    vec2 sc = floor(screen(c));
+    vec2 sc = u.vertex_snap != 0 ? floor(screen(c)) : screen(c);
     float k = g_normal[0].z > 0.0 ? g_normal[0].z / c.z : 1.0, r = 0.0;
     for (int i = 0; i < 4; i++) {
         vec2 d = g_normal[i].xy * k;
@@ -177,6 +183,63 @@ void sprite_main() {
     triangle(0, 1, 2);
     triangle(1, 3, 2);
 }
+// A ribbon's quad (RENDER_POLY_RIBBON: effect trails, the particles' ribbons, lines; render.c ribbon_corners is the same on the CPU): vertices 0 and 1
+// are the segment's two samples, 2 and 3 the samples before and after it. A sample's centre is its point projected as the GTE projects it, moved by
+// the game frame's jitter (g_normal.xy, pixels of the game's screen); the quad's edge at sample 0 or 1 is g_normal.z pixels each side of the centre,
+// across the ribbon's direction on the screen there: the game's angle (the segment's atan2 less a quarter turn), or where a neighbour sample joins
+// (g_normal[2].z, draw_items.h PC_RIBBON_*: bit 2 before, bit 3 after) the mean of the two segments' angles, the shorter way round (bit 0) or plain
+// (bit 1); bit 4: the offsets in whole pixels, rounded down. Corners 0 and 2 are the first sample's plus and minus edge, 1 and 3 the second's, each at
+// its sample's depth: the ribbon faces the camera whichever way it looks, keeps its width in pixels and bends with its samples between game frames.
+const float RIBBON_PI = 3.14159265358979;
+float ribbon_angle(vec2 a, vec2 b, float k) {
+    vec2 d = round(vec2((b.x - a.x) / k, b.y - a.y) * 256.0) / 256.0; // (to 1/256 of the game's pixel: the same row, column or pixel keeps its exact angle)
+    return (d.y == 0.0 ? (d.x < 0.0 ? RIBBON_PI : 0.0) : atan(d.y, d.x)) - RIBBON_PI * 0.5; // (one row going left: a half turn, as the game's, whatever the sign of the zero)
+}
+float ribbon_join(float first, float second, uint bits) {
+    if ((bits & 16u) != 0u) { // (whole: the game's fixed point, 4096ths of a turn, the mean rounded toward zero)
+        float a = round(first * 2048.0 / RIBBON_PI), b = round(second * 2048.0 / RIBBON_PI), m = trunc((a + b) * 0.5);
+        if ((bits & 1u) != 0u && abs(b - a) >= 2048.0) m += 2048.0;
+        return m * RIBBON_PI / 2048.0;
+    }
+    float mean = (first + second) * 0.5, turn = second - first;
+    if ((bits & 1u) != 0u && abs(turn) >= RIBBON_PI * 2047.5 / 2048.0) mean += RIBBON_PI; // (the game's: a turn of 2048 4096ths or more, either way)
+    return mean;
+}
+vec2 ribbon_offset(float at, float width, uint bits) {
+    if ((bits & 16u) == 0u) return vec2(cos(at), sin(at)) * width;
+    float units = round(at * 2048.0 / RIBBON_PI) * RIBBON_PI / 2048.0; // (the game's fixed point: 4096ths of a turn, its table's 1/4096 sine and cosine, rounded down)
+    return floor(round(vec2(cos(units), sin(units)) * 4096.0) * width / 4096.0);
+}
+void ribbon_main() {
+    float k = u.projection.x / u.projection.y;
+    uint bits = uint(g_normal[2].z);
+    vec3 c[4];
+    vec2 sc[4];
+    bool on[4];
+    for (int i = 0; i < 4; i++) {
+        c[i] = u.vertex_snap != 0 ? floor(g_pos[i]) : g_pos[i];
+        on[i] = c[i].z >= 1.0;
+        sc[i] = on[i] ? (u.vertex_snap != 0 ? floor(screen(c[i])) : screen(c[i])) + g_normal[i].xy * vec2(k, 1.0) : vec2(0.0);
+    }
+    if (!on[0] || !on[1]) return;
+    float segment = ribbon_angle(sc[0], sc[1], k);
+    float at0 = segment, at1 = segment;
+    if ((bits & 3u) != 0u && (bits & 4u) != 0u && on[2]) at0 = ribbon_join(ribbon_angle(sc[2], sc[0], k), segment, bits);
+    if ((bits & 3u) != 0u && (bits & 8u) != 0u && on[3]) at1 = ribbon_join(segment, ribbon_angle(sc[1], sc[3], k), bits);
+    vec2 e0 = ribbon_offset(at0, g_normal[0].z, bits), e1 = ribbon_offset(at1, g_normal[1].z, bits);
+    e0.x *= k;
+    e1.x *= k;
+    vec2 q[4] = vec2[4](sc[0] + e0, sc[1] + e1, sc[0] - e0, sc[1] - e1);
+    for (int i = 0; i < 4; i++) {
+        float z = c[i & 1].z;
+        p[i] = vec3((q[i].x - u.offset.x) * z / u.projection.x, (q[i].y - u.offset.y) * z / u.projection.y, z);
+    }
+    float zmin = min(c[0].z, c[1].z), r = max(length(e0), length(e1));
+    z_near = min(r * zmin / u.projection.y, zmin - 1.0);
+    n = vec3(0.0, 0.0, -1.0);
+    triangle(0, 1, 2);
+    triangle(1, 3, 2);
+}
 void main() {
     uint code = g_color[0].a, flags = g_uvf[0].z;
     // A blended instance: textured, modulated, semi-transparent.
@@ -186,7 +249,8 @@ void main() {
     pcode = code;
     bool quad = (flags & 1u) != 0u, twosided = (flags & 2u) != 0u;
     for (int i = 0; i < 4; i++) {
-        p[i] = floor(g_pos[i]);
+        p[i] = u.vertex_snap != 0 ? floor(g_pos[i]) : g_pos[i]; // smooth: sub-unit positions end to end
+        lcl[i] = g_local[i];
         uv[i] = vec2(g_uvf[i].xy);
         col[i] = vec3(g_color[i].rgb);
     }
@@ -202,6 +266,7 @@ void main() {
     if (u.instance_blend.x != 0) tpage = (tpage & ~0x60u) | uint(u.instance_blend.y);
     if (u.override_texture.z != 0) { tpage |= uint(u.override_texture.x); clut = (uint(u.override_texture.y) + clut) & 0xffffu; }
     if ((flags & 8u) != 0u) { sprite_main(); return; }
+    if ((flags & 32u) != 0u) { ribbon_main(); return; }
     if (u.objects != 0) { objects_main(flags, quad, twosided); return; }
     // Sort depth: the largest vertex SZ (the GTE saturates to 0..65535).
     float zmax = max(max(p[0].z, p[1].z), p[2].z);
@@ -218,9 +283,34 @@ void main() {
             halved = 1u;
         }
     } else {
+        // A wall the game's mask cuts, drawn all the same (RENDER_SEE_SOLID) or see-through: its black outside (not a raw
+        // texture, every vertex colour at most the shade in see.w's bits 8-15, gameplay_walls_outside_shade) is never
+        // drawn; drawn solid, its back faces are (its inside, where the outside faced the camera).
+        if (u.see.w != 0 && (code & 1u) == 0u) {
+            vec3 m = max(max(col[0], col[1]), max(col[2], quad ? col[3] : col[2]));
+            if (max(max(m.r, m.g), m.b) <= float((uint(u.see.w) >> 8) & 255u)) return;
+        }
+        if ((u.see.w & 255) == 3) twosided = true;
         float a0 = facing(0, 1, 2, zmin);
         float a1 = !quad ? a0 : facing(3, 2, 1, zmin);
-        if (!twosided && a0 < 0.0 && (!quad || a1 < 0.0)) return;
+        // Such a wall's faces seen from behind: their baked light is their front's (a doorway's pool on a reveal, a
+        // lamp's on a lintel), which the game never shows from here; capped at the room's wall shade (see.w's bits
+        // 16-23, gameplay_walls.c pc_gameplay_walls_back) they read as the wall's unlit inside, not a pale slab.
+        if (u.see.w != 0 && !(a0 > 0.0 || (quad && a1 > 0.0))) {
+            float back = float((uint(u.see.w) >> 16) & 255u);
+            for (int i = 0; i < 4; i++) col[i] = min(col[i], vec3(back));
+        }
+        // See-through cut walls: a wall the game cuts shows both faces (its inside is a back face from out here); of one
+        // the cutaway angle keeps only the back faces (the room list drew the rest).
+        if (u.see.x != 0) {
+            bool front = a0 > 0.0 || (quad && a1 > 0.0);
+            if ((u.see.w & 255) == 2 && (front || twosided)) return;
+            twosided = true;
+        }
+        // (Smooth: a polygon that faces the camera at the positions it is drawn at stays, so the sliver the PS1's whole-pixel NCLIP of 0 keeps
+        // is kept without snapping anything.)
+        if (!twosided && a0 < 0.0 && (!quad || a1 < 0.0)
+            && (u.vertex_snap != 0 || (facing_exact(0, 1, 2, zmin) < 0.0 && (!quad || facing_exact(3, 2, 1, zmin) < 0.0)))) return;
         // Ordering-table range.
         int bucket = sz >> 2;
         if (bucket < u.rules.x) return;
@@ -254,11 +344,26 @@ void main() {
             col[i] = clamp(c + u.tint.xyz, 0.0, 255.0);
         }
     }
+    // The room dim changes the texture palettes at x=768 in CLUT slots 0–2.
+    uint clut_row = (clut >> 6) & 511u;
+    if (u.gain.xyz != vec3(1.0) && (pcode & 5u) == 4u && ((tpage >> 7) & 3u) < 2u
+        && clut_row >= 224u && clut_row < 227u && (clut & 63u) >= 48u) {
+        for (int i = 0; i < 4; i++)
+            col[i] = clamp(col[i] * u.gain.xyz, 0.0, 255.0);
+    }
     // View-space normal facing the camera, as gpu_hw.c reconstructs it.
     n = u.normal_matrix * g_normal[0];
     float length_ = length(n);
     n = length_ > 1e-6 ? n / length_ : vec3(0.0, 0.0, -1.0);
-    if (dot(n, p[0]) > 0.0) n = -n;
+    bool flip = dot(n, p[0]) > 0.0;
+    if (flip) n = -n;
+    for (int i = 0; i < 4; i++) { // (the same for all four where the polygon has one normal: g_normal[i] is g_normal[0])
+        vec3 t = u.normal_matrix * g_normal[i];
+        float l = length(t);
+        t = l > 1e-6 ? t / l : vec3(0.0, 0.0, -1.0);
+        vertex_normal[i] = flip ? -t : t;
+    }
+    corner_normals = true;
     cutaway_test(quad);
     occlusion_test(quad);
     tri_edges = quad ? 6 : 7;

@@ -17,12 +17,12 @@ void vs_battle_aiTryEngageActor(vs_battle_aiState*);
 int vs_battle_aiIsActionCooldownReady(vs_battle_aiState*, func_800E78F4_t2*);
 void vs_battle_aiIssueActorCommand(vs_battle_aiState*, int);
 void vs_battle_aiRecoverMovement(vs_battle_aiState*);
-int func_800E7698(vs_battle_aiState*);
+int vs_battle_aiUpdateBossRadialRetreat(vs_battle_aiState*);
 void vs_battle_aiUpdateBossOrbitTracking(vs_battle_aiState*);
 extern D_800F58BC_t* vs_battle_aiRoomAiState;
-extern int D_800F5918;
-extern int D_800F591C;
-extern D_800F5920_t* D_800F5920;
+extern int vs_battle_aiOrbitAngularVelocity;
+extern int vs_battle_aiOrbitHeightOffset;
+extern D_800F5920_t* vs_battle_aiArenaOrbit;
 
 unsigned int vs_core_mathSquaredVectorLength(int, int, int);
 
@@ -30,9 +30,9 @@ int vs_battle_aiIsEngagementReady(vs_battle_aiState*);
 unsigned int vs_core_mathSquaredVectorLength(int, int, int);
 
 extern unsigned int vs_battle_aiPerceptionRangesSquared[8];
-extern unsigned char D_800F17D8[], D_80069C18[];
+extern unsigned char vs_battle_aiFacingDelayScales[], vs_battle_aiTerrainRejectMasks[];
 extern actorSettingsEntry vs_battle_aiWanderTimingPresets[8]; /* indexed by three bits of an actor settings word */
-int func_800E7F8C(vs_battle_aiState*);
+int vs_battle_aiUpdateOrbitingBossBehavior(vs_battle_aiState*);
 
 typedef struct {
     short facing;
@@ -48,11 +48,11 @@ typedef struct {
     char pad[8];
     unsigned int flags;
 } radialMotionActor;
-extern short D_800F17DC[][2];
+extern short vs_battle_aiRadialRetreatPath[][2];
 unsigned int vs_core_mathSquaredVectorLength(int, int, int);
-int func_800E7698(vs_battle_aiState* state);
+int vs_battle_aiUpdateBossRadialRetreat(vs_battle_aiState* state);
 
-int func_800E78F4(vs_battle_aiState* arg0);
+int vs_battle_aiIsBossActionReady(vs_battle_aiState* arg0);
 
 typedef struct {
     unsigned short facing;
@@ -68,14 +68,13 @@ typedef struct {
     char pad[0x1C];
     short x, y, z;
 } trackingMotionActor;
-int rand(void);
 int vs_gte_rsqrt(int);
 unsigned int vs_core_mathSquaredVectorLength(int, int, int);
 void vs_battle_aiUpdateBossOrbitTracking(vs_battle_aiState* state);
 
-int func_800E7F8C(vs_battle_aiState* arg0);
+int vs_battle_aiUpdateOrbitingBossBehavior(vs_battle_aiState* arg0);
 
-INCLUDE_RODATA("build/src/BATTLE/BATTLE.PRG/nonmatchings/7EE98", D_80069C18);
+INCLUDE_RODATA("build/src/BATTLE/BATTLE.PRG/nonmatchings/7EE98", vs_battle_aiTerrainRejectMasks);
 
 INCLUDE_RODATA("build/src/BATTLE/BATTLE.PRG/nonmatchings/7EE98", vs_battle_aiPerceptionRangesSquared);
 

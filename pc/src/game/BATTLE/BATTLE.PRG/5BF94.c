@@ -1,6 +1,7 @@
 #include "common.h"
 #include "5BF94.h"
 #include "pc/src/gte_value_core.h"
+#include "pc/src/snapshot.h"
 #include "146C.h"
 #include "2842C.h"
 #include "30DB0.h"
@@ -24,6 +25,7 @@
 #include "gpu.h"
 #include <memory.h>
 #include <libetc.h>
+#include "pc/src/game_random.h"
 #include <rand.h>
 #include <abs.h>
 #include <inline_c.h>
@@ -56,10 +58,17 @@ typedef struct {
     vs_content_PFileTimelineTrackEntry tracks[0];
 } vs_content_PFileTimelineTable;
 
-typedef struct {
-    u_short unk0;
-    u_char unk2;
-    u_char unk3;
+typedef union {
+    struct {
+        u_short timing;
+        u_char operand0;
+        u_char operand1;
+    } key;
+    struct {
+        u_short effectId;
+        u_char count;
+        u_char otherCount;
+    } targetList;
 } func_800D6894_t;
 
 typedef struct {
@@ -87,15 +96,15 @@ typedef struct {
 
 typedef struct {
     char unk0[4];
-    short unk4;
-    short unk6;
-    short unk8;
-    short unkA;
+    short x;
+    short y;
+    short uv;
+    short textureWord;
 } func_800CF988_t2;
 
 typedef struct {
     char unk0[8];
-    func_800CF988_t2 unk8[4];
+    func_800CF988_t2 vertices[4];
 } func_800CF988_t;
 
 typedef struct {
@@ -110,12 +119,12 @@ typedef struct {
 typedef struct {
     int unk0;
     int unk4;
-    SVECTOR unk8;
-    VECTOR unk10;
-    VECTOR unk20;
+    SVECTOR rotationOffset;
+    VECTOR translation;
+    VECTOR scale;
     int unk30[2];
     VECTOR target;
-    MATRIX unk48;
+    MATRIX local;
     int unk5C;
     int unk60;
     int unk64;
@@ -123,35 +132,35 @@ typedef struct {
 
 typedef struct {
     u_char unk0[0x34];
-    u_char unk34;
-    u_char unk35;
+    u_char actor;
+    u_char bone;
     char unk36[0x42];
-    func_800CFE98_t unk78;
+    func_800CFE98_t attachment;
     char unk9C[0x22];
-    short unkBE;
+    short savedYaw;
 } func_800D0C60_t;
 
 typedef struct {
-    short unk0;
-    short unk2;
-    unsigned char unk4;
-    unsigned char unk5;
-    unsigned char unk6;
-    unsigned char unk7;
+    short frame;
+    short duration;
+    unsigned char red;
+    unsigned char green;
+    unsigned char blue;
+    unsigned char mode;
 } func_800D6310_t;
 
 typedef struct {
     char unk0[0x10];
-    D_800F53B8_t3_2 unk10[16];
+    D_800F53B8_t3_2 targets[16];
 } func_800D6048_t;
 
 typedef struct {
-    u_int unk0_0 : 9;
-    u_int unk0_9 : 9;
+    u_int frame : 9;
+    u_int parameterLow : 9;
     u_int effectRenderer : 3;
-    u_int unk0_21 : 6;
-    u_int unk0_27 : 5;
-    u_short unk4;
+    u_int parameterMiddle : 6;
+    u_int reserved3Bit3 : 5;
+    u_short parameterHigh;
 } func_800D5D74_t;
 
 typedef struct {
@@ -168,15 +177,15 @@ typedef struct {
 } func_800D6A18_t;
 
 typedef struct {
-    u_char unk0;
-    u_char unk1_0 : 5;
-    u_char unk1_5 : 1;
-    u_char unk1_6 : 1;
+    u_char phase;
+    u_char shapeCurve : 5;
+    u_char stepUsesCurve : 1;
+    u_char randomStepUsesCurve : 1;
     u_char unk1_7 : 1;
-    u_char unk2;
-    u_char unk3;
-    u_char unk4;
-    u_char unk5;
+    u_char stepCurve;
+    u_char randomStepCurve;
+    u_char amplitude;
+    u_char angle;
 } D_800F54B8_t;
 
 typedef struct {
@@ -185,40 +194,40 @@ typedef struct {
 } pFileBlock11;
 
 typedef struct {
-    u_short unk0;
-    u_short unk2;
-    u_char unk4;
+    u_short flags;
+    u_short attachmentActorBone;
+    u_char translationCurve;
     u_char unk5;
-    u_char unk6;
-    u_char unk7;
-    int unk8;
-    int unkC;
-    int unk10;
-    short unk14[6];
-    short unk20[6];
-    short unk2C[6];
+    u_char rotationCurve;
+    u_char scaleCurve;
+    int rotationXAndTarget;
+    int rotationYAndLimits;
+    int rotationZAndShape;
+    short rotationRange[6];
+    short translationRange[6];
+    short scaleRange[6];
 } func_800D0B30_t;
 
 
 typedef struct {
-    int unk0_0 : 12;
-    int unk0_12 : 12;
-    u_int unk0_24 : 2;
-    u_int unk0_26 : 4;
+    int x : 12;
+    int y : 12;
+    u_int alignment : 2;
+    u_int framePart : 4;
 } func_800CCE10_t;
 
 void _renderDigit(int, int, int, u_long*);
 void vs_battle_updateTargetSelectionHighlight(int);
-void func_800CA97C(void);
+void vs_effects_screenDistortionResetScreenOverlay(void);
 void vs_render_drawGimLayer(int arg0);
 void vs_render_drawGimTiles(gim_t* arg0, int arg1, u_long* arg2);
 int _breakArtsUnlocked(void);
-extern int func_800CE174(func_800D4910_t*, u_int, int);
+extern int vs_effects_updateBoneTrail(func_800D4910_t*, u_int, int);
 void vs_effects_resetEffectInstances(void);
 vs_effects_EffectInstance* vs_effects_createPrimaryEffectInstance(vs_effects_EffectSpawnRequest*);
 vs_effects_EffectInstance* vs_effects_createSecondaryEffectInstance(vs_effects_EffectSpawnRequest* arg0);
 int vs_effects_updatePrimaryEffects(void);
-char func_800CF218(func_800CF0E8_t* arg0, int arg1, int arg2);
+char vs_effects_spawnSecondaryEffectScripts(func_800CF0E8_t* arg0, int arg1, int arg2);
 void vs_effects_setPrimaryEffectPhase(int arg0);
 void vs_effects_setSecondaryEffectPhase(int arg0, vs_effects_EffectInstance* arg1);
 int vs_effects_allocateEffectToken();
@@ -232,8 +241,8 @@ void vs_effects_buildCameraAttachment(int, func_800D0C60_t*, int);
 void vs_effects_updateEffectTransforms(vs_effects_EffectInstance*);
 void vs_effects_sampleAllEffectCurves(int);
 int vs_effects_segmentedEffectCurveDuration(int);
-void func_800D169C(SVECTOR*, SVECTOR*, int, SVECTOR*);
-void func_800D17A8(VECTOR*, VECTOR*, int, VECTOR*);
+void vs_effects_lerpShortVectorQ13(SVECTOR*, SVECTOR*, int, SVECTOR*);
+void vs_effects_lerpWideVectorQ13(VECTOR*, VECTOR*, int, VECTOR*);
 void vs_effects_resetEffectCameraMotion(void);
 void vs_effects_captureEffectCamera(D_800F54D8_t*);
 void vs_effects_applyEffectCamera(D_800F54D8_t*);
@@ -288,23 +297,23 @@ int vs_effects_updateEffectPluginLoading(void);
 void vs_effects_bindEffectPackageBlocks(void*);
 void vs_effpurge_exec(void);
 void vs_audio_playActorModelSoundVariant(int, int);
-void func_800C4650(func_800C5798_t* arg0, int arg1);
-MATRIX* func_800C085C(func_800C1564_flags* arg0, int arg1);
+void vs_battle_updateSphereTargetHighlights(func_800C5798_t* arg0, int arg1);
+MATRIX* vs_battle_buildSphereVolumeTransform(func_800C1564_flags* arg0, int arg1);
 void vs_render_loadFrameViewMatrix(void);
-void func_800C28AC(SVECTOR* arg0, int arg1);
-void func_800C2B0C(SVECTOR* arg0, int arg1);
+void vs_battle_drawSpherePositionCursor(SVECTOR* arg0, int arg1);
+void vs_battle_cacheSphereTerrainRow(SVECTOR* arg0, int arg1);
 void vs_battle_drawSphereTerrainIntersection(SVECTOR* arg0, MATRIX* arg1, int arg2);
-void* func_800C282C(void);
+void* vs_battle_buildSphereCameraBasis(void);
 int _getCollisionMapDimensions(int arg0);
-int func_800C1D84(void);
+int vs_battle_areTargetLabelsSettled(void);
 
-extern u_int _gimLbas[];
-extern int _menuLbas[];
+extern vs_main_AssetFile _gimFiles[];
+extern vs_main_AssetFile _menuFiles[];
 extern u_char vs_battle_targetSelectionStep;
 extern char vs_battle_targetInfoTemplate[];
-extern char D_800EA9B6[];
+extern char vs_battle_targetStatusLineTemplate[];
 extern char vs_battle_emptyStatusString[];
-extern char D_800EB9AC;
+extern char vs_battle_reuseSphereVolumes;
 extern signed char _loadedSubMenu;
 extern D_800EB9B8_t* vs_battle_targetSphere;
 extern gim_t* vs_render_gimLayers;
@@ -314,70 +323,70 @@ extern char vs_menu_textBoxBufferIndex;
 extern union {
     int s32;
     u_char u8[4];
-} D_800EB9D0;
+} vs_battle_statusIconCarousel;
 extern u_int* _menuBgUnpackedBuf;
-extern u_char D_800EB708[172]; /* two bits per glyph pair: index < 26 * 26, read at index >> 2 */
+extern u_char vs_render_compactGlyphLeftTrim[172]; /* two bits per glyph pair: index < 26 * 26, read at index >> 2 */
 extern u_char vs_render_compactGlyphWidths[32]; /* two 4-bit widths per byte, by glyph >> 1 */
 extern u_char vs_render_compactGlyphIndices[60];
 extern int* vs_menu_sceneNotificationBuffer;
-extern u_int D_800EBBB8[];
-extern u_int D_800EBBC0[];
+extern u_int vs_menu_frameworkGradientTopColors[];
+extern u_int vs_menu_frameworkGradientBottomColors[];
 extern int vs_battle_hudGaugePositions[];
 extern int vs_render_statGaugeColors[];
-extern u_short D_800EBC68[];
+extern u_short vs_battle_upperStatusIconFlags[];
 extern char vs_battle_shortcutHudRequested;
-extern int D_800EBC88[];
-extern u_char D_800EBC98[];
-extern u_char D_800EBCA0[];
-extern int D_800EBCA8[];
-extern u_short D_800EBCB8[];
-extern u_char D_800EBCC0[];
-extern u_char D_800EBCC8[];
-extern int D_800EBCD0[];
-extern u_short D_800EBCE0[];
+extern int vs_battle_firstShortcutDigitOffsets[];
+extern u_char vs_battle_secondShortcutMarkerPositions[];
+extern u_char vs_battle_secondShortcutIconPositions[];
+extern int vs_battle_secondShortcutIconSizes[];
+extern u_short vs_battle_secondShortcutIconTexCoords[];
+extern u_char vs_battle_firstShortcutMarkerPositions[];
+extern u_char vs_battle_firstShortcutIconPositions[];
+extern int vs_battle_firstShortcutIconSizes[];
+extern u_short vs_battle_firstShortcutIconTexCoords[];
 extern u_char vs_battle_shortcutHudAnimationStep;
-extern int D_800EBCEC[];
-extern int D_800EBD14[];
-extern u_int D_800EBD3C[];
+extern int vs_battle_limbDisplaySpriteOffsets[];
+extern int vs_battle_limbDisplaySpriteSizes[];
+extern u_int vs_battle_limbDisplaySpriteTexCoords[];
 extern u_short vs_battle_battleModeIndicatorWobble;
 extern u_char _spellClassCounts[4];
 extern u_char* _spellIds[4];
-extern char D_800EBD68[8];
+extern char vs_menu_frameworkAbilityGroupActionRanges[8];
 /* The door sigils' text block, 0x800EBDDC..0x800EC258 (1148 bytes): 380 bytes of text (word offsets, then the encoded strings), then 64 rows of 12 bytes:
  * the names of what a door needs (D_800EBF58, +380), the rows the scene message picks by (action - 0x1CA) * 2. One object: the rows are an offset into it. */
 extern u_short vs_battle_doorStrings[574];
 extern u_int _keystreamState;
 extern char* vs_battle_puzzleTimerTextPointer;
 extern void (*vs_render_gimLayerDrawRoutines[])(gim_t*, int, u_long*);
-extern func_800CCE10_t D_800EC284[][2];
-extern int D_800EC2CC[];
-extern int D_800EC2D8[];
-extern u_char D_800EC2E4;
-extern effectExec D_800EC324[];
+extern func_800CCE10_t vs_menu_textBoxAnchors[][2];
+extern int vs_menu_informationHeaderSpriteSizes[];
+extern int vs_menu_informationHeaderSpriteWords[];
+extern u_char vs_effects_effectBufferIndex;
+extern effectExec vs_effects_scriptBehaviors[];
 extern int vs_effects_emissionCounter;
-extern char D_800EC32C[];
-extern u_char D_800EC330[][2][4];
-extern u_char D_800EC368[][5][4];
+extern char vs_effects_actionVariantValues[];
+extern u_char vs_effects_pairedParticleColorPresets[][2][4];
+extern u_char vs_effects_particleColorPresetTable[][5][4];
 extern int (*vs_effects_scriptOpcodeHandlers[])(void*);
 extern u_char vs_effects_lastReactionSoundVariant;
-extern u_char D_800F522C;
+extern u_char vs_effects_actionVariant;
 extern u_char vs_battle_targetColumnEntries[2][16];
 extern u_char vs_battle_secondColumnEntryCount;
 extern u_char vs_battle_firstColumnEntryCount;
-extern char D_800F4CB8;
+extern char vs_render_fontPaletteStyle;
 extern char vs_battle_fontBank;
 extern int _fontBrightness;
-extern u_long vs_menu_textBoxOrderingTables[3 * 34]; /* the text boxes' three pages of 34 slots (func_800CB83C): slots only, no packet is linked in them */
+extern u_long vs_menu_textBoxOrderingTables[3 * 34]; /* the text boxes' three pages of 34 slots (vs_menu_updateTextBoxes): slots only, no packet is linked in them */
 extern char vs_battle_shortcutInvoked;
 extern char vs_menu_sceneNotificationTimer;
-extern char D_800F4E69;
+extern char vs_menu_sceneNotificationTimed;
 extern char vs_battle_lowerScreenUiState;
 extern _textBoxSelector_t textBoxSelector;
 extern int vs_menu_frameworkUnusedInterfaceFlag;
-extern short D_800F4ED8[8];
+extern short vs_effects_screenOverlayState[8];
 extern u_long* vs_menu_activeTextBoxOrderingTable;
-extern char D_800F51C8;
-extern vs_main_CdQueueSlot* D_800F5218;
+extern char vs_render_gimBlendSelect;
+extern vs_main_CdQueueSlot* vs_effects_menuReloadSlot;
 extern u_int vs_effects_pendingTracks;
 extern int vs_effects_trackCount;
 extern int vs_effects_startedTrackCount;
@@ -388,38 +397,39 @@ extern char vs_effects_primaryToken;
 extern u_int vs_effects_primaryPhase;
 extern int vs_effects_tokenBitmaps[];
 extern int vs_effects_curveSamples[];
-extern int D_800F53B4;
+extern int vs_effects_primaryResetWord;
 extern char vs_effects_primaryLoaded;
-extern char D_800F54A9;
+extern char vs_effects_actionVariantArgument;
 extern vs_effects_EffectInstance* vs_effects_secondaryInstances;
 extern D_800F54B8_t vs_effects_cameraShakeChannels[];
-extern short D_800F54D0;
+extern short vs_effects_cameraMotionFrame;
 extern D_800F54D8_t vs_effects_effectCamera;
 /* Defined here: these hold pointers among their words, so they cannot be imports (LP64). */
 vs_battle_menuState_t vs_battle_menuState;
 vs_battle_stringContext_t vs_battle_stringContext;
 vs_battle_textBox vs_battle_textBoxes[8];
+PC_SNAPSHOT_FIELD_POINTERS(vs_battle_textBoxes[0].string, 8, sizeof(vs_battle_textBox));
 vs_effects_ParticleEmitterScratch pc_effect_scratch;
-extern u_char D_800F4E80;
+extern u_char vs_render_activeTextBoxIndex;
 extern char vs_effects_enabledShakeChannels;
 extern D_800F54D8_t vs_effects_cameraMotionEnds[2];
-extern short D_800F55A0;
+extern short vs_effects_cameraMotionDuration;
 extern D_800F54D8_t vs_effects_savedActionCamera;
-extern u_int D_800F55E8;
+extern u_int vs_effects_cameraInterpolationMode;
 extern int vs_effects_particleCapacity;
 extern func_800D2904_t* vs_effects_freeParticles;
 extern int vs_effects_usedParticleCount;
 extern int vs_effects_particlePoolReferences;
-extern int D_800F5610;
+extern int vs_effects_scriptSelector;
 extern int vs_effects_particleDrag;
 extern vs_effects_ParticleGravity vs_effects_particleGravity;
 extern func_800D2904_t* vs_effects_particlePool;
 
 int vs_battle_updateSphereTargetPosition(SVECTOR* arg0);
 
-void func_800C513C(int arg0, int arg1);
+void vs_battle_clearTargetActorHighlight(int arg0, int arg1);
 
-void func_800C5164(int arg0, int arg1, int arg2);
+void vs_battle_setTargetActorHighlight(int arg0, int arg1, int arg2);
 
 void vs_battle_setTargetActorColorOverride(int arg0, void* arg1);
 
@@ -459,6 +469,12 @@ int vs_battle_setTextBox(int boxId, char* str);
 int vs_battle_selectTextBox(u_char boxMask);
 
 #ifdef ROOD_PC
+/* menu_edges (pc/src/menu_edges.h): the edge text box `id` holds in 16:9: a menu's information box (box 7: its header, its text) holds the
+ * screen's left edge, under the HP strip, as in 4:3; its band still spans the view. Every other box (talk, scene message) stays where it is. */
+extern int pc_battle_field_menu_open(void);
+int pc_menu_info_edge(int id) { return id == 7 && pc_battle_field_menu_open() ? 1 /* PC_MENU_EDGE_LEFT */ : 0; }
+/* Text box `id` is a menu's (its information box): its draws are the menus' (classic_bridge.c pc_draw_menu_begin). */
+int pc_text_box_menu(int id) { return id == 7 && pc_battle_field_menu_open(); }
 /* ui_text_layout line (pc/src/ui_text.c): each character this printer sets. */
 extern void pc_text_glyph(void* const* commands, int count, int glyph, int x, int y,
     int next_x, int advance) __attribute__((weak));
@@ -498,7 +514,7 @@ void _printFixedWidthFont(vs_battle_textBox* ctx, int scale);
 #pragma vsstring(end)
 
 void vs_render_blendGlyphIntoPixels(u_short*, u_int, int, u_int);
-extern u_short D_800EB98C[16];
+extern u_short vs_render_glyphPixelExpansion[16];
 
 void vs_render_blendGlyphIntoPixels(u_short* destination, u_int glyph, int stride, u_int alpha);
 
@@ -508,12 +524,10 @@ void vs_render_blendGlyphIntoPixels(u_short* destination, u_int glyph, int strid
  * uploading it again would put a pixelated rectangle of an older picture over
  * the scene (the original font faintly inside) while a box closes. The text is
  * drawn as glyph sprites of the box instead, in its colours, at the fading
- * opacity (pc/src/gpu_hw.c pc_hw_opacity_packets; ui_text restyles them as the
+ * opacity (ui_text restyles them as the
  * text was drawn while the box was open). The PS1 build has none of this
  * (blocks kept short there: a long skipped one makes a line marker the
  * vsstring pass mangles). */
-extern int pc_hw_opacity_on(void) __attribute__((weak));
-extern void pc_hw_opacity_packets(const void*, const void*, int) __attribute__((weak));
 static u_long* _pcFadeOt __attribute__((used));
 static void* _pcFadeStart __attribute__((used));
 static int _pcFadeColor __attribute__((used)), _pcFadeBrightness __attribute__((used));
@@ -553,10 +567,9 @@ int vs_battle_uiGradientStop(u_int gradient, u_int colorIndex, int brightness);
 
 void vs_battle_renderMenuItem(vs_battle_menuItem_t* menuItem);
 
-extern int D_800F4CC0;
-extern char D_800EBA78[];
+extern int vs_menu_mainMenuCursorAnimation;
+extern char vs_menu_frameworkMainMenuHelpText[];
 
-#ifdef ROOD_PC
 /* Modern menus (pc/src/ui/menu_bridge.c): the shell replaces the top level
  * when the ui_menus setting is 1. */
 extern int pc_ui_menu_open(int mode);
@@ -569,9 +582,6 @@ extern int pc_ui_menu_hide_rows(void);
 extern unsigned pc_fast_travel_menu_bits(void);
 extern unsigned pc_fast_travel_mask(unsigned bits);
 #define MAGIC_COMMAND_MASK pc_fast_travel_mask(0xB7)
-#else
-#define MAGIC_COMMAND_MASK 0xB7
-#endif
 
 int vs_menu_frameworkUpdateMainMenuSelection(int mode);
 
@@ -596,7 +606,7 @@ int vs_battle_getLimbStatus(vs_battle_uiEquipment_limb* limb);
 
 void vs_battle_showShortcutHud(void);
 
-void func_800C9F98(int arg0, int arg1);
+void vs_battle_drawShortcutButtonMarker(int arg0, int arg1);
 
 #ifdef ROOD_PC
 /* QoL weapon slots (pc/src/weapon_slots.c): in their mode the labels show the
@@ -608,7 +618,7 @@ void vs_battle_drawShortcutHud(void);
 
 void vs_battle_drawBattleHud(void);
 
-void func_800CA97C(void);
+void vs_effects_screenDistortionResetScreenOverlay(void);
 
 #ifdef ROOD_PC
 /* Modern menus (pc/src/ui/menu_bridge.c): the cancelled target's action was
@@ -644,9 +654,9 @@ void vs_menu_frameworkOpenChallengeMenu(void);
 
 void vs_battle_displaySceneMessage(int arg0, int arg1, int arg2);
 
-int func_800CB45C(void);
+int vs_menu_pollSceneMessage(void);
 
-void func_800CB50C(void);
+void vs_menu_closeSceneMessage(void);
 
 void vs_battle_showPuzzleTimer(void);
 
@@ -664,17 +674,17 @@ D_800F18EC_t* vs_menu_frameworkActionSelectionState(void);
 
 void _loadScreff2(int arg0);
 
-void func_800CB708(void);
+void vs_effects_screenDistortionDrawScreenOverlay(void);
 
-void func_800CB79C(void);
+void vs_effects_screenDistortionAcquireScreenOverlay(void);
 
-void func_800CB7DC(void);
+void vs_effects_screenDistortionReleaseScreenOverlay(void);
 
-void func_800CD158(int);
+void vs_menu_drawInformationBoxBackdrop(int);
 void vs_menu_drawTextBoxFrame(int);
 extern int vs_battle_puzzleTimer;
 
-void func_800CB83C(void);
+void vs_menu_updateTextBoxes(void);
 
 void vs_render_drawGimTiles(gim_t* image, int clut, u_long* ot);
 
@@ -707,21 +717,19 @@ u_int vs_battle_keystreamBits(int value);
 
 int vs_battle_drawCursor(int animStep, int position);
 
-void vs_battle_renderImage(int xy, void* buffer, int wh);
+void vs_battle_renderImage(int xy, void* buffer, int wh, int kind, const char* name);
 
 vs_battle_textBox* vs_battle_getTextBox(int id);
 
-func_800CCE10_t func_800CCE10(int arg0, int arg1, int arg2, int arg3);
+func_800CCE10_t vs_menu_textBoxAnchor(int arg0, int arg1, int arg2, int arg3);
 
 void vs_battle_initTextBox( int id, int flags, int x, int y, int charsPerLine, int h, int centerX, int centerY);
 
 int vs_battle_dismissTextBox(int id);
 
-void func_800CD0FC(int arg0, u_int arg1);
+void vs_menu_drawInformationBoxBackdrop(int id);
 
-void func_800CD158(int id);
-
-int func_800CD3A0(int arg0, int arg1);
+int vs_menu_flipTextBoxShapePoint(int arg0, int arg1);
 
 extern u_char* vs_event_textBoxFrameStyles[16];
 
@@ -731,7 +739,7 @@ extern u_char* vs_event_textBoxFrameStyles[16];
 /* Draws the frame of text box `index` from shape vs_event_textBoxFrameStyles[unk0_8]: header word
    (b0 vertex count, b1 part count, b2 outline vertex count) followed by one word per
    part (b0/b1 outline join indices, b2 outline length, b3 polygon count), the packed
-   x/y vertices (flipped by func_800CD3A0) and 4-byte polygons (0xFF = triangle).
+   x/y vertices (flipped by vs_menu_flipTextBoxShapePoint) and 4-byte polygons (0xFF = triangle).
    The original reuses its locals heavily: w/h/flip become polygon vertex 2/3 and the
    colour, i/n/k/v change roles between the passes. */
 void vs_menu_drawTextBoxFrame(int index);
@@ -752,13 +760,13 @@ typedef struct {
         currentSecond;
     int projectionDepth, projectionFlags;
 } effectTrailState;
-extern CVECTOR D_800EC308[], D_800EC2E8[];
-void func_800CF988(func_800CF988_t*, int, int, int);
-void func_800CDCBC(effectTrailState* t, int head, int tail);
+extern CVECTOR vs_effects_trailColors[], vs_effects_trailAdditiveColors[];
+void vs_effects_mapTrailFramebufferTexture(func_800CF988_t*, int, int, int);
+void vs_effects_drawTrailSegment(effectTrailState* t, int head, int tail);
 
-int func_800CE174(func_800D4910_t* node, u_int mode, int config);
+int vs_effects_updateBoneTrail(func_800D4910_t* node, u_int mode, int config);
 
-int func_800CE644(int arg0 __attribute__((unused)));
+int vs_effects_reportDiagnosticCode(int arg0 __attribute__((unused)));
 
 void vs_effects_resetEffectInstances(void);
 
@@ -772,7 +780,7 @@ int vs_effects_updatePrimaryEffects(void);
 
 int vs_effects_updateSecondaryEffects(void);
 
-int func_800CEEBC(void);
+int vs_effects_canStartTrack(void);
 
 void vs_effects_requeueTrack(int arg0);
 
@@ -784,7 +792,7 @@ int vs_effects_beginActionEffect(func_800CF0E8_t* arg0, int arg1, int arg2);
 
 void vs_effects_clearPrimaryEffects(void);
 
-char func_800CF218(func_800CF0E8_t* arg0, int arg1, int arg2);
+char vs_effects_spawnSecondaryEffectScripts(func_800CF0E8_t* arg0, int arg1, int arg2);
 
 int vs_effects_beginSecondaryEffects(func_800CF0E8_t* arg0, int arg1);
 
@@ -792,7 +800,7 @@ void vs_effects_setPrimaryEffectPhase(int arg0);
 
 void vs_effects_setSecondaryEffectPhase(int arg0, vs_effects_EffectInstance* arg1);
 
-int func_800CF48C(void);
+int vs_effects_primaryEffectPhaseOf(void);
 
 int vs_effects_allocateEffectToken(void);
 
@@ -806,17 +814,17 @@ func_800D4910_t* vs_effects_attachEffectRenderer(vs_effects_EffectInstance* arg0
 
 void vs_effects_detachEffectRenderer(vs_effects_EffectInstance* arg0, func_800D4910_t* arg1);
 
-void func_800CF7A8(int arg0, int arg1, int arg2, int arg3);
+void vs_effects_makeBoneTrailRequest(int arg0, int arg1, int arg2, int arg3);
 
-void func_800CF830(int arg0, int arg1);
+void vs_fadeOutTrails(int arg0, int arg1);
 
-void func_800CF8BC(void);
+void vs_effects_makeSourceActorEffect(void);
 
-void func_800CF920(void);
+void vs_effects_clearActionEffectMode(void);
 
-void func_800CF92C(int arg0, int arg1, int arg2, short* arg3);
+void vs_effects_clampTrailTexturePoint(int arg0, int arg1, int arg2, short* arg3);
 
-void func_800CF988(func_800CF988_t* arg0, int arg1, int arg2, int arg3);
+void vs_effects_mapTrailFramebufferTexture(func_800CF988_t* arg0, int arg1, int arg2, int arg3);
 
 int vs_battle_randUniformInt(int arg0, int arg1);
 
@@ -832,7 +840,7 @@ void vs_battle_lerpSvector(short* src, int t, SVECTOR* vec);
 
 void vs_battle_lerp2DVector(short* src, int t, int* vec);
 
-int func_800CFE1C(short* arg0, int arg1);
+int vs_core_mathInterpolateShortPairQ7(short* arg0, int arg1);
 
 void _addSVectorToVector(SVECTOR* svec, VECTOR* vec, VECTOR* out) __attribute__((unused));
 void _addSVectorToVector(SVECTOR* svec, VECTOR* vec, VECTOR* out);
@@ -884,8 +892,8 @@ typedef struct {
     SVECTOR control1;
 } func_800D0548_arg1;
 
-void func_800D1718(SVECTOR*, SVECTOR*, int, int, SVECTOR*);
-void func_800D1778(SVECTOR*, SVECTOR*, int, int, SVECTOR*);
+void vs_effects_easeShortVectorByStep(SVECTOR*, SVECTOR*, int, int, SVECTOR*);
+void vs_effects_lerpShortVectorByStep(SVECTOR*, SVECTOR*, int, int, SVECTOR*);
 
 void vs_effects_interpolateTransformPosition(func_800D0548_arg0* arg0, func_800D0548_arg1* arg1);
 
@@ -917,19 +925,19 @@ void vs_battle_splineInterpolate( SVECTOR* p0, SVECTOR* p1, SVECTOR* p2, SVECTOR
 
 int vs_battle_lerp(int arg0, int arg1, int arg2);
 
-void func_800D169C(SVECTOR* arg0, SVECTOR* arg1, int arg2, SVECTOR* arg3);
+void vs_effects_lerpShortVectorQ13(SVECTOR* arg0, SVECTOR* arg1, int arg2, SVECTOR* arg3);
 
-void func_800D1718(SVECTOR* arg0, SVECTOR* arg1, int arg2, int arg3, SVECTOR* arg4);
+void vs_effects_easeShortVectorByStep(SVECTOR* arg0, SVECTOR* arg1, int arg2, int arg3, SVECTOR* arg4);
 
-void func_800D1778(SVECTOR* arg0, SVECTOR* arg1, int arg2, int arg3, SVECTOR* arg4);
+void vs_effects_lerpShortVectorByStep(SVECTOR* arg0, SVECTOR* arg1, int arg2, int arg3, SVECTOR* arg4);
 
-void func_800D17A8(VECTOR* arg0, VECTOR* arg1, int arg2, VECTOR* arg3);
+void vs_effects_lerpWideVectorQ13(VECTOR* arg0, VECTOR* arg1, int arg2, VECTOR* arg3);
 
-void func_800D1824(VECTOR* arg0, VECTOR* arg1, int arg2, int arg3, VECTOR* arg4);
+void vs_effects_easeWideVectorByStep(VECTOR* arg0, VECTOR* arg1, int arg2, int arg3, VECTOR* arg4);
 
-void func_800D1884(VECTOR* arg0, VECTOR* arg1, int arg2, int arg3, VECTOR* arg4);
+void vs_effects_lerpWideVectorByStep(VECTOR* arg0, VECTOR* arg1, int arg2, int arg3, VECTOR* arg4);
 
-int func_800D18B4(int arg0, int arg1, int arg2, int arg3);
+int vs_effects_interpolateCameraCosine(int arg0, int arg1, int arg2, int arg3);
 
 int vs_core_mathInterpolateTimedScalar(int arg0, int arg1, int arg2, int arg3);
 
@@ -986,10 +994,10 @@ void vs_effects_placeParticleSpawn(vs_effects_ParticleEmitterScratch* arg0, func
 /* Uniform integer between a and b (inclusive) using 30 random bits. */
 #define RAND_UNIFORM_WIDE(a, b)                                                    \
     ((a) == (b)  ? (a)                                                             \
-     : (b) < (a) ? (rand() + (rand() << 16)) % ((a) - (b) + 1) + (b)               \
-                 : (rand() + (rand() << 16)) % ((b) - (a) + 1) + (a))
+     : (b) < (a) ? (vs_main_nextRandom15() + (vs_main_nextRandom15() << 16)) % ((a) - (b) + 1) + (b)               \
+                 : (vs_main_nextRandom15() + (vs_main_nextRandom15() << 16)) % ((b) - (a) + 1) + (a))
 
-void func_800D2ADC( vs_effects_EffectInstance* arg0, int event, int arg2, int arg3, func_800FB4C0_t* parent);
+void vs_effects_emitParticleEvent( vs_effects_EffectInstance* arg0, int event, int arg2, int arg3, func_800FB4C0_t* parent);
 
 void vs_effects_branchScriptIf(int arg0, vs_effects_EffectInstance* arg1);
 
@@ -997,11 +1005,11 @@ int vs_effects_yieldScriptAt(vs_effects_EffectInstance* arg0);
 
 int vs_effects_jumpScript(vs_effects_EffectInstance* arg0);
 
-int func_800D4778(vs_effects_EffectInstance* arg0);
+int vs_effects_spawnChildScript(vs_effects_EffectInstance* arg0);
 
 int vs_effects_endScript(vs_effects_EffectInstance* arg0 __attribute__((unused)));
 
-int func_800D47C8(vs_effects_EffectInstance* arg0);
+int vs_effects_setScriptSelector(vs_effects_EffectInstance* arg0);
 
 int vs_effects_attachScriptRenderer(vs_effects_EffectInstance* arg0);
 
@@ -1009,7 +1017,7 @@ int vs_effects_branchIfRenderersFinished(vs_effects_EffectInstance* arg0);
 
 int vs_effects_loadTimelineImmediate(vs_effects_EffectInstance* arg0);
 
-int func_800D48E4(vs_effects_EffectInstance* arg0);
+int vs_effects_branchIfActionVariantCleared(vs_effects_EffectInstance* arg0);
 
 int vs_effects_tickScriptRenderers(vs_effects_EffectInstance* arg0);
 
@@ -1019,7 +1027,7 @@ int vs_effects_setActionEffectVerticalOffset(vs_effects_EffectInstance* arg0);
 
 int vs_effects_initializeScriptTransforms(vs_effects_EffectInstance* arg0);
 
-int func_800D4AB4(vs_effects_EffectInstance* arg0);
+int vs_effects_loadActionVariantRegister(vs_effects_EffectInstance* arg0);
 
 int vs_effects_setScriptRegister(vs_effects_EffectInstance* arg0);
 
@@ -1036,9 +1044,9 @@ int vs_effects_tickEffectParticles(vs_effects_EffectInstance* arg0);
 
 int vs_effects_refreshParticleEnvironment(vs_effects_EffectInstance* arg0 __attribute__((unused)));
 
-int func_800D4D64(vs_effects_EffectInstance* arg0);
+int vs_effects_sourceActorToSignal(vs_effects_EffectInstance* arg0);
 
-int func_800D4D98(vs_effects_EffectInstance* arg0 __attribute__((unused)));
+int vs_effects_clearActionVariant(vs_effects_EffectInstance* arg0 __attribute__((unused)));
 
 int vs_effects_continueScript(vs_effects_EffectInstance* arg0 __attribute__((unused)));
 
@@ -1052,14 +1060,14 @@ int vs_effects_freeScriptTimeline(vs_effects_EffectInstance* arg0);
 
 int vs_effects_setParticleColorCurves(vs_effects_EffectInstance* arg0);
 
-int func_800D4FB4(vs_effects_EffectInstance* arg0);
+int vs_effects_applyPairedColorPreset(vs_effects_EffectInstance* arg0);
 
 int vs_effects_completeChildScript(vs_effects_EffectInstance* arg0);
 
-int func_800D5088(vs_effects_EffectInstance* arg0);
-int func_800D5088(vs_effects_EffectInstance* arg0);
+int vs_effects_applyColorPresetTable(vs_effects_EffectInstance* arg0);
+int vs_effects_applyColorPresetTable(vs_effects_EffectInstance* arg0);
 
-int func_800D5150(vs_effects_EffectInstance* arg0 __attribute__((unused)));
+int vs_effects_reportInvalidInstruction(vs_effects_EffectInstance* arg0 __attribute__((unused)));
 
 u_char vs_effects_readScriptByte(vs_effects_EffectInstance* arg0);
 
@@ -1122,9 +1130,9 @@ int vs_effects_tickSceneColourTrack(vs_effects_EffectInstance* arg0, func_800D57
 
 int vs_effects_tickBackgroundColourTrack(vs_effects_EffectInstance* arg0, func_800D5780_t* arg1);
 
-void func_800D6388(vs_effects_EffectInstance* arg0);
+void vs_effects_targetActionImpact(vs_effects_EffectInstance* arg0);
 
-void func_800D63D0(vs_effects_EffectInstance* arg0);
+void vs_effects_sourceActionImpact(vs_effects_EffectInstance* arg0);
 
 void vs_effects_targetRoomTile(vs_effects_EffectInstance* arg0);
 
@@ -1136,9 +1144,9 @@ void vs_effects_resumeTransformMotion(vs_effects_EffectInstance* arg0, char arg1
 
 void vs_effects_holdTimelineFrame(vs_effects_EffectInstance* arg0);
 
-void func_800D6554(void);
+void vs_effects_pauseMovingRoomObjects(void);
 
-void func_800D6574(vs_effects_EffectInstance* arg0);
+void vs_effects_timelineSourceActorToSignal(vs_effects_EffectInstance* arg0);
 
 void vs_effects_invalidateTransformAttachments(vs_effects_EffectInstance* arg0, char arg1);
 
@@ -1146,13 +1154,13 @@ void vs_effects_sourceWeaponBrightness(vs_effects_EffectInstance* arg0, u_char a
 
 void vs_effects_sourceReactionSound(vs_effects_EffectInstance* arg0, u_char arg1);
 
-void func_800D66CC(vs_effects_EffectInstance* arg0);
+void vs_effects_targetGimmick(vs_effects_EffectInstance* arg0);
 
 void vs_effects_focusCameraOnEffectTransform(vs_effects_EffectInstance* arg0, u_char arg1, u_char arg2);
 
 void vs_effects_restoreActionEffectCamera(vs_effects_EffectInstance* arg0, u_char arg1);
 
-void func_800D6860(vs_effects_EffectInstance* arg0);
+void vs_effects_defenseTimingTarget(vs_effects_EffectInstance* arg0);
 
 int vs_effects_tickActionControlTrack(vs_effects_EffectInstance* arg0, func_800D5780_t* arg1);
 
@@ -1164,9 +1172,6 @@ void vs_effects_clearTextureAnimation(void* sprite);/* a func_800D6CF_t, cleared
 
 void vs_effects_restartTextureAnimation(func_800D6CF_t* arg0, int arg1, int arg2);
 
-#ifndef ROOD_PC
-void vs_effects_drawEffectParticleList(void) { vs_effects_drawAnimatedSpriteParticles(); }
-#endif
 
 /* The shared effect command table (guest address 0x800EC3F4) and the built-in trail renderer: native function
  * pointers in the original's order. */
@@ -1253,13 +1258,19 @@ int (*vs_effects_scriptOpcodeHandlers[49])(void*) = {
     pc_effect_func_800D5048,
     pc_effect_func_800D5088,
 };
-effectExec D_800EC324[1] = { func_800CE174 };
+effectExec vs_effects_scriptBehaviors[1] = { vs_effects_updateBoneTrail };
 #ifdef ROOD_PC
 void (*vs_render_gimLayerDrawRoutines[4])(gim_t*, int, u_long*) = { vs_render_drawGimTiles, vs_render_drawGimFramebufferFade,
     vs_render_drawGimScanlineWipe, vs_render_drawGimCrossfade };
 #endif
 
 /* Declared for the Zig's c module (the C bodies that declared them are gone). */
+/* pc/src/battle_targeting.c: the target list's plugin hooks (rood.battle), vs_battle_updateTargetSelectionMenu's. */
+extern int pc_battle_targets_hidden(void);
+extern int pc_battle_targets_opened(void);
+extern int pc_battle_targets_take_select(void);
+extern int pc_battle_targets_take_attack(void);
+extern void pc_battle_targets_closed(void);
 extern void pc_unimplemented(const char*);
 extern void pc_opening_image_ready(int);
 extern void pc_charge_skip_name(int now);

@@ -42,7 +42,10 @@ typedef struct {
     /* Depth of field, tilt-shift, depth fog (the present shader's `post` bits 1, 2, 4). */
     int flags;
     float focus_sz; /* 0: the shader picks (screen centre) */
-    /* The blur radius at view depth z: dof_radius * clamp(aperture * (1 - focus / z), -1, 1) (px at 720 lines;
+    /* The focus range's far edge (view depth): zero blur from focus_sz to focus_far, the blur growing outside from the
+     * nearer / farther edge; 0 or at most focus_sz: the single plane at focus_sz (the camera subject "actor and target"). */
+    float focus_far;
+    /* The blur radius at view depth z: dof_radius * clamp(aperture * (1 - edge / z), -1, 1), edge the focus range's nearer or farther edge, 0 between (px at 720 lines;
      * the physical camera folds its lens into aperture); near: the share of it in front of the focus. */
     float dof_radius, aperture, near_blur;
     float tilt[3]; /* centre, half width, radius (px at 720) */
@@ -58,12 +61,14 @@ typedef struct {
     float fog[4], fog_range[2];
     /* The grade pass (post_grade.glsl): run at all; the lit image may exceed 1 (tone mapped there). */
     int grade, hdr;
+    int grade_own; /* the grade pass the profile itself wants (grade also runs for a screen fade: vk_present.c decides that from the image's own fade) */
     int bloom; /* 0 none, PC_BLOOM_GAUSSIAN, PC_BLOOM_CONVOLUTION */
     float bloom_threshold, bloom_knee, bloom_size, exposure_scale;
     float bloom_kernel[5]; /* convolution kernel: streaks, streak intensity, angle (deg), falloff, core */
     int meter; /* auto exposure: meter this frame's picture (pc_post_meter_result) */
+    int meter_own; /* the meter the profile wants (it runs only with the grade pass) */
     int lut; /* a LUT is loaded and used (pc_post_lut) */
-    float fade; /* the game's screen fade (gpu_hw.c pc_hw_present_fade): subtracted from the 3D last */
+    float fade; /* the game's screen fade (gpu_hw.c pc_hw_present_fade): subtracted from the 3D last (negative: added) */
     float fade_rect[4]; /* where it lands: u0, v0, u1, v1 of the view */
 } pc_post_frame;
 
@@ -84,6 +89,7 @@ void pc_post_focus_result(float mean_log2, float share);
 /* Resolve and blend for this present (once per present; the presenters
  * call it before drawing). view_h: the view's height (scales pixel sizes). */
 void pc_post_frame_get(pc_post_frame* out);
+void pc_post_publish(int slot);
 /* The grade pass's parameters for a lit image of lit_w x lit_h shown in a
  * view of view_w x view_h. bloom_uv: the convolution result's mapping
  * (scale.xy, offset.xy) from the view's uv, 0 for the Gaussian pyramid. */

@@ -29,12 +29,14 @@ from checkpoints import launch_at  # noqa: E402
 
 
 def loading_frame(work, text, pack, wide, card, extra="", live=None):
-    """The presented frame of the loading screen (Load from the title's Continue: the card's first save) as an array."""
+    """The presented frame of the loading screen (Load from the title's Continue: the card's first save) as an array. load_screen_delay 0: the
+    picture comes at the load's first wait, as for a slow load; with the default 0.5 s a load that finishes sooner (it does on a fast machine)
+    never shows it, and the frame this looks for would depend on the host's speed."""
     work.mkdir(parents=True, exist_ok=True)
     (work / "prefabs").mkdir(exist_ok=True)
-    (work / "settings.cfg").write_text(f"ui_menus 0\nui_text {text}\ninterpolate 0\nwidescreen {1 if wide else 0}\naspect 0\n{extra}")
+    (work / "settings.cfg").write_text(f"ui_menus 0\nui_text {text}\ninterpolate 0\nload_screen auto\nload_screen_delay 0\nwidescreen {1 if wide else 0}\naspect 0\n{extra}")
     env = {"ROOD_SETTINGS": str(work / "settings.cfg"), "ROOD_WINDOW": "1280x720" if wide else "1280x960", "ROOD_AUDIO": "none", "ROOD_OUT": str(work),
-           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_GIM_TEXT": str(pack), "ROOD_SCALE": "1"}
+           "ROOD_LIGHTS": str(work / "lights"), "ROOD_PREFABS": str(work / "prefabs"), "ROOD_GIM_TEXT": str(pack), "ROOD_GIM_TEXT_GENERATED": "", "ROOD_SCALE": "1"}
     if wide:
         env["ROOD_WIDESCREEN"] = "1"
     g = launch_at("title", card=card, fast=True, log=work / "game.log", extra_env=env)
@@ -42,7 +44,7 @@ def loading_frame(work, text, pack, wide, card, extra="", live=None):
         if live:
             g.call("graphics", **live)
         g.press("start", vsyncs=4, settle=90)
-        for _ in range(3):
+        for _ in range(2):  # Continue, the newest save (the list of saves comes straight up)
             g.press("circle", vsyncs=3, settle=90)
         path = work / "loading.ppm"
         for _ in range(400):
@@ -119,6 +121,10 @@ def main():
         f = loading_frame(base / "f", "font", pack, wide, args.card, live={"gim_text_fill": "NOWLOADING=flat glow=ff3000 glow_radius=5 glow_strength=1 | bdded5", "gim_text_fill_force": True})
         redder = f[..., 0].astype(int) - f[..., 2].astype(int)
         check(float(redder[(f.max(axis=2) > 12) & (f.max(axis=2) < 110)].mean()) > 10, f"{tag}: a fill with another glow colour tints the halo (live, no restart)")
+        # No ink or halo of the picture may stay under the words: with them drawn green (no glow), nothing blue is left on the screen.
+        z = loading_frame(base / "z", "font", pack, wide, args.card, live={"gim_text_fill": "NOWLOADING=flat | 00ff00", "gim_text_fill_force": True, "gim_text_glow": 0})
+        left = int((z[..., 2] > 3).sum())
+        check(left == 0, f"{tag}: nothing of the picture is left outside the words (they drawn green: {left} pixels with blue)")
     print("FAIL" if failures else "PASS")
     return 1 if failures else 0
 

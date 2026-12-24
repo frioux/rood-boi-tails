@@ -47,7 +47,7 @@ static _Unwind_Reason_Code game_frame(struct _Unwind_Context* ctx, void* raw)
     struct game_frames* f = raw;
     uintptr_t ip = _Unwind_GetIP(ctx);
     if (ip >= game_lo && ip < game_hi && !f->live++) f->first = ip;
-    if (_Unwind_GetRegionStart(ctx) == (uintptr_t)vs_main_exec) {
+    if (_Unwind_GetRegionStart(ctx) == (uintptr_t)pc_main_run_phases) {
         f->complete = 1;
         return _URC_END_OF_STACK;
     }
@@ -164,10 +164,8 @@ static void pc_game_vsync(void)
 {
     while (game_pending) {
         game_pending = 0;
-        struct game_frames frames = { 0, 0, 0 };
-        _Unwind_Backtrace(game_frame, &frames);
         game_ok = 0;
-        if (frames.live || !frames.complete)
+        if (!pc_snapshot_field_owned_safe())
             snprintf(game_status, sizeof game_status, "reload refused (retry: owned frame live or incomplete unwind)");
         else {
             struct timespec before, after;

@@ -11,11 +11,11 @@ pub fn vs_actors_translateActorToTileAtRate(arg0: c_int, arg1: ?*v.func_8006EBF8
     // The entity pointer is read before the call; the C dereferences it only where it uses it.
     const temp_s0 = psx.at(v.g.vs_actors_actorRecords(), arg0).*;
     if (arg2 == -1) {
-        c.vs_actors_setActorTileTranslation(arg0, @ptrCast(arg1), -1, @as(c_int, temp_s0.?.unk5C2));
+        c.vs_actors_setActorTileTranslation(arg0, @ptrCast(arg1), -1, @as(c_int, temp_s0.?.moveRate));
     } else {
         c.vs_actors_setActorTileTranslation(arg0, @ptrCast(arg1), -1, arg2);
     }
-    temp_s0.?.unk0.currentTileX = psx.getBits(arg1.?, "unk0_0");
-    temp_s0.?.unk0.unk5D = psx.getBits(arg1.?, "unk0_8");
-    temp_s0.?.unk0.currentTileZ = psx.getBits(arg1.?, "unk0_16");
+    temp_s0.?.instance.currentTileX = psx.getBits(arg1.?, "tileX");
+    temp_s0.?.instance.currentTileLayer = psx.getBits(arg1.?, "tileLayer");
+    temp_s0.?.instance.currentTileZ = psx.getBits(arg1.?, "tileZ");
 }

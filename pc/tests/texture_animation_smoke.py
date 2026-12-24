@@ -25,16 +25,21 @@ Checks:
   (render_stats mesh_updates stays; uv_effects counts the table);
 - B rewrites meshes (the fallback still works);
 - a box around the save point's ring below Ashley's feet (the sigil
-  animating, nothing else moving) is pixel-identical in A, B and C on
-  matched frames (when no frames match, as when a run's camera came to rest
-  elsewhere: the 32-bit build does not replay sessions exactly, the
-  comparison is skipped with a note);
+  animating, nothing else moving) is pixel-identical in A and B on
+  matched frames whose picture is the newest game frame (when no frames
+  match, as when a run's camera came to rest elsewhere: the 32-bit build
+  does not replay sessions exactly, the comparison is skipped with a note);
+- a picture present_ui drew again from an older game frame (the frame on
+  screen while the newer one is drawn: RPC present_dump_scene; the one
+  after the checkpoint, where the UI has records) is drawn in A with that
+  frame's own offsets. B cannot draw it (its meshes hold the newest
+  frame's UVs), so such pictures are not compared;
 - overrides: freeze holds the drawn offset while the game's moves; speed 2
   moves it twice as far;
 - frame interpolation (present_rate 2; RPC uv_effects "drawn": the first
-  effect's offset per draw): interp_uv 0 draws whole texels only; 1 draws
-  between them on in-between images and whole texels on game frames; 2
-  (smooth) moves on nearly every draw; never backwards across the scroll's
+  effect's offset per draw): with interpolation off (the game-frame
+  pictures) whole texels only; with it, between them on in-between images
+  and whole texels on game frames; never backwards across the scroll's
   wrap;
 - the ray-traced scene follows (uv_effects scene_uv_serial grows; with gi
   on, rt_uv_updates: triangle records rewritten for the path tracer).
@@ -104,13 +109,24 @@ class Run:
         return state.get("player") and (state.get("zone"), state.get("room")) == (9, 17), state
 
     def capture(self):
-        """FRAMES game frames as [(offsets, image)] and render_stats before/after."""
+        """FRAMES game frames whose picture is the newest game frame as [(offsets, image)], render_stats before/after,
+        and the pictures drawn again from an older frame as [(the offsets drawn, that frame's offsets, the newest's)]."""
         game = self.game
-        frames = []
+        frames, older = [], []
         before = game.call("render_stats")
-        for i in range(FRAMES):
+        for i in range(FRAMES + 8):
+            if len(frames) == FRAMES:
+                break
+            on_screen = tuple(game.call("uv_effects")["effects"][0]["game_offset"])  # (the newest frame so far; clears the drawn trace)
             image = gf.capture(game, self.out / "frame")
-            effects = game.call("uv_effects")["effects"]
+            uv = game.call("uv_effects")
+            scene = game.call("present_dump_scene")
+            if scene["redrawn"] and scene["redrawn"] != scene["newest"]:
+                older.append(([tuple(int(v) for v in row[1:]) for row in uv["drawn"]], on_screen,
+                              tuple(uv["effects"][0]["game_offset"])))
+                game.run(2)
+                continue
+            effects = uv["effects"]
             camera = game.call("scene").get("camera") or {}
             pose = tuple(round(v, 3) for row in camera.get("rotation", []) for v in row) + tuple(
                 round(v) for v in camera.get("translation", []))
@@ -121,7 +137,7 @@ class Run:
                 Image.fromarray(image).save(self.out / f"frame-{i:02d}.png")
             game.run(2)
         after = game.call("render_stats")
-        return frames, before, after
+        return frames, older, before, after
 
     def close(self):
         self.game.close()
@@ -144,20 +160,18 @@ def compare(name, frames_a, frames_x, check):
 
 
 def interpolation(game, check):
-    """RPC uv_effects "drawn" (the first effect's offset per draw) under
-    frame interpolation for each interp_uv mode."""
-    game.call("graphics", interpolate=True, present_rate=2)
+    """RPC uv_effects "drawn" (the first effect's offset per draw) with frame interpolation off (the game frames' own offsets) and on."""
     period = game.call("uv_effects")["effects"][0]["period"][1]
     drawn = {}
-    for mode in (0, 1, 2):
-        game.call("graphics", interp_uv=mode)
+    for interp in (False, True):
+        game.call("graphics", interpolate=interp, present_rate=2)
         game.run(4)
         game.call("uv_effects")  # (clears the trace)
         game.run(80)  # past a wrap of the first effect (every 18 steps of 4 vsyncs)
-        drawn[mode] = game.call("uv_effects")["drawn"]
+        rows = game.call("uv_effects")["drawn"]
         # The in-between images in order (a game frame is drawn live, t 1,
         # before the in-betweens leading to it are presented).
-        between = [row for row in drawn[mode] if row[0] < 1]
+        between = [row for row in rows if row[0] < 1]
         steps, wraps = [], 0
         for (_, _, a), (_, _, b) in zip(between, between[1:]):
             d = b - a
@@ -165,25 +179,22 @@ def interpolation(game, check):
                 d += period  # the scroll wrapped
                 wraps += 1
             steps.append(round(d, 3))
-        drawn[mode] = (drawn[mode], steps, wraps)
-        print(f"interp_uv {mode}: v drawn {[round(v, 2) for _, _, v in drawn[mode][0][:40]]}... ({wraps} wraps)")
-    game.call("graphics", interpolate=False, present_rate=1, interp_uv=1)
+        drawn[interp] = (rows, steps, wraps)
+        print(f"interpolate {int(interp)}: v drawn {[round(v, 2) for _, _, v in rows[:40]]}... ({wraps} wraps)")
+    game.call("graphics", interpolate=False, present_rate=1)
 
     def fractional(rows):
         return [abs(v - round(v)) > 1e-3 for _, _, v in rows]
 
-    rows0, _, _ = drawn[0]
-    rows1, steps1, wraps1 = drawn[1]
-    rows2, steps2, wraps2 = drawn[2]
-    check(len(rows0) >= 8 and not any(fractional(rows0)), "interp_uv 0: whole texels only (steps with the game)")
+    rows0, _, _ = drawn[False]
+    rows1, steps1, wraps1 = drawn[True]
+    check(len(rows0) >= 8 and not any(fractional(rows0)), "interpolation off: whole texels only (the game frames' own offsets)")
     live = [f for (t, _, _), f in zip(rows1, fractional(rows1)) if t >= 1]
     check(any(fractional(rows1)) and live and not any(live),
-          "interp_uv 1: in-between draws between texels, game frames on whole texels")
-    moving = sum(abs(d) > 1e-3 for d in steps2) / max(len(steps2), 1)
-    check(moving >= 0.75, f"interp_uv 2 (smooth): the offset moves on nearly every in-between image ({moving:.0%})")
-    backwards = [d for d in steps1 + steps2 if d < -1e-3 or d > 1.01]
-    check(not backwards and steps2 and wraps1 and wraps2,
-          f"in-between offsets never run backwards or jump across the wrap ({wraps1 + wraps2} wraps; {backwards})")
+          "interpolation on: in-between draws between texels, game frames on whole texels")
+    backwards = [d for d in steps1 if d < -1e-3 or d > 1.01]
+    check(not backwards and steps1 and wraps1,
+          f"in-between offsets never run backwards or jump across the wrap ({wraps1} wraps; {backwards})")
 
 
 def main():
@@ -217,7 +228,11 @@ def main():
         print(f"zone 9 room 17: {len(effects)} UV effects, {len(modelled)} modelled "
               f"(types {sorted(set(e['type'] for e in effects))})")
         check(len(modelled) >= 1 and len(modelled) == len(effects), "the save room's UV effects are animated materials")
-        frames_a, before, after = a.capture()
+        frames_a, older, before, after = a.capture()
+        for drawn, frame, newest in older:
+            check(drawn and all(d == frame for d in drawn) and frame != newest,
+                  f"a picture drawn again from the frame on screen has that frame's offsets ({frame}; drawn {drawn}; the newest {newest})")
+        check(len(frames_a) == FRAMES, f"{len(frames_a)} pictures of the newest game frame ({len(older)} of an older one)")
         moving = len(set(o for o, _ in frames_a))
         check(moving >= FRAMES // 4, f"the effects move ({moving} distinct offsets in {FRAMES} frames)")
         updates = after["mesh_updates"] - before["mesh_updates"]
@@ -274,7 +289,7 @@ def main():
     b = Run("redecode", args, out, {"ROOD_UV_EFFECTS": "0"})
     try:
         entered, _ = b.enter()
-        frames_b, before, after = b.capture() if entered else ([], {}, {})
+        frames_b, _, before, after = b.capture() if entered else ([], [], {}, {})
         updates = after.get("mesh_updates", 0) - before.get("mesh_updates", 0)
         check(entered and updates > 0, f"with ROOD_UV_EFFECTS=0 the meshes are re-decoded ({updates} updates)")
     finally:

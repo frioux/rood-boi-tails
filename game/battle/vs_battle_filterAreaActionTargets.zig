@@ -13,14 +13,14 @@ pub fn vs_battle_filterAreaActionTargets() callconv(.c) void {
     // uninitialised in the original: written by vs_battle_previewActionAgainstLimb before it is read
     var result: v.vs_battle_ActionRequest = std.mem.zeroes(v.vs_battle_ActionRequest);
 
-    d.unk2990 = d.unk2998;
-    c.func_800C06E0();
-    if (d.unk2990.pad != 0) {
-        c.func_800C16DC();
-        c.func_800C06E0();
-        c.func_800C0738();
-        c.func_800C05B4();
-        if (psx.getBits(psx.at(v.g.actions(), d.unk8.actionIndex), "unk2_0") == 0) {
+    d.savedAreaCenter = d.pendingAreaTargetCenter;
+    c.vs_battle_clearPrimarySphereVolume();
+    if (d.savedAreaCenter.pad != 0) {
+        c.vs_battle_clearSphereTargetCount();
+        c.vs_battle_clearPrimarySphereVolume();
+        c.vs_battle_clearSecondarySphereVolume();
+        c.vs_battle_freeTargetSphereState();
+        if (psx.getBits(psx.at(v.g.actions(), d.selection.actionIndex), "unk2_0") == 0) {
             c.vs_menu_frameworkReleaseMenuRows();
             c.vs_battle_beginPostActionRecovery(0);
             return;
@@ -29,39 +29,39 @@ pub fn vs_battle_filterAreaActionTargets() callconv(.c) void {
         return;
     }
 
-    const action: c_int = @as(c_int, d.unk8.actionIndex);
-    d.areaOrigin = d.unk2990;
-    c.func_800C0700(@ptrCast(&d.unk29B0));
+    const action: c_int = @as(c_int, d.selection.actionIndex);
+    d.areaOrigin = d.savedAreaCenter;
+    c.vs_battle_setSecondarySphereVolume(@ptrCast(&d.areaShape));
 
     var kept: c_int = 0;
     var i: c_int = 0;
     while (i < @as(c_int, d.previewCount)) : (i +%= 1) {
-        if (v.g.vs_battle_categoryTargetsBodyParts()[psx.getBits(psx.at(v.g.actions(), action), "unk2_4")] != 0) {
-            if (c.vs_battle_isPointInTargetVolume(@ptrCast(&d.unk29B0), @ptrCast(psx.at(&d.previews, i))) != 0) {
+        if (v.g.vs_battle_categoryTargetsBodyParts()[psx.getBits(psx.at(v.g.actions(), action), "category")] != 0) {
+            if (c.vs_battle_isPointInTargetVolume(@ptrCast(&d.areaShape), @ptrCast(psx.at(&d.previews, i))) != 0) {
                 c.vs_main_memcpy(@ptrCast(psx.at(&d.previews, kept)), @ptrCast(psx.at(&d.previews, i)), 24);
                 _ = c.vs_battle_previewActionAgainstLimb(
                     action,
-                    @as(c_int, d.unk8.primaryTarget.target.targetActor),
-                    @as(c_int, psx.at(&d.previews, kept).unk9),
-                    @as(c_int, psx.conv(i8, psx.at(&d.previews, kept).unkA)),
+                    @as(c_int, d.selection.primaryTarget.target.targetActor),
+                    @as(c_int, psx.at(&d.previews, kept).actorId),
+                    @as(c_int, psx.conv(i8, psx.at(&d.previews, kept).limb)),
                     &result,
                 );
                 c.vs_battle_populateActionTargetPreview(@ptrCast(psx.at(&d.previews, kept)), @ptrCast(&result), @ptrCast(&result.targets[0]));
                 kept +%= 1;
             }
-        } else if (c.vs_battle_isPointInTargetVolume(@ptrCast(&d.unk29B0), @ptrCast(psx.at(&d.previews, i))) != 0) {
-            psx.at(&d.previews, kept).unk8 = 16;
+        } else if (c.vs_battle_isPointInTargetVolume(@ptrCast(&d.areaShape), @ptrCast(psx.at(&d.previews, i))) != 0) {
+            psx.at(&d.previews, kept).kind = 16;
             const av: *v.actionTargetContextView = @ptrCast(d);
             psx.at(&av.targets, kept).limb = -1;
-            psx.at(&d.previews, kept).unk9 = psx.at(&d.previews, i).unk9;
-            psx.at(&d.previews, kept).unk0 = psx.at(&d.previews, i).unk0;
-            const slot: u8 = psx.at(&d.previews, kept).unk9;
+            psx.at(&d.previews, kept).actorId = psx.at(&d.previews, i).actorId;
+            psx.at(&d.previews, kept).position = psx.at(&d.previews, i).position;
+            const slot: u8 = psx.at(&d.previews, kept).actorId;
             const stats = psx.get(v.g.vs_battle_actors()[slot].?.stats).?;
             _ = c.vs_battle_previewActionAgainstLimb(
                 action,
-                @as(c_int, d.unk8.primaryTarget.target.targetActor),
+                @as(c_int, d.selection.primaryTarget.target.targetActor),
                 @as(c_int, slot),
-                @as(c_int, psx.getBits(stats, "unk36")),
+                @as(c_int, psx.getBits(stats, "defaultTargetLimb")),
                 &result,
             );
             c.vs_battle_populateActionTargetPreview(@ptrCast(psx.at(&d.previews, kept)), @ptrCast(&result), @ptrCast(&result.targets[0]));

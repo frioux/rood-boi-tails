@@ -96,8 +96,8 @@ glabel vs_render_projectModelVertices
     lw      $s4, 0x10($s6)
     lw      $s5, 0x14($s6)
     lw      $t3, 0x0($t2)
-    lui     $gp, %hi(D_800F2458)
-    addiu   $gp, $gp, %lo(D_800F2458)
+    lui     $gp, %hi(vs_actors_modelRenderContext)
+    addiu   $gp, $gp, %lo(vs_actors_modelRenderContext)
 .L800B3AD0:
     srl     $t4, $t3, 16
 .L800B3AD4:
@@ -1192,7 +1192,7 @@ glabel vs_render_drawModelGouraudPolygons
     lw      $fp, (0x1F800380 & 0xFFFF)($t0)
 endlabel vs_render_drawModelGouraudPolygons
 
-glabel func_800B4B14
+glabel vs_render_drawActorGroundShadow
     lui     $t0, (0x1F800348 >> 16)
     sw      $s0, (0x1F800320 & 0xFFFF)($t0)
     sw      $s1, (0x1F800324 & 0xFFFF)($t0)
@@ -1232,8 +1232,8 @@ glabel func_800B4B14
     .nop
     ori     $v0, $zero, 0x14
 .L800B4BA8:
-    lui     $s5, %hi(D_800F49F4)
-    addiu   $s5, $s5, %lo(D_800F49F4)
+    lui     $s5, %hi(vs_actors_platformContactId)
+    addiu   $s5, $s5, %lo(vs_actors_platformContactId)
     .nop
     lb      $t0, 0x0($s5)
     sll     $s6, $v0, 7
@@ -1434,8 +1434,8 @@ glabel func_800B4B14
     addiu   $s3, $s7, %lo(D_1F800370)
     addiu   $s4, $s7, %lo(D_1F8003B8)
     ori     $s5, $zero, 0x5
-    lui     $s6, %hi(D_800E9A68)
-    addiu   $s6, $s6, %lo(D_800E9A68)
+    lui     $s6, %hi(vs_render_shadowDiscVertices)
+    addiu   $s6, $s6, %lo(vs_render_shadowDiscVertices)
     mfc2    $t7, $25
     mfc2    $t8, $26
     mfc2    $t9, $27
@@ -1528,8 +1528,8 @@ glabel func_800B4B14
     sw      $t9, 0x6FC($s0)
     sw      $ra, 0x700($s0)
     ori     $s5, $zero, 0x17
-    lui     $s6, %hi(D_800E9AD4)
-    addiu   $s6, $s6, %lo(D_800E9AD4)
+    lui     $s6, %hi(vs_render_shadowDiscFaces)
+    addiu   $s6, $s6, %lo(vs_render_shadowDiscFaces)
     lw      $s1, (0x1F800000 & 0xFFFF)($s7)
     lw      $fp, (0x1F800004 & 0xFFFF)($s7)
     lui     $gp, (0x7000000 >> 16)
@@ -1624,9 +1624,9 @@ glabel func_800B4B14
     lw      $gp, (0x1F800344 & 0xFFFF)($t0)
     jr      $ra
     lw      $fp, (0x1F800348 & 0xFFFF)($t0)
-endlabel func_800B4B14
+endlabel vs_render_drawActorGroundShadow
 
-glabel func_800B516C
+glabel vs_render_drawModelFlatPolygonsWithOverrides
     lui     $t0, (0x1F800390 >> 16)
     sw      $s0, (0x1F800358 & 0xFFFF)($t0)
     sw      $s1, (0x1F80035C & 0xFFFF)($t0)
@@ -2362,7 +2362,7 @@ glabel func_800B516C
     lw      $gp, (0x1F80037C & 0xFFFF)($t0)
     jr      $ra
     lw      $fp, (0x1F800380 & 0xFFFF)($t0)
-endlabel func_800B516C
+endlabel vs_render_drawModelFlatPolygonsWithOverrides
 
 glabel vs_render_drawModelGouraudPolygonsWithOverrides
     lui     $t0, (0x1F800390 >> 16)

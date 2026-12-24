@@ -1,4 +1,5 @@
 //! Ends an actor's move state, or clears a stalled object's state (pc/src/game/BATTLE/BATTLE.PRG/30DB0.c).
+const objectInfo = @import("gimmick_object_info.zig").objectInfo;
 const common = @import("common");
 const psx = common.psx;
 const v = @import("views_30DB0");
@@ -11,33 +12,33 @@ pub fn vs_actors_restoreActorBasePose(actorId: c_int, animation: c_int) callconv
     if (actor) |a| {
         const currentAnimation: c_int = a.animationId;
         if (currentAnimation != 0xC6 and currentAnimation != 0xC8 and
-            (a.unk0.slot != 0 or (psx.bitsAt(u32, &a.unk0._bits_skip, 0).* & 0x184000) != 0x80000))
+            (a.instance.slot != 0 or (psx.bitsAt(u32, &a.instance._bits_skip, 0).* & 0x184000) != 0x80000))
         {
-            const flags = psx.bitsAt(u32, &a.unk0._bits_skip, 0).*;
+            const flags = psx.bitsAt(u32, &a.instance._bits_skip, 0).*;
             const state = flags & 0x70000000;
             if (((flags >> 16) & 7) < 2 and state != 0x20000000 and state != 0x50000000) {
                 const action = flags & 0x0F000000;
                 var skipMove = false;
                 if (action == 0x3000000) {
-                    _ = c.func_800A2C48(@ptrCast(a));
+                    _ = c.vs_actors_cancelActorTeleportTransition(@ptrCast(a));
                 } else if (action != 0) {
                     // goto resetState
                     skipMove = true;
                 }
                 if (!skipMove) {
-                    const movementFlags = psx.bitsAt(u32, &a.unk0._bits_skip, 0).*;
+                    const movementFlags = psx.bitsAt(u32, &a.instance._bits_skip, 0).*;
                     if ((movementFlags & 0x180000) == 0x100000) {
-                        if (psx.fieldAt(u32, &a.unk0.turnFrames, 0).* != 0) {
-                            a.unk0.translationFrames = 0;
-                            a.unk0.turnFrames = 0;
-                            a.unk0.position.vx = psx.conv(i16, @as(c_int, psx.conv(u16, a.unk0.position.vx)) +%
-                                @as(c_int, psx.conv(u16, a.unk0.unk34.vx)));
-                            a.unk0.position.vy = psx.conv(i16, @as(c_int, psx.conv(u16, a.unk0.position.vy)) +%
-                                @as(c_int, psx.conv(u16, a.unk0.unk34.vy)));
-                            a.unk0.position.vz = psx.conv(i16, @as(c_int, psx.conv(u16, a.unk0.position.vz)) +%
-                                @as(c_int, psx.conv(u16, a.unk0.unk34.vz)));
-                            a.unk0.facing = psx.conv(i16, @as(c_int, psx.conv(u16, a.unk0.facing)) +%
-                                @as(c_int, psx.conv(u16, a.unk0.facingDelta)));
+                        if (a.instance.turnFrames != 0 or a.instance.translationFrames != 0) {
+                            a.instance.translationFrames = 0;
+                            a.instance.turnFrames = 0;
+                            a.instance.position.vx = psx.conv(i16, @as(c_int, psx.conv(u16, a.instance.position.vx)) +%
+                                @as(c_int, psx.conv(u16, a.instance.rootMotion.vx)));
+                            a.instance.position.vy = psx.conv(i16, @as(c_int, psx.conv(u16, a.instance.position.vy)) +%
+                                @as(c_int, psx.conv(u16, a.instance.rootMotion.vy)));
+                            a.instance.position.vz = psx.conv(i16, @as(c_int, psx.conv(u16, a.instance.position.vz)) +%
+                                @as(c_int, psx.conv(u16, a.instance.rootMotion.vz)));
+                            a.instance.facing = psx.conv(i16, @as(c_int, psx.conv(u16, a.instance.facing)) +%
+                                @as(c_int, psx.conv(u16, a.instance.facingDelta)));
                         }
                     } else if ((movementFlags & 0xF00) == 0) {
                         var baseAnimation: c_int = a.animationId;
@@ -46,7 +47,7 @@ pub fn vs_actors_restoreActorBasePose(actorId: c_int, animation: c_int) callconv
                         }
                         if (baseAnimation != 0x62) {
                             var distance: c_int = 1;
-                            if (a.unk0.slot == 0) {
+                            if (a.instance.slot == 0) {
                                 const reactionAnimation: c_int = a.animationId;
                                 var move = false;
                                 if (psx.conv(c_uint, reactionAnimation -% 0x4F) >= 4) {
@@ -61,7 +62,7 @@ pub fn vs_actors_restoreActorBasePose(actorId: c_int, animation: c_int) callconv
                                 }
                                 if (move) {
                                     // moveFromReaction: facing is masked to 0..0xFFF, so the division is non-negative.
-                                    const facing: c_int = (@as(c_int, a.unk0.facing) +% 0x200) & 0xFFF;
+                                    const facing: c_int = (@as(c_int, a.instance.facing) +% 0x200) & 0xFFF;
                                     const direction = if (actorId == 0) common.analog.cardinal(facing) else @divTrunc(facing, 1024); // PC: with hysteresis (analog_move.c)
                                     var tileDx: c_int = 0;
                                     var tileDz: c_int = 0;
@@ -74,39 +75,39 @@ pub fn vs_actors_restoreActorBasePose(actorId: c_int, animation: c_int) callconv
                                         tileDz = distance;
                                     }
                                     _ = c.vs_battle_aiReleaseAiDestinationTile(
-                                        @as(c_int, a.unk0.currentTileX) +% tileDx,
-                                        @as(c_int, a.unk0.currentTileZ) +% tileDz,
+                                        @as(c_int, a.instance.currentTileX) +% tileDx,
+                                        @as(c_int, a.instance.currentTileZ) +% tileDz,
                                         tileDx,
                                         tileDz,
                                     );
                                 }
                             }
-                            if (psx.getBits(a, "unk5AC_3") != 0) {
-                                _ = c.vs_actors_playActorAnimation(@as(c_int, a.unk0.slot), 0x4B, 0, 0xC);
+                            if (psx.getBits(a, "isCarrying") != 0) {
+                                _ = c.vs_actors_playActorAnimation(@as(c_int, a.instance.slot), 0x4B, 0, 0xC);
                             } else {
                                 _ = c.vs_actors_playActorAnimation(actorId, animation, 0, 0x10);
-                                a.unk1846 = 0;
+                                a.runFrames = 0;
                             }
                         }
                     }
                 }
             }
             // resetState:
-            if ((psx.bitsAt(u32, &a.unk0._bits_skip, 0).* & 0x180000) != 0x100000) {
-                psx.bitsAt(u32, &a.unk0._bits_skip, 0).* &= 0xFFE7FFFF;
+            if ((psx.bitsAt(u32, &a.instance._bits_skip, 0).* & 0x180000) != 0x100000) {
+                psx.bitsAt(u32, &a.instance._bits_skip, 0).* &= 0xFFE7FFFF;
             }
             a.scaleFrames = 0;
-            a.unk0.turnFrames = 0;
-            a.unk0.translationFrames = 0;
-            psx.bitsAt(u32, &a.unk0._bits_skip, 0).* &= 0xFFFFBFFF;
+            a.instance.turnFrames = 0;
+            a.instance.translationFrames = 0;
+            psx.bitsAt(u32, &a.instance._bits_skip, 0).* &= 0xFFFFBFFF;
             _ = c.vs_actors_resetActorRunMomentum(actorId);
         }
     } else {
         const object = psx.at(v.g.vs_field_gimmickInstances(), actorId).*;
         if (object) |obj| {
-            const objectState: c_int = obj.unk1A;
-            if ((objectState == 0xF9 or objectState == 0xFF) and obj.unk6C[8].unk4 == 0) {
-                obj.unk1A = 0;
+            const objectState: c_int = obj.mode;
+            if ((objectState == 0xF9 or objectState == 0xFF) and objectInfo(obj).motionFrame == 0) {
+                obj.mode = 0;
             }
         }
     }

@@ -27,6 +27,7 @@ enum {
 /* NRD RELAX diffuse (vk_nrd.cpp) for the indirect light; with
  * pc_nrd_glow the glows' light goes through it too (else our filter). */
 int pc_nrd_glow = 0;
+int pc_gi_progress_count, pc_gi_progress_target; /* progressive rendering's samples so far and the target (0: off), for the studio's counter */
 int pc_nrd_max_frames = 30; /* RELAX's maximum accumulated frames */
 /* Volumetric haze: a froxel volume of pc_haze_cell x pc_haze_cell display
  * pixels per cell (atmosphere.h; the lighting quality's haze_cell) and
@@ -37,6 +38,10 @@ int pc_nrd_max_frames = 30; /* RELAX's maximum accumulated frames */
 float pc_haze_history = 0.04f; /* weight of each new froxel sample while still (temporal blend; more while the camera moves) */
 /* Frames of shadow history where a moving blocker touches the visibility. */
 float pc_shadow_motion_history = 6.0f;
+/* The visibility's history is held to the current frame's neighbourhood: its mean plus or minus this many standard deviations (rt_temporal.comp), so a
+ * shadow that moved on leaves no trail in the lit or umbra interior, where the neighbourhood is certain, while the penumbra, which is noise, keeps its
+ * history. 0: no clip. */
+float pc_shadow_motion_clip = 2.0f;
 /* Custom index bit of mover instances (their triangles are in the mover buffer). */
 #define VRT_MOVER_BIT (1u << 23)
 #define VRT_MAX_MOVERS 256
@@ -47,6 +52,12 @@ static struct {
     VkPipelineLayout trace_layout, surface_layout, temporal_layout, atrous_layout, skin_layout, nrd_in_layout,
         nrd_out_layout;
     VkPipeline trace, surface, temporal, atrous, skin, nrd_in, nrd_out;
+    /* The radiance cache (rt_cache.glsl): its update (the trace's set) and resolve, the table, and what it is of. */
+    VkDescriptorSetLayout cache_resolve_set;
+    VkPipelineLayout cache_resolve_layout;
+    VkPipeline cache_update, cache_resolve;
+    vk_buffer cache, cache_dummy;
+    int cache_log2, cache_valid, cache_scene[3]; /* slots (log2), whether it holds light of this scene, the scene it is of (serial, size) */
     /* Reflections (emissive.h pc_reflection_bounces): the trace (the trace's set) and its filter. */
     VkDescriptorSetLayout reflect_filter_set;
     VkPipelineLayout reflect_filter_layout;
@@ -88,6 +99,8 @@ static struct {
      * replay (interpolated) frame; a burst of dumps of the next updates. */
     float eye[3];
     int replay, dump_left, dump_index;
+    unsigned prog_signature; /* progressive rendering: what the view is of; prog_count the frames traced of it (-1: the frame that showed a change) */
+    int prog_count;
     unsigned run_signature; /* what the last update was of (vrt_run): the same again is a repeat of the picture, not a new frame */
     char dump_path[400];
     /* NRD: its camera (orthonormal view, projection) of the previous
@@ -117,6 +130,8 @@ typedef struct {
     pc_env_gpu env; /* the room's sun and sky (environment.h) */
     float emitter_shape[32][4]; /* glows.c: a column glow's half axis and radius (0: a sphere) */
     float emitter_shadow[32][4]; /* glows.c: x a column's shadow core radius */
+    int i4[4], i5[4]; /* radiance cache (rt_cache.glsl) */
+    float f3[4];
 } vrt_trace_ubo;
 typedef struct {
     int rect[4], scale[4];
@@ -127,6 +142,7 @@ typedef struct {
 typedef struct {
     float previous_to_image[16];
     float params[4];
+    float clip[4]; /* x: the moving-shadow clip (pc_shadow_motion_clip) */
 } vrt_temporal_ubo;
 
 static VkPipelineLayout vrt_layout(VkDescriptorSetLayout set, uint32_t push)
@@ -162,11 +178,11 @@ static int vrt_init(void)
                            T = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, B = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                            A = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     /* trace 11: the light list; 12, 13: the reflections' material in and rays out (rt_reflect.comp) */
-    VkDescriptorType trace[14] = { U, A, B, T, S, S, S, S, S, B, S, B, S, S };
+    VkDescriptorType trace[15] = { U, A, B, T, S, S, S, S, S, B, S, B, S, S, B }; /* 14: the radiance cache */
     VkDescriptorType surface[13] = { U, A, B, T, T, T, S, S, S, B, B, T, S }; /* 11, 12: the material */
     VkDescriptorType temporal[17] = { U, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S };
     VkDescriptorType atrous[8] = { S, S, S, S, S, S, S, S };
-    vrt.trace_set = vk_push_layout(trace, 14);
+    vrt.trace_set = vk_push_layout(trace, 15);
     vrt.surface_set = vk_push_layout(surface, 13);
     vrt.temporal_set = vk_push_layout(temporal, 17);
     vrt.atrous_set = vk_push_layout(atrous, 8);
@@ -176,6 +192,11 @@ static int vrt_init(void)
     vrt.atrous_layout = vrt_layout(vrt.atrous_set, 32);
     vrt.trace = vrt_compute(VK_SHADER(rt_trace_comp), vrt.trace_layout);
     vrt.reflect = vrt_compute(VK_SHADER(rt_reflect_comp), vrt.trace_layout);
+    vrt.cache_update = vrt_compute(VK_SHADER(rt_cache_update_comp), vrt.trace_layout);
+    VkDescriptorType cache_resolve[1] = { B };
+    vrt.cache_resolve_set = vk_push_layout(cache_resolve, 1);
+    vrt.cache_resolve_layout = vrt_layout(vrt.cache_resolve_set, 16);
+    vrt.cache_resolve = vrt_compute(VK_SHADER(rt_cache_resolve_comp), vrt.cache_resolve_layout);
     VkDescriptorType reflect_filter[10] = { U, S, S, S, S, S, S, S, S, S };
     vrt.reflect_filter_set = vk_push_layout(reflect_filter, 10);
     vrt.reflect_filter_layout = vrt_layout(vrt.reflect_filter_set, 0);
@@ -338,21 +359,22 @@ static VkAccelerationStructureGeometryKHR vrt_geometry(VkDeviceAddress triangles
 /* A room triangle no ray can pass: untextured, or no clear (0) or, when
  * semi-transparent, translucent (STP) texel among those its UVs cover (as
  * rt_common.glsl surface_texel samples them). */
-extern const uint16_t* pc_hw_renderer_vram(void);
-static int vrt_vram_texel(const uint16_t* vram, int u, int v, unsigned tpage, unsigned clut)
-{
-    return (int)pc_tex_colour(vram, tpage, clut, u, v);
-}
-static int vrt_solid(const gpu_triangle* t, const uint16_t* vram)
+extern pc_tex_view pc_renderer_tex_view(int renderer_side);
+static int vrt_solid(const gpu_triangle* t, pc_tex_view view)
 {
     if (!(t->info[3] & 1u))
         return 1;
-    if (!vram)
+    if (!pc_tex_view_valid(view))
         return 0;
     float u[3] = { (float)(t->info[0] & 255), (float)(t->info[0] >> 16 & 255), (float)(t->info[1] & 255) };
     float v[3] = { (float)(t->info[0] >> 8 & 255), (float)(t->info[0] >> 24), (float)(t->info[1] >> 8 & 255) };
     unsigned tpage = t->info[1] >> 16 & 0x7fff, clut = t->info[2] & 0xffff;
     int semi = (t->info[3] & 4u) != 0;
+    int depth = (int)(tpage >> 7 & 3);
+    const uint16_t* layer = pc_tex_layer(view, tpage);
+    uint16_t palette[256];
+    if (depth < 2)
+        pc_tex_clut(view, clut, depth == 1, palette);
     float area = (u[1] - u[0]) * (v[2] - v[0]) - (u[2] - u[0]) * (v[1] - v[0]);
     int u0 = (int)fminf(u[0], fminf(u[1], u[2])), u1 = (int)fmaxf(u[0], fmaxf(u[1], u[2]));
     int v0 = (int)fminf(v[0], fminf(v[1], v[2])), v1 = (int)fmaxf(v[0], fmaxf(v[1], v[2]));
@@ -372,7 +394,7 @@ static int vrt_solid(const gpu_triangle* t, const uint16_t* vram)
             }
             if (!covered)
                 continue;
-            int c = vrt_vram_texel(vram, x, y, tpage, clut);
+            int c = depth >= 2 ? layer[(y & 255) * 256 + (x & 255)] : palette[layer[(y & 255) * 256 + (x & 255)]];
             if (c == 0 || (semi && (c & 0x8000)))
                 return 0;
         }
@@ -483,6 +505,7 @@ static int vrt_room(void)
         vrt_room_uvs(room, room_count);
         return vrt.room_opaque + vrt.room_cutout > 0;
     }
+    pc_tex_resources_room_begin(serial);
     triangle_count = 0;
     for (int i = 0; i < room_count; i++) {
         const scene_triangle* t = &room[i];
@@ -500,7 +523,7 @@ static int vrt_room(void)
     }
     room_triangles = triangle_count;
     /* Opaque first (stable within each part). */
-    const uint16_t* vram = pc_hw_renderer_vram();
+    pc_tex_view view = pc_renderer_tex_view(0);
     gpu_triangle* sorted = malloc((size_t)(room_triangles ? room_triangles : 1) * sizeof *sorted);
     if (!sorted)
         return 0;
@@ -508,7 +531,7 @@ static int vrt_room(void)
     int* where = malloc((size_t)(room_triangles ? room_triangles : 1) * sizeof *where);
     for (int pass = 0; pass < 2; pass++)
         for (int i = 0; i < room_triangles; i++)
-            if (vrt_solid(&triangles[i], vram) == !pass) {
+            if (vrt_solid(&triangles[i], view) == !pass) {
                 if (where)
                     where[i] = opaque + cutout;
                 sorted[opaque + cutout] = triangles[i];
@@ -801,16 +824,30 @@ static int vrt_tlas(void)
     vk_barrier();
     return 1;
 }
+/* The movers' BLAS entries in use (RPC render_stats gi_mover_entries): the table the traced lighting keeps, bounded by VRT_MAX_MOVERS. */
+int pc_vk_gi_mover_entries(void)
+{
+    int n = 0;
+    for (int i = 0; i < vrt_entry_count; i++)
+        n += vrt_entries[i].mesh != 0;
+    return n;
+}
 /* The room, this present's movers and the TLAS over them. */
 static int vrt_scene(void)
 {
     ++vrt.updates;
-    if (!vrt_room())
+    int room = vrt_room();
+    pc_cost_mark("gi_room");
+    if (!room)
         return 0;
     vrt_movers();
+    pc_cost_mark("gi_movers");
     pc_tex_resources_refresh(); /* the flagged triangles' pages and palettes (the room's, the movers'), as of this frame's uploads */
+    pc_cost_mark("gi_tex_refresh");
     triangle_count = room_triangles;
-    return vrt_tlas();
+    int tlas = vrt_tlas();
+    pc_cost_mark("gi_tlas");
+    return tlas;
 }
 /* Mover shading triangles and their previous positions for descriptors
  * (a dummy range when there are none). */
@@ -1176,10 +1213,12 @@ static void vrt_trace_descriptors(vk_descriptors* d, vk_slice ubo)
         vrt_lights_bytes);
     vk_descriptors_storage_image(d, 12, im[VRT_MATERIAL].view);
     vk_descriptors_storage_image(d, 13, im[VRT_REFLECT_RAW].view);
+    vk_buffer* cache = vrt.cache.buffer ? &vrt.cache : &vrt.cache_dummy;
+    vk_descriptors_buffer(d, 14, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, cache->buffer, 0, cache->size);
 }
 static void vrt_reflect(vk_slice trace_ubo, float footprint)
 {
-    if (!pc_material_active() || pc_ph()->reflection_bounces <= 0) {
+    if (!pc_ph()->material_active || pc_ph()->reflection_bounces <= 0) {
         vrt.reflect_valid = 0;
         vrt.reflect_result = 0;
         return;
@@ -1217,6 +1256,74 @@ int pc_vk_reflect_bind(VkImageView* view)
     return 1;
 }
 
+/* The radiance cache (rt_cache.glsl): its settings into the trace's uniforms. Off (the shader reads nothing) while the cache is off,
+ * the table cannot be had, or progressive rendering runs (the studio's reference is the unbiased path tracer). The table is
+ * allocated on the first use and again when its size changes; vrt_cache_run empties it when what it holds is of another scene. */
+static void vrt_cache_setup(vrt_trace_ubo* u)
+{
+    if (!vrt.cache_dummy.buffer)
+        vk_buffer_create(&vrt.cache_dummy, 256, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    if (!pc_ph()->gi_cache || pc_ph()->gi_progressive > 0 || !vrt.cache_update || !vrt.cache_resolve)
+        return;
+    int bits = pc_ph()->gi_cache_size < 14 ? 14 : pc_ph()->gi_cache_size > 24 ? 24 : pc_ph()->gi_cache_size;
+    if (!vrt.cache.buffer || vrt.cache_log2 != bits) {
+        vk_buffer_destroy_later(&vrt.cache);
+        vrt.cache_valid = 0;
+        if (!vk_buffer_create(&vrt.cache, (VkDeviceSize)(12u * 4u) << bits, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0)) {
+            fprintf(stderr, "[gi] radiance cache of 2^%d cells: no memory\n", bits);
+            memset(&vrt.cache, 0, sizeof vrt.cache);
+            return;
+        }
+        vrt.cache_log2 = bits;
+    }
+    float fraction = pc_ph()->gi_cache_update;
+    int tile = (int)ceilf(1.0f / sqrtf(fraction < 0.001f ? 0.001f : fraction > 1.0f ? 1.0f : fraction));
+    u->i4[0] = 1;
+    u->i4[1] = (1 << bits) - 1;
+    u->i4[2] = tile;
+    u->i4[3] = pc_ph()->gi_cache_bounces < 1 ? 1 : pc_ph()->gi_cache_bounces > 6 ? 6 : pc_ph()->gi_cache_bounces;
+    u->i5[0] = pc_ph()->gi_cache_settle < 1 ? 1 : pc_ph()->gi_cache_settle;
+    u->i5[1] = pc_ph()->gi_cache_min < 1 ? 1 : pc_ph()->gi_cache_min;
+    u->i5[2] = pc_ph()->gi_cache_filter != 0;
+    u->f3[0] = pc_ph()->gi_cache_cell < 1.0f ? 1.0f : pc_ph()->gi_cache_cell;
+    u->f3[1] = pc_ph()->gi_cache_lod < 1.0f ? 1.0f : pc_ph()->gi_cache_lod;
+    u->f3[2] = pc_ph()->gi_cache_jitter < 0.0f ? 0.0f : pc_ph()->gi_cache_jitter;
+    u->f3[3] = pc_ph()->gi_cache_refresh < 0.0f ? 0.0f : pc_ph()->gi_cache_refresh;
+}
+/* This frame's cache work, before the trace reads it: the table emptied when it is of another scene, the update paths, the resolve. */
+static void vrt_cache_run(vrt_trace_ubo* u, vk_slice ubo)
+{
+    if (!u->i4[0])
+        return;
+    extern unsigned pc_hw_history_cut;
+    int scene[3] = { pc_ph_scene_serial(), (int)pc_hw_history_cut, vrt.room_count };
+    vk_section("gi cache");
+    if (!vrt.cache_valid || memcmp(scene, vrt.cache_scene, sizeof scene)) {
+        vkCmdFillBuffer(vk_cmd(), vrt.cache.buffer, 0, VK_WHOLE_SIZE, 0);
+        vk_barrier();
+        memcpy(vrt.cache_scene, scene, sizeof scene);
+        vrt.cache_valid = 1;
+    }
+    vk_descriptors d = { 0 };
+    vrt_trace_descriptors(&d, ubo);
+    int tile = u->i4[2];
+    VkCommandBuffer cmd = vk_cmd();
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vrt.cache_update);
+    vk_descriptors_push(&d, VK_PIPELINE_BIND_POINT_COMPUTE, vrt.trace_layout);
+    vkCmdDispatch(cmd, (uint32_t)((vrt.size[0] / tile + 1) + 7) / 8, (uint32_t)((vrt.size[1] / tile + 1) + 7) / 8, 1);
+    vk_barrier();
+    vk_descriptors r = { 0 };
+    vk_descriptors_buffer(&r, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, vrt.cache.buffer, 0, vrt.cache.size);
+    uint32_t slots = 1u << vrt.cache_log2;
+    uint32_t push[4] = { slots, (uint32_t)u->i2[3], (uint32_t)(pc_ph()->gi_cache_history < 1 ? 1 : pc_ph()->gi_cache_history),
+        (uint32_t)(pc_ph()->gi_cache_evict < 1 ? 1 : pc_ph()->gi_cache_evict) };
+    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vrt.cache_resolve);
+    vkCmdPushConstants(cmd, vrt.cache_resolve_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof push, push);
+    vk_descriptors_push(&r, VK_PIPELINE_BIND_POINT_COMPUTE, vrt.cache_resolve_layout);
+    vkCmdDispatch(cmd, (slots + 63) / 64, 1, 1);
+    vk_barrier();
+}
+
 static void vrt_run(const float to_image[16], const float eye[3], float footprint)
 {
     extern unsigned pc_hw_history_cut; /* gpu_hw.c */
@@ -1234,7 +1341,9 @@ static void vrt_run(const float to_image[16], const float eye[3], float footprin
     vk_slice ubo = vk_arena(sizeof(vrt_trace_ubo), ubo_alignment);
     if (!ubo.data)
         return;
-    vrt_trace_ubo* u = ubo.data;
+    /* Filled and hashed here, copied to the arena once the frame is traced: the arena can be device-local (resizable BAR),
+     * where every read goes over the bus (byte by byte in vrt_hash: milliseconds per image). */
+    vrt_trace_ubo trace, *u = &trace;
     memset(u, 0, sizeof *u);
     memcpy(u->eye, eye, 3 * sizeof(float));
     /* The lights: every one, in a storage buffer (binding 11; light_list.h). */
@@ -1278,6 +1387,40 @@ static void vrt_run(const float to_image[16], const float eye[3], float footprin
     u->f2[2] = pc_ph()->roughness_bias; /* the reflections (rt_reflect.comp) */
     u->f2[3] = (float)(pc_ph()->reflection_bounces < 0 ? 0 : pc_ph()->reflection_bounces > 2 ? 2 : pc_ph()->reflection_bounces);
     u->env = env_now;
+    vrt_cache_setup(u);
+    /* Progressive rendering (the studio's: pc_gi_progressive, the samples to reach): a view that stays the same is traced every frame with no denoiser, each frame's
+     * samples one more in a running mean per pixel (rt_temporal.comp's history length, up to the target), and once the target is reached nothing is traced
+     * until something changes (the camera, the lights, the sun, a caster's triangles, the room). The frame a change shows is the fast path's, as it is. */
+    int prog = pc_ph()->gi_progressive, progressive = 0;
+    if (prog > 0) {
+        int caster_count, caster_serial;
+        const float* caster_data = pc_hw_casters(&caster_count, &caster_serial);
+        int serials[3] = { pc_ph_scene_serial(), vrt.size[0], vrt.size[1] };
+        int knobs[6] = { pc_ph()->gi_denoise, pc_ph()->gi_rays, pc_ph()->shadow_samples, pc_ph()->gi_bounces, prog, (int)pc_hw_history_cut };
+        unsigned ps = 2166136261u;
+        ps = vrt_hash(ps, u, sizeof *u);
+        ps = vrt_hash(ps, vrt_light_list, (size_t)vrt_light_count * sizeof(pc_light_gpu));
+        ps = vrt_hash(ps, to_image, 16 * sizeof(float));
+        ps = vrt_hash(ps, serials, sizeof serials);
+        ps = vrt_hash(ps, knobs, sizeof knobs);
+        ps = vrt_hash(ps, caster_data, (size_t)caster_count * 9 * sizeof(float));
+        if (ps != vrt.prog_signature || !vrt.history_valid)
+            vrt.prog_signature = ps, vrt.prog_count = -1;
+        else if (vrt.prog_count == -1) { /* still for one frame: a new accumulation, from nothing */
+            vrt.prog_count = 0;
+            vrt.history_valid = 0, vrt.nrd.valid = 0;
+            progressive = 1;
+        } else if (vrt.prog_count < prog)
+            progressive = 1;
+        else {
+            pc_gi_progress_count = vrt.prog_count, pc_gi_progress_target = prog;
+            return; /* converged: the images hold the picture; nothing is traced */
+        }
+        if (progressive)
+            ++vrt.prog_count;
+        pc_gi_progress_count = vrt.prog_count < 0 ? 0 : vrt.prog_count, pc_gi_progress_target = prog;
+    } else
+        pc_gi_progress_count = pc_gi_progress_target = 0;
     /* The same picture again (a paused game redrawn, once for each request served and at 60 Hz: as many as the wall clock lets
      * the machine make between two steps) is not a new frame: the trace's random numbers (the frame index) and the temporal
      * and NRD histories advance on the game's frames and its interpolation images only, so the picture a step ends on does
@@ -1289,21 +1432,24 @@ static void vrt_run(const float to_image[16], const float eye[3], float footprin
         float phase = pc_present_phase;
         int accumulation[6] = { pc_ph()->gi_denoise, pc_ph()->nrd_max_frames, pc_ph()->nrd_glow, vrt.size[0], vrt.size[1],
             (int)pc_hw_history_cut };
-        float history[3] = { pc_ph()->shadow_history, pc_ph()->shadow_motion_history, footprint };
+        float history[4] = { pc_ph()->shadow_history, pc_ph()->shadow_motion_history, footprint, pc_ph()->shadow_motion_clip };
         unsigned signature = 2166136261u, vsync = pc_ph()->vsync_count; /* (the frame as requested: the game thread runs on) */
         signature = vrt_hash(signature, u, sizeof *u);
-        signature = vrt_hash(signature, vrt_lights_slice.data, (size_t)vrt_light_count * sizeof(pc_light_gpu)); /* (the lights in it: the slice holds one more than none) */
+        signature = vrt_hash(signature, vrt_light_list, (size_t)vrt_light_count * sizeof(pc_light_gpu)); /* (the lights in it, from their host copy) */
         signature = vrt_hash(signature, to_image, 16 * sizeof(float));
         signature = vrt_hash(signature, &vsync, sizeof vsync);
         signature = vrt_hash(signature, &phase, sizeof phase);
         signature = vrt_hash(signature, accumulation, sizeof accumulation);
         signature = vrt_hash(signature, history, sizeof history);
-        if (vrt.history_valid && signature == vrt.run_signature)
+        if (!progressive && vrt.history_valid && signature == vrt.run_signature)
             return; /* the images already hold this frame's result (vrt.result) */
         vrt.run_signature = signature;
     }
     u->i2[3] = (int)++vrt.frame;
+    memcpy(ubo.data, u, sizeof *u);
     vk_descriptors d = { 0 };
+    vrt_cache_run(u, ubo);
+    vk_section("gi trace");
     vrt_trace_descriptors(&d, ubo);
     vrt_dispatch(vrt.trace, vrt.trace_layout, &d);
     vrt_haze(ubo);
@@ -1321,9 +1467,11 @@ static void vrt_run(const float to_image[16], const float eye[3], float footprin
     vrt_temporal_ubo* t = tubo.data;
     memcpy(t->previous_to_image, vrt.previous_to_image, sizeof t->previous_to_image);
     t->params[0] = footprint;
-    t->params[1] = pc_ph()->gi_denoise ? pc_ph()->shadow_history : 1.0f;
+    t->params[1] = progressive ? (float)prog : pc_ph()->gi_denoise ? pc_ph()->shadow_history : 1.0f;
     t->params[2] = (float)vrt.history_valid;
-    t->params[3] = pc_ph()->gi_denoise ? fminf(pc_ph()->shadow_motion_history, t->params[1]) : 1.0f;
+    t->params[3] = progressive ? (float)prog : pc_ph()->gi_denoise ? fminf(pc_ph()->shadow_motion_history, t->params[1]) : 1.0f;
+    memset(t->clip, 0, sizeof t->clip);
+    t->clip[0] = progressive || !pc_ph()->gi_denoise ? 0.0f : pc_ph()->shadow_motion_clip;
     vk_descriptors_buffer(&d, 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, tubo.buffer, tubo.offset, sizeof *t);
     int old_moments = VRT_MOMENTS_A + vrt.history_current, out_moments = VRT_MOMENTS_A + (vrt.history_current ^ 1);
     int temporal_images[16] = { RAW, POSITION, NORMAL, out, RAW_EXTRA, out_extra, SIGNATURE, old, POSITION_OLD,
@@ -1343,8 +1491,10 @@ static void vrt_run(const float to_image[16], const float eye[3], float footprin
     /* 3: a-trous filtering of the accumulated light (display only). */
     vrt.result = out;
     vrt.result_extra = out_extra;
-    if (!pc_ph()->gi_denoise) {
+    if (!pc_ph()->gi_denoise || progressive) { /* (progressive: the mean itself, no filter, no NRD) */
         vrt.nrd.denoised = 0;
+        if (progressive)
+            vrt.nrd.valid = 0;
         return;
     }
     vk_section("gi filter");
@@ -1369,7 +1519,7 @@ static void vrt_run(const float to_image[16], const float eye[3], float footprin
     vrt.result = source;
     vrt.result_extra = source_extra;
     /* NRD for the indirect light (when there is any to denoise). */
-    if (pc_ph()->gi_denoise >= 2 && pc_gi_enabled && vrt_nrd_usable())
+    if (pc_ph()->gi_denoise >= 2 && pc_ph()->gi_enabled && vrt_nrd_usable())
         vrt_nrd(eye, vrt.result, vrt.result_extra);
     else
         vrt.nrd.denoised = 0;
@@ -1387,13 +1537,12 @@ void pc_vk_gi_dump_burst(const char* path, int count)
 /* Game view (vk_present.c): this frame's indirect light and shadow
  * visibility for the display area (x, y, w, h in VRAM) from the live or the
  * replay target. Returns 1 when there is a result (pc_vk_gi_bind). */
+static int baked_shadows_active;
+int pc_vk_baked_shadows_active(void) { return baked_shadows_active; }
+
 int pc_vk_gi_update(int x, int y, int w, int h, int replay)
 {
-    static int checked;
-    const char* setting = getenv("ROOD_GI");
-    if (!checked++ && setting && *setting == '0')
-        pc_gi_enabled = pc_rt_shadows = pc_baked_shadows = 0; /* as ptgi.c's init() */
-    pc_baked_shadows_active = 0; /* until this frame's trace */
+    baked_shadows_active = 0; /* until this frame's trace */
     int ao = pc_ph_lighting_ao_traced(); /* lighting quality: AO traced with the GI rays */
     if (w <= 0 || h <= 0 || !(pc_ph()->gi_enabled || pc_ph()->rt_shadows || pc_ph()->baked_shadows || ao) || !pc_ph()->lights_enabled
         || !vrt_init())
@@ -1409,10 +1558,11 @@ int pc_vk_gi_update(int x, int y, int w, int h, int replay)
     pc_ph_scene_bounds(room_lo, room_hi);
     gather_lights();
     vrt_light_count = pc_ph_lights_list(vrt_light_list, PC_LIGHTS_MAX);
-    int lights = vrt_light_count || (pc_ph()->gi_baked_bounce > 0 && pc_gi_enabled);
+    int lights = vrt_light_count || (pc_ph()->gi_baked_bounce > 0 && pc_ph()->gi_enabled);
     gather_env(); /* the room's sun and sky: the passes run for them alone too */
-    pc_baked_shadows_active = pc_ph()->baked_shadows && (emitter_count || pc_ph()->contact_radius > 0);
-    if (!(lights || pc_ph()->baked_shadows_active || (emitter_count && pc_emitter_light > 0) || ao || env_active))
+    pc_cost_mark("gi_lights");
+    baked_shadows_active = pc_ph()->baked_shadows && (emitter_count || pc_ph()->contact_radius > 0);
+    if (!(lights || baked_shadows_active || (emitter_count && pc_ph()->emitter_light > 0) || ao || env_active))
         return 0;
     vk_section("gi scene");
     if (!vrt_scene())
@@ -1421,7 +1571,7 @@ int pc_vk_gi_update(int x, int y, int w, int h, int replay)
     int gw = (int)(w * res + 0.5f), gh = (int)(h * res + 0.5f);
     gi_display_size[0] = w, gi_display_size[1] = h; /* pc_gi_probe_world (ptgi.c) */
     vrt_images(gw, gh);
-    float hx = hh * (pc_ph()->gte_widescreen ? 0.75f : 1.0f);
+    float hx = hh * pc_view_k(pc_ph()->view_n);
     /* Surfaces from the G-buffer. */
     const vk_target* target = replay ? &vk_hw.replay : &vk_hw.live;
     vk_slice ubo = vk_arena(sizeof(vrt_surface_ubo), vk.properties.limits.minUniformBufferOffsetAlignment);
@@ -1467,6 +1617,7 @@ int pc_vk_gi_update(int x, int y, int w, int h, int replay)
     vk_descriptors_image(&d, 11, target->material.view, vk.nearest);
     vk_descriptors_storage_image(&d, 12, vrt.images[VRT_MATERIAL].view);
     vrt_dispatch(vrt.surface, vrt.surface_layout, &d);
+    pc_cost_mark("gi_surface");
     /* World -> GI image (column-major, w = view depth), as ptgi.c. */
     float to_image[16];
     for (int k = 0; k < 4; k++) {
@@ -1477,6 +1628,7 @@ int pc_vk_gi_update(int x, int y, int w, int h, int replay)
         to_image[k * 4 + 3] = r2;
     }
     vrt_run(to_image, eye, 1.0f / (hh * (float)gh / (float)h));
+    pc_cost_mark("gi_run");
     memcpy(vrt.eye, eye, sizeof vrt.eye);
     vrt.replay = replay;
     if (vrt.dump_left > 0) {

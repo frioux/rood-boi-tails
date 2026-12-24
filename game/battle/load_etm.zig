@@ -1,6 +1,8 @@
 //! The ETM texture loader for battle objects: streams the file and uploads its image to VRAM (pc/src/game/BATTLE/BATTLE.PRG/30DB0.c).
 const common = @import("common");
 const psx = common.psx;
+const image = common.image;
+const assets = @import("assets");
 const v = @import("views_30DB0");
 const c = @import("c_30DB0");
 
@@ -29,14 +31,14 @@ pub fn loadEtm(objdata: ?*v.vs_battle_objectData) callconv(.c) c_int {
         // sectorSize is at most 255 here: the shift cannot overflow.
         const fileSize: c_int = sectorSize << 11;
         const data = c.vs_main_allocHeapR(psx.conv(c_uint, fileSize));
-        v.g._etmData().* = @ptrFromInt(@intFromPtr(data));
+        v.g._etmData().* = @ptrCast(@alignCast(data));
         if (v.g._etmData().* == null) {
             return -2;
         }
 
-        v.g._etmFile().lba = @as(c_int, psx.at(v.g._etmLbaOffsets(), od.modelId).*) +% 104351;
+        v.g._etmFile().asset = c.vs_main_assetAfter(assets.VS_E001_ETM_ASSET, @as(c_int, psx.at(v.g._etmLbaOffsets(), od.modelId).*));
         v.g._etmFile().size = fileSize;
-        const slot = c.vs_main_allocateCdQueueSlot(psx.cptr(c.vs_main_CdFile, v.g._etmFile()));
+        const slot = c.vs_main_allocateAssetFileSlot(psx.cptr(c.vs_main_AssetFile, v.g._etmFile()));
         v.g._etmFileCdSlot().* = @ptrCast(slot);
         c.vs_main_cdEnqueue(slot, data);
     }
@@ -44,7 +46,7 @@ pub fn loadEtm(objdata: ?*v.vs_battle_objectData) callconv(.c) c_int {
     // case 1: wait for the file, then upload its image.
     const od = objdata.?;
     const slot = v.g._etmFileCdSlot().*.?;
-    if (slot.state != 4) {
+    if (c.vs_main_cdSlotLoaded(@ptrCast(slot)) == 0) {
         return -1;
     }
 
@@ -57,11 +59,11 @@ pub fn loadEtm(objdata: ?*v.vs_battle_objectData) callconv(.c) c_int {
         psx.at(v.g.vs_actors_sequenceTexturePagesOneBased(), od.index).* = 0;
     }
 
-    if (c.vs_render_reserveTexturePages(psx.conv(c_uint, od.unk11), 1, 4) == 0) {
+    if (c.vs_render_reserveTexturePages(psx.conv(c_uint, od.asset.textureSlot), 1, 4) == 0) {
         return -2;
     }
 
-    psx.at(v.g.vs_actors_sequenceTexturePagesOneBased(), od.index).* = od.unk11;
+    psx.at(v.g.vs_actors_sequenceTexturePagesOneBased(), od.index).* = od.asset.textureSlot;
 
     // ++_etmData; h = *_etmData; ++_etmData;
     v.g._etmData().* = v.g._etmData().*.? + 1;
@@ -69,12 +71,12 @@ pub fn loadEtm(objdata: ?*v.vs_battle_objectData) callconv(.c) c_int {
     v.g._etmData().* = v.g._etmData().*.? + 1;
 
     var rect: v.RECT = .{
-        .x = psx.conv(i16, (@as(c_int, od.unk11) & 0xF) << 6),
+        .x = psx.conv(i16, (@as(c_int, od.asset.textureSlot) & 0xF) << 6),
         .y = 256,
         .w = 64,
         .h = psx.conv(i16, h),
     };
-    _ = c.LoadImage(psx.cptr(c.RECT, &rect), @ptrFromInt(@intFromPtr(v.g._etmData().*.?)));
+    image.upload(&rect, v.g._etmData().*.?, image.texture, "effects.etm");
 
     v.g._loadEtmState().* = 2;
     return -1;

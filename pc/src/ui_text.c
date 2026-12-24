@@ -35,9 +35,10 @@
  * battle's status words (SLOW!, 3 CHAINS) as whole words in the status style
  * ("status words"). Every style field is a setting ("settings" below). */
 #define _POSIX_C_SOURCE 200809L
-#include "vram_texels.h"
+#include "tex_provider.h"
 #include "psx_types.h"
 #include "ui_text.h"
+#include "ui_draw_settings.h"
 #include "draw_items.h"
 #include "ui_labels.h"
 #include "ui_msdf.h"
@@ -52,7 +53,7 @@
 #define STBTT_STATIC
 #include "imstb_truetype.h"
 
-int pc_ui_text = PC_UI_TEXT_ORIGINAL;
+int pc_ui_text = PC_UI_TEXT_FONT; /* real typography by default; original keeps the PS1 glyphs */
 const char* const pc_ui_text_names[2] = { "original", "font" };
 unsigned pc_ui_text_generation = 1;
 
@@ -160,6 +161,11 @@ uint32_t pc_ui_dist_texel(float d, int mode, int lo, int hi, int outlined)
     return 0x80000000u | (uint32_t)(mode & 3) << 28 | (outlined ? 1u << 27 : 0) | (uint32_t)(hi & 15) << 23
          | (uint32_t)(lo & 15) << 19 | dist_bits(d);
 }
+uint32_t pc_ui_dist_text(float d, int mode, int lo, int hi, int outlined, float em)
+{
+    long e = lrintf(fminf(fmaxf(em, 1.0f), 31.0f));
+    return pc_ui_dist_texel(d, mode, lo, hi, outlined) | (uint32_t)e << 14;
+}
 uint32_t pc_ui_dist_direct(float d, uint16_t colour)
 {
     return 0xc0000000u | (uint32_t)(colour >> 15) << 29 | (uint32_t)(colour & 0x7fff) << 14 | dist_bits(d);
@@ -176,6 +182,28 @@ uint32_t pc_ui_dist_soft(float alpha, uint16_t colour)
 static float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }
 /* As the shaders: colours mixed in 5-bit steps (blend555, below). */
 static uint16_t blend555(uint16_t a, uint16_t b, float t);
+/* Stem darkening (ui_text.h): 0.5 output pixels at 24 pixels per em and below, none from 72 up (the defaults keep text the
+ * size of a 4K window's untouched). */
+#define STEM_DARKENING_DEFAULT 0.5f
+#define DARKEN_FULL_DEFAULT 24.0f
+#define DARKEN_NONE_DEFAULT 72.0f
+float pc_ui_text_stem_darkening = STEM_DARKENING_DEFAULT, pc_ui_text_darken_full = DARKEN_FULL_DEFAULT;
+float pc_ui_text_darken_none = DARKEN_NONE_DEFAULT;
+void pc_ui_text_darkening(float out[3])
+{
+    out[0] = PC_UI_DRAW_SETTING(stem_darkening, pc_ui_text_stem_darkening);
+    out[1] = PC_UI_DRAW_SETTING(darken_full, pc_ui_text_darken_full);
+    out[2] = PC_UI_DRAW_SETTING(darken_none, pc_ui_text_darken_none);
+}
+float pc_ui_text_darken_shift(uint32_t t, float width, const float darkening[3])
+{
+    unsigned em = t >> 14 & 31;
+    if (!(t >> 31) || (t >> 30 & 1) || (t >> 28 & 3) == PC_UI_DIST_SOFT || !em || darkening[0] <= 0 || width <= 0)
+        return 0.0f;
+    float k = clamp01((darkening[2] - (float)em / width) / fmaxf(darkening[2] - darkening[1], 1e-3f));
+    return 0.5f * darkening[0] * k * width;
+}
+
 uint16_t pc_ui_dist_colour(uint32_t t, float d, const uint16_t* lut, float width, float* coverage)
 {
     float body = clamp01(0.5f + d / width), outer = clamp01(0.5f + (d + 1.0f) / width);
@@ -203,15 +231,18 @@ uint16_t pc_ui_dist_colour(uint32_t t, float d, const uint16_t* lut, float width
     return blend555(lut[1], b, body);
 }
 
-void pc_ui_text_resolve(const uint16_t* vram, unsigned clut, uint32_t* texels, int count, int factor, float least)
+void pc_ui_text_resolve(pc_tex_view view, unsigned clut, uint32_t* texels, int count, int factor, float least)
 {
-    const uint16_t* lut = pc_vram_clut(vram, clut);
+    uint16_t lut[16];
+    float darkening[3];
+    pc_tex_clut(view, clut, 0, lut);
+    pc_ui_text_darkening(darkening);
     for (int i = 0; i < count; i++) {
-        float c;
+        float c, width = 1.0f / (float)factor;
         uint32_t t = texels[i];
         if (!(t >> 31))
             continue;
-        uint16_t colour = pc_ui_dist_colour(t, pc_ui_dist_of(t), lut, 1.0f / (float)factor, &c);
+        uint16_t colour = pc_ui_dist_colour(t, pc_ui_dist_of(t) + pc_ui_text_darken_shift(t, width, darkening), lut, width, &c);
         if (!(t >> 30 & 1) && (t >> 28 & 3) == PC_UI_DIST_SOFT) { /* (a halo has no colour-keyed form: this atlas draws none) */
             texels[i] = 0;
             continue;
@@ -239,8 +270,22 @@ static float stroke_distance(float d, float stroke)
 #define WORD_SPACE_DEFAULT 1.5f
 #define EDGE_MARGIN_DEFAULT 0.15f
 #define DESCENDER_LIFT_DEFAULT 1.0f
+#define WORD_GAP_DEFAULT 3.0f
 float pc_ui_text_word_space = WORD_SPACE_DEFAULT, pc_ui_text_edge_margin = EDGE_MARGIN_DEFAULT;
+float pc_ui_text_word_gap = WORD_GAP_DEFAULT; /* PS1 pixels of blank ink a space the game left keeps at least (line layout) */
 float pc_ui_text_descender_lift = DESCENDER_LIFT_DEFAULT;
+/* Line layout's limits (ui_text.h): none on a string's end but its box (a negative slack), 0.5 pixels of blank ink between neighbours'
+ * letters, 1 pixel kept from the box's edge, 4 pixels past the game's ink where no box is known, 1.5 and 8 pixels for deciding a
+ * string's alignment. */
+#define LINE_SLACK_DEFAULT -1.0f
+#define MIN_GAP_DEFAULT 0.5f
+#define BOX_MARGIN_DEFAULT 1.0f
+#define UNBOXED_ROOM_DEFAULT 4.0f
+#define ALIGN_TOLERANCE_DEFAULT 1.5f
+#define ALIGN_EDGE_DEFAULT 8.0f
+float pc_ui_text_line_slack = LINE_SLACK_DEFAULT, pc_ui_text_min_gap = MIN_GAP_DEFAULT, pc_ui_text_box_margin = BOX_MARGIN_DEFAULT;
+float pc_ui_text_unboxed_room = UNBOXED_ROOM_DEFAULT, pc_ui_text_align_tolerance = ALIGN_TOLERANCE_DEFAULT;
+float pc_ui_text_align_edge = ALIGN_EDGE_DEFAULT;
 /* Small-capital words (info_words, below): on; the PS1 pixels a word set in
  * the font may run past the game's before it is condensed; the most tracking
  * (PS1 pixels between two letters) that widens a narrower word towards the
@@ -251,12 +296,49 @@ float pc_ui_text_descender_lift = DESCENDER_LIFT_DEFAULT;
 float pc_ui_text_info_words = INFO_WORDS_DEFAULT, pc_ui_text_info_slack = INFO_SLACK_DEFAULT;
 float pc_ui_text_info_tracking = INFO_TRACKING_DEFAULT;
 
+static void text_field_default(void)
+{
+    static int done;
+    if (done)
+        return;
+    done = 1;
+    const char* option = getenv("ROOD_UI_TEXT_FIELD");
+    if (option && *option)
+        pc_ui_text_field = strcmp(option, "sdf") != 0;
+}
+
+void pc_ui_text_capture(pc_ui_draw_settings* out)
+{
+    text_field_default();
+    out->text_field = pc_ui_text_field;
+    out->text_generation = pc_ui_text_generation;
+    memcpy(out->styles, pc_ui_text_styles, sizeof out->styles);
+    out->bubble_align = pc_ui_text_bubble_align;
+    out->word_space = pc_ui_text_word_space;
+    out->edge_margin = pc_ui_text_edge_margin;
+    out->word_gap = pc_ui_text_word_gap;
+    out->descender_lift = pc_ui_text_descender_lift;
+    out->line_slack = pc_ui_text_line_slack;
+    out->min_gap = pc_ui_text_min_gap;
+    out->box_margin = pc_ui_text_box_margin;
+    out->unboxed_room = pc_ui_text_unboxed_room;
+    out->align_tolerance = pc_ui_text_align_tolerance;
+    out->align_edge = pc_ui_text_align_edge;
+    out->info_words = pc_ui_text_info_words;
+    out->info_slack = pc_ui_text_info_slack;
+    out->info_tracking = pc_ui_text_info_tracking;
+    out->stem_darkening = pc_ui_text_stem_darkening;
+    out->darken_full = pc_ui_text_darken_full;
+    out->darken_none = pc_ui_text_darken_none;
+    out->text_scale = pc_ui_text_scale();
+}
+
 /* ---- fonts and glyph distance fields ---- */
 
 #define SDF_EM 64   /* distance field pixels per em (cap height ~45: upsampled smoothly at 8x) */
 #define SDF_PAD 16  /* field reaches this many of its pixels outside the outline (> one original pixel) */
 #define SDF_SCALE (127.0f / SDF_PAD)
-#define MSDF_NEAR 1.5f /* field pixels outside the edge where the median is the distance, then blended to the exact one over as many */
+#define MSDF_NEAR PC_MSDF_NEAR /* field pixels outside the edge where the median is the distance, then blended to the exact one over as many */
 
 /* What an outlined glyph needs beside its body inside the box it is drawn
  * in: the stroke, its anti-aliased edge (ui_text_edge_margin) and the
@@ -264,7 +346,7 @@ float pc_ui_text_info_tracking = INFO_TRACKING_DEFAULT;
 static float outline_room(const pc_ui_text_style* st, float s)
 {
     float stroke = st->outline ? st->stroke : 0.0f;
-    return stroke + pc_ui_text_edge_margin + fmaxf(st->embolden, 0.0f) * SDF_EM * s;
+    return stroke + PC_UI_DRAW_SETTING(edge_margin, pc_ui_text_edge_margin) + fmaxf(st->embolden, 0.0f) * SDF_EM * s;
 }
 
 typedef struct {
@@ -276,6 +358,12 @@ typedef struct {
 } font_file;
 #define MAX_FONTS 64 /* the defaults and any tried through the settings (kept until exit) */
 static font_file fonts[MAX_FONTS];
+/* Each style's original cap height (its reference glyph's ink, PS1 pixels) as last measured from VRAM (0: not yet). */
+static float original_cap[PC_UI_TEXT_STYLES];
+float pc_ui_text_original_cap(int style)
+{
+    return style >= 0 && style < PC_UI_TEXT_STYLES ? original_cap[style] : 0.0f;
+}
 static int font_count;
 
 typedef struct {
@@ -356,7 +444,8 @@ static unsigned char* msdf_of(const stbtt_fontinfo* info, float scale, int index
     int count = stbtt_GetGlyphShape(info, index, &vertices);
     unsigned char* field = NULL;
     if (count > 0 && sizeof(stbtt_vertex) == sizeof(pc_msdf_vertex))
-        field = pc_msdf_glyph((const pc_msdf_vertex*)vertices, count, scale, ix0, iy0, ix1, iy1, SDF_PAD, 128, SDF_SCALE);
+        field = pc_msdf_glyph((const pc_msdf_vertex*)vertices, count, scale, ix0, iy0, ix1, iy1, SDF_PAD, 128, SDF_SCALE, g->sdf,
+            PC_MSDF_AGREE, 2.0f * MSDF_NEAR);
     if (vertices)
         stbtt_FreeShape(info, vertices);
     return field;
@@ -366,18 +455,17 @@ static const glyph_field* field_of(int slot, const char* font, unsigned codepoin
 /* The style's field of `codepoint` (NULL: no font, or the font lacks it). */
 static const glyph_field* field(int style, unsigned codepoint)
 {
-    return field_of(style, pc_ui_text_styles[style].font, codepoint);
+    return field_of(style, PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[style].font, codepoint);
 }
 
 /* The field of `codepoint` in the font file `font`, cached under `slot` (a style, or PC_UI_TEXT_STYLES + the file's index for a font a line asks for). */
 static const glyph_field* field_of(int slot, const char* font, unsigned codepoint)
 {
-    static int env_done;
-    if (!env_done++ && getenv("ROOD_UI_TEXT_FIELD") && *getenv("ROOD_UI_TEXT_FIELD")) /* (comparisons: sdf | msdf, over the setting) */
-        pc_ui_text_field = strcmp(getenv("ROOD_UI_TEXT_FIELD"), "sdf") != 0;
-    if (glyph_generation != pc_ui_text_generation) {
+    if (!pc_ui_published_settings())
+        text_field_default();
+    if (glyph_generation != PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation)) {
         drop_glyphs();
-        glyph_generation = pc_ui_text_generation;
+        glyph_generation = PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation);
     }
     uint32_t key = (uint32_t)(slot + 1) << 24 | (codepoint & 0xffffff);
     unsigned s = (key * 2654435761u) >> 21 & (GLYPH_SLOTS - 1);
@@ -406,7 +494,7 @@ static const glyph_field* field_of(int slot, const char* font, unsigned codepoin
         stats.field_ms += (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
         if (!g->sdf)
             return NULL;
-        if (pc_ui_text_field == PC_UI_TEXT_FIELD_MSDF) { /* (a glyph the generator cannot take keeps the single channel) */
+        if (PC_UI_DRAW_SETTING(text_field, pc_ui_text_field) == PC_UI_TEXT_FIELD_MSDF) { /* (a glyph the generator cannot take keeps the single channel) */
             clock_gettime(CLOCK_MONOTONIC, &t0);
             g->msdf = msdf_of(&f->info, f->scale, index, g);
             clock_gettime(CLOCK_MONOTONIC, &t1);
@@ -510,7 +598,7 @@ typedef struct {
     int small_u, small_v;           /* its small capital x (dialogue) */
     int threshold;                  /* CLUT index counted as ink */
     int symbol;                     /* a sign beside numbers: centred on the original's ink (no baseline of its own) */
-    int popup;                      /* a battle number popup's glyph (BATTLE.PRG func_80094B0C: damage, heal, MP) */
+    int popup;                      /* a battle number popup's glyph (BATTLE.PRG vs_battle_drawActorValueLabel: damage, heal, MP) */
 } glyph_info;
 
 /* Signs beside the HUD's numbers (ui_text_render's digits style): the memory
@@ -545,19 +633,14 @@ static int digits_sign(int code, int u, int v, int w, glyph_info* g)
  * HP / MP separator), outlined like the digits. */
 #define BULLET 0x2022u
 
-static int page_index(const uint16_t* vram, int page_x, int u, int v)
+static int page_index(pc_tex_view view, int page_x, int u, int v)
 {
-    return (int)pc_tex_index_at(vram, 0, page_x, 0, u, v);
+    return (int)pc_tex_layer(view, pc_tex_tpage4(page_x, 0))[(v & 255) * 256 + (u & 255)];
 }
 /* The game's small-capital tables (BATTLE.PRG's data, native objects the import link defines): 4-bit widths and page positions of ' '..'Z'. */
 extern unsigned char vs_render_compactGlyphWidths[32], vs_render_compactGlyphIndices[0x3c], vs_battle_characterWidths[];
-extern void* const vs_overlay_slots[5];
-/* BATTLE.PRG is the overlay in slot 0 (its tables are in the slot at their PS1 offsets from 0x80068800 as well as the native objects). */
-static int battle_resident(void)
-{
-    return memcmp((const char*)vs_overlay_slots[0] + 0x82FB4u, vs_render_compactGlyphWidths, 32) == 0
-        && memcmp((const char*)vs_overlay_slots[0] + 0x82FD4u, vs_render_compactGlyphIndices, 0x3c) == 0;
-}
+extern int pc_battle_overlay_loaded; /* main.c: slot 0 holds BATTLE.PRG, not TITLE or ENDING */
+static int battle_resident(void) { return pc_battle_overlay_loaded; }
 static const unsigned char* small_widths(void) { return vs_render_compactGlyphWidths; }
 static const unsigned char* small_index(void) { return vs_render_compactGlyphIndices; }
 static int small_find(int code, int* u, int* v, int* w)
@@ -674,7 +757,7 @@ static int identify(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v
         g->ref_u = ref, g->ref_v = 0, g->ref_w = w, g->ref_h = h;
         g->threshold = 3; /* coverage 0.2 of 9 */
         /* The numbers that pop up over Ashley and enemies (damage, heal, MP:
-         * BATTLE.PRG func_80094B0C) draw the large digits as 8 x 12 quads
+         * BATTLE.PRG vs_battle_drawActorValueLabel) draw the large digits as 8 x 12 quads
          * (the column after the glyph too); the HUD's sprites are 7 wide.
          * The same glyph, drawn into the wider region. */
         g->popup = ref == 64 && u1 == u0 + 7;
@@ -685,12 +768,12 @@ static int identify(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v
 
 /* Ink box of a glyph box (texels with index >= threshold): x0, y0, x1, y1
  * relative to the box, exclusive ends; 0 when empty. */
-static int ink(const uint16_t* vram, int page_x, int u, int v, int w, int h, int threshold, int box[4])
+static int ink(pc_tex_view view, int page_x, int u, int v, int w, int h, int threshold, int box[4])
 {
     box[0] = w, box[1] = h, box[2] = box[3] = 0;
     for (int y = 0; y < h; y++)
         for (int x = 0; x < w; x++)
-            if (page_index(vram, page_x, u + x, v + y) >= threshold) {
+            if (page_index(view, page_x, u + x, v + y) >= threshold) {
                 box[0] = x < box[0] ? x : box[0], box[1] = y < box[1] ? y : box[1];
                 box[2] = x + 1 > box[2] ? x + 1 : box[2], box[3] = y + 1 > box[3] ? y + 1 : box[3];
             }
@@ -733,15 +816,23 @@ void pc_ui_text_forget_signs(void)
     popup_glyphs = 0;
 }
 
-static int texel4(const uint16_t* vram, int page_x, int page_y, int u, int v)
+static int texel4(pc_tex_view view, int page_x, int page_y, int u, int v)
 {
-    return (int)pc_tex_index_at(vram, 0, page_x, page_y, u, v);
+    return (int)pc_tex_layer(view, pc_tex_tpage4(page_x, page_y))[(v & 255) * 256 + (u & 255)];
 }
 
 unsigned pc_ui_text_glyph_at(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1)
 {
     glyph_info g;
     return identify(tpage, clut, u0, v0, u1, v1, &g) ? g.codepoint : 0;
+}
+unsigned pc_ui_text_glyph_style_at(unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1, int* style)
+{
+    glyph_info g;
+    if (!identify(tpage, clut, u0, v0, u1, v1, &g))
+        return 0;
+    *style = g.style;
+    return g.codepoint;
 }
 
 /* The label word most of a texel region shows (the HUD layer names a quad's image:
@@ -762,16 +853,16 @@ const char* pc_ui_text_label_at(int page_x, int page_y, int u0, int v0, int u1, 
     return best;
 }
 
-static uint32_t label_hash(const uint16_t* vram, const pc_ui_label* l)
+static uint32_t label_hash(pc_tex_view view, const pc_ui_label* l)
 {
     uint32_t h = 2166136261u;
     for (int v = l->v0; v <= l->v1; v++)
         for (int u = l->u0; u <= l->u1; u++)
-            h = (h ^ (uint32_t)texel4(vram, l->page_x, l->page_y, u, v)) * 16777619u;
+            h = (h ^ (uint32_t)texel4(view, l->page_x, l->page_y, u, v)) * 16777619u;
     return h;
 }
 
-static int find_labels(const uint16_t* vram, unsigned tpage, int u0, int v0, int u1, int v1,
+static int find_labels(pc_tex_view view, unsigned tpage, int u0, int v0, int u1, int v1,
     int found[MAX_REGION_LABELS])
 {
     if ((tpage >> 7 & 3) != 0)
@@ -781,7 +872,7 @@ static int find_labels(const uint16_t* vram, unsigned tpage, int u0, int v0, int
         const pc_ui_label* l = &labels[i];
         if (l->page_x != page_x || l->page_y != page_y || l->u0 > u1 || l->u1 < u0 || l->v0 > v1 || l->v1 < v0)
             continue;
-        if (n == MAX_REGION_LABELS || label_hash(vram, l) != l->hash)
+        if (n == MAX_REGION_LABELS || label_hash(view, l) != l->hash)
             return 0;
         found[n++] = i;
     }
@@ -790,7 +881,7 @@ static int find_labels(const uint16_t* vram, unsigned tpage, int u0, int v0, int
     /* Nothing else in the region: all its ink is the words'. */
     for (int v = v0; v <= v1; v++)
         for (int u = u0; u <= u1; u++) {
-            if (!texel4(vram, page_x, page_y, u, v))
+            if (!texel4(view, page_x, page_y, u, v))
                 continue;
             int inside = 0;
             for (int k = 0; k < n && !inside; k++) {
@@ -839,12 +930,13 @@ static int luma555(uint16_t c) { return (c & 31) * 299 + (c >> 5 & 31) * 587 + (
 
 /* `region` (u0, v0, u1, v1): the texels the game draws the word in; with the
  * label's own box it bounds where the word's ink (and its outline) may go. */
-static int label_layout_make(const uint16_t* vram, unsigned clut, const pc_ui_label* l, const int region[4],
+static int label_layout_make(pc_tex_view view, unsigned clut, const pc_ui_label* l, const int region[4],
     label_layout* o)
 {
-    const pc_ui_text_style* st = &pc_ui_text_styles[PC_UI_TEXT_LABELS];
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[PC_UI_TEXT_LABELS];
     font_file* f = font_for(st->font);
-    const uint16_t* lut = pc_vram_clut(vram, clut);
+    uint16_t lut[16];
+    pc_tex_clut(view, clut, 0, lut);
     memset(o, 0, sizeof *o);
     o->l = l;
     if (!f || l->v1 - l->v0 >= 32)
@@ -855,7 +947,7 @@ static int label_layout_make(const uint16_t* vram, unsigned clut, const pc_ui_la
     for (int u = l->u0; u <= l->u1; u++) {
         int bottom = -1;
         for (int v = l->v0; v <= l->v1; v++) {
-            int i = texel4(vram, l->page_x, l->page_y, u, v);
+            int i = texel4(view, l->page_x, l->page_y, u, v);
             if (i >= LABEL_BODY) {
                 bx0 = u < bx0 ? u : bx0, bx1 = u > bx1 ? u : bx1, top = v < top ? v : top;
                 bottom = v;
@@ -881,7 +973,7 @@ static int label_layout_make(const uint16_t* vram, unsigned clut, const pc_ui_la
     int counts[16] = { 0 }, mode = 0;
     for (int v = l->v0; v <= l->v1; v++)
         for (int u = l->u0; u <= l->u1; u++) {
-            int i = texel4(vram, l->page_x, l->page_y, u, v);
+            int i = texel4(view, l->page_x, l->page_y, u, v);
             if (i >= LABEL_BODY)
                 ++counts[i];
         }
@@ -899,7 +991,7 @@ static int label_layout_make(const uint16_t* vram, unsigned clut, const pc_ui_la
         int by1 = top;
         for (int v = l->v0; v <= l->v1; v++)
             for (int u = l->u0; u <= l->u1; u++)
-                if (texel4(vram, l->page_x, l->page_y, u, v) >= LABEL_BODY)
+                if (texel4(view, l->page_x, l->page_y, u, v) >= LABEL_BODY)
                     by1 = v > by1 ? v : by1;
         o->disc = 1;
         o->disc_x = (bx0 + bx1 + 1) * 0.5f, o->disc_y = (top + by1 + 1) * 0.5f;
@@ -938,7 +1030,7 @@ static int label_layout_make(const uint16_t* vram, unsigned clut, const pc_ui_la
      * (its box within the texels drawn: whatever the font, no ink is cut at
      * the box's edges), smaller where it would leave the box's rows. */
     float cap = o->base - (float)top, mid = o->base - cap * 0.5f;
-    float s0 = cap / height, margin = pc_ui_text_edge_margin;
+    float s0 = cap / height, margin = PC_UI_DRAW_SETTING(edge_margin, pc_ui_text_edge_margin);
     float size = st->size > 0.1f ? st->size : 0.1f;
     float lo_u = 0, hi_u = 0, hi_v = 0;
     /* The field's distances are scaled by the smaller of the two scales, so
@@ -972,19 +1064,19 @@ static int label_layout_make(const uint16_t* vram, unsigned clut, const pc_ui_la
     return 1;
 }
 
-static int render_labels(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+static int render_labels(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     int factor, uint32_t* out)
 {
     int found[MAX_REGION_LABELS];
-    int n = find_labels(vram, tpage, u0, v0, u1, v1, found);
+    int n = find_labels(view, tpage, u0, v0, u1, v1, found);
     static label_layout layouts[MAX_REGION_LABELS];
     int region[4] = { u0, v0, u1, v1 };
     for (int k = 0; k < n; k++)
-        if (!label_layout_make(vram, clut, &labels[found[k]], region, &layouts[k]))
+        if (!label_layout_make(view, clut, &labels[found[k]], region, &layouts[k]))
             return 0;
     if (n <= 0)
         return 0;
-    const pc_ui_text_style* st = &pc_ui_text_styles[PC_UI_TEXT_LABELS];
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[PC_UI_TEXT_LABELS];
     float bold = st->embolden * SDF_EM, inv = 1.0f / factor, stroke = st->outline ? st->stroke : 0.0f;
     int w = (u1 - u0 + 1) * factor, rows = (v1 - v0 + 1) * factor;
     for (int y = 0; y < rows; y++) {
@@ -1018,8 +1110,8 @@ static int render_labels(const uint16_t* vram, unsigned tpage, unsigned clut, in
                 if (d <= best)
                     continue;
                 best = d;
-                texel = pc_ui_dist_texel(stroke_distance(d, stroke), PC_UI_DIST_LABEL, o->outline_index,
-                    o->body_index, o->outline != 0 && stroke > 0);
+                texel = pc_ui_dist_text(stroke_distance(d, stroke), PC_UI_DIST_LABEL, o->outline_index,
+                    o->body_index, o->outline != 0 && stroke > 0, SDF_EM * fminf(o->s, o->sx));
             }
             out[y * w + x] = texel;
         }
@@ -1029,23 +1121,23 @@ static int render_labels(const uint16_t* vram, unsigned tpage, unsigned clut, in
     return 1;
 }
 
-int pc_ui_text_classify(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+int pc_ui_text_classify(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     uint64_t* key)
 {
     glyph_info g;
     static int debug = -1;
     if (debug < 0)
         debug = getenv("ROOD_UI_DEBUG") ? atoi(getenv("ROOD_UI_DEBUG")) : 0;
-    if (pc_ui_text != PC_UI_TEXT_FONT || !vram)
+    if (PC_UI_DRAW_SETTING(text, pc_ui_text) != PC_UI_TEXT_FONT || !pc_tex_view_valid(view))
         return 0;
     if (!identify(tpage, clut, u0, v0, u1, v1, &g)) {
         int found[MAX_REGION_LABELS];
-        int n = find_labels(vram, tpage, u0, v0, u1, v1, found);
+        int n = find_labels(view, tpage, u0, v0, u1, v1, found);
         if (n > 0 && field(PC_UI_TEXT_LABELS, 'H')) {
             if (debug > 2) /* ROOD_UI_DEBUG=3: labels drawn from the font */
                 fprintf(stderr, "[ui] label %s%s: page %x clut %d,%d uv %d,%d..%d,%d\n", labels[found[0]].text,
                     n > 1 ? " ..." : "", tpage, (int)(clut & 63) * 16, (int)(clut >> 6 & 511), u0, v0, u1, v1);
-            *key = (uint64_t)pc_ui_text_generation << 40 ^ (uint64_t)15 << 36 ^ (uint64_t)(found[0] + 1) << 8
+            *key = (uint64_t)PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation) << 40 ^ (uint64_t)15 << 36 ^ (uint64_t)(found[0] + 1) << 8
                  ^ (uint64_t)n;
             return 1;
         }
@@ -1054,7 +1146,7 @@ int pc_ui_text_classify(const uint16_t* vram, unsigned tpage, unsigned clut, int
                 (int)(clut >> 6 & 511), u0, v0, u1, v1);
         return 0;
     }
-    const pc_ui_text_style* st = &pc_ui_text_styles[g.style];
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[g.style];
     unsigned cp = st->small_caps ? upper(g.codepoint) : g.codepoint;
     if (cp != BULLET && !field(g.style, cp))
         return 0;
@@ -1069,7 +1161,7 @@ int pc_ui_text_classify(const uint16_t* vram, unsigned tpage, unsigned clut, int
         if (!strchr(popups_drawn, (int)g.codepoint) && strlen(popups_drawn) < sizeof popups_drawn - 1)
             popups_drawn[strlen(popups_drawn)] = (char)g.codepoint;
     }
-    *key = (uint64_t)pc_ui_text_generation << 40 ^ (uint64_t)g.style << 36 ^ (uint64_t)g.codepoint << 8;
+    *key = (uint64_t)PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation) << 40 ^ (uint64_t)g.style << 36 ^ (uint64_t)g.codepoint << 8;
     return 1;
 }
 
@@ -1081,11 +1173,11 @@ int pc_ui_text_classify(const uint16_t* vram, unsigned tpage, unsigned clut, int
  * over Ashley and enemies in battle is drawn that much larger about its
  * middle, each piece one after another in the ordering table:
  *
- *   numbers   (damage, heal, MP: BATTLE.PRG func_80094B0C) one 8 x 12 quad
+ *   numbers   (damage, heal, MP: BATTLE.PRG vs_battle_drawActorValueLabel) one 8 x 12 quad
  *             per digit, 6 pixels apart, left to right; a stat change
  *             (vs_battle_drawValueLabelCaption: STR -12) then its sign and its word, left of
  *             the digits;
- *   MISS      (func_8009506C) its letters from the info style's page, right
+ *   MISS      (vs_battle_drawLockedFloatingLabel) its letters from the info style's page, right
  *             to left, squashed and stretched vertically as it comes and goes.
  *
  * Where a popup's first piece is drawn, the pieces that follow it in the
@@ -1093,7 +1185,10 @@ int pc_ui_text_classify(const uint16_t* vram, unsigned tpage, unsigned clut, int
  * its last digit (the least of the bounce) or of its letters. Everything else
  * (where, when, colours, motion, brightness) stays the game's. */
 static float text_scale = 1.0f;
-float pc_ui_text_scale(void) { return text_scale; }
+/* (times the Interface size, ui_scale: one setting for the menus, the HUD and these; ui_draw.cpp) */
+float pc_ui_layout_scale(void) __attribute__((weak));
+float pc_ui_text_scale_stored(void) { return text_scale; }
+float pc_ui_text_scale(void) { return text_scale * (pc_ui_layout_scale ? pc_ui_layout_scale() : 1.0f); }
 void pc_ui_text_set_scale(float scale) { text_scale = scale >= 0.25f && scale <= 4.0f ? scale : 1.0f; }
 
 enum { PIECE_NONE, PIECE_DIGIT, PIECE_SIGN, PIECE_WORD, PIECE_MISS };
@@ -1154,7 +1249,8 @@ int pc_ui_text_popup_place(const uint32_t* tag, const uint32_t* (*next)(const ui
             ++popup_digit_count;
         }
     }
-    if (text_scale == 1.0f || pc_ui_text != PC_UI_TEXT_FONT)
+    float scale = pc_ui_text_scale();
+    if (scale == 1.0f || pc_ui_text != PC_UI_TEXT_FONT)
         return 0;
     static unsigned members_vsync;
     unsigned now = pc_vsync_count ? pc_vsync_count() : 0;
@@ -1188,8 +1284,8 @@ int pc_ui_text_popup_place(const uint32_t* tag, const uint32_t* (*next)(const ui
         anchor[1] = (last[1] + last[3]) * 0.5f;
     }
     for (int i = 0; i < 4; i++) {
-        xy[i * 2] = anchor[0] + (xy[i * 2] - anchor[0]) * text_scale;
-        xy[i * 2 + 1] = anchor[1] + (xy[i * 2 + 1] - anchor[1]) * text_scale;
+        xy[i * 2] = anchor[0] + (xy[i * 2] - anchor[0]) * scale;
+        xy[i * 2 + 1] = anchor[1] + (xy[i * 2 + 1] - anchor[1]) * scale;
     }
     return 1;
 }
@@ -1245,12 +1341,12 @@ static float digit_scale(int style, float s, float aspect, float room)
     return s;
 }
 
-int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
+int pc_ui_text_render(pc_tex_view view, unsigned tpage, unsigned clut, int u0, int v0, int u1, int v1,
     int factor, uint32_t* out)
 {
     glyph_info g;
     if (!identify(tpage, clut, u0, v0, u1, v1, &g)) {
-        if (render_labels(vram, tpage, clut, u0, v0, u1, v1, factor, out)) {
+        if (render_labels(view, tpage, clut, u0, v0, u1, v1, factor, out)) {
             ++stats.regions;
             ++stats.labels;
             return 1;
@@ -1258,23 +1354,24 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
         ++stats.failed;
         return 0;
     }
-    const pc_ui_text_style* st = &pc_ui_text_styles[g.style];
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[g.style];
     int page_x = (int)(tpage & 15) * 64;
     int small = st->small_caps && upper(g.codepoint) != g.codepoint;
     int bullet = g.codepoint == BULLET;
     const glyph_field* f = bullet ? field(g.style, '0') : field(g.style, small ? upper(g.codepoint) : g.codepoint);
     const glyph_field* h = field(g.style, 'H');
     int box[4], ref[4], xbox[4];
-    if (!f || !h || !ink(vram, page_x, g.box_u, g.box_v, g.box_w, g.box_h, g.threshold, box)
-        || !ink(vram, page_x, g.ref_u, g.ref_v, g.ref_w, g.ref_h, g.threshold, ref)) {
+    if (!f || !h || !ink(view, page_x, g.box_u, g.box_v, g.box_w, g.box_h, g.threshold, box)
+        || !ink(view, page_x, g.ref_u, g.ref_v, g.ref_w, g.ref_h, g.threshold, ref)) {
         ++stats.failed;
         return 0;
     }
     /* Vertical metrics: the original's cap height and baseline (small
      * capitals: its x's). */
     float base = (float)ref[3], height = (float)(ref[3] - ref[1]);
+    original_cap[g.style] = height;
     float cap = g.style == PC_UI_TEXT_DIGITS ? (field(g.style, '0') ? field(g.style, '0')->top : h->top) : h->top;
-    if (small && ink(vram, page_x, g.small_u, g.small_v, 12, 12, g.threshold, xbox))
+    if (small && ink(view, page_x, g.small_u, g.small_v, 12, 12, g.threshold, xbox))
         base = (float)xbox[3], height = (float)(xbox[3] - xbox[1]);
     if (height < 1 || cap <= 0) {
         ++stats.failed;
@@ -1302,7 +1399,7 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
      * (ui_text_descender_lift of it: 1 all it takes, 0 none); a descender
      * still too deep is squeezed. */
     float below = g.box_h - base - (st->outline ? edge : 0.1f), sd = s;
-    if (g.style == PC_UI_TEXT_DIGITS && !bullet && !g.symbol && pc_ui_text_descender_lift > 0) {
+    if (g.style == PC_UI_TEXT_DIGITS && !bullet && !g.symbol && PC_UI_DRAW_SETTING(descender_lift, pc_ui_text_descender_lift) > 0) {
         float deepest = 0, tallest = 0;
         for (unsigned d = '0'; d <= '9'; d++) {
             const glyph_field* q = field(g.style, d);
@@ -1310,7 +1407,7 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
                 deepest = fmaxf(deepest, -q->bottom), tallest = fmaxf(tallest, q->top);
         }
         float lacks = deepest * s - below, above = base - tallest * s - (st->outline ? edge : 0.1f);
-        float lift = fminf(lacks, fmaxf(above, 0.0f)) * pc_ui_text_descender_lift;
+        float lift = fminf(lacks, fmaxf(above, 0.0f)) * PC_UI_DRAW_SETTING(descender_lift, pc_ui_text_descender_lift);
         if (lift > 0)
             base -= lift, below += lift;
     }
@@ -1332,11 +1429,28 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
             base = (box[1] + box[3]) * 0.5f + (f->top + f->bottom) * 0.5f * s;
         else /* on the original's baseline: its ink's foot, as the figures beside it */
             base = (float)box[3] + f->bottom * s;
+        if (st->outline) {
+            /* The outline's rows stay inside the box too: the material
+             * letter's original ink (threshold 2) spans all 7 rows, so
+             * fitted to it alone the letter touched both edges and lost
+             * its outline (a letter cut top and bottom). */
+            float room_v = fmaxf((float)g.box_h - 2.0f * edge, 1.0f);
+            if (tall * s > room_v && tall > 0) {
+                s = room_v / tall;
+                sx = s * st->stretch;
+                if ((f->x1 - f->x0) * sx > room)
+                    sx = room / (f->x1 - f->x0);
+                sd = s;
+            }
+            float lowest = (float)g.box_h - edge + f->bottom * s, highest = edge + f->top * s;
+            if (highest <= lowest)
+                base = fminf(fmaxf(base, highest), lowest);
+        }
     }
     float cx_t = (box[0] + box[2]) * 0.5f, cx_s = (f->x0 + f->x1) * 0.5f;
     if (st->outline) { /* the ink keeps its outline's room from the box's edges (neighbours overlap them) */
         /* Across, the outline is sx / s as wide (the distances are scaled by s). */
-        float side = sx > s ? (edge - pc_ui_text_edge_margin) * sx / s + pc_ui_text_edge_margin : edge;
+        float side = sx > s ? (edge - PC_UI_DRAW_SETTING(edge_margin, pc_ui_text_edge_margin)) * sx / s + PC_UI_DRAW_SETTING(edge_margin, pc_ui_text_edge_margin) : edge;
         if ((f->x1 - f->x0) * sx > box_w - 2.0f * side)
             sx = fmaxf(box_w - 2.0f * side, 0.5f) / (f->x1 - f->x0);
         float half = (f->x1 - f->x0) * sx * 0.5f;
@@ -1350,7 +1464,7 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
     int hi = 0;
     for (int y = 0; y < g.box_h; y++)
         for (int x = 0; x < g.box_w; x++) {
-            int i = page_index(vram, page_x, g.box_u + x, g.box_v + y);
+            int i = page_index(view, page_x, g.box_u + x, g.box_v + y);
             hi = i > hi ? i : hi;
         }
     int lo = st->outline ? 2 : 1;
@@ -1363,15 +1477,16 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
          * colours (their CLUT, 832,223: the small 0's brightest inside its
          * outline, index 1) as the nearest of its own, a label's texels
          * (outline into lettering). */
-        const uint16_t* own = pc_vram_clut(vram, clut);
-        const uint16_t* digits = pc_vram_row(vram, 223) + 832;
+        uint16_t own[16], digits[16];
+        pc_tex_clut(view, clut, 0, own);
+        pc_tex_clut(view, 223u << 6 | 832 / 16, 0, digits);
         int top = 0;
         for (int y = 0; y < 10; y++)
             for (int x = 0; x < 6; x++) {
-                int i = page_index(vram, page_x, x, y);
+                int i = page_index(view, page_x, x, y);
                 top = i > top ? i : top;
             }
-        if (own != digits && top > 1) {
+        if ((clut & 0x7fff) != (223u << 6 | 832 / 16) && top > 1) {
             int pick[2] = { 1, hi };
             for (int k = 0; k < 2; k++) {
                 int want = digits[k ? top : 1], best = 1 << 30;
@@ -1402,8 +1517,8 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
             float fx = cx_s + (xo - cx_t - shift) / sx;
             float d = bullet ? disc_r - hypotf(xo - disc_x, yo - disc_y) /* original pixels */
                              : (distance_at(f, fx, fy) + bold) * s;
-            out[y * w + x] = pc_ui_dist_texel(stroke_distance(d, stroke), mode, lo, hi,
-                mode == PC_UI_DIST_LABEL && stroke > 0);
+            out[y * w + x] = pc_ui_dist_text(stroke_distance(d, stroke), mode, lo, hi,
+                mode == PC_UI_DIST_LABEL && stroke > 0, SDF_EM * s);
         }
     }
     ++stats.regions;
@@ -1436,18 +1551,20 @@ int pc_ui_text_render(const uint16_t* vram, unsigned tpage, unsigned clut, int u
  *   pen is the previous pen + the font's advance, + its kerning or the font's
  *   space (widened: ui_text_word_space) for every space the game left (a gap of 3
  *   pixels or more, 6 each);
- * - it never runs ahead of the game: a glyph's ink ends at most SLACK
- *   pixels after the original glyph's ink (the font tightened where it is
- *   wider);
- * - letters never touch: on every row a glyph's ink stays MIN_GAP from the
+ * - a string need not end where the game's did: it ends where the font's own advances put it, and is only condensed
+ *   (fit_string) where it would leave its box: the window or bar drawn under it (pc_ui_text_box_note: found_box;
+ *   where none is known it may reach ui_text_unboxed_room past the game's ink), less ui_text_box_margin, and the neighbouring
+ *   strings of its line. Its alignment is the game's, read off the string's place in its box (fit_string: centred, right-aligned,
+ *   else left), kept on its own new width: a centred string stays centred, a right-aligned one ends where the game's ended.
+ *   ui_text_line_slack at 0 or more is the old bound instead (a glyph's ink ends at most that far after the original's, the
+ *   font tightened where it is wider, every string left-aligned: fit_segment);
+ * - letters never touch: on every row a glyph's ink stays ui_text_min_gap from the
  *   previous one's (row by row, so slanted and kerned pairs may share
  *   columns; at these sizes a script face's joins would otherwise run
- *   letters together); this wins over the tightening, and a segment that
- *   then still ends more than SLACK after the game's is condensed until it
- *   does not (fit_segment);
+ *   letters together); this wins over any tightening, and a segment that
+ *   then leaves its room is condensed until it does not (fit_string);
  * - talk bubbles are set on their whole line (from the text box) and, with
- *   ui_text_bubble_align centre, centred within its original extent
- *   (bubble_segments);
+ *   ui_text_bubble_align centre, centred on its original extent (bubble_segments);
  * - each glyph is drawn whole: below the cell (descenders) and beyond its
  *   slot, as the game's own sprite would (same colour, brightness, blending,
  *   rows of a strip-drawn glyph each with that strip's brightness, the rows
@@ -1466,46 +1583,65 @@ int pc_ui_text_field = PC_UI_TEXT_FIELD_MSDF;
 const char* const pc_ui_text_field_names[2] = { "sdf", "msdf" };
 int pc_ui_text_snap = 1;
 const char* const pc_ui_text_bubble_align_names[2] = { "left", "centre" };
-#define SLACK 1.0f   /* PS1 pixels a glyph's ink may end after the original's */
-#define MIN_GAP 0.5f /* PS1 pixels at least between neighbours' ink on any row */
+/* (ui_text_line_slack, ui_text_min_gap: settings) */
+#define MIN_GAP PC_UI_DRAW_SETTING(min_gap, pc_ui_text_min_gap) /* PS1 pixels at least between neighbours' ink on any row */
 #define DESCENT_ROWS 6 /* rows below the 12-pixel cell a glyph may reach */
 /* The font's space is widened (pc_ui_text_word_space, ui_text_word_space:
  * 1.5): the game's words stand a whole letter apart, and at these sizes
  * (8-pixel capitals) a text face's own space reads as none. */
 
-int pc_ui_text_layout_on(int scale) { return pc_ui_text == PC_UI_TEXT_FONT && scale >= 1; }
+int pc_ui_text_layout_on(int scale) { return PC_UI_DRAW_SETTING(text, pc_ui_text) == PC_UI_TEXT_FONT && scale >= 1; }
 
-/* The printers' characters (pc_text_glyph): by each sprite's command word,
- * kept for a few vsyncs (packets are built and drawn in the same frame). */
+/* The printers' characters (pc_text_glyph): by what each sprite draws (its place and its texels in the font: call_key), kept for a few vsyncs
+ * (packets are built and drawn in the same frame). Not by the packet's address: a save state's packets lie elsewhere in the process that
+ * loads it. */
 #define CALL_SLOTS 8192
 #define CALL_PROBES 32
 #define CALL_AGE 16 /* vsyncs */
 typedef struct {
-    const void* command;
+    uint64_t key;      /* call_key; 0: a free slot */
     unsigned stamp;    /* vsync it was set at */
     unsigned string;
     int glyph, strip;  /* glyph index (0-377); strip: its row (-1: the whole cell) */
     int x, y;          /* the packet's position (pixels before the drawing offset; a strip's first row) */
     float advance;     /* texels */
+    int align;         /* the printer's word on its string's alignment (PC_TEXT_ALIGN_*; 0: none) */
 } text_call;
 static text_call calls[CALL_SLOTS];
 static struct {
     int valid, y, next_x;
     unsigned string;
 } pen;
+static int align_hint;  /* pc_text_align_hint: for the next glyph reported */
+static int line_align;  /* pc_text_line_align: for every glyph reported while a printer sets its line */
 static unsigned string_serial;
 extern unsigned pc_vsync_count(void) __attribute__((weak));
-static unsigned call_now(void) { return pc_vsync_count ? pc_vsync_count() : 0; }
-
-static text_call* call_slot(const void* command, int insert)
+/* ROOD_TEST_VSYNC_STRIDE=n (tests): the clock this file's ages read advances n at a time, as one that ran on between a slow frame's draws would
+ * (text_banner_steady_smoke: no layout may depend on how many counts lie between two draws). */
+static unsigned call_now(void)
 {
-    unsigned now = call_now(), s = (unsigned)(((uintptr_t)command >> 2) * 2654435761u) & (CALL_SLOTS - 1);
+    static unsigned stride;
+    if (!stride) {
+        const char* v = getenv("ROOD_TEST_VSYNC_STRIDE");
+        stride = v && atoi(v) > 0 ? (unsigned)atoi(v) : 1;
+    }
+    return pc_vsync_count ? pc_vsync_count() * stride : 0;
+}
+
+/* A sprite's key: its place (pixels before the drawing offset) and its texels' corner in the font's page; never 0. */
+static uint64_t call_key(int x, int y, int u, int v)
+{
+    return (uint64_t)(uint16_t)x | (uint64_t)(uint16_t)y << 16 | (uint64_t)(u & 255) << 32 | (uint64_t)(v & 255) << 40 | 1ull << 48;
+}
+static text_call* call_slot(uint64_t key, int insert)
+{
+    unsigned now = call_now(), s = (unsigned)(((key ^ key >> 29) * 0x9e3779b97f4a7c15ull) >> 40) & (CALL_SLOTS - 1);
     text_call* free_slot = NULL;
     for (int probe = 0; probe < CALL_PROBES; probe++, s = (s + 1) & (CALL_SLOTS - 1)) {
         text_call* c = &calls[s];
-        if (c->command == command)
+        if (c->key == key)
             return c;
-        if (!c->command) {
+        if (!c->key) {
             if (!free_slot)
                 free_slot = c;
             break; /* never used: the end of the chain */
@@ -1553,18 +1689,38 @@ static void glyph_now(void* const* commands, int count, int glyph, int x, int y,
     /* One string: on the line the previous character was set on, where it
      * left the pen (a space or two of offset, 0xFA, allowed either way). */
     int d = x - pen.next_x;
+    const int hint = align_hint ? align_hint : line_align;
+    align_hint = 0;
     if (!pen.valid || y != pen.y || d < -(3 << 16) || d > (30 << 16))
         pen.string = ++string_serial ? string_serial : ++string_serial;
     pen.valid = 1, pen.y = y, pen.next_x = next_x;
     for (int i = 0; i < count && glyph >= 0; i++) {
-        text_call* c = call_slot(commands[i], 1);
-        c->command = commands[i];
+        const int row = count > 1 ? i : 0;
+        const uint64_t key = call_key(x >> 16, (y >> 16) + row, glyph % 21 * 12, glyph / 21 * 12 + row);
+        text_call* c = call_slot(key, 1);
+        c->key = key;
         c->stamp = call_now();
         c->string = pen.string;
         c->glyph = glyph, c->strip = count > 1 ? i : -1;
         c->x = x >> 16, c->y = y >> 16;
         c->advance = (float)advance;
+        c->align = hint;
     }
+}
+
+void pc_text_align_hint(int hint)
+{
+    align_hint = hint;
+}
+
+void pc_text_line_align(int align)
+{
+    line_align = align;
+}
+
+int pc_text_line_align_now(void)
+{
+    return line_align;
 }
 
 void pc_text_glyph(void* const* commands, int count, int glyph, int x, int y, int next_x, int advance)
@@ -1576,26 +1732,91 @@ static void status_now(const void* first, const void* end, const pc_text_typeset
 int pc_ui_text_piece_call(const void* command, pc_ui_text_piece_info* info)
 {
     info->string = 0, info->advance = 0;
-    const text_call* c = command ? call_slot(command, 0) : NULL;
-    if (!c || call_now() - c->stamp > CALL_AGE)
+    if (!command)
         return 0;
     const uint32_t* w = command;
-    int x = (int16_t)(w[1] & 0xffff), y = (int16_t)(w[1] >> 16), u = (int)(w[2] & 255), v = (int)(w[2] >> 8 & 255);
-    int row = c->strip < 0 ? 0 : c->strip;
-    if (x != c->x || y != c->y + row || u != c->glyph % 21 * 12 || v != c->glyph / 21 * 12 + row)
-        return 0; /* another packet at that address since */
-    info->string = c->string, info->advance = c->advance;
+    const text_call* c = call_slot(call_key((int16_t)(w[1] & 0xffff), (int16_t)(w[1] >> 16), (int)(w[2] & 255), (int)(w[2] >> 8 & 255)), 0);
+    if (!c || call_now() - c->stamp > CALL_AGE)
+        return 0;
+    info->string = c->string, info->advance = c->advance, info->align = c->align;
     return 1;
 }
 
-int pc_ui_text_piece(const uint16_t* vram, unsigned tpage, unsigned clut, int u, int v, int w, int h)
+/* The same for a glyph by its place and first texel (a record's cell: hud_bridge.c glyph_call), as its sprite's command word holds them. */
+int pc_ui_text_glyph_call(int x, int y, int u, int v, unsigned* string, float* advance, int* align)
+{
+    const uint32_t command[3] = { 0, ((uint32_t)x & 0xffffu) | ((uint32_t)y << 16), ((uint32_t)u & 255u) | ((uint32_t)v & 255u) << 8 };
+    pc_ui_text_piece_info info;
+    memset(&info, 0, sizeof info);
+    if (!pc_ui_text_piece_call(command, &info))
+        return 0;
+    *string = info.string, *advance = info.advance, *align = info.align;
+    return 1;
+}
+
+/* The printers' characters are the game's timeline as much as its packets are: a rewind mark and a state file keep the live ones (with their
+ * age, not their vsync) and a restore puts them back. Kept from before a rewind they were stamped later than the restored clock, read as aged
+ * out, and the game's packets built before the mark (the Map's labels, printed once) were set glyph by glyph in their cells until printed
+ * again: the first images after a rewind showed other text than the live run did, and the Map's afterimage carried it for a second. */
+typedef struct {
+    uint32_t version, count, string_serial;
+    int32_t pen_valid, pen_y, pen_next_x;
+    uint32_t pen_string;
+    int32_t align_hint, line_align;
+} calls_head;
+#define CALLS_VERSION 2u
+static int call_live(const text_call* c, unsigned now) { return c->key && now - c->stamp <= CALL_AGE; }
+int pc_ui_text_calls_size(void)
+{
+    const unsigned now = call_now();
+    int n = 0;
+    for (int i = 0; i < CALL_SLOTS; i++)
+        n += call_live(&calls[i], now);
+    return (int)(sizeof(calls_head) + (size_t)n * sizeof(text_call));
+}
+void pc_ui_text_calls_save(void* out)
+{
+    const unsigned now = call_now();
+    calls_head h = { CALLS_VERSION, 0, string_serial, pen.valid, pen.y, pen.next_x, pen.string, align_hint, line_align };
+    text_call* to = (text_call*)((char*)out + sizeof h);
+    for (int i = 0; i < CALL_SLOTS; i++)
+        if (call_live(&calls[i], now)) {
+            to[h.count] = calls[i];
+            to[h.count++].stamp = now - calls[i].stamp; /* (its age) */
+        }
+    memcpy(out, &h, sizeof h);
+}
+int pc_ui_text_calls_load(const void* in, int size)
+{
+    calls_head h;
+    if (size < (int)sizeof h)
+        return 0;
+    memcpy(&h, in, sizeof h);
+    if (h.version != CALLS_VERSION || (size_t)size != sizeof h + (size_t)h.count * sizeof(text_call))
+        return 0;
+    memset(calls, 0, sizeof calls);
+    const unsigned now = call_now();
+    const text_call* from = (const text_call*)((const char*)in + sizeof h);
+    for (uint32_t i = 0; i < h.count; i++) {
+        text_call c;
+        memcpy(&c, &from[i], sizeof c);
+        c.stamp = now - c.stamp;
+        *call_slot(c.key, 1) = c;
+    }
+    string_serial = h.string_serial;
+    pen.valid = h.pen_valid, pen.y = h.pen_y, pen.next_x = h.pen_next_x, pen.string = h.pen_string;
+    align_hint = h.align_hint, line_align = h.line_align;
+    return 1;
+}
+
+int pc_ui_text_piece(pc_tex_view view, unsigned tpage, unsigned clut, int u, int v, int w, int h)
 {
     glyph_info g;
-    if (!vram || w != 12 || h < 1 || h > 12 || !identify(tpage, clut, u, v, u + w - 1, v + h - 1, &g))
+    if (!pc_tex_view_valid(view) || w != 12 || h < 1 || h > 12 || !identify(tpage, clut, u, v, u + w - 1, v + h - 1, &g))
         return 0;
     if ((g.style != PC_UI_TEXT_DIALOGUE && g.style != PC_UI_TEXT_MENU) || u != g.box_u)
         return 0;
-    const pc_ui_text_style* st = &pc_ui_text_styles[g.style];
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[g.style];
     return field(g.style, st->small_caps ? upper(g.codepoint) : g.codepoint) && field(g.style, 'H');
 }
 
@@ -1612,13 +1833,13 @@ typedef struct {
     int hi;                  /* the highest CLUT index the original uses */
 } glyph_metrics;
 
-static int metrics(const uint16_t* vram, unsigned tpage, unsigned clut, int u, int v, int h, glyph_metrics* m)
+static int metrics(pc_tex_view view, unsigned tpage, unsigned clut, int u, int v, int h, glyph_metrics* m)
 {
     memset(m, 0, sizeof *m);
     if (!identify(tpage, clut, u, v, u + 11, v + h - 1, &m->g))
         return 0;
     const glyph_info* g = &m->g;
-    const pc_ui_text_style* st = &pc_ui_text_styles[g->style];
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[g->style];
     int small = st->small_caps && upper(g->codepoint) != g->codepoint;
     m->drawn = small ? upper(g->codepoint) : g->codepoint;
     m->f = field(g->style, m->drawn);
@@ -1626,11 +1847,12 @@ static int metrics(const uint16_t* vram, unsigned tpage, unsigned clut, int u, i
     m->font = font_for(st->font);
     int page_x = (int)(tpage & 15) * 64, ref[4], xbox[4];
     if (!m->f || !cap || !m->font || cap->top <= 0
-        || !ink(vram, page_x, g->box_u, g->box_v, g->box_w, g->box_h, g->threshold, m->ink)
-        || !ink(vram, page_x, g->ref_u, g->ref_v, g->ref_w, g->ref_h, g->threshold, ref))
+        || !ink(view, page_x, g->box_u, g->box_v, g->box_w, g->box_h, g->threshold, m->ink)
+        || !ink(view, page_x, g->ref_u, g->ref_v, g->ref_w, g->ref_h, g->threshold, ref))
         return 0;
     float base = (float)ref[3], height = (float)(ref[3] - ref[1]);
-    if (small && ink(vram, page_x, g->small_u, g->small_v, 12, 12, g->threshold, xbox))
+    original_cap[g->style] = height;
+    if (small && ink(view, page_x, g->small_u, g->small_v, 12, 12, g->threshold, xbox))
         base = (float)xbox[3], height = (float)(xbox[3] - xbox[1]);
     if (height < 1)
         return 0;
@@ -1646,7 +1868,7 @@ static int metrics(const uint16_t* vram, unsigned tpage, unsigned clut, int u, i
     m->desc = m->f->bottom < 0 ? -m->f->bottom * m->s : 0.0f;
     for (int y = 0; y < g->box_h; y++)
         for (int x = 0; x < g->box_w; x++) {
-            int i = page_index(vram, page_x, g->box_u + x, g->box_v + y);
+            int i = page_index(view, page_x, g->box_u + x, g->box_v + y);
             m->hi = i > m->hi ? i : m->hi;
         }
     return 1;
@@ -1660,6 +1882,7 @@ typedef struct {
     float s, sx, base, pivot, slant, bold;
     int left, w, h, lo, hi;
     float stroke; /* an outline this wide (PS1 pixels) of CLUT index 1, the ramp from lo inside (0: none) */
+    int label;    /* a label's colours (PC_UI_DIST_LABEL): lo its outline's CLUT index (1: drawn as an outline), hi its lettering's */
 } text_image;
 
 #define RUN_GLYPHS 1024
@@ -1675,7 +1898,11 @@ typedef struct {
     float sx;          /* its horizontal scale as laid out (PS1 pixels per field pixel) */
     int image;
     int seg;           /* its segment in the line (set_pens; 0: placed in its own cell) */
+    unsigned run;      /* its segment's number in the layout call (the line's first glyph's place in the order, and seg; 0: none): pc_ui_text_quad.run */
     int column;        /* it starts a column of a list (mark_columns): a segment starts here */
+    int told;          /* what its printer said of its string's alignment (PC_TEXT_ALIGN_*; 0: nothing) */
+    int boxed, align;  /* its string's box was found (box: x0, y0, x1, y1), and its alignment (ALIGN_*) */
+    float box[4], room[2]; /* ... and the room it was set in (screen pixels, left and right limit of its ink) */
 } run_glyph;
 static run_glyph run[RUN_GLYPHS];
 static text_image images[RUN_GLYPHS];
@@ -1685,23 +1912,112 @@ static int image_count;
 #define REPORT_GLYPHS 1024
 typedef struct {
     int line, segment;     /* line and segment (a run of glyphs set together) numbers in the frame */
+    int composed;          /* laid out when presented (speech), not when the frame was recorded (menus) */
     unsigned codepoint;
     float x, top, k;       /* the original glyph: left, cell top, scale */
     float advance;         /* the printer's advance (texels) */
     unsigned string;       /* the printer's string */
     float ink[4];          /* its ink (screen) */
+    int boxed, align, told; /* its string's box found, its alignment (ALIGN_*), what its printer said of it (PC_TEXT_ALIGN_*) */
+    float box[4], room[2]; /* the box (screen), the limits its string's ink was set within */
     float pen, quad_x;     /* laid out: the pen and the image's left edge on screen */
     text_image image;
 } report_glyph;
 static report_glyph report[REPORT_GLYPHS];
-static int report_count, report_lines, report_segments, report_stale = 1;
+static int report_count, report_lines, report_segments;
+static int report_stale[2] = { 1, 1 }; /* by source: recorded frames' text, presented (composed) text */
+int pc_ui_text_composed_run;           /* gpu_hw.c: the layout run now is a presented frame's own */
+float pc_ui_text_report_shift;         /* ... and the report places it where the recorded frame's text is (its buffer) */
 static int report_unexplained; /* glyphs no printer reported (drawn glyph by glyph) */
-static unsigned column_frame = 100; /* (mark_columns; the zeroed records are stale) */
+/* mark_columns' memory is the game frames' own: aged by game frames (pc_ui_text_recording) and taught only by a game frame's own picture,
+ * by its recorded text and the first image presented after it arrived (its tick image), never by the images after it (pc_ui_text_between: their
+ * composed text reads it). A game frame's columns are then the same however many images a display
+ * shows between frames: taught by the in-betweens, Rename's grid going out was set with other columns at the game's rate than in its own picture. */
+static unsigned column_frame = 100; /* (the zeroed records are stale) */
 static int column_active;         /* ... a record was made or kept since */
+int pc_ui_text_between;
+static void report_drop(int composed)
+{
+    int kept = 0;
+    for (int i = 0; i < report_count; i++)
+        if (report[i].composed != composed)
+            report[kept++] = report[i];
+    report_count = kept;
+    if (!kept)
+        report_lines = report_segments = report_unexplained = 0;
+}
+/* Game frames since presented text was last laid out: two, and the report keeps none. An image shown again is not laid out again (its
+ * picture is kept), but every game frame that shows presented text lays it out. The file menu's panels are laid out by the present pass while
+ * they slide in (window records) and are the recorded frame's text at rest: the last composed run stayed in the report for good, laid out with
+ * the settings of then (ui_text_smoke read its LOAD past the ui_text_line_slack bound the screen's own LOAD kept). */
+static int composed_idle;
 void pc_ui_text_frame(void)
 {
-    report_stale = 1;
-    column_frame += column_active, column_active = 0; /* (a presented frame that laid out no text is not an age) */
+    report_stale[1] = 1; /* (a presented image: composed text is laid out again, a recorded frame's is not) */
+}
+
+/* The boxes strings are set inside: the bounds of the 2D primitives drawn lately (windows, bars, gradients; gpu_hw.c reports each
+ * one, pc_ui_text_box_note), in their drawing area. A string's box is the smallest of them that holds the game's ink of it and
+ * the height of its cell; of boxes as small, the one drawn last (the one on top: a menu row's band, not its shadow, the same size 2
+ * pixels down and right; each box's serial, not the ring slot it fell in, which turns as the ring wraps: a row's label as wide as
+ * its row was set left on its shadow, centred on its band, every so often). A window is redrawn every frame; one that moved is the new one. They are kept for BOX_AGE recorded frames (pc_ui_text_recording counts the frames that drew something), not
+ * for a time: a string and its window are of one game frame, however many clock counts a slow frame took between their draws. */
+#define BOX_SLOTS 512
+#define BOX_AGE 3 /* recorded frames: the window's draw, the text's, and the flush of the text after the frame closed */
+#define BOX_MIN_W 16
+#define BOX_MIN_H 10
+static struct {
+    int x0, y0, x1, y1, clip[4];
+    unsigned stamp, serial; /* (serial: box_next as it was noted) */
+} boxes[BOX_SLOTS];
+static unsigned box_next, box_frame; /* (box_frame: recorded frames closed so far) */
+static pthread_mutex_t box_lock = PTHREAD_MUTEX_INITIALIZER;
+void pc_ui_text_recording(void)
+{
+    pthread_mutex_lock(&box_lock);
+    ++box_frame;
+    pthread_mutex_unlock(&box_lock);
+    column_frame += column_active, column_active = 0; /* (a game frame that laid out no text is not an age) */
+    if (++composed_idle == 2)
+        report_drop(1);
+    report_stale[0] = 1; /* a recorded frame closed: its menus' text is new */
+}
+void pc_ui_text_box_note(const int* clip, int x0, int y0, int x1, int y1)
+{
+    if (x1 - x0 < BOX_MIN_W || y1 - y0 < BOX_MIN_H)
+        return;
+    pthread_mutex_lock(&box_lock);
+    unsigned i = box_next % BOX_SLOTS;
+    boxes[i].serial = box_next++;
+    boxes[i].x0 = x0, boxes[i].y0 = y0, boxes[i].x1 = x1, boxes[i].y1 = y1;
+    memcpy(boxes[i].clip, clip, sizeof boxes[i].clip);
+    boxes[i].stamp = box_frame + 1; /* (0: never) */
+    pthread_mutex_unlock(&box_lock);
+}
+/* The box holding x in [x0, x1] and the cell rows [top, top + 12 k] in drawing area `clip`: 1 and box[4] (x0, y0, x1, y1), else 0
+ * (a primitive covering the whole drawing area is a backdrop: none). */
+static int found_box(const int* clip, float x0, float x1, float top, float k, float* box)
+{
+    float best = 1e30f;
+    unsigned newest = 0;
+    int found = 0;
+    pthread_mutex_lock(&box_lock);
+    const unsigned now = box_frame + 1;
+    for (int i = 0; i < BOX_SLOTS; i++) {
+        if (!boxes[i].stamp || now - boxes[i].stamp > BOX_AGE || memcmp(boxes[i].clip, clip, sizeof boxes[i].clip))
+            continue;
+        if (boxes[i].x0 > x0 + 1.0f || boxes[i].x1 < x1 - 1.0f || boxes[i].y0 > top + 3 * k || boxes[i].y1 < top + 9 * k)
+            continue;
+        if (boxes[i].x0 <= clip[0] + 1 && boxes[i].x1 >= clip[0] + clip[2] - 1 && boxes[i].y0 <= clip[1] + 1
+            && boxes[i].y1 >= clip[1] + clip[3] - 1)
+            continue; /* (the drawing area itself: a backdrop, no box) */
+        float area = (float)(boxes[i].x1 - boxes[i].x0) * (float)(boxes[i].y1 - boxes[i].y0);
+        if (area < best || (area == best && (int)(boxes[i].serial - newest) > 0))
+            best = area, newest = boxes[i].serial, found = 1, box[0] = (float)boxes[i].x0, box[1] = (float)boxes[i].y0,
+            box[2] = (float)boxes[i].x1, box[3] = (float)boxes[i].y1;
+    }
+    pthread_mutex_unlock(&box_lock);
+    return found;
 }
 
 /* A glyph's ink per field row (field pixels from its origin). */
@@ -1755,13 +2071,13 @@ static float apart(const glyph_metrics* p, const glyph_metrics* q, float slant)
  * size) in at least COLUMN_ROWS rows of a list (rows that start at one x), one of them padded (a gap of more than two spaces: words of text that
  * happen to start at one offset are not a column), starts a column: its row's segment starts at its original x
  * (run_glyph.column). The rows of a list come in runs of their own (each row is drawn between other things), so the
- * candidates are kept for the last few frames (pc_ui_text_frame): a row sees the rows drawn after it a frame ago. Offsets, not
+ * candidates are kept for the last few game frames (pc_ui_text_recording): a row sees the rows drawn after it a frame ago. Offsets, not
  * x: a list sliding in moves its rows together. */
 #define COLUMN_ROWS 3
 #define COLUMN_PADDING 15.0f /* texels: a gap of more than two spaces is padding (a space between words is one) */
 #define COLUMN_SAME 0.75f /* texels: the same offset */
 #define COLUMN_RECORDS 256
-#define COLUMN_AGE 6 /* presented frames a record lives (a game frame is presented once to a few times) */
+#define COLUMN_AGE 6 /* game frames a record lives */
 static struct {
     float offset, start, top, k; /* (start: the row's first glyph's x) */
     int style, wide;
@@ -1783,26 +2099,31 @@ static void mark_columns(const int* order, int glyphs)
             continue;
         float offset = (r->x - run[order[start]].x) / r->k;
         int free_slot = 0, found = 0, rows = 0, wide = gap >= COLUMN_PADDING;
-        column_active = 1;
+        const int learn = !(pc_ui_text_composed_run && pc_ui_text_between);
+        column_active |= learn;
         for (int i = 0; i < COLUMN_RECORDS; i++) {
             if (column_record[i].frame + COLUMN_AGE < column_frame) /* (stale) */
                 free_slot = i;
             else if (column_record[i].style == r->m.g.style && column_record[i].k == r->k
-                && fabsf(column_record[i].offset - offset) <= COLUMN_SAME
-                && fabsf(column_record[i].start - run[order[start]].x) <= COLUMN_SAME * r->k) {
-                ++rows;
+                && fabsf(column_record[i].offset - offset) <= COLUMN_SAME) {
+                /* (the offset within the row, not where the row is: a list sliding in has its rows staggered, row by row) */
                 wide |= column_record[i].wide;
-                if (column_record[i].top == r->top)
-                    column_record[i].frame = column_frame, column_record[i].wide |= gap >= COLUMN_PADDING, found = 1;
+                /* (a row's padding is what it is now: a row once set as one line, a window's records sliding in, is not padded for ever) */
+                if (column_record[i].top == r->top) {
+                    if (learn)
+                        column_record[i].frame = column_frame, column_record[i].wide = gap >= COLUMN_PADDING;
+                    found = 1;
+                } else
+                    ++rows; /* another row of the list */
             }
         }
-        if (!found) {
+        ++rows; /* (this one) */
+        if (!found && learn) {
             column_record[free_slot].offset = offset, column_record[free_slot].top = r->top;
             column_record[free_slot].start = run[order[start]].x;
             column_record[free_slot].k = r->k, column_record[free_slot].style = r->m.g.style;
             column_record[free_slot].frame = column_frame;
             column_record[free_slot].wide = gap >= COLUMN_PADDING;
-            ++rows;
         }
         if (rows >= COLUMN_ROWS && wide)
             run[order[j]].column = 1;
@@ -1859,8 +2180,9 @@ static void set_pens(run_glyph* const* line, int n, float slant, int mode, int s
         r->sx = r->m.sx;
         const glyph_metrics* m = &r->m;
         float k = r->k;
-        /* Ink ends at most SLACK after the original's. */
-        float cap = r->x + (m->ink[2] + SLACK - m->x1) * k;
+        /* With ui_text_line_slack 0 or more: ink ends at most that far after the original's. */
+        float slack = PC_UI_DRAW_SETTING(line_slack, pc_ui_text_line_slack);
+        float cap = slack >= 0 ? r->x + (m->ink[2] + slack - m->x1) * k : 1e30f;
         if (prev) {
             const glyph_metrics* q = &prev->m;
             /* The printer's own advance: what is left over are its spaces. */
@@ -1873,12 +2195,15 @@ static void set_pens(run_glyph* const* line, int n, float slant, int mode, int s
                 if (spaces) {
                     int space = stbtt_FindGlyphIndex(&m->font->info, ' '), w, lsb;
                     stbtt_GetGlyphHMetrics(&m->font->info, space, &w, &lsb);
-                    pen += spaces * w * m->font->scale * fmaxf(q->sx, m->sx) * pc_ui_text_word_space * k;
+                    pen += spaces * w * m->font->scale * fmaxf(q->sx, m->sx) * PC_UI_DRAW_SETTING(word_space, pc_ui_text_word_space) * k;
                 } else if (q->font == m->font)
                     pen += stbtt_GetGlyphKernAdvance(&m->font->info, q->index, m->index) * m->font->scale
                          * (q->sx + m->sx) * 0.5f * k;
-                /* Tightened where the font runs ahead, never into the previous glyph. */
-                r->pen = fmaxf(fminf(pen, cap), prev->pen + apart(q, m, slant) * k);
+                /* Tightened where the bound (ui_text_line_slack) runs ahead, never into the previous glyph, and a space the game left
+                 * stays a space (ui_text_word_gap of blank ink, not just ui_text_min_gap: the font's capitals are wider than the game's,
+                 * a long word ate the space after it); the segment is condensed afterwards (fit_string, fit_segment) where it leaves its room. */
+                float floor_ = prev->pen + (apart(q, m, slant) + (spaces ? fmaxf(PC_UI_DRAW_SETTING(word_gap, pc_ui_text_word_gap) - MIN_GAP, 0.0f) : 0.0f)) * k;
+                r->pen = fmaxf(fminf(pen, cap), floor_);
             }
         }
         if (!prev) { /* a segment's first glyph: its ink starts where the original's does */
@@ -1906,14 +2231,15 @@ static void condense(glyph_metrics* m, float c)
     m->sx *= c, m->adv *= c, m->x0 *= c, m->x1 *= c;
 }
 
-/* Segment [a, b) (set) condensed until its ink ends at most SLACK after the
- * original's: where the font's letters are wider than the game's, keeping
- * them from touching (apart) can run a line long. */
+/* ui_text_line_slack 0 or more (the old bound). Segment [a, b) (set) condensed until its ink
+ * ends at most that far after the original's: where the font's letters are wider than the game's, keeping them from touching
+ * (apart) can run a line long. */
 static void fit_segment(run_glyph* const* line, int a, int b, float slant)
 {
+    float slack = PC_UI_DRAW_SETTING(line_slack, pc_ui_text_line_slack);
     for (int pass = 0; pass < 6; pass++) {
         const run_glyph *p = line[a], *q = line[b - 1];
-        float end = q->x + (q->m.ink[2] + SLACK) * q->k;
+        float end = q->x + (q->m.ink[2] + slack) * q->k;
         float l0 = p->pen + p->m.x0 * p->k, l1 = q->pen + q->m.x1 * q->k;
         if (l1 <= end + 0.01f || l1 <= l0)
             return;
@@ -1922,6 +2248,88 @@ static void fit_segment(run_glyph* const* line, int a, int b, float slant)
             condense(&line[j]->m, c);
         set_pens(line + a, b - a, slant, PC_UI_TEXT_LAYOUT_LINE, line[a]->seg - 1);
     }
+}
+
+/* A string's alignment, read off the game's placement of it in its box. */
+enum { ALIGN_LEFT = 0, ALIGN_CENTRE = 1, ALIGN_RIGHT = 2 };
+static const char* const align_names[3] = { "left", "centre", "right" };
+
+/* Segment [a, b) of the `n` glyphs of `line` (set, from the game's start of it) kept inside its room: the box found under it (less
+ * ui_text_box_margin; where none, ui_text_unboxed_room past the game's ink each side) and the neighbouring segments
+ * of the line. It is condensed only if the room is narrower than it (fit_segment's way, never below half), then placed as the game
+ * placed it: left (its first ink where the game's starts), centred (on the game's centre) or right (its last ink where the game's
+ * ends); `force` (an ALIGN_*, or -1) is the caller's alignment, else it is read off the string's place in its box (ui_text_align_*).
+ * Returns how far the glyphs were moved. */
+static float fit_string(run_glyph* const* line, int n, int a, int b, float slant, int force)
+{
+    run_glyph *first = line[a], *last = line[b - 1];
+    const float k = first->k;
+    const float o0 = first->x + first->m.ink[0] * k, o1 = last->x + last->m.ink[2] * k;
+    const float margin = PC_UI_DRAW_SETTING(box_margin, pc_ui_text_box_margin);
+    const float gap = PC_UI_DRAW_SETTING(word_gap, pc_ui_text_word_gap);
+    float box[4], left, right;
+    int boxed = found_box(first->clip, o0, o1, first->top, k, box);
+    if (boxed)
+        left = box[0] + margin, right = box[2] - margin;
+    else {
+        float room = PC_UI_DRAW_SETTING(unboxed_room, pc_ui_text_unboxed_room);
+        left = o0 - room, right = o1 + room;
+    }
+    /* (Not clipped to the drawing area: a window sliding in or out is cut by it for a few frames, and the string in it must keep
+     * its gaps while it moves; its box is as far as the string goes.) */
+    left = fminf(left, o0), right = fmaxf(right, o1); /* (the game's own ink is always inside) */
+    if (a > 0 && line[a - 1]->ok && line[a - 1]->seg && line[a - 1]->seg != first->seg) {
+        const run_glyph* p = line[a - 1];
+        left = fmaxf(left, fminf(p->pen + p->m.x1 * p->k + gap, o0));
+    }
+    if (b < n && line[b]->ok && line[b]->seg && line[b]->seg != first->seg) {
+        const run_glyph* q = line[b];
+        right = fminf(right, fmaxf(q->x + q->m.ink[0] * q->k - gap, o1));
+    }
+    int align = force;
+    /* A printer that knows its string's alignment says so (pc_text_align_hint): the game's own mark (the text boxes' justify code, a
+     * plugin's align), not the string's gaps to its box, which a left-aligned line as wide as the box shows as equal. */
+    const int told = first->told;
+    if (align < 0 && told >= PC_TEXT_ALIGN_LEFT && told <= PC_TEXT_ALIGN_RIGHT)
+        align = told - PC_TEXT_ALIGN_LEFT;
+    if (align < 0) {
+        align = ALIGN_LEFT;
+        if (boxed) {
+            const float lg = o0 - box[0], rg = box[2] - o1;
+            int others = 0; /* the other strings of this line in the same box */
+            for (int j = 0; j < n; j++) {
+                const run_glyph* r = line[j];
+                if (r->ok && r->seg && r->seg != first->seg && (j == 0 || line[j - 1]->seg != r->seg)
+                    && r->x + r->m.ink[0] * r->k >= box[0] && r->x + r->m.ink[2] * r->k <= box[2])
+                    ++others;
+            }
+            if (!others && fabsf(lg - rg) <= PC_UI_DRAW_SETTING(align_tolerance, pc_ui_text_align_tolerance))
+                align = ALIGN_CENTRE;
+            else if (rg <= PC_UI_DRAW_SETTING(align_edge, pc_ui_text_align_edge) && lg >= rg + PC_UI_DRAW_SETTING(align_edge, pc_ui_text_align_edge))
+                align = ALIGN_RIGHT;
+        }
+    }
+    float l0 = 0, l1 = 0;
+    for (int pass = 0; pass < 7; pass++) {
+        l0 = first->pen + first->m.x0 * k, l1 = last->pen + last->m.x1 * k;
+        const float centre = (o0 + o1) * 0.5f;
+        const float allowed = align == ALIGN_LEFT ? right - l0 : align == ALIGN_RIGHT ? o1 - left : 2.0f * fminf(centre - left, right - centre);
+        if (pass == 6 || l1 - l0 <= allowed + 0.01f || l1 <= l0)
+            break;
+        float c = fmaxf(allowed / (l1 - l0), 0.5f);
+        for (int j = a; j < b; j++)
+            condense(&line[j]->m, c);
+        set_pens(line + a, b - a, slant, PC_UI_TEXT_LAYOUT_LINE, first->seg - 1);
+    }
+    float shift = align == ALIGN_LEFT ? 0.0f : align == ALIGN_RIGHT ? o1 - l1 : (o0 + o1 - l0 - l1) * 0.5f;
+    for (int j = a; j < b; j++) {
+        line[j]->pen += shift;
+        line[j]->boxed = boxed, line[j]->align = align;
+        if (boxed)
+            memcpy(line[j]->box, box, sizeof box);
+        line[j]->room[0] = left, line[j]->room[1] = right;
+    }
+    return shift;
 }
 
 /* The game's whole line (text_lines.c, battle builds): each glyph's index
@@ -1935,10 +2343,11 @@ extern int pc_text_box_line(int x, int y, int glyph, int* glyphs, int* xs, int m
  * game's text box (the page walked as the game walks it) and is set and
  * fitted in full, so each letter is drawn where it will stay. A line no box
  * explains (a zooming bubble draws whole lines) is set as drawn. */
-static void bubble_segments(const uint16_t* vram, run_glyph* const* line, int n, float slant, int centre)
+static void bubble_segments(pc_tex_view view, run_glyph* const* line, int n, float slant, int centre)
 {
     static run_glyph whole[128];
     static run_glyph* list[128];
+    const int legacy = PC_UI_DRAW_SETTING(line_slack, pc_ui_text_line_slack) >= 0;
     for (int a = 0; a < n;) {
         if (!line[a]->ok || !line[a]->seg) {
             ++a;
@@ -1966,7 +2375,7 @@ static void bubble_segments(const uint16_t* vram, run_glyph* const* line, int n,
                     *r = *line[a + j];
                 else {
                     memset(r, 0, sizeof *r);
-                    r->ok = metrics(vram, first->tpage, first->clut, ids[j] % 21 * 12, ids[j] / 21 * 12, 12, &r->m);
+                    r->ok = metrics(view, first->tpage, first->clut, ids[j] % 21 * 12, ids[j] / 21 * 12, 12, &r->m);
                     r->x = (float)(xs[j] + first->clip[0]), r->top = first->top, r->k = 1.0f;
                     r->string = first->string;
                     r->advance = r->m.g.advance ? (float)r->m.g.advance : 12.0f; /* (the game's table: a text box) */
@@ -1980,19 +2389,28 @@ static void bubble_segments(const uint16_t* vram, run_glyph* const* line, int n,
             while (end < m && list[end]->seg == list[0]->seg)
                 ++end;
             if (end >= b - a) {
-                fit_segment(list, 0, end, slant);
+                if (legacy)
+                    fit_segment(list, 0, end, slant);
+                else
+                    fit_string(list, m, 0, end, slant, centre ? ALIGN_CENTRE : ALIGN_LEFT);
                 for (int j = 0; j < b - a; j++) {
                     line[a + j]->m = list[j]->m;
                     line[a + j]->sx = list[j]->sx;
                     line[a + j]->pen = list[j]->pen;
+                    line[a + j]->boxed = list[j]->boxed, line[a + j]->align = list[j]->align;
+                    memcpy(line[a + j]->box, list[j]->box, sizeof list[j]->box);
+                    memcpy(line[a + j]->room, list[j]->room, sizeof list[j]->room);
                 }
-                shift = centre ? centring(list, 0, end) : 0.0f;
+                shift = legacy && centre ? centring(list, 0, end) : 0.0f;
                 done = 1;
             }
         }
         if (!done) {
-            fit_segment(line, a, b, slant);
-            shift = centre ? centring(line, a, b) : 0.0f;
+            if (legacy) {
+                fit_segment(line, a, b, slant);
+                shift = centre ? centring(line, a, b) : 0.0f;
+            } else
+                fit_string(line, n, a, b, slant, centre ? ALIGN_CENTRE : ALIGN_LEFT);
         }
         for (int j = a; j < b; j++)
             line[j]->pen += shift;
@@ -2000,19 +2418,26 @@ static void bubble_segments(const uint16_t* vram, run_glyph* const* line, int n,
     }
 }
 
-void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pieces, int count, int scale, int mode,
+void pc_ui_text_layout_run(pc_tex_view view, const pc_ui_text_piece_info* pieces, int count, int scale, int mode,
     pc_ui_text_quad* out)
 {
     int glyphs = 0, last = -1;
     static int of_piece[4096];
-    int reported = mode == (pc_ui_text_layout ? PC_UI_TEXT_LAYOUT_LINE : PC_UI_TEXT_LAYOUT_GLYPH);
+    int reported = mode == (PC_UI_DRAW_SETTING(layout, pc_ui_text_layout) ? PC_UI_TEXT_LAYOUT_LINE : PC_UI_TEXT_LAYOUT_GLYPH);
     image_count = 0;
-    if (report_stale && reported)
-        report_count = report_lines = report_segments = report_unexplained = 0, report_stale = 0;
+    if (report_stale[pc_ui_text_composed_run != 0] && reported) {
+        /* The report keeps the newest recorded frame's text and the newest presented frame's, each replaced by
+         * its own source (menus are laid out when recorded, speech each time it is presented). */
+        report_drop(pc_ui_text_composed_run != 0);
+        report_stale[pc_ui_text_composed_run != 0] = 0;
+        if (pc_ui_text_composed_run)
+            composed_idle = 0;
+    }
     /* Glyphs: the pieces of one cell at one place. */
     for (int i = 0; i < count; i++) {
         const pc_ui_text_piece_info* p = &pieces[i];
         out[i].image = -1;
+        out[i].run = 0;
         of_piece[i & 4095] = -1;
         glyph_info g;
         if (i >= 4096 || !identify(p->tpage, p->clut, p->u, p->v, p->u + 11, p->v + p->h - 1, &g))
@@ -2033,9 +2458,9 @@ void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pi
                 continue;
             run_glyph* r = &run[glyphs];
             memset(r, 0, sizeof *r);
-            r->ok = metrics(vram, p->tpage, p->clut, g.box_u, g.box_v, 12, &r->m);
+            r->ok = metrics(view, p->tpage, p->clut, g.box_u, g.box_v, 12, &r->m);
             r->x = p->x, r->top = top, r->k = p->k, r->tpage = p->tpage, r->clut = p->clut;
-            r->string = p->string, r->advance = p->advance;
+            r->string = p->string, r->advance = p->advance, r->told = p->align;
             r->m.g = g; /* (identity even when the metrics failed) */
             memcpy(r->clip, p->clip, sizeof r->clip);
             r->image = -1;
@@ -2043,6 +2468,8 @@ void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pi
         }
         if (run[found].string != p->string)
             run[found].string = 0; /* its pieces disagree: glyph by glyph */
+        if (run[found].told != p->align)
+            run[found].told = 0;
         last = found;
         of_piece[i] = found;
     }
@@ -2061,20 +2488,23 @@ void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pi
         while (b < glyphs && run[order[b]].m.g.style == first->m.g.style && run[order[b]].top == first->top
             && run[order[b]].k == first->k && !memcmp(run[order[b]].clip, first->clip, sizeof first->clip))
             ++b;
-        const pc_ui_text_style* st = &pc_ui_text_styles[first->m.g.style];
+        const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[first->m.g.style];
         float bold = st->embolden * SDF_EM, k = first->k;
         for (int j = a; j < b; j++)
             line[j - a] = &run[order[j]];
         set_pens(line, b - a, st->slant, mode, 0);
         if (mode == PC_UI_TEXT_LAYOUT_LINE && first->m.g.style == PC_UI_TEXT_DIALOGUE)
-            bubble_segments(vram, line, b - a, st->slant, pc_ui_text_bubble_align == PC_UI_TEXT_ALIGN_CENTRE);
+            bubble_segments(view, line, b - a, st->slant, PC_UI_DRAW_SETTING(bubble_align, pc_ui_text_bubble_align) == PC_UI_TEXT_ALIGN_CENTRE);
         else if (mode == PC_UI_TEXT_LAYOUT_LINE)
             for (int j = 0; j < b - a;) { /* each segment fitted */
                 int e = j + 1;
                 if (line[j]->ok && line[j]->seg) {
                     while (e < b - a && line[e]->ok && line[e]->seg == line[j]->seg)
                         ++e;
-                    fit_segment(line, j, e, st->slant);
+                    if (PC_UI_DRAW_SETTING(line_slack, pc_ui_text_line_slack) >= 0)
+                        fit_segment(line, j, e, st->slant);
+                    else
+                        fit_string(line, b - a, j, e, st->slant, -1);
                 }
                 j = e;
             }
@@ -2105,16 +2535,23 @@ void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pi
             im->hi = m->hi < 1 ? 1 : m->hi;
             if (im->w <= 0 || im->w > 255)
                 continue;
+            r->run = mode == PC_UI_TEXT_LAYOUT_LINE && r->seg ? ((unsigned)a << 12 | (unsigned)r->seg) + 1 : 0;
             r->image = image_count++;
             if (reported && report_count < REPORT_GLYPHS) {
                 report_glyph* e = &report[report_count++];
-                e->line = report_lines, e->segment = report_segments;
+                e->line = report_lines, e->segment = report_segments, e->composed = pc_ui_text_composed_run != 0;
                 e->codepoint = m->g.codepoint;
-                e->x = r->x, e->top = r->top, e->k = k, e->advance = r->advance, e->string = r->string;
-                e->ink[0] = r->x + m->ink[0] * k, e->ink[1] = r->top + m->ink[1] * k;
-                e->ink[2] = r->x + m->ink[2] * k, e->ink[3] = r->top + m->ink[3] * k;
-                e->pen = r->pen;
-                e->quad_x = r->pen - im->left * k;
+                const float at = pc_ui_text_composed_run ? pc_ui_text_report_shift : 0.0f;
+                e->x = r->x + at, e->top = r->top, e->k = k, e->advance = r->advance, e->string = r->string;
+                e->ink[0] = r->x + at + m->ink[0] * k, e->ink[1] = r->top + m->ink[1] * k;
+                e->ink[2] = r->x + at + m->ink[2] * k, e->ink[3] = r->top + m->ink[3] * k;
+                e->boxed = r->boxed, e->align = r->align, e->told = r->told;
+                for (int c = 0; c < 4; c++)
+                    e->box[c] = r->box[c] + (c % 2 ? 0.0f : at);
+                for (int c = 0; c < 2; c++)
+                    e->room[c] = r->room[c] + at;
+                e->pen = r->pen + at;
+                e->quad_x = r->pen + at - im->left * k;
                 e->image = *im;
             }
         }
@@ -2132,6 +2569,7 @@ void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pi
         const text_image* im = &images[r->image];
         pc_ui_text_quad* q = &out[i];
         q->image = r->image;
+        q->run = r->run;
         q->k = r->k;
         q->x = r->pen - im->left * r->k;
         q->y = pieces[i].y;
@@ -2146,7 +2584,7 @@ void pc_ui_text_layout_run(const uint16_t* vram, const pc_ui_text_piece_info* pi
 static uint64_t image_hash(const text_image* im)
 {
     const unsigned char* b = (const unsigned char*)im;
-    uint64_t h = 1469598103934665603ull ^ pc_ui_text_generation;
+    uint64_t h = 1469598103934665603ull ^ PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation);
     for (size_t i = 0; i < sizeof *im; i++)
         h = (h ^ b[i]) * 1099511628211ull;
     return h | 1;
@@ -2184,12 +2622,13 @@ static int draw_image(const text_image* im, int factor, uint32_t* out)
         return 0;
     int w = im->w * factor, rows = im->h * factor;
     float inv = 1.0f / factor;
-    int mode = im->stroke > 0 ? PC_UI_DIST_OUTLINED : PC_UI_DIST_RAMP;
+    int mode = im->label ? PC_UI_DIST_LABEL : im->stroke > 0 ? PC_UI_DIST_OUTLINED : PC_UI_DIST_RAMP;
+    int outlined = im->label > 0 && im->stroke > 0;
     for (int y = 0; y < rows; y++) {
         float yo = (y + 0.5f) * inv;
         for (int x = 0; x < w; x++)
-            out[y * w + x] = pc_ui_dist_texel(stroke_distance(image_distance(im, f, (x + 0.5f) * inv, yo), im->stroke),
-                mode, im->lo, im->hi, 0);
+            out[y * w + x] = pc_ui_dist_text(stroke_distance(image_distance(im, f, (x + 0.5f) * inv, yo), im->stroke),
+                mode, im->lo, im->hi, outlined, SDF_EM * im->s);
     }
     return 1;
 }
@@ -2340,8 +2779,12 @@ static status_string words[WORDS];
 static int word_next;
 static long word_glyphs_drawn; /* glyph quads handed to gpu_hw (RPC) */
 
+static const text_image* label_line_image(int image);
 static const text_image* status_image(int image)
 {
+    const text_image* line = label_line_image(image);
+    if (line)
+        return line;
     int i = image - STATUS_IMAGE_BASE;
     if (i >= STATUS_STRINGS * STATUS_GLYPHS && i - STATUS_STRINGS * STATUS_GLYPHS < WORDS * STATUS_GLYPHS) {
         i -= STATUS_STRINGS * STATUS_GLYPHS;
@@ -2357,10 +2800,10 @@ static const text_image* status_image(int image)
                                                                                        : NULL;
 }
 
-static int status_layout(const uint16_t* vram, status_string* s)
+static int status_layout(pc_tex_view view, status_string* s)
 {
     int style = s->style, word = style == PC_UI_TEXT_INFO;
-    const pc_ui_text_style* st = &pc_ui_text_styles[style];
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[style];
     font_file* f = font_for(st->font);
     const glyph_field* cap = field(style, 'H');
     if (!f || !cap || cap->top <= 0)
@@ -2381,8 +2824,8 @@ static int status_layout(const uint16_t* vram, status_string* s)
     int keep_on_screen = ts->set & PC_TYPESET_KEEP ? ts->keep_on_screen != 0 : !word; /* look-default */
     float cell_cx[STATUS_GLYPHS] = { 0 }; /* a small-capital word's letters: the original's ink middle */
     float screen_w = ts->set & PC_TYPESET_SCREEN_W ? ts->screen_w : STATUS_SCREEN_W;
-    float margin = ts->set & PC_TYPESET_MARGIN ? ts->margin : pc_ui_text_edge_margin;
-    float word_space = ts->set & PC_TYPESET_WORD_SPACE ? ts->word_space : pc_ui_text_word_space;
+    float margin = ts->set & PC_TYPESET_MARGIN ? ts->margin : PC_UI_DRAW_SETTING(edge_margin, pc_ui_text_edge_margin);
+    float word_space = ts->set & PC_TYPESET_WORD_SPACE ? ts->word_space : PC_UI_DRAW_SETTING(word_space, pc_ui_text_word_space);
     for (int i = 0; i < s->count; i++) {
         glyph_info g;
         int box[4], u = s->glyph[i].u, v = s->glyph[i].v, w = s->glyph[i].w;
@@ -2401,11 +2844,11 @@ static int status_layout(const uint16_t* vram, status_string* s)
             continue;
         }
         if (!identify(s->tpage, s->glyph[i].clut, u, v, u + w - 1, v + 9, &g) || g.style != PC_UI_TEXT_INFO
-            || !ink(vram, page_x, g.box_u, g.box_v, g.box_w, g.box_h, g.threshold, box))
+            || !ink(view, page_x, g.box_u, g.box_v, g.box_w, g.box_h, g.threshold, box))
             return 0;
         if (!n) { /* the original's cap height and baseline (its H), the scale */
             int ref[4];
-            if (!ink(vram, page_x, g.ref_u, g.ref_v, g.ref_w, g.ref_h, g.threshold, ref) || ref[3] <= ref[1])
+            if (!ink(view, page_x, g.ref_u, g.ref_v, g.ref_w, g.ref_h, g.threshold, ref) || ref[3] <= ref[1])
                 return 0;
             base = (float)ref[3], height = (float)(ref[3] - ref[1]);
             s0 = height / cap->top;
@@ -2431,7 +2874,7 @@ static int status_layout(const uint16_t* vram, status_string* s)
         prev = index;
         for (int yy = 0; yy < g.box_h; yy++)
             for (int xx = 0; xx < g.box_w; xx++) {
-                int k = page_index(vram, page_x, g.box_u + xx, g.box_v + yy);
+                int k = page_index(view, page_x, g.box_u + xx, g.box_v + yy);
                 hi[i] = k > hi[i] ? k : hi[i];
             }
         if (chars < STATUS_GLYPHS)
@@ -2450,14 +2893,14 @@ static int status_layout(const uint16_t* vram, status_string* s)
          * ui_text_info_tracking a gap where it is narrower (the font's own
          * spacing, evenly opened; the rest centred). */
         float natural = l1 - l0, game = o1 - o0;
-        if (natural > game + pc_ui_text_info_slack) {
-            float c = (game + pc_ui_text_info_slack) / natural;
+        if (natural > game + PC_UI_DRAW_SETTING(info_slack, pc_ui_text_info_slack)) {
+            float c = (game + PC_UI_DRAW_SETTING(info_slack, pc_ui_text_info_slack)) / natural;
             for (int i = 0; i < s->count; i++)
                 pen[i] *= c, s->font_x[i][0] *= c, s->font_x[i][1] *= c;
             l0 *= c, l1 *= c, sx *= c;
             s->condensed = c;
         } else if (natural < game && n > 1) {
-            float t = fminf((game - natural) / (float)(n - 1), pc_ui_text_info_tracking);
+            float t = fminf((game - natural) / (float)(n - 1), PC_UI_DRAW_SETTING(info_tracking, pc_ui_text_info_tracking));
             for (int i = 0, j = 0; i < s->count; i++)
                 if (fl[i])
                     pen[i] += t * (float)j++;
@@ -2518,10 +2961,10 @@ static int status_layout(const uint16_t* vram, status_string* s)
     return 1;
 }
 
-int pc_ui_text_status_quad(const uint16_t* vram, const void* command, int u, int v, int w, int h, unsigned tpage,
+int pc_ui_text_status_quad(pc_tex_view view, const void* command, int u, int v, int w, int h, unsigned tpage,
     unsigned clut, pc_ui_text_quad* quad)
 {
-    if (pc_ui_text != PC_UI_TEXT_FONT || !vram || !command || h != 10)
+    if (PC_UI_DRAW_SETTING(text, pc_ui_text) != PC_UI_TEXT_FONT || !pc_tex_view_valid(view) || !command || h != 10)
         return 0;
     unsigned now = call_now();
     for (int k = 1; k <= STATUS_STRINGS; k++) {
@@ -2539,9 +2982,9 @@ int pc_ui_text_status_quad(const uint16_t* vram, const void* command, int u, int
             if (s->glyph[i].u != u || s->glyph[i].v != v || s->glyph[i].w != w || s->glyph[i].clut != clut
                 || (s->tpage & 0x19f) != (tpage & 0x19f))
                 return 0; /* another packet there since */
-            if (s->generation != pc_ui_text_generation) {
-                s->ok = status_layout(vram, s);
-                s->generation = pc_ui_text_generation;
+            if (s->generation != PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation)) {
+                s->ok = status_layout(view, s);
+                s->generation = PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation);
             }
             if (!s->ok || s->glyph[i].space)
                 return 0;
@@ -2600,7 +3043,8 @@ static int find_word(const void* command, unsigned clut, status_string* s)
 
 static int same_word(const status_string* a, const status_string* b)
 {
-    if (a->count != b->count || (a->tpage & 0x19f) != (b->tpage & 0x19f))
+    if (a->count != b->count || a->style != b->style || memcmp(&a->typeset, &b->typeset, sizeof a->typeset)
+        || (a->tpage & 0x19f) != (b->tpage & 0x19f))
         return 0;
     for (int i = 0; i < a->count; i++)
         if (a->glyph[i].command != b->glyph[i].command || a->glyph[i].x != b->glyph[i].x
@@ -2610,11 +3054,11 @@ static int same_word(const status_string* a, const status_string* b)
     return 1;
 }
 
-int pc_ui_text_word_quad(const uint16_t* vram, const void* command, int u, int v, int w, int h, unsigned tpage,
+int pc_ui_text_word_quad(pc_tex_view view, const void* command, int u, int v, int w, int h, unsigned tpage,
     unsigned clut, pc_ui_text_quad* quad)
 {
     glyph_info g;
-    if (pc_ui_text != PC_UI_TEXT_FONT || pc_ui_text_info_words < 0.5f || !vram || !command || h != 10
+    if (PC_UI_DRAW_SETTING(text, pc_ui_text) != PC_UI_TEXT_FONT || PC_UI_DRAW_SETTING(info_words, pc_ui_text_info_words) < 0.5f || !pc_tex_view_valid(view) || !command || h != 10
         || !identify(tpage, clut, u, v, u + w - 1, v + h - 1, &g) || g.style != PC_UI_TEXT_INFO || g.symbol)
         return 0;
     static status_string found;
@@ -2638,9 +3082,9 @@ int pc_ui_text_word_quad(const uint16_t* vram, const void* command, int u, int v
         *s = found;
     }
     s->stamp = call_now();
-    if (s->generation != pc_ui_text_generation) {
-        s->ok = status_layout(vram, s);
-        s->generation = pc_ui_text_generation;
+    if (s->generation != PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation)) {
+        s->ok = status_layout(view, s);
+        s->generation = PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation);
     }
     if (!s->ok || s->glyph[i].space)
         return 0;
@@ -2649,6 +3093,63 @@ int pc_ui_text_word_quad(const uint16_t* vram, const void* command, int u, int v
     quad->x = s->dx[i], quad->y = s->dy, quad->k = 1.0f;
     quad->w = im->w, quad->h = im->h, quad->row0 = 0, quad->row1 = im->h;
     ++word_glyphs_drawn;
+    return 1;
+}
+
+int pc_ui_text_word_cells(pc_tex_view view, const pc_ui_text_word_glyph* glyphs, int count, unsigned tpage, pc_ui_text_quad* quads)
+{
+    return pc_ui_text_word_cells_style(view, PC_UI_TEXT_INFO, NULL, glyphs, count, tpage, quads);
+}
+int pc_ui_text_word_cells_style(pc_tex_view view, int style, const pc_text_typeset* typeset, const pc_ui_text_word_glyph* glyphs,
+    int count, unsigned tpage, pc_ui_text_quad* quads)
+{
+    glyph_info g;
+    if (PC_UI_DRAW_SETTING(text, pc_ui_text) != PC_UI_TEXT_FONT
+        || (style == PC_UI_TEXT_INFO && PC_UI_DRAW_SETTING(info_words, pc_ui_text_info_words) < 0.5f) || !pc_tex_view_valid(view)
+        || count <= 0 || count > STATUS_GLYPHS || (style != PC_UI_TEXT_INFO && style != PC_UI_TEXT_STATUS))
+        return 0;
+    static status_string found;
+    memset(&found, 0, sizeof found);
+    found.style = style;
+    if (typeset)
+        found.typeset = *typeset;
+    found.tpage = tpage & 0x7ff;
+    found.count = count;
+    int space_u, space_v, space_w;
+    const int have_space = small_find(' ', &space_u, &space_v, &space_w);
+    for (int i = 0; i < count; i++) {
+        const pc_ui_text_word_glyph* c = &glyphs[i];
+        /* (the printer's narrow blank is a piece of the word, as in the tick's (status_layout): RISK ZERO's two between its words) */
+        const int space = have_space && c->u == space_u && c->v == space_v && c->w == space_w;
+        if (c->clut != glyphs[0].clut || c->y != glyphs[0].y || c->w < 1 || c->w > 15
+            || (!space && (!identify(tpage, c->clut, c->u, c->v, c->u + c->w - 1, c->v + 9, &g) || g.style != PC_UI_TEXT_INFO || g.symbol)))
+            return 0;
+        found.glyph[i].x = c->x, found.glyph[i].y = c->y, found.glyph[i].u = c->u, found.glyph[i].v = c->v;
+        found.glyph[i].w = c->w, found.glyph[i].clut = c->clut; /* (no command: the word is its glyphs and places) */
+    }
+    status_string* s = NULL;
+    for (int k = 0; k < WORDS && !s; k++)
+        if (words[k].count && same_word(&words[k], &found))
+            s = &words[k];
+    if (!s) {
+        s = &words[word_next];
+        word_next = (word_next + 1) % WORDS;
+        *s = found;
+    }
+    s->stamp = call_now();
+    if (s->generation != PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation)) {
+        s->ok = status_layout(view, s);
+        s->generation = PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation);
+    }
+    if (!s->ok)
+        return 0;
+    for (int i = 0; i < count; i++) {
+        const text_image* im = &s->image[i];
+        quads[i] = s->glyph[i].space ? (pc_ui_text_quad){ .image = -1 }
+            : (pc_ui_text_quad){ .image = WORD_IMAGE_BASE + (int)(s - words) * STATUS_GLYPHS + i, .x = s->dx[i], .y = s->dy, .k = 1.0f,
+                .w = im->w, .h = im->h, .row0 = 0, .row1 = im->h };
+        *(style == PC_UI_TEXT_STATUS ? &status_glyphs_drawn : &word_glyphs_drawn) += !s->glyph[i].space;
+    }
     return 1;
 }
 
@@ -2686,14 +3187,250 @@ static int words_json(char* out, int size)
     return used < size ? used : size - 1;
 }
 
+/* ---- a combat label's words as one line (pc_ui_text_label_line) ----
+ *
+ * The words over an actor (BATTLE.PRG vs_battle_drawActorStatusLabel: Poison, ATTACK 50%, STR-down, +Air, ...) are pictures of
+ * words, one or two pieces of a 4-bit page side by side. With ui_text font the present pass (gpu_hw.c) draws the label's text (the
+ * look's words for its pieces) as one line of the labels style: the font's own advances, kerning and spacing, at the original
+ * lettering's cap height and baseline (measured from the pieces' texels: its CLUT indices from 4 up are the lettering, 1-3 the
+ * outline), centred on the original's ink, in the original's outline and lettering colours through the CLUT the game draws with. */
+#define LABEL_LINES 16
+#define LABEL_LINE_GLYPHS 24
+#define LABEL_LINE_IMAGE_BASE (PICTURE_IMAGE_BASE + PICTURE_JOBS)
+typedef struct {
+    char text[LABEL_LINE_GLYPHS + 8];
+    unsigned tpage, clut;
+    int count, h, piece[4][4];
+    float span[2];       /* the line's width to centre on (x0 < x1, from its left), else its lettering's ink */
+    unsigned generation; /* 0: not laid out */
+    unsigned stamp;      /* vsync it was last drawn at */
+    int ok, glyphs;
+    int index[LABEL_LINE_GLYPHS]; /* each glyph's image (the text's characters that are not spaces) */
+    float dx[LABEL_LINE_GLYPHS], dy;
+    text_image image[LABEL_LINE_GLYPHS];
+    float extent[4], original[4]; /* laid-out and original ink (x0, y0, x1, y1) from the label's left and its pieces' top */
+    float placed[4];              /* where the present pass drew it last (game pixels before the view's compression; pc_ui_text_label_line_placed) */
+} label_line;
+static label_line label_lines[LABEL_LINES];
+static int label_line_next;
+static long label_line_glyphs; /* glyph quads handed to gpu_hw (RPC) */
+
+static const text_image* label_line_image(int image)
+{
+    int i = image - LABEL_LINE_IMAGE_BASE;
+    if (i < 0 || i >= LABEL_LINES * LABEL_LINE_GLYPHS)
+        return NULL;
+    const label_line* l = &label_lines[i / LABEL_LINE_GLYPHS];
+    return l->ok && i % LABEL_LINE_GLYPHS < l->glyphs ? &l->image[i % LABEL_LINE_GLYPHS] : NULL;
+}
+
+static int label_line_layout(pc_tex_view view, label_line* l)
+{
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[PC_UI_TEXT_LABELS];
+    font_file* f = font_for(st->font);
+    if (!f || l->h <= 0 || l->h > 32 || (l->tpage >> 7 & 3) != 0)
+        return 0;
+    const int page_x = (int)(l->tpage & 15) * 64, page_y = (int)(l->tpage >> 4 & 1) * 256;
+    /* The original: its lettering's ink across, its top, its baseline (the commonest bottom of the lettering's columns: descenders
+     * are the exception), its outline's index and its lettering's colour (the brightest it uses at least a third as often as its
+     * commonest, as the fixed labels take theirs). */
+    int bottoms[32] = { 0 }, outline_count[4] = { 0 }, counts[16] = { 0 }, top = 32;
+    float o0 = 1e9f, o1 = -1e9f;
+    for (int p = 0; p < l->count; p++)
+        for (int u = 0; u < l->piece[p][3]; u++) {
+            int bottom = -1;
+            for (int v = 0; v < l->h; v++) {
+                int i = texel4(view, page_x, page_y, l->piece[p][1] + u, l->piece[p][2] + v);
+                if (i >= LABEL_BODY) {
+                    ++counts[i];
+                    top = v < top ? v : top, bottom = v;
+                    o0 = fminf(o0, (float)(l->piece[p][0] + u)), o1 = fmaxf(o1, (float)(l->piece[p][0] + u + 1));
+                } else if (i)
+                    ++outline_count[i];
+            }
+            if (bottom >= 0)
+                ++bottoms[bottom];
+        }
+    if (o1 <= o0)
+        return 0;
+    int best = 0, mode = 0;
+    for (int k = 1; k < 32; k++)
+        best = bottoms[k] > bottoms[best] ? k : best;
+    const float base = (float)(best + 1), cap = base - (float)top;
+    int dark = outline_count[1] >= outline_count[2] ? 1 : 2;
+    dark = outline_count[3] > outline_count[dark] ? 3 : dark;
+    uint16_t lut[16];
+    pc_tex_clut(view, l->clut, 0, lut);
+    for (int i = LABEL_BODY; i < 16; i++)
+        mode = counts[i] > counts[mode] ? i : mode;
+    int pick = mode;
+    for (int i = LABEL_BODY; i < 16 && mode; i++)
+        if (counts[i] * 3 >= counts[mode] && luma555(lut[i]) > luma555(lut[pick]))
+            pick = i;
+    if (!pick || cap <= 0)
+        return 0;
+    /* The text in the font: pens (field pixels) with its advances, kerning, the style's tracking and the line layout's word space. */
+    float pen[LABEL_LINE_GLYPHS], x = 0, x0 = 1e9f, x1 = -1e9f, height = 0, depth = 0;
+    const glyph_field* g[LABEL_LINE_GLYPHS];
+    unsigned drawn[LABEL_LINE_GLYPHS];
+    int n = 0, previous = 0;
+    const float word_space = PC_UI_DRAW_SETTING(word_space, pc_ui_text_word_space);
+    for (const char* c = l->text; *c; c++) {
+        unsigned cp = st->small_caps ? upper((unsigned char)*c) : (unsigned char)*c;
+        int index = stbtt_FindGlyphIndex(&f->info, (int)cp), advance, bearing;
+        if (previous && index)
+            x += stbtt_GetGlyphKernAdvance(&f->info, previous, index) * f->scale + st->tracking * SDF_EM;
+        stbtt_GetGlyphHMetrics(&f->info, index, &advance, &bearing);
+        if (*c == ' ') {
+            x += advance * f->scale * word_space;
+            previous = 0;
+            continue;
+        }
+        if (n == LABEL_LINE_GLYPHS || !(g[n] = field(PC_UI_TEXT_LABELS, cp)))
+            return 0;
+        drawn[n] = cp;
+        pen[n] = x;
+        x0 = fminf(x0, x + g[n]->x0), x1 = fmaxf(x1, x + g[n]->x1);
+        height = fmaxf(height, g[n]->top), depth = fmaxf(depth, -g[n]->bottom);
+        x += advance * f->scale;
+        previous = index;
+        ++n;
+    }
+    if (!n || height <= 0 || x1 <= x0)
+        return 0;
+    /* Its height the original's (its tallest letter's top to the baseline) times the style's size, grown about its middle and kept
+     * inside the pieces' rows with its outline and that outline's edge (as a fixed label is kept inside its picture's box); its width
+     * the font's own; centred on the original's ink. */
+    const float s0 = cap / height, margin = PC_UI_DRAW_SETTING(edge_margin, pc_ui_text_edge_margin);
+    float size = st->size > 0.1f ? st->size : 0.1f;
+    {
+        const float edge = outline_room(st, s0 * fmaxf(size, 1.0f)) - margin, mid_row = base - cap * 0.5f;
+        const float half_room = fminf(mid_row - (edge + margin), (float)l->h - edge - margin - mid_row);
+        if (cap * size * 0.5f > half_room)
+            size = fmaxf(half_room * 2.0f / cap, 0.1f);
+        /* (and inside its width: the pieces', or the span's) */
+        float room = l->span[1] - l->span[0];
+        if (!(room > 0)) {
+            room = 0;
+            for (int p = 0; p < l->count; p++)
+                room += (float)l->piece[p][3];
+        }
+        room -= 2.0f * (edge + margin);
+        const float wide = (x1 - x0) * s0 * size * st->stretch;
+        if (room > 0 && wide > room)
+            size = fmaxf(size * room / wide, 0.1f);
+    }
+    const float sc = s0 * size, sx = sc * st->stretch;
+    const float mid = base - cap * 0.5f, new_base = mid + height * sc * 0.5f;
+    const float stroke = st->outline ? st->stroke : 0.0f, pad = ceilf(stroke + 1.5f), bold = st->embolden * SDF_EM;
+    const float centre = l->span[1] > l->span[0] ? (l->span[0] + l->span[1]) * 0.5f : (o0 + o1) * 0.5f;
+    const float shift = centre - (x0 + x1) * 0.5f * sx;
+    const float t = floorf(new_base - height * sc - pad), b = ceilf(new_base + depth * sc + pad);
+    for (int i = 0; i < n; i++) {
+        text_image* im = &l->image[i];
+        memset(im, 0, sizeof *im);
+        im->style = PC_UI_TEXT_LABELS;
+        im->drawn = drawn[i];
+        im->s = sc, im->sx = sx, im->base = new_base - t, im->pivot = mid - t;
+        im->slant = st->slant, im->bold = bold, im->stroke = stroke;
+        const float lean_lo = fminf(0.0f, st->slant * (im->pivot - (b - t))), lean_hi = fmaxf(0.0f, st->slant * im->pivot);
+        im->left = (int)ceilf(-(g[i]->x0 * sx + lean_lo) + pad);
+        im->w = im->left + (int)ceilf(g[i]->x1 * sx + lean_hi + pad);
+        im->h = (int)(b - t);
+        im->lo = dark, im->hi = pick;
+        im->label = outline_count[dark] ? 1 : -1;
+        if (im->w <= 0 || im->w > 255 || im->h <= 0 || im->h > 255)
+            return 0;
+        l->dx[i] = shift + pen[i] * sx - (float)im->left;
+    }
+    l->glyphs = n;
+    l->dy = t;
+    l->extent[0] = shift + x0 * sx, l->extent[2] = shift + x1 * sx;
+    l->extent[1] = new_base - height * sc, l->extent[3] = new_base + depth * sc;
+    l->original[0] = o0, l->original[1] = (float)top, l->original[2] = o1, l->original[3] = base;
+    return 1;
+}
+
+int pc_ui_text_label_line(pc_tex_view view, const char* text, unsigned tpage, unsigned clut, int count, const int (*piece)[4], int h,
+    const float span[2], pc_ui_text_quad* quads, int max, int* line)
+{
+    const float none[2] = { 0, 0 };
+    if (!span)
+        span = none;
+    if (!pc_ui_text_layout_on(1) || !pc_tex_view_valid(view) || !text || !*text || count <= 0 || count > 4
+        || strlen(text) >= sizeof label_lines[0].text)
+        return 0;
+    label_line* l = NULL;
+    for (int k = 0; k < LABEL_LINES && !l; k++) {
+        label_line* c = &label_lines[k];
+        if (c->count == count && c->h == h && c->tpage == (tpage & 0x7ff) && c->clut == clut && !strcmp(c->text, text)
+            && !memcmp(c->piece, piece, sizeof c->piece[0] * (size_t)count) && c->span[0] == span[0] && c->span[1] == span[1])
+            l = c;
+    }
+    if (!l) {
+        l = &label_lines[label_line_next];
+        label_line_next = (label_line_next + 1) % LABEL_LINES;
+        memset(l, 0, sizeof *l);
+        strcpy(l->text, text);
+        l->tpage = tpage & 0x7ff, l->clut = clut, l->count = count, l->h = h;
+        l->span[0] = span[0], l->span[1] = span[1];
+        memcpy(l->piece, piece, sizeof l->piece[0] * (size_t)count);
+    }
+    if (l->generation != PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation)) {
+        l->ok = label_line_layout(view, l);
+        l->generation = PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation);
+    }
+    if (!l->ok || l->glyphs > max)
+        return 0;
+    l->stamp = call_now();
+    for (int i = 0; i < l->glyphs; i++)
+        quads[i] = (pc_ui_text_quad){ .image = LABEL_LINE_IMAGE_BASE + (int)(l - label_lines) * LABEL_LINE_GLYPHS + i, .x = l->dx[i],
+            .y = l->dy, .k = 1.0f, .w = l->image[i].w, .h = l->image[i].h, .row0 = 0, .row1 = l->image[i].h };
+    label_line_glyphs += l->glyphs;
+    if (line)
+        *line = (int)(l - label_lines);
+    return l->glyphs;
+}
+
+void pc_ui_text_label_line_placed(int line, float x0, float y0, float x1, float y1)
+{
+    if (line < 0 || line >= LABEL_LINES)
+        return;
+    label_line* l = &label_lines[line];
+    l->placed[0] = x0, l->placed[1] = y0, l->placed[2] = x1, l->placed[3] = y1;
+}
+
+/* The combat labels' lines drawn lately (RPC ui_text: tests): text, ink as laid out and the original's, where last drawn. */
+static int label_lines_json(char* out, int size)
+{
+    int used = snprintf(out, (size_t)size, "\"label_line_glyphs\":%ld,\"label_lines\":[", label_line_glyphs), first = 1;
+    unsigned now = call_now();
+    for (int k = 0; k < LABEL_LINES && used < size - 512; k++) {
+        const label_line* l = &label_lines[k];
+        if (!l->ok || !l->stamp || now - l->stamp > CALL_AGE)
+            continue;
+        used += snprintf(out + used, (size_t)(size - used),
+            "%s{\"text\":\"%s\",\"glyphs\":%d,\"vsync\":%u,\"extent\":[%.3f,%.3f,%.3f,%.3f],\"original\":[%.3f,%.3f,%.3f,%.3f],"
+            "\"placed\":[%.3f,%.3f,%.3f,%.3f],\"scale\":%.4f}",
+            first ? "" : ",", l->text, l->glyphs, l->stamp, l->extent[0], l->extent[1], l->extent[2], l->extent[3], l->original[0],
+            l->original[1], l->original[2], l->original[3], l->placed[0], l->placed[1], l->placed[2], l->placed[3], l->image[0].s);
+        first = 0;
+    }
+    if (used < size)
+        used += snprintf(out + used, (size_t)(size - used), "]");
+    return used < size ? used : size - 1;
+}
+
 /* The status words laid out lately (RPC ui_text status: tests). */
 static int status_json(char* out, int size)
 {
     int used = snprintf(out, (size_t)size, "\"status_glyphs\":%ld,\"status\":[", status_glyphs_drawn), first = 1;
     unsigned now = call_now();
-    for (int k = 1; k <= STATUS_STRINGS && used < size - 256; k++) {
-        const status_string* s = &statuses[(status_next - k + STATUS_STRINGS) % STATUS_STRINGS];
-        if (!s->count || !s->ok || now - s->stamp > CALL_AGE)
+    /* (the words drawn from their HUD records first, newest first: pc_ui_text_word_cells_style; then the game's packets') */
+    for (int k = 1; k <= WORDS + STATUS_STRINGS && used < size - 256; k++) {
+        const status_string* s = k <= WORDS ? &words[(word_next - k + WORDS) % WORDS]
+                                            : &statuses[(status_next - (k - WORDS) + STATUS_STRINGS) % STATUS_STRINGS];
+        if (!s->count || !s->ok || now - s->stamp > CALL_AGE || s->style != PC_UI_TEXT_STATUS)
             continue;
         used += snprintf(out + used, (size_t)(size - used),
             "%s{\"text\":\"%s\",\"x\":%d,\"y\":%d,\"vsync\":%u,\"extent\":[%.3f,%.3f,%.3f,%.3f],"
@@ -2712,16 +3449,16 @@ int pc_ui_text_lines_json(char* out, int size)
 {
     int used = snprintf(out, (size_t)size,
         "{\"layout\":\"%s\",\"bubble_align\":\"%s\",\"unexplained\":%d,\"lines\":[",
-        pc_ui_text_layout_names[pc_ui_text_layout ? 1 : 0],
-        pc_ui_text_bubble_align_names[pc_ui_text_bubble_align ? 1 : 0], report_unexplained);
+        pc_ui_text_layout_names[PC_UI_DRAW_SETTING(layout, pc_ui_text_layout) ? 1 : 0],
+        pc_ui_text_bubble_align_names[PC_UI_DRAW_SETTING(bubble_align, pc_ui_text_bubble_align) ? 1 : 0], report_unexplained);
     int line = -1;
     for (int i = 0; i < report_count && used < size - 256; i++) {
         const report_glyph* e = &report[i];
         float k = e->k;
         if (e->line != line) {
             used += snprintf(out + used, (size_t)(size - used),
-                "%s{\"style\":\"%s\",\"top\":%.3f,\"k\":%.4f,\"base\":%.3f,\"glyphs\":[", line >= 0 ? "]}," : "",
-                pc_ui_text_styles[e->image.style].name, e->top, k, e->top + e->image.base * k);
+                "%s{\"style\":\"%s\",\"composed\":%d,\"top\":%.3f,\"k\":%.4f,\"base\":%.3f,\"glyphs\":[", line >= 0 ? "]}," : "",
+                PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[e->image.style].name, e->composed, e->top, k, e->top + e->image.base * k);
             line = e->line;
         } else
             out[used++] = ',';
@@ -2729,8 +3466,10 @@ int pc_ui_text_lines_json(char* out, int size)
         const glyph_field* f = field(e->image.style, e->image.drawn);
         used += snprintf(out + used, (size_t)(size - used),
             "{\"c\":%u,\"seg\":%d,\"str\":%u,\"x\":%.3f,\"advance\":%g,\"ink\":[%.3f,%.3f,%.3f,%.3f],\"pen\":%.3f,"
-            "\"left\":%.3f,\"rows\":[",
-            e->codepoint, e->segment, e->string, e->x, (double)e->advance, e->ink[0], e->ink[1], e->ink[2], e->ink[3], e->pen, e->quad_x);
+            "\"align\":\"%s\",\"told\":%d,\"box\":[%.3f,%.3f,%.3f,%.3f],\"room\":[%.3f,%.3f],\"left\":%.3f,\"rows\":[",
+            e->codepoint, e->segment, e->string, e->x, (double)e->advance, e->ink[0], e->ink[1], e->ink[2], e->ink[3], e->pen,
+            align_names[e->align], e->told, e->boxed ? e->box[0] : 0.0f, e->boxed ? e->box[1] : 0.0f, e->boxed ? e->box[2] : 0.0f,
+            e->boxed ? e->box[3] : 0.0f, e->room[0], e->room[1], e->quad_x);
         int first = 1;
         for (int row = 0; f && row < e->image.h * 2 && used < size - 128; row++) {
             float lo = 1e9f, hi = -1e9f;
@@ -2759,12 +3498,12 @@ void pc_ui_text_warm(double budget_ms)
 {
     static unsigned generation;
     static int style, next; /* where the walk through the character sets stands */
-    if (generation != pc_ui_text_generation)
-        generation = pc_ui_text_generation, style = 0, next = 0;
+    if (generation != PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation))
+        generation = PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation), style = 0, next = 0;
     struct timespec t0, t;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (; style < PC_UI_TEXT_STYLES; style++, next = 0) {
-        const pc_ui_text_style* st = &pc_ui_text_styles[style];
+        const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[style];
         int capitals = style == PC_UI_TEXT_INFO || style == PC_UI_TEXT_STATUS;
         int count = capitals ? 0x5b - 0x21 : style == PC_UI_TEXT_DIGITS ? 10 : 189;
         for (; next < count; next++) {
@@ -2819,7 +3558,7 @@ static const struct {
     { "stroke", offsetof(pc_ui_text_style, stroke), 0, 0.0f, 4.0f },
     { "tracking", offsetof(pc_ui_text_style, tracking), 0, -0.5f, 1.0f },
 };
-#define TUNABLES 7
+#define TUNABLES 17
 static const struct {
     const char* name;
     float* value;
@@ -2832,6 +3571,16 @@ static const struct {
     { "info_words", &pc_ui_text_info_words, INFO_WORDS_DEFAULT, 0.0f, 1.0f },
     { "info_slack", &pc_ui_text_info_slack, INFO_SLACK_DEFAULT, 0.0f, 4.0f },
     { "info_tracking", &pc_ui_text_info_tracking, INFO_TRACKING_DEFAULT, 0.0f, 3.0f },
+    { "word_gap", &pc_ui_text_word_gap, WORD_GAP_DEFAULT, 0.0f, 6.0f },
+    { "line_slack", &pc_ui_text_line_slack, LINE_SLACK_DEFAULT, -1.0f, 8.0f },
+    { "min_gap", &pc_ui_text_min_gap, MIN_GAP_DEFAULT, 0.0f, 2.0f },
+    { "box_margin", &pc_ui_text_box_margin, BOX_MARGIN_DEFAULT, 0.0f, 6.0f },
+    { "unboxed_room", &pc_ui_text_unboxed_room, UNBOXED_ROOM_DEFAULT, 0.0f, 16.0f },
+    { "align_tolerance", &pc_ui_text_align_tolerance, ALIGN_TOLERANCE_DEFAULT, 0.0f, 6.0f },
+    { "align_edge", &pc_ui_text_align_edge, ALIGN_EDGE_DEFAULT, 0.0f, 24.0f },
+    { "stem_darkening", &pc_ui_text_stem_darkening, STEM_DARKENING_DEFAULT, 0.0f, 1.5f },
+    { "darken_full", &pc_ui_text_darken_full, DARKEN_FULL_DEFAULT, 1.0f, 256.0f },
+    { "darken_none", &pc_ui_text_darken_none, DARKEN_NONE_DEFAULT, 1.0f, 256.0f },
 };
 
 /* "ui_text_<style>_<field>": its style and field. */
@@ -2911,7 +3660,7 @@ int pc_ui_text_style_index(const char* name)
 /* The tunables (word_space, edge_margin, popup_scale, descender_lift) a plugin's typography overrides
  * too, through a style (the digits' descender lift is rood.classic's): the style that holds each (-1:
  * none) and the settings' value under it. */
-static int tunable_holder[TUNABLES] = { -1, -1, -1, -1, -1, -1, -1 };
+static int tunable_holder[TUNABLES] = { [0 ... TUNABLES - 1] = -1 };
 static float tunable_base[TUNABLES];
 #define TUNABLE_OVERRIDDEN (1u << 31) /* pc_ui_text_overridden's bit for them */
 
@@ -3164,6 +3913,10 @@ int pc_ui_text_json(char* out, int size)
         used += status_json(out + used, size - used);
     if (used < size)
         used += snprintf(out + used, (size_t)(size - used), ",\"word_glyphs\":%ld,\"item_words\":%ld", word_glyphs_drawn, item_words_found);
+    if (used < size - 1) {
+        out[used++] = ',';
+        used += label_lines_json(out + used, size - used);
+    }
     if (used < size)
         used += snprintf(out + used, (size_t)(size - used), ",\"labels_drawn\":[");
     for (int i = 0, first = 1; i < LABEL_COUNT && used < size; i++)
@@ -3173,8 +3926,8 @@ int pc_ui_text_json(char* out, int size)
         }
     if (used < size) /* (signs: ASCII, none a quote or backslash) */
         used += snprintf(out + used, (size_t)(size - used),
-            "],\"signs_drawn\":\"%s\",\"popups_drawn\":\"%s\",\"popup_glyphs\":%ld,\"scale\":%g,\"popups\":[",
-            signs_drawn, popups_drawn, popup_glyphs, (double)pc_ui_text_scale());
+            "],\"signs_drawn\":\"%s\",\"popups_drawn\":\"%s\",\"popup_glyphs\":%ld,\"scale\":%g,\"effective\":%g,\"popups\":[",
+            signs_drawn, popups_drawn, popup_glyphs, (double)pc_ui_text_scale_stored(), (double)pc_ui_text_scale());
     for (int i = 0; i < popup_digit_count && used < size; i++)
         used += snprintf(out + used, (size_t)(size - used), "%s[\"%c\",%d,%d]", i ? "," : "", popup_digits[i].digit,
             popup_digits[i].x, popup_digits[i].y);
@@ -3231,10 +3984,10 @@ static unsigned picture_utf8(const char** c)
 /* The line set in the font: glyphs, pens, the scale that makes the words as wide as the box (times the size), the baseline, the image's box. */
 static int picture_layout(picture_job* j)
 {
-    if (j->generation == pc_ui_text_generation)
+    if (j->generation == PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation))
         return j->ok;
-    j->generation = pc_ui_text_generation, j->ok = 0, j->count = 0;
-    const pc_ui_text_style* st = &pc_ui_text_styles[PC_UI_TEXT_PICTURES];
+    j->generation = PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation), j->ok = 0, j->count = 0;
+    const pc_ui_text_style* st = &PC_UI_DRAW_SETTING(styles, pc_ui_text_styles)[PC_UI_TEXT_PICTURES];
     const pc_ui_picture_line* l = &j->line;
     const char* path = l->font[0] ? l->font : st->font;
     font_file* f = font_for(path);
@@ -3337,7 +4090,7 @@ static unsigned picture_average(const pc_ui_picture_line* l)
 static unsigned picture_hash(const picture_job* j)
 {
     const unsigned char* b = (const unsigned char*)&j->line;
-    unsigned long long h = 1469598103934665603ull ^ pc_ui_text_generation;
+    unsigned long long h = 1469598103934665603ull ^ PC_UI_DRAW_SETTING(text_generation, pc_ui_text_generation);
     for (size_t i = 0; i < sizeof j->line; i++)
         h = (h ^ b[i]) * 1099511628211ull;
     return (unsigned)(h ^ h >> 32);
@@ -3518,7 +4271,7 @@ void pc_ui_text_picture_add(const void* command, const pc_ui_picture_line* line,
 
 int pc_ui_text_picture_quad(const void* command, int u, int v, int w, int h, unsigned clut, pc_ui_picture_quad* q)
 {
-    if (pc_ui_text != PC_UI_TEXT_FONT || !command || u != PC_PICTURE_U || v != PC_PICTURE_V || w != 1 || h != 1 || clut != PC_PICTURE_CLUT)
+    if (PC_UI_DRAW_SETTING(text, pc_ui_text) != PC_UI_TEXT_FONT || !command || u != PC_PICTURE_U || v != PC_PICTURE_V || w != 1 || h != 1 || clut != PC_PICTURE_CLUT)
         return 0;
     unsigned now = pc_vsync_count ? pc_vsync_count() : 0;
     int found = 0;

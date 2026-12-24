@@ -31,7 +31,7 @@ layout(std140, binding = 0) uniform Draw {
     // space with the rows' scales divided out (xyz), radius (w; 0: off)
     vec4 cut_focus;
     vec4 cut_scale; // 240: 1 / the view rows' scales (xyz); share of a cut surface's pixels kept (w; 1 none cut)
-    vec4 instance_cut; // 256: render_instance.cut: share of the instance's pixels left out (x), ghost edges (y)
+    vec4 instance_cut; // 256: render_instance.cut: share of the instance's pixels left out (x; see-through walls: the region's strength, y the whole piece's opacity at full strength)
     vec2 room_slack; // 272: surface_test 4: relative, absolute (GTE units)
     int room_order; // 280: a room list's ordered pass: depth is the PS1 draw order key
     int layer_slack; // 284: objects, other room blocks: tested room_slack nearer (1), and written so into the surfaces (2)
@@ -51,6 +51,38 @@ layout(std140, binding = 0) uniform Draw {
     // it (GTE units, x) a polygon the PS1 painted after that surface still
     // wins (render.h pc_native_actor_window; 0: off, depth decides)
     vec4 actor_window;
+    vec4 cam_rows[3]; // 528: the camera: each row's rotation (xyz) and translation (w); the vertex stage views world positions through it
+    int vertex_snap; // 576: 1 the PS1's whole-unit view positions, 0 smooth (render.h pc_vertex_snap)
+    // 592: material detail (material_detail.h pc_material_detail_uniforms): x 1 the detail planes are read, y, z fade start and end
+    // (tile texels per pixel), then the distance envelope in view units (near, far; far 0 none)
+    vec4 detail;
+    vec4 detail_distance; // 608
+    vec4 gain; // 624: render_gain: the vertex colours' gain (1: none)
+    int composite_mode;
+    float add_gain;
+    float half_alpha, sub_strength;
+    vec4 occl_style; // 656: occlusion's look (x: 0 dither, 1 soft), the dither's cell in pixels (y), density (z), animated offset (w)
+    // 672: the soft look's passes (vk_render.inc vk_draw_soft): x 0 none, 1 the depth of the list's blended fragments, 2 their
+    // blend; y the subjects drawn so far in this picture (bits); z the room's own depth (room_only) is bound
+    ivec4 occl_soft;
+    // 688: see-through cut walls (render.c walls_params, vk_render.inc vk_draw_region): x the pass (0 not such a list,
+    // 1 its solid part, 2 the region's nearest depth, 3 the region's blend or dither), y the look (0 soft, 1 dither),
+    // z the subjects, w the instance's faces (1 both, 2 back faces only)
+    ivec4 see;
+    vec4 see_params; // 704: the wall's opacity in the region's middle, the edge's share of the radius, the dither's cell, its pattern
+    vec4 see_a[4]; // 720: each subject's feet in view space (rows' scales divided out, as v_view), w the region's radius at it
+    vec4 see_b[4]; // 784: its head, w its body's depth margin
+    // 848: seeing Ashley through walls (render.c hole_params, vk_render.inc vk_draw_region): x the pass (0 none, 1 the
+    // room list: its cut left out, 2 the region list's nearest depth, 3 its blend, 4 its fragments with the void behind them, whole), y the look (0 soft, 1 dither), z the
+    // world units his chest must stand behind a surface's plane for it to be cut
+    ivec4 hole;
+    vec4 hole_axis; // 864: his chest in view space (rows' scales divided out, as v_view; the eye at the origin), w the tube's radius
+    vec4 hole_up; // 880: the world's up in the same view space (xyz), w the floor: nothing lower above his feet is cut
+    vec4 hole_params; // 896: the surface's opacity in the middle, the edge's share of the radius, the cut's end in front of his chest, strength
+    vec4 hole_look; // 912: the dither's cell (pixels), its pattern (0 Bayer, 1 noise), his chest's height above his feet, the taper
+    // 928: a character's rim light (actor_rim.h): x its slot's tag (1..8, / 255) for the albedo target's alpha (the
+    // present pass draws the rim from it: scaled.frag actor_rim), 0 none
+    vec4 rim;
 } u;
 // Animated materials (render_list_uv_effects), entry 0 none: the UV offset
 // the game's effect writes this frame (offset.xy), its window (base u, v,

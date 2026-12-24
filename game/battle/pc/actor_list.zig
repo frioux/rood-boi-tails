@@ -46,6 +46,10 @@ fn halves(low: anytype, high: anytype) c_uint {
     return @as(c_uint, @as(L, @bitCast(low))) | (@as(c_uint, @as(H, @bitCast(high))) << 16);
 }
 
+/// One actor's snapshot: its id and its stat words, the hit and magic points (current in the low half, maximum in the high), the status
+/// word, and the weapon's and shield's durability points.
+const StatSnapshot = extern struct { id: c_int, hp: c_uint, mp: c_uint, statuses: c_uint, weaponDp: c_uint, shieldDp: c_uint };
+
 /// orig: vs_battle_aiCaptureActorConditionTable (pc/src/battle_helpers.c)
 /// Snapshots each listed actor's id and stat words (0x18, 0x1C, 0x948 of its
 /// stats at +0x3C, then 0x150, 0x2B4) into the 0x18-byte record at
@@ -57,20 +61,21 @@ pub fn snapshotActorStats(snapshots: [*]u8) callconv(.c) void {
     while (node) |n| : (node = next(n)) {
         const id = n.id;
         const stats = n.stats.?;
-        const record = psx.byteAt(u8, snapshots, @as(isize, id *% 0x18));
-        psx.byteAt(c_int, record, 0).* = id;
-        psx.byteAt(c_uint, record, 4).* = halves(stats.currentHP, stats.maxHP);
-        psx.byteAt(c_uint, record, 8).* = halves(stats.currentMP, stats.maxMP);
-        psx.byteAt(c_uint, record, 12).* = @bitCast(stats.statuses);
-        psx.byteAt(c_uint, record, 16).* = halves(stats.weapon.currentDp, stats.weapon.maxDp);
-        psx.byteAt(c_uint, record, 20).* = halves(stats.shield.currentDp, stats.shield.maxDp);
+        const records: [*]align(1) StatSnapshot = @ptrCast(snapshots);
+        const record = &records[@as(usize, @bitCast(@as(isize, id)))];
+        record.id = id;
+        record.hp = halves(stats.currentHP, stats.maxHP);
+        record.mp = halves(stats.currentMP, stats.maxMP);
+        record.statuses = @bitCast(stats.statuses);
+        record.weaponDp = halves(stats.weapon.currentDp, stats.weapon.maxDp);
+        record.shieldDp = halves(stats.shield.currentDp, stats.shield.maxDp);
     }
 }
 
 /// orig: vs_battle_aiInitializeActorAiRelations (pc/src/battle_helpers.c)
 /// Propagates reciprocal actor relations through the actor list: for every
 /// listed actor `id` the state's relation to it (bits 6-7 of the word at
-/// 0x1A4 + id * 4) is set from the table D_80069C0C, or to 2 for the state's
+/// 0x1A4 + id * 4) is set from the table vs_battle_aiInitialRelationCategories, or to 2 for the state's
 /// own id, and the peer is visited in turn while its reciprocal relation (read
 /// before the write) is unset.
 pub fn propagateRelations(state: *ai.vs_battle_aiState) callconv(.c) void {
@@ -82,16 +87,16 @@ pub fn propagateRelations(state: *ai.vs_battle_aiState) callconv(.c) void {
         var relation: c_uint = 2;
         if (self != @as(c_uint, @bitCast(id))) {
             const column: c_int = @intFromBool(!((id < 1) or (peer.f2C >= 3)));
-            relation = v.g.D_80069C0C()[@intCast(@as(c_int, state.f2C) * 2 + column)];
+            relation = v.g.vs_battle_aiInitialRelationCategories()[@intCast(@as(c_int, state.f2C) * 2 + column)];
         }
-        const outgoing = psx.fieldAt(c_uint, &state.tbl.t.targets.bits32, @as(isize, id *% 4));
-        const reciprocal = psx.fieldAt(c_uint, &peer.tbl.t.targets.bits32, @as(isize, @intCast(self * 4))).*;
+        const outgoing = &state.tbl.t.targets.bits32[@intCast(id)];
+        const reciprocal = peer.tbl.t.targets.bits32[self];
         outgoing.* = (outgoing.* & ~@as(c_uint, 0xc0)) | (relation << 6);
         if (reciprocal & 0xc0 == 0) c.vs_battle_aiInitializeActorAiRelations(peer);
     }
 }
 
-/// orig: func_800E72D0 (pc/src/battle_helpers.c)
+/// orig: vs_battle_aiApplySavedActorAiRelations (pc/src/battle_helpers.c)
 /// Applies each listed actor's packed options (signed halfword at 0x42 of its
 /// AI entity) to its relation word at 0x1A4, unless the options are negative;
 /// option bit 0 also calls vs_battle_aiTryBeginAshleyAlliance.

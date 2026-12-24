@@ -1,3 +1,4 @@
+#include "pc/src/item_catalog.h"
 #include "pc/src/game/BATTLE/BATTLE.PRG/573B8.h"
 #include "pc/src/game/MENU/MAINMENU.PRG/C48.h"
 #include "pc/src/game/MENU/MAINMENU.PRG/2D10.h"
@@ -5,8 +6,19 @@
 #include "build/assets/MENU/ITEMHELP.BIN.h"
 #include "gpu.h"
 #include "vs_string.h"
+#ifdef ROOD_PC
+#include "pc/src/ui/vs_encode.h"
+#include "pc/src/ui/name_sort.h"
+#include <string.h>
+#endif
 #include <libetc.h>
 #include <limits.h>
+#ifdef ROOD_PC
+/* By name (pc/src/ui/name_sort.h, items_bridge.c): the sort list's extra row, and its sort */
+extern void pc_sort_name_text(char** label, char** help);
+extern void pc_sort_stat_text(int stat, char** label);
+extern void pc_bag_sort_by_name(int category);
+#endif
 
 static int _itemPaging(int items, int page);
 static void _startMenuTransition(int id);
@@ -353,7 +365,7 @@ static int _gripStatusView(int itemInfo)
         /* PC_CLASSIC (classic_hook.h): the gem icon and the slot count, from the count. */
         {
             pc_classic_gem_slots pcGems = { gemSlotCountBuf[6] - '0' };
-            PC_CLASSIC(PC_CLASSIC_SITE_GEM_SLOTS, &pcGems, 0, 0, {
+            PC_CLASSIC_LAYER(PC_CLASSIC_SITE_GEM_SLOTS, &pcGems, 0, 0, PC_LAYER_MENU_RIGHT, {
 #endif
         vs_mainMenu_renderMenuRowIcon(mainMenuIconGem | (1 << 8), 256, 32);
         vs_battle_renderTextRaw(gemSlotCountBuf, vs_getXY(280, 36), NULL);
@@ -1085,6 +1097,25 @@ static void _sortEquipment(int itemCategory, int stat)
     }
 }
 
+/* The criteria of each category's sort list (ITEMHELP's sort stats), by item category. */
+static u_char weaponSortStats[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 22, 23 };
+static u_char bladeSortStats[] = { 0, 8, 9, 10, 24, 25, 26 };
+static u_char gripSortStats[] = { 1, 4, 5, 6, 7, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38, 39 };
+static u_char shieldSortStats[] = { 0, 1, 4, 5, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30,
+    31, 32, 33, 34, 35, 36, 37, 38, 39 };
+static u_char equipmentSortStats[] = { 8, 9, 10, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+    36, 37, 38, 39 };
+static u_char miscSortStats[] = { 0, 56 };
+
+static u_char sortStatSizes[] = { sizeof weaponSortStats, sizeof weaponSortStats,
+    sizeof bladeSortStats, sizeof gripSortStats, sizeof shieldSortStats,
+    sizeof equipmentSortStats, sizeof miscSortStats };
+
+static u_char* sortStats[] = { weaponSortStats, weaponSortStats, bladeSortStats,
+    gripSortStats, shieldSortStats, equipmentSortStats, miscSortStats };
+
 /**
  * Dispatches category-based sort.
  *
@@ -1094,29 +1125,17 @@ static int _sortItems(int initItemCategory)
 {
     enum state { init, sort };
 
-    static u_char weaponSortStats[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
-        15, 16, 17, 18, 19, 20, 21, 22, 23 };
-    static u_char bladeSortStats[] = { 0, 8, 9, 10, 24, 25, 26 };
-    static u_char gripSortStats[] = { 1, 4, 5, 6, 7, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30,
-        31, 32, 33, 34, 35, 36, 37, 38, 39 };
-    static u_char shieldSortStats[] = { 0, 1, 4, 5, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30,
-        31, 32, 33, 34, 35, 36, 37, 38, 39 };
-    static u_char equipmentSortStats[] = { 8, 9, 10, 27, 28, 29, 30, 31, 32, 33, 34, 35,
-        36, 37, 38, 39 };
-    static u_char miscSortStats[] = { 0, 56 };
-
-    static u_char sortStatSizes[] = { sizeof weaponSortStats, sizeof weaponSortStats,
-        sizeof bladeSortStats, sizeof gripSortStats, sizeof shieldSortStats,
-        sizeof equipmentSortStats, sizeof miscSortStats };
-
-    static u_char* sortStats[] = { weaponSortStats, weaponSortStats, bladeSortStats,
-        gripSortStats, shieldSortStats, equipmentSortStats, miscSortStats };
-
     static u_char state;
     static u_char itemCategory;
 
+#ifdef ROOD_PC
+    /* One row more than the original's lists: By name (name_sort.h), PC-authored. */
+    char* menuText[2 * 32];
+    int rowTypes[32];
+#else
     char* menuText[48];
     int rowTypes[24];
+#endif
     int i;
 
     if (initItemCategory != 0) {
@@ -1132,13 +1151,18 @@ static int _sortItems(int initItemCategory)
             u_char* categoryStats = sortStats[itemCategory];
 
             for (i = 0; i < sortStatSizes[itemCategory]; ++i) {
-                menuText[i * 2] = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                        [categoryStats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRange - 4]];
-                menuText[i * 2 + 1] = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                        [categoryStats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRangeDesc - 4]];
+                menuText[i * 2] = pc_item_help_text(categoryStats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRange - 4);
+                menuText[i * 2 + 1] = pc_item_help_text(categoryStats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRangeDesc - 4);
                 rowTypes[i] = 0;
+#ifdef ROOD_PC
+                pc_sort_stat_text(categoryStats[i], &menuText[i * 2]);
+#endif
             }
 
+#ifdef ROOD_PC
+            pc_sort_name_text(&menuText[i * 2], &menuText[i * 2 + 1]);
+            rowTypes[i++] = 0;
+#endif
             vs_mainMenu_addMenuActions(
                 i, itemCategory + actionMenuSort, menuText, rowTypes);
 
@@ -1155,6 +1179,12 @@ static int _sortItems(int initItemCategory)
             if (i >= 0) {
                 vs_battle_playMenuSelectSfx();
 
+#ifdef ROOD_PC
+                if (i == sortStatSizes[itemCategory]) {
+                    pc_bag_sort_by_name(itemCategory);
+                    return i + 1;
+                }
+#endif
                 switch (itemCategory) {
                 case itemCategoryWeapon:
                     _sortWeapons(weaponSortStats[i]);
@@ -1185,6 +1215,129 @@ static int _sortItems(int initItemCategory)
     return 0;
 }
 
+#if defined(ROOD_PC) && defined(_ITEMMENU)
+/* The workshop screen's sort list (rood.game.workshop_screen.sort_*, pc/docs/Extensions.md): the sort list of the bag's blades,
+ * shields and armour as _sortItems sets it up (the same criteria, labels and descriptions, the same action list rows and
+ * input), one row more than the bag's: the screen's own key (its label and description from the plugin). The values to sort
+ * by are the sort's own (_getEquipmentStatValue, _getShieldStatValue), of a record given by its bytes. Kinds: 0 blade, 1 shield,
+ * 2 armour. */
+#define PC_CRAFT_SORT_OWN 1000
+#define PC_CRAFT_SORT_PENDING (-2)
+static int craftSortKind = -1;
+
+static int _craftSortCategory(int kind)
+{
+    static const int category[3] = { itemCategoryBlade, itemCategoryShield, itemCategoryArmor };
+    return category[kind];
+}
+
+int pc_craft_sort_open(int kind, const char* ownLabel, const char* ownHelp)
+{
+    static unsigned char label[32], help[100];
+    char* menuText[2 * 32];
+    int rowTypes[32];
+    int category, i;
+    u_char* stats;
+
+    if (kind < 0 || kind > 2 || craftSortKind >= 0)
+        return 0;
+    category = _craftSortCategory(kind);
+    stats = sortStats[category];
+    for (i = 0; i < sortStatSizes[category]; ++i) {
+        menuText[i * 2] = pc_item_help_text(stats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRange - 4);
+        menuText[i * 2 + 1] = pc_item_help_text(stats[i] * 2 + VS_ITEMHELP_BIN_INDEX_sortRangeDesc - 4);
+        rowTypes[i] = 0;
+        pc_sort_stat_text(stats[i], &menuText[i * 2]);
+    }
+    pc_sort_name_text(&menuText[i * 2], &menuText[i * 2 + 1]);
+    rowTypes[i++] = 0;
+    vs_encode(ownLabel, label, 26, NULL);
+    vs_encode(ownHelp, help, 92, NULL);
+    menuText[i * 2] = (char*)label;
+    menuText[i * 2 + 1] = (char*)help;
+    rowTypes[i++] = 0;
+    vs_mainMenu_addMenuActions(i, category + actionMenuSort, menuText, rowTypes);
+    craftSortKind = kind;
+    return 1;
+}
+
+/* The game's criteria for kind 0 blade / 1 shield / 2 armour: the stats pc_craft_sort_open lists, in its order (By name and the screen's
+ * own row follow them, and are not counted). Returns how many; at most `cap` are written to stats. */
+int pc_craft_sort_criteria(int kind, int* stats, int cap)
+{
+    int category, i;
+
+    if (kind < 0 || kind > 2)
+        return 0;
+    category = _craftSortCategory(kind);
+    for (i = 0; i < sortStatSizes[category] && i < cap; ++i)
+        stats[i] = sortStats[category][i];
+    return sortStatSizes[category];
+}
+
+/* The list is dropped without a choice (the screen ended with it open: a faulting plugin, a reload, a reset); its rows are the caller's to clear. */
+void pc_craft_sort_cancel(void) { craftSortKind = -1; }
+
+/* One frame of the open list: PC_CRAFT_SORT_PENDING while it is open, -1 when it was left, else the criterion chosen (an
+ * ITEMHELP sort stat, PC_SORT_NAME, or PC_CRAFT_SORT_OWN: the screen's own row). */
+int pc_craft_sort_frame(void)
+{
+    int category, row;
+
+    if (craftSortKind < 0)
+        return -1;
+    vs_mainMenu_renderItemActionMenu();
+    row = vs_mainMenu_actionInputProcessed();
+    if (row + 1 == 0)
+        return PC_CRAFT_SORT_PENDING;
+    category = _craftSortCategory(craftSortKind);
+    craftSortKind = -1;
+    if (row < 0) {
+        vs_battle_playMenuLeaveSfx();
+        return -1;
+    }
+    vs_battle_playMenuSelectSfx();
+    if (row < sortStatSizes[category])
+        return sortStats[category][row];
+    return row == sortStatSizes[category] ? PC_SORT_NAME : PC_CRAFT_SORT_OWN;
+}
+
+/* The value a sort stat orders a record by (the game sorts highest first); 0 when the bytes are not a record of that kind. */
+int pc_craft_sort_value(int kind, int stat, const void* record, unsigned size)
+{
+    if (kind == 1) {
+        vs_main_inventoryShield shield;
+        vs_battle_uiShield ui;
+        memset(&shield, 0, sizeof shield);
+        if (size < sizeof shield.base)
+            return 0;
+        if (size < sizeof shield)
+            memcpy(&shield.base, record, sizeof shield.base);
+        else
+            memcpy(&shield, record, sizeof shield);
+        vs_battle_applyShield(&ui, &shield);
+        return _getShieldStatValue(stat, &ui);
+    } else if (kind == 0) {
+        vs_main_inventoryBlade blade;
+        vs_battle_uiEquipment ui;
+        if (size < sizeof blade)
+            return 0;
+        memcpy(&blade, record, sizeof blade);
+        vs_battle_copyInventoryBladeStats(&ui, &blade);
+        return _getEquipmentStatValue(stat, &ui);
+    } else if (kind == 2) {
+        vs_main_inventoryArmor armor;
+        vs_battle_uiEquipment ui;
+        if (size < sizeof armor)
+            return 0;
+        memcpy(&armor, record, sizeof armor);
+        vs_battle_copyInventoryArmorStats(&ui, &armor);
+        return _getEquipmentStatValue(stat, &ui);
+    }
+    return 0;
+}
+#endif
+
 #ifdef ROOD_PC
 /* PC_CLASSIC (classic_hook.h) around the amount's digits below, from the count: the site
  * called by hand through these one-line macros (the function is a vsstring region, which
@@ -1192,11 +1345,11 @@ static int _sortItems(int initItemCategory)
  * leaves a line marker whose file name it would rewrite). Nothing in the PS1 build. */
 #define PC_DISCARD_COUNT_BEGIN(count)                                                            \
     pc_classic_discard_count pcDiscard = { (count), 66, 130 };                                   \
-    void* pcDiscardFirst = vs_scratch.unk0;
+    void* pcDiscardFirst = vs_scratch_menu()->primitiveCursor;
 #define PC_DISCARD_COUNT_END()                                                                   \
     if (pc_classic_site)                                                                         \
         pc_classic_site(PC_CLASSIC_SITE_DISCARD_COUNT, &pcDiscard, 0, 0, pcDiscardFirst,         \
-            vs_scratch.unk0);
+            vs_scratch_menu()->primitiveCursor);
 #else
 #define PC_DISCARD_COUNT_BEGIN(count)
 #define PC_DISCARD_COUNT_END()
@@ -1257,8 +1410,7 @@ static int _discardMenu(int params)
 
         vs_battle_initInformationTextBox(1);
         vs_mainmenu_setInformationMessage(
-            (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                    [discardType + VS_ITEMHELP_BIN_INDEX_discardConfirm]]);
+            pc_item_help_text(discardType + VS_ITEMHELP_BIN_INDEX_discardConfirm));
 
         state = init;
 
@@ -1267,7 +1419,7 @@ static int _discardMenu(int params)
 
     switch (state) {
     case init:
-        if (vs_battle_textBoxes[7].flags.done) {
+        if (vs_battle_textBoxes[7].flags.frame.done) {
             if (vs_mainmenu_ready() != 0) {
                 state = ((discardType & 1) + discardOneInit);
             }
@@ -1277,10 +1429,8 @@ static int _discardMenu(int params)
     case discardOneInit:
         for (i = 0; i < 2; ++i) {
 
-            menuText[i * 2] = (char*)&vs_mainMenu_itemHelp
-                [vs_mainMenu_itemHelp[i + VS_ITEMHELP_BIN_INDEX_confirmYes]];
-            menuText[i * 2 + 1] = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                    [discardType + VS_ITEMHELP_BIN_INDEX_discardConfirm]];
+            menuText[i * 2] = pc_item_help_text(i + VS_ITEMHELP_BIN_INDEX_confirmYes);
+            menuText[i * 2 + 1] = pc_item_help_text(discardType + VS_ITEMHELP_BIN_INDEX_discardConfirm);
             rowTypes[i] = 0;
         }
 
@@ -1441,12 +1591,12 @@ static int _discardMenu(int params)
         PC_DISCARD_COUNT_BEGIN(discardCount)
         i = vs_battle_toBCD(discardCount);
         vs_battle_printVariableWidthFontChar(
-            i & 0xF, 66, 130, vs_scratch.unk8 - 12);
+            i & 0xF, 66, 130, vs_scratch_menu()->overlayOrderingTable - 12);
         i = vs_battle_toBCD(i >> 4);
         vs_battle_printVariableWidthFontChar(
-            i & 0xF, 60, 130, vs_scratch.unk8 - 12);
+            i & 0xF, 60, 130, vs_scratch_menu()->overlayOrderingTable - 12);
         vs_battle_printVariableWidthFontChar(
-            i >> 4, 54, 130, vs_scratch.unk8 - 12);
+            i >> 4, 54, 130, vs_scratch_menu()->overlayOrderingTable - 12);
         PC_DISCARD_COUNT_END()
 
         cursorBrightness = vs_mainMenu_renderCursor(
@@ -1461,10 +1611,9 @@ static int _discardMenu(int params)
             int rowTypes[2];
 
             for (i = 0; i < 2; ++i) {
-                menuText[i * 2] = (char*)&vs_mainMenu_itemHelp
-                    [vs_mainMenu_itemHelp[i + VS_ITEMHELP_BIN_INDEX_confirmYes]];
+                menuText[i * 2] = pc_item_help_text(i + VS_ITEMHELP_BIN_INDEX_confirmYes);
                 menuText[i * 2 + 1] =
-                    (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_discardConfirm];
+                    pc_item_help_text(VS_ITEMHELP_BIN_INDEX_discardConfirm);
                 rowTypes[i] = 0;
             }
 

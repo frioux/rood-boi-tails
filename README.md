@@ -5,11 +5,13 @@ built from Linux or WSL). It is built on
 the [rood-reverse](https://github.com/ser-pounce/rood-reverse) decompilation:
 the game's original logic is the decompiled C, compiled for x86-64 and run
 directly (there is no emulator and no MIPS interpreter), with a host layer that
-stands in for the PlayStation's GPU, GTE, SPU, CD drive, memory cards and pad.
-On top of that sits a modern renderer: the world is drawn from native meshes on
-Vulkan (or OpenGL), lit with hardware ray-traced shadows, path-traced or
-probe-based global illumination denoised with NVIDIA NRD, and volumetric haze,
-while the PS1 look (nearest-filtered textures, original geometry and 2D) is kept.
+stands in for the PlayStation's GPU, GTE, SPU and pad. The game reads its files
+by name from your own disc image, and saves are plain JSON files, so there is no
+emulated CD drive or memory card. On top of that sits a modern renderer: the
+world is drawn from native meshes on Vulkan, lit with hardware ray-traced
+shadows, path-traced or probe-based global illumination denoised with NVIDIA
+NRD, and volumetric haze, while the PS1 look (nearest-filtered textures,
+original geometry and 2D) is kept.
 A live, Unreal-style editor lets you fly a free camera and place and tune lights
 while the game runs.
 
@@ -18,7 +20,7 @@ endorsed by or sponsored by Square Enix or Sony Interactive Entertainment. It
 ships no game data (no disc image, game executables, models, textures, audio
 or movies); you must own *Vagrant Story* and supply your own disc image. (The
 menu string tables under `assets/` come from the upstream rood-reverse
-decompilation, which needs them to rebuild the original files.) *Vagrant
+decompilation.) *Vagrant
 Story*, PlayStation and all other trademarks belong to their respective owners.
 
 ## Contents
@@ -45,15 +47,20 @@ with design notes in [`pc/docs/`](pc/docs).
 
 ## Features
 
-- **The original game code, natively.** Main executable, title, battle/field
-  engine, menus and effects are the decompiled C (plus translations of the
-  remaining hand-written assembly) built for the host. The PS1 build of the
-  same sources still matches the original binaries byte for byte.
-- **Renderers.** Vulkan 1.3 with ray queries (64-bit build) or OpenGL 4.6/3.3.
+- **The original game code, natively.** Main executable, title, menus and
+  effects are the decompiled C (plus translations of the remaining
+  hand-written assembly) built for the host; the battle engine is Zig (see
+  below).
+- **Renderers.** Vulkan 1.3 with ray queries is the supported renderer. An
+  OpenGL renderer and a 32-bit build still exist but are retired: not tested,
+  no new features, left for contributors to maintain.
   Rooms, characters, weapons, drop shadows and particles are drawn from
   native meshes with real depth, at up to 8x internal resolution, with
-  perspective-correct texturing, FXAA, and frame interpolation for smooth
-  motion above the game's 30/15 fps.
+  perspective-correct texturing, a choice of anti-aliasing (FXAA, SMAA, MSAA,
+  supersampling with a choice of downsample filter), and frame interpolation
+  for smooth motion above the game's 30/15 fps. Screen fades and a growing
+  part of the classic UI are drawn at the display's rate rather than the
+  game's; some menu windows and icons still step at the game's rate.
 - **Lighting.** Ray-traced soft shadows, per-pixel path-traced indirect light
   (Ultra, denoised with NVIDIA NRD), DDGI probe GI (Medium/High), shadow maps
   where there is no ray tracing, ambient occlusion and volumetric haze. Quality
@@ -61,7 +68,8 @@ with design notes in [`pc/docs/`](pc/docs).
   automatically on first run.
 - **PS1 look preserved.** Nearest-filtered textures, the original 2D, menus,
   fonts and 4:3 framing by default; post effects (depth of field, tilt-shift,
-  fog) and 16:9 are opt-in.
+  fog), other aspect ratios and modern typography (`ui_text font`) are opt-in.
+  Classic menus hold the screen edges at any aspect ratio.
 - **Live editor** (Escape): free camera, an Outliner of the room's lights and
   glows, light actors from JSON prefabs (candles, torches, lanterns...),
   one-click lighting of the room's fixtures, Houdini-style point/edge/surface
@@ -74,9 +82,8 @@ with design notes in [`pc/docs/`](pc/docs).
   (hashes and numbers, no game data), and a generator lights every instance
   from it; tuning a type updates all of its instances.
 - **Optional weapon slots.** A quick weapon and shield swap on L2 + R2,
-  ported from eremtsov's QoL mod; off by default, memory cards stay
-  compatible with the mod and the unmodded game.
-- **Second player (tails mode).** A second gamepad drops in a tinted clone of
+  ported from eremtsov's QoL mod; off by default.
+- **Second player (tails mode).** A second gamepad pressed while the first is in use drops in a tinted clone of
   Ashley as a helper: it follows player 1's camera, jumps (Square), has a
   real-time light attack (with the weapon's hit sound and a hit spark)
   and a charged heavy one (hold Triangle), plays on while player 1's
@@ -89,44 +96,59 @@ with design notes in [`pc/docs/`](pc/docs).
 - **Room texture animations** (scrolling sigils and the like) run as GPU
   material effects driven by the game's own animation state.
 - **Audio and video.** The original sound driver on a software SPU (music,
-  effects, reverb), the intro movie (MDEC video and XA audio), memory cards
-  as standard `.mcd` images that emulators also read.
+  effects, reverb); the intro movie (PS1 STR video and XA audio) is decoded by
+  the host.
+- **Saves.** JSON files with a picture of the room (`pc/save/saves/`). Saves
+  on an existing memory card image (`pc/save/card1.mcd`) are imported once
+  and the card file is left as it was; a slot's saves can be exported to a
+  card image (File > Memory cards).
 - **Input.** Keyboard and SDL 3 gamepads (Xbox, PlayStation, Switch and
-  others), hot-plugged.
+  others), hot-plugged. The left stick walks and runs Ashley at any angle and
+  speed, and the right stick drives the camera; rumble is supported.
 - **Options in the game's own menu.** Gameplay, Display, Graphics, Audio,
-  Interface and Controls pages sit below the original rows of the Option
-  screen, drawn in the game's style: window mode, display, fullscreen mode
-  (asks "Keep these settings?"), vsync, frame rate cap, render quality,
-  key and pad bindings. Plugins can add pages of their own.
+  Interface, Controls (with Bindings) and Plugins pages sit below the
+  original rows of the Option screen, drawn in the game's style: view aspect,
+  window mode, display, fullscreen mode (asks "Keep these settings?"), vsync,
+  presentation rate, lighting and anti-aliasing, key and pad bindings.
+  Plugins can add pages of their own.
 - **Lua plugins.** Look, feel and quality-of-life changes live in Lua with hot
-  reload (`pc/docs/Extensions.md`). Shipped: `rood.options` (the Option pages),
-  `rood.hud` (the HUD with the modern menus) and `rood.classic` (the classic
-  HUD: timing words, chain count, HP/MP/RISK gauges, each checked packet for
-  packet against the game's own drawing, which stays the fallback).
+  reload (`pc/docs/Extensions.md`). Core plugins: `rood.options` (the Option
+  pages), `rood.hud` (the battle's words and numbers and the Travel prompt)
+  and `rood.classic` (the classic HUD: timing words, chain count, HP/MP/RISK
+  gauges, drawn from the game's own pieces; the game's own drawing stays the
+  fallback). Optional ones, switched on under Options > Plugins:
+  `rood.storage` (send to storage from Items and loot), `rood.crafting`
+  (plan and craft a route of several combines at a workshop) and
+  `rood.fps_camera` (a first-person
+  view from Ashley's eyes, his body visible: its button, System > Bindings >
+  First-person camera, switches it; walking goes where you look; attacks
+  stay at his eyes; menus and photo mode get their usual camera). `rood.photo` is
+  a photo mode (F12): pause, free camera, effects and PNG photos.
 - **Save state slots** (optional, off by default): System > Gameplay > Save
   states, then F5 saves, F9 loads, F6/F7 pick the slot (bindable).
 - **Cutscene player** (developer tool, Window > Cutscene): reach a cutscene
-  (New Game's opening, 39 room events by warp, the ending), pause, step, go
-  back to any earlier frame and replay it exactly, slow motion, clean PNG
-  captures and repro files; the optional instant replay keeps the last 30 s
-  and F8 freezes it (`pc/docs/Cutscene_Player.md`).
+  (New Game's opening, room events by warp, the ending), pause, step, go
+  back to an earlier frame and replay it, slow motion, clean PNG captures
+  and repro files; an optional instant replay can be frozen with F8
+  (`pc/docs/Cutscene_Player.md`).
 - **Developer tooling.** A JSON-RPC control socket and Python client
   (`pc/tools/rood_rpc.py`) for scripted play, screenshots and memory
   inspection; a Lua REPL into the running game (`pc/tools/rood_repl.py`);
   the engine as a library reloaded in place (`pc/run-game.sh --reload`, below);
   save-state resume across rebuilds (`--resume`); headless GPU and CPU-only
   test suites.
-- **Game logic moving to Zig** (in progress). Battle functions are being
-  ported to Zig one at a time (`game/`), each checked against the original C:
-  shadow mode runs both and compares every call, a differential checker
-  compares them on generated inputs with branch coverage, and Zig edits
-  hot-swap into the running game. See `pc/docs/porting/`.
+- **Game logic in Zig** (in progress). The battle engine's functions
+  (about 1,800, under `game/battle/`) are Zig, exported under the original
+  names so the remaining C calls them directly; their C originals are gone.
+  Title, menus, effects and the main executable are still C under `pc/src/game/`.
+  Zig edits hot-swap into the running game (`pc/tools/dev_loop.sh --zig`). See
+  `pc/docs/porting/`.
 
 ## Status
 
 The port is **playable but unfinished**. It boots, plays the intro movie, and
 runs New Game (the opening cutscenes, then control of Ashley) and Continue
-from a memory card; exploration, battles, menus, saving and loading work in
+from a save; exploration, battles, menus, saving and loading work in
 the areas played so far. The automated suites cover the boot, the opening,
 the first rooms, a save room and long unattended soak runs. It has **not**
 been played through to the end. Known gaps:
@@ -139,14 +161,14 @@ been played through to the end. Known gaps:
   `[UNIMPLEMENTED]` message (and a stack trace) rather than misbehaving.
   Rarely reached branches (some spells, effects and enemy AI routines) are
   less tested than the rooms the tests visit.
-- The game sees a digital PS1 pad: a gamepad's left stick works as a
-  D-pad (the right stick drives the camera); there is no analog movement,
-  button pressure or rumble.
-- Widescreen (16:9) is experimental and off by default; some classic menu
-  screens still show artifacts in 16:9 (being fixed). HDR output is not
-  implemented.
-- 32-bit Vulkan drivers have no ray tracing: the Vulkan renderer and the
-  Ultra preset need the 64-bit build.
+- The game still reads a PS1 pad. Walking follows the left stick's angle and
+  travel, but menus and targeting are digital, and there is no button
+  pressure or touchpad/motion input.
+- The picture is 4:3 by default; other aspect ratios (`view_aspect`: 16:9,
+  auto, or any ratio) are opt-in, and classic menus hold their edges at any
+  ratio. HDR output is not implemented.
+- The 32-bit build and the OpenGL renderer are retired (see
+  Features); the Ultra preset needs Vulkan ray queries.
 - Linux, and Windows through a build made on Linux or WSL (see
   [Platform support](#platform-support)).
 
@@ -157,24 +179,22 @@ been played through to the end. Known gaps:
   with the equivalent packages but are untested. Windows 10/11 x64 runs a
   build made on Linux or WSL2 (see [Windows](#windows)); macOS is not
   supported.
-- **GPU and driver** (64-bit build, recommended):
+- **GPU and driver:**
   - **Vulkan 1.3** with dynamic rendering, synchronization2 and geometry
     shaders for the Vulkan renderer. With `VK_KHR_ray_query` (NVIDIA RTX,
     AMD RDNA2 and later, Intel Arc, on current drivers) you get ray-traced
     shadows and the Ultra/High presets; tested on NVIDIA (proprietary driver)
     and Intel integrated graphics (Mesa).
   - Without ray queries Vulkan still runs, with shadow maps and the Low /
-    Medium presets. Without usable Vulkan the game falls back to **OpenGL**:
-    4.3+ (compute shaders) for the OpenGL path tracer and probe GI, down to
-    3.3 core for the basic renderer.
+    Medium presets. Without usable Vulkan the game falls back to the retired
+    **OpenGL** renderer (4.3+ for its path tracer and probe GI, 3.3 core for
+    the basic renderer), which is not tested.
 - **CPU/RAM:** any recent x86-64 CPU; 8 GB RAM is plenty for playing (building
   uses about 1-2 GB per compiler job).
-- **Disk:** about 2.5 GB for a checkout with your disc image, the extracted
-  data and both builds, plus about 2 GB free temporarily during the first
-  64-bit build (the NRD shader compiler is unpacked and then deleted).
-- **Network for the first build:** the decompilation's `make` downloads its
-  toolchain (old GCC builds, mkpsxiso, Python packages for splat; tens of MB).
-  The first 64-bit build downloads NVIDIA NRD with its dependencies, including
+- **Disk:** a few GB for a checkout with your disc image, the extracted
+  data and the build, plus about 2 GB free temporarily during the first
+  build (the NRD shader compiler is unpacked and then deleted).
+- **Network for the first build:** the first build downloads NVIDIA NRD with its dependencies, including
   the DirectX Shader Compiler: about **500 MB**, which is deleted again after
   NRD is built (about 40 MB stays in `pc/build/nrd`). Later builds work offline.
 
@@ -193,20 +213,17 @@ sudo apt install git build-essential ninja-build pkg-config python3 python3-venv
     libdbus-1-dev libudev-dev python3-numpy python3-pil xvfb
 ```
 
-- **CMake 3.30 or newer.** NRD's dependencies require it, and Ubuntu 24.04's
-  `cmake` package is 3.28: install a current CMake, for example
+- **A recent CMake.** The repository's own files need 3.22; NRD's
+  dependencies may ask for 3.30 or newer, and Ubuntu 24.04's `cmake` package is 3.28. If NRD cannot be built (an older
+  CMake, or no network) the build still succeeds without it: it warns once and
+  the Vulkan path tracer uses its own denoiser. A current CMake, for example
   `sudo snap install cmake --classic` (or Kitware's APT repository, or
-  `pipx install cmake`), and make sure `cmake --version` reports it. With an
-  older CMake the build still succeeds, but without NRD (it warns once and the
-  Vulkan path tracer uses its own denoiser).
-- **The decompilation's toolchain**, for step 3 of the build. Either
-  **Docker** (`sudo apt install docker.io`, then add yourself to the `docker`
-  group; the snap package works too), which is what this README was verified
-  with, or install the upstream prerequisites on the host:
-  `sudo apt install binutils-mipsel-linux-gnu clang-format unzip wget`
-  (upstream lists newer minimum versions than Ubuntu 24.04 ships; see
-  [Setup](#setup)). The port's own build also needs `mipsel-linux-gnu-ld`,
-  and runs it from the same Docker image when it is not installed.
+  `pipx install cmake`), avoids that.
+- **Zig 0.17.0**, pinned in `pc/tools/zig_toolchain.py`, for the game code under
+  `game/`. The build does not download it: run
+  `python3 pc/tools/zig_toolchain.py --fetch` once (about 55 MB from
+  ziglang.org, kept outside the repository), or point `ROOD_ZIG` at an
+  existing 0.17.0 install.
 - **A graphics driver.** On NVIDIA, the proprietary driver
   (`nvidia-driver-*`, which includes Vulkan); on AMD and Intel, Mesa
   (`mesa-vulkan-drivers`, above). `vulkaninfo --summary` (from
@@ -214,16 +231,9 @@ sudo apt install git build-essential ninja-build pkg-config python3 python3-venv
 - **Sound** goes through SDL to PipeWire, PulseAudio or ALSA, whichever is
   running (Ubuntu's desktop has PipeWire).
 
-The **32-bit build** (optional, see [Build](#build)) additionally needs
-`gcc-multilib g++-multilib` and, after `sudo dpkg --add-architecture i386 &&
-sudo apt update`, the 32-bit runtime libraries of the backends you use:
-`libx11-6:i386 libxext6:i386 libxi6:i386 libxcursor1:i386 libxfixes3:i386
-libxrandr2:i386 libxss1:i386 libxrender1:i386 libpulse0:i386
-libasound2t64:i386 libudev1:i386 libdbus-1-3:i386 libgl1:i386 libegl1:i386`,
-plus the 32-bit OpenGL driver (`libgl1-mesa-dri:i386`, or your NVIDIA
-driver's `libnvidia-gl-*:i386`). Multiarch packages must match the versions
-of their 64-bit counterparts; check apt's list before confirming anything it
-wants to remove.
+The retired 32-bit build (see [Build](#build)) needs `gcc-multilib` and the
+i386 multiarch libraries of the backends you use; those packages are not
+listed here, because the build is not tested.
 
 ### Arch Linux (including Omarchy)
 
@@ -238,21 +248,16 @@ sudo pacman -S --needed base-devel git cmake ninja python python-numpy \
     vulkan-icd-loader vulkan-headers vulkan-tools mesa \
     libx11 libxext libxi libxcursor libxfixes libxrandr libxrender libxss \
     libxtst wayland libxkbcommon libdecor pipewire libpulse alsa-lib dbus \
-    clang unzip wget docker
+    clang unzip wget
 ```
 
 - **Vulkan driver:** add `vulkan-intel` (Intel), `vulkan-radeon` (AMD) or
   `nvidia-utils` (NVIDIA, proprietary driver). `vulkaninfo --summary` should list your GPU.
-- **CMake** is recent enough (3.30 or newer), so NRD builds.
 - **Zig** is pinned to 0.17.0 (`pc/tools/zig_toolchain.py`). The `zig`
-  package is that version at the time of writing: check `zig version`, and
-  build with `ROOD_ZIG=/usr/bin/zig` (the build accepts an existing install
-  of exactly the pinned version). If the repository has moved on, use
+  package may be that version: check `zig version`, and build with
+  `ROOD_ZIG=/usr/bin/zig` (the build accepts an existing install of exactly
+  the pinned version). Otherwise use
   `python3 pc/tools/zig_toolchain.py --fetch` instead.
-- **MIPS linker:** `docker` (then `sudo systemctl enable --now docker.service`
-  and add yourself to the `docker` group) is the simplest route (the build runs
-  the linker from the decompilation's image). Alternatively install `mipsel-linux-gnu-binutils` from the
-  **AUR** (built with `makepkg`; Arch has no repository package for it).
 - `wine` is only used by the Windows tests (`replace_file_test`); leave it
   out if you do not run them.
 - **Hyprland and Wayland:** nothing to set. SDL picks native Wayland when the
@@ -268,52 +273,44 @@ Japan) and other formats (ISO, CHD, PBP, ECM) are not supported.
 
 1. Place the image at **`disks/SLUS-01040.bin`** in the repository (create
    `disks/`; it is git-ignored, as is everything extracted from it). A
-   symbolic link to an image stored elsewhere also works for the host build
-   (Docker only sees files inside the repository, so use a copy or a hard
-   link there).
-2. The decompilation's `make` (build step 3) extracts the disc's files into
-   `data/` with mkpsxiso's `dumpsxiso`, splits the executables with splat,
-   rebuilds them from the decompiled sources, and compares every rebuilt
-   binary with the one from your disc. **`All files match`** at the end is
-   the check that your image is the right one: a bad or different dump fails
-   there (no separate checksum is published upstream).
+   symbolic link to an image stored elsewhere also works).
+2. `python3 pc/tools/extract_disc.py` (build step 3) extracts the disc's files
+   into `data/`, from the committed table of where they lie
+   (`pc/names/disc_files.tsv`). It reads only your image and fails on a
+   sector that is not a data sector; `--verify` compares an extracted tree
+   with the image. The built game carries none of the original's bytes: it
+   reads your disc (or this tree) at start-up and stops with an error that
+   names the file when one is missing or different.
+   `python3 pc/tools/check_disc.py` checks an image before that, writing
+   nothing: it reads the files the game checks at start-up
+   (`pc/names/import_files.tsv`) from the image and compares their sizes
+   and SHA-256 digests, so a patched or wrong image is found in seconds.
 
 Never commit anything from `disks/`, `data/`, `build/` or `pc/build/`.
 
 ## Build
 
-The build has two parts: the upstream decompilation's `make`, which extracts
-your disc and builds the original PS1 files (the port uses its extracted data,
-symbol tables and linker maps), then the port itself
-(`pc/tools/build_boot.py`, driven by `pc/run-game.sh`).
+The port builds from this repository's C, Zig and symbolic tables under
+`pc/names/`. The game reads its starting data, text and assets from your
+disc image at runtime. `pc/tools/export_ps1_symbols.py` can export symbol
+metadata from a decompilation checkout (`--decomp DIR`).
 
-**1. Clone** with submodules (into your home directory if you use the Docker
-snap, which cannot see `/tmp`):
+**1. Clone** the repository:
 
 ```sh
-git clone --recursive https://github.com/noprompt/rood-boi.git
+git clone https://github.com/noprompt/rood-boi.git
 cd rood-boi
 ```
 
 **2. Add your disc image** as `disks/SLUS-01040.bin` (see above).
 
-**3. Extract and build the original files** (once, and again only when
-`src/` or the disc changes). With Docker, build the toolchain image once and
-run `make` in it as yourself:
+**3. Optional.** Extract the disc files to run checks that compare against them:
 
 ```sh
-# The upstream Dockerfile also copies the disc into the image for CI;
-# building it without that line keeps your disc out of the image.
-sed '/^COPY disks/d' Dockerfile | docker build -t rood-reverse-dev:local -
-docker run --rm -u "$(id -u):$(id -g)" -e HOME=/tmp -v "$PWD:/work" -w /work \
-    rood-reverse-dev:local make -j8
+python3 pc/tools/extract_disc.py
 ```
 
-(Or, with the toolchain installed on the host, just `make -j8`.) It ends with
-`✔ All files match`. The image name `rood-reverse-dev:local` matters: the
-port's build uses it to run `mipsel-linux-gnu-ld` when that is not installed.
-
-**4. Build and play** (recommended: the 64-bit build with Vulkan):
+**4. Build and play** (the 64-bit build with Vulkan):
 
 ```sh
 pc/run-game.sh --vulkan
@@ -327,8 +324,8 @@ offload; `ROOD_GPU=integrated` keeps the default GPU).
 | Option | Effect |
 | --- | --- |
 | *(none)*, `--64` or `--vulkan` | 64-bit build, Vulkan renderer (`ROOD_RENDERER=vulkan`). Falls back to OpenGL if Vulkan 1.3 is not available. |
-| `--gl` | 64-bit build with the OpenGL renderer (frozen: kept working, no new features) |
-| `--32` | 32-bit build (`build_boot.py --battle`) with OpenGL: the original port configuration, no longer tested; needs the multilib/i386 packages above and has no Vulkan or NRD |
+| `--gl` | 64-bit build with the retired OpenGL renderer (frozen, not tested) |
+| `--32` | the retired 32-bit build (`build_boot.py --arch 32 --battle`) with OpenGL: not tested, no Vulkan or NRD; contributors maintain it |
 | `--reload` | 64-bit development split: the engine is a library the running game reloads in place (below) |
 | `--no-build` | skip the build step and run the existing binary |
 | `--skip-movies` | (passed to the game) skip the intro movie |
@@ -342,22 +339,20 @@ battle, set System > Gameplay > Battle charging to Fast (4x) or Skip (full
 speed), or put `qol_skip_charging 1` (or `2`) in `pc/user/settings.cfg`. Off
 by default; the battle itself plays exactly the same, only faster to watch.
 
-The builds go to `pc/build/boot64/rood_battle_probe` (64-bit) and
-`pc/build/boot/rood_battle_probe` (32-bit). To build without running:
+The build goes to `pc/build/boot64/rood_battle_probe` (the retired 32-bit one
+to `pc/build/boot/`). To build without running:
 `python3 pc/tools/build_boot.py --arch 64` (add `--nrd off` to skip NRD and its
-download) or `python3 pc/tools/build_boot.py --battle` for 32-bit.
+download).
 
 **Build times** (measured on a 20-thread desktop with a fast connection):
-building the Docker image takes a minute or two and step 3 under a minute;
-the first 64-bit build about 3 minutes (building the vendored SDL 3 and
-glslang, and fetching and compiling NRD); the first 32-bit build about 2
-minutes. A later build with nothing changed does nothing (well under a
+step 3 takes under a minute; the first build about 3 minutes (building the
+vendored SDL 3 and glslang, and fetching and compiling NRD). A later build with nothing changed does nothing (well under a
 second: `pc/build/<tree>/build-stamp.json` records every input of the last
 complete build), and after a change only the units it touches recompile
 (a few seconds; `pc/tools/build_cache.py`). `build_boot.py --check` says
 whether a build would do anything. `--no-build` skips even the check.
 
-**Engine edits without a restart** (Linux, 64-bit). `pc/run-game.sh --reload`
+**Engine edits without a restart** (Linux). `pc/run-game.sh --reload`
 (with `--vulkan` for Vulkan) builds `pc/build/dev64`: `rood_host`, the
 game and its state, and `librood_engine.so`, the rest of `pc/` (renderers, UI,
 editor, Lua, RPC). While it runs, `pc/tools/dev_loop.sh --watch` rebuilds only
@@ -372,7 +367,7 @@ moment. See `pc/docs/plans/2026-10-19-engine-reload.md`.
 
 `pc/run-game.sh --vulkan --no-build` starts the game without rebuilding. The
 intro movie plays first (Start skips it), then the title: New Game, or
-Continue to load from the memory card.
+Continue to load a save.
 
 **Keyboard**
 
@@ -395,7 +390,8 @@ Continue to load from the memory card.
 **Gamepads** are SDL 3 gamepads (SDL's controller database; extra mappings
 from `SDL_GAMECONTROLLERCONFIG` or a `gamecontrollerdb.txt` in `pc/user/`).
 Buttons map by position, so the east face button is Circle (confirm) and the
-south one Cross (cancel) on any pad; D-pad or left stick moves; shoulders,
+south one Cross (cancel) on any pad; the D-pad or the left stick moves (the
+stick at any angle and speed in the field, with `analog_move` on, the default); shoulders,
 triggers, Start/Select (Back) and the left stick click map to their PS1
 equivalents. The **right stick** turns the camera around Ashley (left/right,
 faster the further it is pushed) and zooms (up/down); **R3** turns it back to
@@ -405,20 +401,24 @@ the editor's Graphics > Controls (speed, dead zone, curve, invert, zoom
 range, idle reset; see `pc/README.md`, "Right-stick camera").
 PlayStation controllers, including the **DualSense** and DualShock 4 over USB
 or Bluetooth, work as ordinary gamepads; their touchpad, motion sensors,
-lightbar, rumble and adaptive triggers are not used. Gamepads can be plugged
+lightbar and adaptive triggers are not used. Rumble follows the game's own
+Vibration option (strength: `rumble_strength`). Gamepads can be plugged
 in at any time; `ROOD_CONTROLLER=none` disables them. While the editor is
 open the keyboard and mouse belong to the editor, but a gamepad still plays.
 
-**Saves** are standard 128 KiB memory card images: slot 1 is
-`pc/save/card1.mcd` (created on the first save), slot 2 `pc/save/card2.mcd`
-(inserted only if the file exists). Save at a save point and load with
-Continue on the title screen. The images are compatible with PS1 emulators.
+**Saves** are JSON files, one per save, in `pc/save/saves/slot1` (and `slot2`,
+used only if the folder exists; the `save_dir` setting moves them). Save at a
+save point and load with Continue on the title screen. A memory card image at
+`pc/save/card1.mcd` (or `card2.mcd`) is imported once, and the card file is
+left as it was; File > Memory cards in the editor exports a slot's saves to a
+card image for emulators.
 
 **Settings.** Graphics and lighting settings are changed in the editor and
 saved with File > Save settings (Ctrl+Shift+S) to `pc/user/settings.cfg`, a
-plain text file (edits made outside the game apply live). Per-room lights and
-lighting overrides are saved with Ctrl+S to `pc/lights/`. `pc/save`,
-`pc/user` and `pc/lights` are yours and git-ignored.
+plain text file (edits made outside the game apply live). The same settings are
+on the game's own Option screen. Per-room lighting changes are saved with
+Ctrl+S to your personal layer in `pc/user/lighting` (the shared packs are
+under `lighting/`). `pc/save` and `pc/user` are yours and git-ignored.
 
 **Lighting quality.** The editor toolbar's *Lighting* dropdown picks a preset:
 
@@ -447,7 +447,7 @@ everything it does.
 
 Useful environment variables (more in `pc/README.md`): `ROOD_WINDOW=WxH`
 (window size), `ROOD_SCALE=1..8` (internal resolution, default 4),
-`ROOD_WIDESCREEN=1`, `ROOD_AUDIO=none`, `SDL_VIDEO_DRIVER=x11|wayland`.
+`ROOD_WIDESCREEN=1` (16:9; or `view_aspect` in the settings), `ROOD_AUDIO=none`, `SDL_VIDEO_DRIVER=x11|wayland`.
 
 **If something goes wrong**, the terminal shows the log. A crash prints
 `[crash]` and `[stack]` lines (`pc/tools/where.sh resolve` turns them into
@@ -462,12 +462,10 @@ server, or on a private Xvfb display with software rendering) with scratch
 memory cards and settings, so your saves and settings are never touched:
 
 ```sh
-cmake -S pc -B pc/build -G Ninja && cmake --build pc/build   # CMake probes, once
-python3 pc/tests/run.py --list                               # the suites
-python3 pc/tests/run.py --arch 64 --renderer vulkan          # everything, 64-bit Vulkan
-python3 pc/tests/run.py --arch 64 --renderer vulkan rpc      # suites matching "rpc"
-python3 pc/tests/run.py                                      # everything, 64-bit OpenGL
-python3 pc/tests/run.py --arch 32                            # the 32-bit build (no longer kept up)
+python3 pc/tests/run.py --list             # the suites
+python3 pc/tests/run.py                    # everything, on the 64-bit Vulkan build
+python3 pc/tests/run.py rpc                # suites matching "rpc"
+python3 pc/tests/run.py --quick            # the quick selection
 ```
 
 The runner prefers rendering on the GPU through EGL (`python3
@@ -475,8 +473,9 @@ pc/tools/rood_rpc.py headless` shows which mode and GPU it gets) and falls
 back to Xvfb with software rendering, which is several times slower. It
 prints one table with each suite's result and log
 (`pc/build/tests/<suite>/`), and exits non-zero if any failed. It does not
-build the game: build first. Some suites need a save on `pc/save/card1.mcd`
-and are skipped without one; golden-frame references are generated locally
+build the game: build first (it does set up the CMake probe build itself). Some suites need a card image saved at the
+first save room (a copy of `pc/save/card1.mcd`, or `ROOD_TEST_CARD`) and are skipped
+without one; golden-frame references are generated locally
 (`pc/tests/golden_frames.py --update`) and never committed. A quick boot
 check without the runner:
 
@@ -491,23 +490,22 @@ exits with status 0 once the original title code reaches its input loop.
 | Platform | Status |
 | --- | --- |
 | Linux x86-64 | Supported (Ubuntu 24.04 tested; X11, Wayland via XWayland or natively) |
-| Windows 10/11 x64 | Native 64-bit build, cross-compiled from Linux or WSL with MinGW-w64 (Windows 11, NVIDIA RTX 4070 tested; Vulkan with ray queries and NRD) |
+| Windows 10/11 x64 | Native 64-bit build, cross-compiled from Linux or WSL with MinGW-w64 (tested on Windows 11 with an NVIDIA RTX GPU: Vulkan with ray queries and NRD) |
 | macOS | Not supported, not tested |
-| Linux on ARM | Not supported (the build and the guest memory layout assume x86) |
+| Linux on ARM | Not supported, not tested (the build targets x86-64) |
 
 ### Windows
 
 The 64-bit build runs natively on Windows as `rood.exe` (Vulkan or OpenGL,
 ray-traced lighting and NRD, WASAPI audio, XInput/HID gamepads). It is
-built on Linux, or in **WSL2** on the Windows machine itself, since the
-decompilation's `make` and the port's symbol analysis need Linux tools: the
-build compiles every unit twice, for Linux (the analysis) and with MinGW-w64
-(the executable). How it works and its limits are in
+built on Linux, or in **WSL2** on the Windows machine itself. The cross-build
+compiles every unit for Linux (symbol analysis) and with MinGW-w64 (the
+executable). How it works and its limits are in
 [`pc/docs/Platform_Support.md`](pc/docs/Platform_Support.md).
 
-1. In Linux or WSL2 (Ubuntu), follow [Build](#build) steps 1-3 (in WSL, keep
-   the checkout in the Linux file system, e.g. `~/rood-boi`, not under
-   `/mnt/c`), and install MinGW-w64: `sudo apt install mingw-w64` (Arch:
+1. In Linux or WSL2 (Ubuntu), clone the repository and put your disc image
+   in `disks/SLUS-01040.bin` to use `--disc` when packaging. Keep the WSL
+   checkout in the Linux file system. Install MinGW-w64: `sudo apt install mingw-w64` (Arch:
    `sudo pacman -S --needed mingw-w64-gcc`).
 2. Build: `python3 pc/tools/build_boot.py --target windows` (it also builds
    the Linux 64-bit objects it analyses; NRD's Windows library is compiled
@@ -535,8 +533,7 @@ Xvfb/EGL headless runs) does not run on Windows.
 Not supported. Besides needing a Mach-O equivalent of the Windows work
 ([`pc/docs/Platform_Support.md`](pc/docs/Platform_Support.md)), macOS has no native Vulkan
 (MoltenVK lacks the geometry shaders and ray queries the Vulkan renderer
-uses) and caps OpenGL at 4.1 without compute shaders, and its ARM machines
-would need the guest memory layout reworked.
+uses) and caps OpenGL at 4.1 without compute shaders.
 
 ## Licence and credits
 
@@ -582,8 +579,7 @@ The rest of this README is the upstream project's, lightly adapted. rood-reverse
 a decompilation project for Vagrant Story for PlayStation 1, with a goal of
 enabling interoperability with modern hardware and fixing bugs in the original
 game. It does not contain any of the original files from the game disk; you
-must own a copy of the game. The PS1 build in this repository still matches
-the original binaries (`make` reports `All files match`).
+must own a copy of the game.
 
 Many thanks to the [Chrono Cross Decompilation](https://github.com/jdperos/chrono-cross-decomp) for much of the sound library code.
 
@@ -724,45 +720,10 @@ Much of the menu code has been refactored and is readable, and the menu executab
 
 Due to the presence of a large number of empty sectors at the start of each directory on the disk, it should also be possible to rebuild the disk without affecting sector-based data loading in `BATTLE.PRG`, as long as the number of dummy sectors is adjusted accordingly.
 
-### (Naive) Quickstart
-For decompilation work, which is best contributed upstream to
-[rood-reverse](https://github.com/ser-pounce/rood-reverse):
+### Decompilation work
 
-0. n.b.: You may want to consider limiting the jobs spawned by make to something sensible like `-j8`.
-1. Fork the project
-2. Install system dependencies and copy disk image (see "Setup" below)
-3. Run `make -j` to perform an initial split & build
-4. Pick a function to decompile, use `make decompme` to create a scratch on decomp.me
-5. Claim and decompile the scratch
-6. Copy the decompiled code where it belongs 
-7. Optionally use `make permute` if needed
-8. Run `make remake -j`, and finally `make format` if the code compiles successfully
-9. Open a PR
-
-### Setup
-The project is mostly self-configuring but requires a minimal amount of setup.
-- Make sure the following packages are installed, older versions may also work but this is not tested. This configuration works as-is on Ubuntu 26.04 on WSL; depending on your distro you may need additional packages.
-
-| Package                      | Minimum Version |
-|------------------------------|-----------------|
-| clang-format                 | 21.1.8          |
-| g++                          | 15.2.0          |
-| binutils-mipsel-linux-gnu    | 2.45.90         |
-| make                         | 4.4.            |
-| python3                      | 3.14.4          |
-| python3-venv                 | 3.14.4          |
-| unzip                        | 6.00            |
-| wget                         | 1.25.0          |
-
-Take a look at `./Dockerfile` for a minimal setup on Ubuntu
-- Dump your original disk to `disks/SLUS-01040.bin`
-- Run `make -j` to finish installation and perform an initial build
-
-### Build targets
-- `make -j` should be all that is needed most of the time. The first execution will configure the remaining dependencies in the `tools` directory and extract the files from the disk; from then on it will perform a minimal rebuild. 
-- `make decompme TARGET=path/to/nonmatchings/source.s` uploads the target function to a new decomp.me scratch.
-- `make permute TARGET=path/to/nonmatchings/source.s` invokes the permuter for the target assembly file. 
-- `make remake -j` will delete and re-split the targets; this can be necessary if the dependency management has failed to identify everything that needs rebuilding (in which case a bug report is appreciated!), or if the configuration has changed enough to be no longer valid (e.g. orphaned .d files). It's good practice to run this before submitting a pull request to make sure everything still works.
-- `make format` formats the source files and symbol addresses for consistency. Please run this before submitting a PR.
-- `make clean` simply deletes the `build` and `nonmatchings` directories
-- `make clean-all` will completely reset the project, including dropping any source changes and data files (but not the disk image). Use with caution.
+The decompilation's own pipeline (its Makefile, splat configs, Docker toolchain,
+permuter) is no longer in this repository. Decompilation work belongs upstream, at
+[rood-reverse](https://github.com/ser-pounce/rood-reverse); the port keeps its
+names and tables as committed files under `pc/names/` and regenerates them with
+`pc/tools/export_ps1_symbols.py --decomp <a checkout of the decompilation>`.

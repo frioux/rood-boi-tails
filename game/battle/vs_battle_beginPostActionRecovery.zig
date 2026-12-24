@@ -17,11 +17,11 @@ pub fn vs_battle_beginPostActionRecovery(arg0: c_int) callconv(.c) void {
     var i: c_int = 0;
     while (i < 16) : (i +%= 1) {
         // Each condition is evaluated in C's order and short-circuits the same way.
-        if (i != @as(c_int, v.g.vs_battle_actionState().*.?.unk8.primaryTarget.target.targetActor) and !isTailsClone(i) and
+        if (i != @as(c_int, v.g.vs_battle_actionState().*.?.selection.primaryTarget.target.targetActor) and !isTailsClone(i) and
             (c.vs_actors_actorStateFlags(i) & 0x01000000) == 0 and
             (c.vs_actors_actorStateFlags(i) & 1) != 0)
         {
-            c.func_8009E5C4(i);
+            c.vs_actors_restoreActorIdlePose(i);
         }
     }
     c.vs_render_transformRoomPalettes(8, 4, 0, 0, 0);
@@ -29,7 +29,7 @@ pub fn vs_battle_beginPostActionRecovery(arg0: c_int) callconv(.c) void {
     c.vs_main_setClutState(1);
     c.vs_field_setRoomAnimationsPaused(0);
     c.vs_battle_setActorMarkersHidden(0);
-    v.g.D_800F18FC().* = arg0;
+    v.g.vs_battle_recoveryRewardMode().* = arg0;
     v.g.vs_gametime_tickspeed().* = 2;
     v.g._cameraMode().* = 0xB;
 }

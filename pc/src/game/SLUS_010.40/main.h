@@ -4,43 +4,32 @@
 #include <sys/types.h>
 #include <libgte.h>
 #include <libgpu.h>
+#include <libetc.h>
 #include "pc/src/psx_types.h"
 
-typedef struct {
-    char mode;
-    char exId;
-    char states;
-    char rStickX;
-    char rStickY;
-    char lStickX;
-    char lStickY;
-    char lock;
-    char actData[2];
-    char connected;
-} portInfo_t;
+#include "pc/src/pad_input.h"
+#include "pc/src/game_heap.h"
+#include "pc/src/game_cd_queue.h"
 
+/* A file as a disc's own data records it (a zone's tables, the room's background, an actor's sequence): the sector it starts at and its
+ * bytes. Only vs_main_dataFileOf reads one; the game holds the file by what the catalog knows (vs_main_DataFile). */
 typedef struct {
     int lba;
     int size;
 } vs_main_CdFile;
 
-enum vs_main_CdQueueState {
-    vs_main_CdQueueStateFree = 0,
-    vs_main_CdQueueStateAllocated = 1,
-    vs_main_CdQueueStateReading = 2,
-    vs_main_CdQueueStateEnqueued = 3,
-    vs_main_CdQueueStateLoaded = 4,
-    vs_main_CdQueueStateError = 6,
-    vs_main_CdQueueStateDispatched = 7,
-};
-
+/* A file the game's loaded data names: its id in the asset catalog, the sector of the file the data starts at, and the bytes. */
 typedef struct {
-    short state;
-    short priority;
-    vs_main_CdFile cdFile;
-    int unkC;
-    void* vram;
-} vs_main_CdQueueSlot;
+    int asset;
+    int sector;
+    int size;
+} vs_main_DataFile;
+
+/* A file the game's own tables name: its id in the asset catalog (asset_ids.h) and the bytes to read from its start. */
+typedef struct {
+    int asset;
+    int size;
+} vs_main_AssetFile;
 
 enum actions_e { vs_main_actions_daggerArt1 = 184 };
 
@@ -62,10 +51,10 @@ enum enemyClasses { enemyClassUndead = 2 };
 
 typedef struct {
     char id;
-    char unk1;
+    char effectId;
     char unk2_0 : 1;
     char type : 3;
-    u_char unk2_4 : 4;
+    u_char category : 4;
     char cost;
     char rangeX;
     char rangeY;
@@ -101,35 +90,26 @@ typedef struct {
 
 typedef struct {
     int currentMusicSlot;
-    u_int unk4;
-    u_int unk8;
+    u_int currentMusicHandle;
+    u_int currentMusicId;
     void* currentMusicData;
     char musicIds[4];
-    u_int unk14[4];
+    u_int musicHandleBySlot[4];
     void* musicData[4];
     vs_main_CdQueueSlot* musicQueueSlot[4];
     u_int currentSfxId;
     char sfxIds[4];
     void* sfxData[3];
     vs_main_CdQueueSlot* sfxQueueSlot[3];
-    void* unk64[3];
-    int* unk70[3];
+    void* sfxStreamData[3];
+    int* unused[3];
     int soundFileId;
     void* soundData;
     vs_main_CdQueueSlot* soundQueueSlot;
 } soundData_t;
 
-typedef struct vs_main_HeapHeader {
-    struct vs_main_HeapHeader* prev;
-    struct vs_main_HeapHeader* next;
-    u_int blockSz;
-    int unkC;
-} vs_main_HeapHeader;
-/* The heap's unit: blockSz counts these, and a block's header is one. */
-#define VS_HEAP_UNIT sizeof(vs_main_HeapHeader)
-
 typedef struct {
-    u_char unk0_0 : 4;
+    u_char modeFlags : 4;
     u_char containerEmpty : 1;
     u_char abilityTimingDisplay : 1;
     u_char weaponStatChange : 1;
@@ -196,7 +176,7 @@ typedef struct {
 } vs_state_AshleyLimbSnapshot;
 
 typedef struct {
-    int unk0;
+    int isPending;
     short currentHP;
     short maxHP;
     short currentMP;
@@ -237,12 +217,12 @@ typedef struct {
     char unk9;
     char unkA;
     char unkB;
-    char unkC;
-    char unkD;
-    char unkE;
+    char opaqueC;
+    char opaqueD;
+    char opaqueE;
     char unkF;
     char textBoxSelection;
-    char unk11;
+    char textBoxDefaultChoice;
     char unk12;
     char unk13;
     char unk14;
@@ -257,9 +237,9 @@ typedef struct {
     char unk1D;
     char unk1E;
     char unk1F;
-    char unk20;
+    char floorTrapsDisabled20;
     char unk21[0x1F];
-    char unk40;
+    char floorTrapsDisabled40;
     char unk41[0x5F];
     char puzzleTimerHundredths;
     char puzzleTimerSeconds;
@@ -268,13 +248,13 @@ typedef struct {
     char gameOver;
     char unkA5;
     char unkA6;
-    char unkA7;
-    char unkA8;
+    char saveDisabled;
+    char roomScriptFastForward;
     char unkA9;
     char unkAA;
     char introState;
-    char unkAC[9];
-    char unkB5;
+    char opaqueAc[9];
+    char teleportationState;
     char menuFSubmenu;
     char magicUsed;
     char battleAbilitiesUsed;
@@ -312,9 +292,9 @@ typedef struct {
     char mapPaling[32];
     char unk135;
     char savePointStates[48];
-    char unk186[48];
+    char sigilDoorsUnlocked[48];
     char unk1B6[393]; // Start of inventory flags?
-    char unk33F[65];
+    char doorLockStates[65];
     /* 0x380 */ char bronzeKeyObtained;
     /* 0x381 */ char ironKeyObtained;
     /* 0x382 */ char silverKeyObtained;
@@ -409,63 +389,84 @@ typedef struct {
 } vs_state_SceneTimer;
 
 typedef struct {
-    u_short unk0_0 : 5;
-    u_short unk0_5 : 5;
-    u_short unk0_10 : 3;
-    u_short unk0_13 : 3;
+    u_short tileX : 5;
+    u_short tileZ : 5;
+    u_short floorLayer : 3;
+    u_short entrySurface : 3;
 } _mpdRoomDoorSection2;
 
 typedef struct {
     u_char zndId;
     u_char mpdId;
     _mpdRoomDoorSection2 tileLocation;
-    u_short unk4_0 : 8;
-    u_short unk4_8 : 5;
-    u_short unk4_13 : 2;
-    u_short unk4_15 : 1;
-    u_short unk6_0 : 10;
-    u_short unk6_10 : 5;
-    u_short unk6_15 : 1;
+    u_short requiredFlagValue : 8;
+    u_short entryTileX : 5;
+    u_short entryFacing : 2;
+    u_short hasEntryStep : 1;
+    union {
+        struct {
+            u_short sceneId : 10;
+            u_short entryTileZ : 5;
+            u_short walksIn : 1;
+        } entry;
+        struct {
+            u_short requiredFlagId : 10;
+            u_short entryFlags : 6;
+        } trigger;
+    } entryWord;
     u_char doorId;
     u_char unk9;
     u_char unkA;
     u_char unkB;
 } _mpdRoomDoorSection_t;
 
-extern portInfo_t _portInfo[2];
+extern vs_main_PadInput vs_main_padInput[2]; /* the host's pad snapshot, written at each vertical blank */
 extern soundData_t vs_main_soundData;
 extern vs_action_t vs_main_actions[256];
 extern int vs_render_isFrameStepPaused;
-extern char vs_main_materialModifiers[8][30];
 extern int vs_main_frameBuf;
-extern DRAWENV vs_main_drawEnv[2];
-extern DISPENV vs_main_dispEnv[2];
+/* The two frame buffers: the frame each draws into and the one it shows (frames.h, by id), their logical size, and the background: game
+ * data, set by vs_main_setFrames, shown by vs_main_showFrame. */
+typedef struct {
+    int draw; /* the frame drawn into (PC_FRAME_0 or PC_FRAME_1) */
+    int disp; /* the frame shown (the other) */
+    short w, h; /* their logical size */
+    int bg; /* 1: the drawing area is cleared to r, g, b when it is shown */
+    int tpage;
+    u_char r, g, b;
+} vs_main_Frame;
+extern vs_main_Frame vs_main_frames[2];
+void vs_main_setFrames(int width, int height, int bg, int r, int g, int b);
+void vs_main_showFrame(int buffer);
+/* The display state, one native setter each (boot_sdk.c), by frame (frames.h): the frame on show and the part of it shown (`area`, its
+ * logical units; NULL: all of it; screenHeight 224: the visible lines, 0: all of its height; interlaced doubles it), the frame drawn into
+ * and the area of it drawn (`clip`, its logical units, NULL: all of it; bg: cleared to r, g, b first), and whether the display shows the
+ * frame or black. */
+void vs_main_setDisplay(int frame, const RECT* area, int screenHeight, int interlaced);
+void vs_main_setDrawArea(int frame, const RECT* clip, int tpage, int bg, int r, int g, int b);
+/* Where buffer `buffer`'s drawing area lies, for what still names places (draw items' areas). */
+RECT vs_main_drawPlace(int buffer);
+void vs_main_setDisplayOn(int on);
 extern int vs_main_titleScreenCount;
-extern vs_main_CdFile vs_main_zndFiles[256];
+extern vs_main_AssetFile vs_main_zndFiles[256];
 /**
  * 512 pairs of zone and map IDs.
  */
 extern char vs_main_locationZoneMapIds[1024]; /* 512 locations x (zone, room) */
-extern int vs_main_statusEffectParams[][4];
-extern char vs_field_zoneMusicIds[];
-extern char D_8004FDD0[20]; /* a battle slot's starting name: 20 bytes; its stats block holds 24, see func_8007647C */
-extern u_short vs_main_artsPointsRequirements[15][4]; /* rows 0..9 are the weapon categories; a row is the points to each of 4 arts */
-extern u_short vs_main_battleAbilitiesPointsRequirements[22]; /* one per battle ability: the kills that unlock it */
+extern char vs_field_zoneMusicIds[260];
 extern vs_state_SceneTimer vs_state_sceneTimer;
 extern void* vs_render_legacyOrderingTables[2]; /* one per display buffer */
-extern short D_8005DFD4;
+extern short vs_render_legacyViewportLeft;
 extern short vs_render_viewportWidth;
-extern short D_8005DFD8;
+extern short vs_render_legacyViewportTop;
 extern u_short vs_render_viewportHeight;
-extern u_int D_8005E040;
 extern void* vs_render_legacyPrimitiveBuffers[2]; /* one per display buffer */
 extern int vs_main_nearClip;
 extern int vs_main_projectionDistance;
 extern int vs_gametime_tickspeed;
-extern int D_8005E1C4;
-extern int D_8005E1D4;
-extern int D_8005E244;
-extern char vs_main_padBuffer[2][34];
+extern int vs_state_roomLoadResetWordOne;
+extern int vs_state_roomLoadResetWordTwo;
+extern int vs_state_roomLoadResetWordThree;
 extern union {
     u_int all;
     struct {
@@ -491,17 +492,22 @@ extern vs_state_AshleySnapshot vs_state_ashleySnapshot;
 extern vs_main_inventory_t vs_main_inventory;
 extern _mpdRoomDoorSection_t vs_state_savedEntryDoor;
 extern vs_Gametime_t vs_main_gametime;
-extern vs_state_RoomEnemyStates D_80061078[4];
+extern vs_state_RoomEnemyStates vs_state_recentRoomEnemyStates[4];
 extern vs_main_flags_t vs_main_stateFlags;
 extern vs_main_inventoryIndices_t vs_main_inventoryIndices;
 extern vs_main_stickPos vs_main_stickPosBuf;
+
+/* Read the elapsed ticks, then wait for the specified number of frame boundaries.
+ * Zero waits for the next boundary. One only reads the timer. */
+int vs_main_waitFrames(int frames);
+int vs_main_frameCount(void); /* vertical blanks since the program started */
+int vs_main_elapsedTicks(void); /* the scanline timer since the last blocking wait */
 
 int vs_main_gametimeUpdate(int vsync);
 void vs_main_jumpToBattle(void);
 void vs_main_showEndingAndReturnToTitle(void);
 int vs_main_getRand(int);
 int vs_main_getRandSmoothed(int);
-int vs_main_execTitle(void);
 void vs_main_exec(void);
 void vs_main_enableReset(int);
 void vs_save_markAshleySnapshotValid(void);
@@ -509,8 +515,8 @@ void vs_save_captureAshleySnapshot(void);
 int vs_input_startVibrationPattern(char* arg0, u_int arg1, int arg2);
 int vs_input_stopVibrationPatterns(u_int arg0, int arg1);
 void vs_main_padDisconnectAll(void);
-int vs_main_updatePadState(int, char[34]);
-void vs_main_padConnect(int, char[34]);
+int vs_main_readPad(int port); /* the buttons held on a port: a bit per button */
+void vs_main_padConnect(int port);
 void vs_main_setVibrateParams(void);
 void vs_input_playVibrationPreset(int);
 int vs_main_processPadState(void);
@@ -518,16 +524,30 @@ void vs_main_freeHeapR(void*);
 void vs_main_freeHeap(void*);
 void* vs_main_allocHeapR(u_int);
 void* vs_main_allocHeap(u_int);
-vs_main_CdQueueSlot* vs_main_allocateCdQueueSlot(vs_main_CdFile const*);
+void vs_main_cdWait(vs_main_CdQueueSlot const*); /* returns once the slot is Loaded (a game frame per queue pass) */
+int vs_main_cdSlotLoaded(vs_main_CdQueueSlot const*); /* the queue has read the slot's file (the game polls; the queue owns when) */
+int vs_main_cdSlotDispatched(vs_main_CdQueueSlot const*);
+void vs_main_cdSlotDispatch(vs_main_CdQueueSlot*);
+void vs_main_dataFileOf(vs_main_CdFile const* record, vs_main_DataFile* out); /* the file a disc record's sector starts in */
+vs_main_CdQueueSlot* vs_main_allocateDataSlot(vs_main_DataFile const*);
+vs_main_CdQueueSlot* vs_main_allocateAssetSlot(int asset, int size);
+vs_main_CdQueueSlot* vs_main_allocateAssetFileSlot(vs_main_AssetFile const* file);
+int vs_main_assetAfter(int base, int sectors); /* the file starting that many sectors after another's first */   /* by catalog id (asset_ids.h) */
 void vs_main_freeCdQueueSlot(vs_main_CdQueueSlot*);
-void vs_main_cdEnqueue(vs_main_CdQueueSlot* slot, void* vram);
-void vs_main_cdEnqueuePriority(vs_main_CdQueueSlot* slot, void* vram);
+/* An overlay's start, by its loader once its load is in: its statics restart (main.c). */
+void vs_main_openOverlay(int asset);
+void vs_main_openLoadedOverlay(vs_main_CdQueueSlot const* slot);
+void vs_main_cdEnqueue(vs_main_CdQueueSlot* slot, void* dest);
+void vs_main_cdEnqueuePriority(vs_main_CdQueueSlot* slot, void* dest);
 int vs_main_loadMusicSlot(int id, int targetSlot);
 int vs_main_clearMusicLoadQueue(void);
-int vs_main_loadAndWaitMusicSlot(int id, int targetSlot);
-void vs_main_loadAndWaitSoundSlot(int id);
 void vs_main_playSfx(int arg0, long id, int arg2, int arg3);
 void vs_main_playSfxDefault(int, int);
+#ifdef ROOD_PC
+/* The file screens' beat after the select sound (main.c): begin when the file step starts, hold (1: wait) each frame. */
+void pc_file_cue_begin(unsigned state[3]);
+int pc_file_cue_hold(unsigned state[3]);
+#endif
 void vs_main_stopMusic(void);
 int vs_main_freeMusic(int arg0);
 void vs_main_resetSound(void);
@@ -535,7 +555,7 @@ void vs_audio_saveMusicPlaybackState(void);
 int vs_audio_musicBeatPosition(void);
 void vs_audio_setMusicJumpThreshold(int);
 int vs_audio_stopMusicSlotPlayback(int);
-int func_80044EC8(int);
+int vs_main_queueMusicSlot(int);
 int vs_audio_crossfadeMusicSlot(int, int, u_int);
 int vs_audio_playMusicSlot(int id, int arg1, int arg2);
 int vs_audio_musicSlotVolume(int);
@@ -557,14 +577,12 @@ void vs_audio_fadeBankSfxVolume(int arg0, int* arg1, int arg2, int arg3, int arg
 void vs_main_setMonoSound(int);
 int vs_audio_bindRoomCutsceneStream(void* arg0);
 int vs_audio_unbindRoomCutsceneStream(void);
-// Parameters left undeclared due to misuse in unused vs_render_startRoomPaletteTransition
-void vs_main_loadClutTransition(
-    /*int duration, int slot, u_short* sourceClut, int clutOffset*/);
+void vs_main_loadClutTransition(int duration, int slot, u_short* sourceClut, int clutOffset);
 void vs_main_transformClutSlot(int, int, int, short, int, int);
 void vs_render_setBackgroundGradientColors(int arg0, vs_render_ColorRgb8* arg1);
 void vs_main_loadSoundFile(int);
 void vs_render_requestBackgroundGradientTransform(int, int, int, int, int);
-void func_80047FC0(int, int, int, int, int, int);
+void vs_render_requestModelTintTransform(int, int, int, int, int, int);
 void vs_render_updateBackgroundGradientTransition(void);
 void vs_render_updateClutTransitions(void);
 void vs_render_updateModelTintTransitions(void);
@@ -577,17 +595,18 @@ void vs_render_captureRoomBackgroundColors(void);
 void vs_main_commitClut(void);
 void vs_main_setClutState(int arg0);
 void vs_main_clutInit(void);
-int vs_main_diskLoadFile(int sector, int bytes, void* vram);
+int vs_main_diskLoadAsset(int asset, int bytes, void* vram);
 void vs_main_resetPadAct(void);
-int vs_main_streamXa(int sector, int byteCount);
+int vs_main_streamXa(int asset, int volume);
 int vs_main_checkStreamXaEnd(void);
 int vs_audio_fadeMusicSlotVolume(int id, int arg1, int arg2);
 int vs_main_getCurrentMusicId(void);
 void vs_audio_stopSfx(int arg0, int arg1);
 void vs_main_wait(void);
-void vs_main_initHeap(vs_main_HeapHeader* node, u_int value);
-/* The game's heap: a free list in its own arena (ROOD_HEAP_BASE, psx_types.h). */
-#define VS_MAIN_HEAP_SIZE 0xF2000
+void vs_main_initHeap(void);
+/* The game's heap: a free list in its own arena (ROOD_HEAP_BASE, psx_types.h). Its capacity in bytes is game state, so a
+ * save state and a rewind mark carry it; vs_main_initHeap lays the heap out over that many bytes from its base. */
+extern u_int vs_main_heapCapacity;
 void vs_main_resetGame(void);
 int vs_main_processSoundQueue(void);
 int vs_main_setCurrentSfx(int id);

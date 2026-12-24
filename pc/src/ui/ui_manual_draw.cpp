@@ -10,6 +10,8 @@
 // rules in their colours. Below it the page row and a scroll bar. At 4:3 the rail
 // steps aside while reading so the canvas keeps the 16:9 scale.
 #include "ui/ui_draw_internal.h"
+#include "ui/ui_present_fade.h"
+#include <algorithm>
 #include "ui/ui_manual.h"
 #include "button_prompts.h"
 #include "imgui_internal.h" // RegisterUserTexture, ImTextureDataQueueUpload
@@ -19,10 +21,11 @@
 #include <string>
 #include <vector>
 
+
 namespace uidraw {
 namespace {
 
-const float BOTTOM = 720 - 56;
+#define BOTTOM (layout_h() - 56.0f)
 const float ENTRY_H = 36;
 const int TOPICS = PC_UI_MANUAL_TOPICS;
 float list_width(float W) { return W < 1100 ? 236.0f : 300.0f; }
@@ -288,8 +291,11 @@ void draw_manual(const Frame& f, const ui::Theme& t, float top, float dt, bool f
     float target_cx = reading && !wide ? t.margin_x : rail_cx;
     // a first frame (the tab, or the manual, not drawn on the last one): everything in place at once
     int frame = ImGui::GetFrameCount();
-    fresh = fresh || anim.frame != frame - 1;
-    anim.frame = frame;
+    // (a pass between two builds is on the build's own ImGui frame: never a first frame, or its glides would snap)
+    if (!visual_pass()) {
+        fresh = fresh || anim.frame != frame - 1;
+        anim.frame = frame;
+    }
     if (fresh)
         anim.card_x = target_cx;
     anim.card_x = approach(anim.card_x, target_cx, dt, t.focus_grow);
@@ -336,18 +342,27 @@ void draw_manual(const Frame& f, const ui::Theme& t, float top, float dt, bool f
 
     // the drawn scroll: snaps on a new topic, a fresh screen or a jump of more than a page
     float target = (float)v.line;
-    if (fresh || anim.topic != v.topic || std::fabs(anim.line - target) > 10)
+    bool new_topic = fresh || anim.topic != v.topic;
+    bool snap_scroll = new_topic || std::fabs(anim.line - target) > 10;
+    if (snap_scroll)
         anim.line = target;
     anim.line = approach(anim.line, target, dt, t.focus_grow);
     if (std::fabs(anim.line - target) < 0.002f)
         anim.line = target;
     anim.topic = v.topic, anim.mode = v.mode;
     float al = anim.line;
+    bool vk_scroll = model && scroll_in_presenter();
+    float line_height = PC_UI_MANUAL_LINE_PX * k;
+    int overscan = vk_scroll ? 2 : 0;
+    float margin = overscan * line_height;
 
     float size = 0;
     int over = 0, lc = v.line_count, art = 0;
     bool art_prompts = false;
-    f.dl->PushClipRect(f.p(X, Y), f.p(X + cwc, Y + chc), true);
+    // Build enough content for the interval on both sides of the game pose.
+    f.dl->PushClipRect(f.p(X, Y - margin), f.p(X + cwc, Y + chc + margin), true);
+    int content_first = f.dl->VtxBuffer.Size;
+    int first_cmd = f.dl->CmdBuffer.Size - 1;
     if (!model) {
         const char* what = v.loaded < 0 ? "Not available" : "Loading\xe2\x80\xa6";
         float w = measure(f, fonts.name, 16, what);
@@ -355,7 +370,7 @@ void draw_manual(const Frame& f, const ui::Theme& t, float top, float dt, bool f
     } else {
         fit_text(f, src, v.topic, model);
         size = anim.fit_size * k, over = anim.fit_over;
-        float lh = PC_UI_MANUAL_LINE_PX * k;
+        float lh = line_height;
         // the illustrations (494.c _drawSprite: content y, the page's scroll). The atlas is scaled for the
         // reading layout's k (fixed per width): the 4:3 slide between list and page only resamples on the GPU
         float read_cx = wide ? rail_cx : t.margin_x;
@@ -377,7 +392,7 @@ void draw_manual(const Frame& f, const ui::Theme& t, float top, float dt, bool f
             if (!r.w)
                 continue;
             float sx = X + s.x * k, sy = Y + (s.y - al * PC_UI_MANUAL_LINE_PX) * k;
-            if (sy > Y + chc || sy + s.h * k < Y)
+            if (sy > Y + chc + margin || sy + s.h * k < Y - margin)
                 continue;
             if (art_prompts && model->tex_art && s.tex < model->ntex && model->tex_art[s.tex] >= 0
                 && draw_art(f, model->tex_art[s.tex], s, sx, sy, k, tint))
@@ -388,7 +403,8 @@ void draw_manual(const Frame& f, const ui::Theme& t, float top, float dt, bool f
         }
         // the text: segments where the original put them, the runs of a segment as our font sets them
         float space = measure(f, fonts.label, size, " ");
-        int first = (int)std::floor(al) - 1, last = (int)std::ceil(al) + PC_UI_MANUAL_PAGE_LINES + 1;
+        int first = (int)std::floor(al) - 1 - overscan;
+        int last = (int)std::ceil(al) + PC_UI_MANUAL_PAGE_LINES + 1 + overscan;
         for (int l = first < 0 ? 0 : first; l < model->lines && l < last; ++l) {
             float ly = Y + (l - al) * lh, cy = ly + lh * 0.5f, ty = ly + (lh - size) * 0.5f - size * 0.06f;
             float cx_ = X;
@@ -421,12 +437,46 @@ void draw_manual(const Frame& f, const ui::Theme& t, float top, float dt, bool f
             unsigned col = fade(IM_COL32(r.r, r.g, r.b, 255), alpha * 0.6f);
             f.dl->AddLine(f.p(X + r.x0 * k, ya), f.p(X + r.x1 * k, yb), col, f.s(std::fmax(1.0f, 0.5f * k)));
         }
-        // the edges fade where there is more
-        unsigned solid = t.panel | 0xFF000000u, clear = t.panel & 0x00FFFFFFu;
-        if (al > 0.01f)
-            f.dl->AddRectFilledMultiColor(f.p(X, Y), f.p(X + cwc, Y + 16), solid, solid, clear, clear);
-        if (al < lc - 0.01f)
-            f.dl->AddRectFilledMultiColor(f.p(X, Y + chc - 16), f.p(X + cwc, Y + chc), clear, clear, solid, solid);
+        if (vk_scroll) {
+            scroll_vertices({ f.dl, content_first, f.dl->VtxBuffer.Size, al,
+                target, f.s(line_height), t.focus_grow,
+                snap_scroll });
+            int end_cmd = f.dl->CmdBuffer.Size;
+            f.dl->PopClipRect();
+            f.dl->PushClipRect(f.p(X, Y), f.p(X + cwc, Y + chc), true);
+            // The raster clip stays fixed while those retained vertices move.
+            for (int i = first_cmd; i < end_cmd; i++) {
+                ImDrawCmd& cmd = f.dl->CmdBuffer[i];
+                if (cmd.ElemCount) {
+                    cmd.ClipRect.y = std::max(cmd.ClipRect.y, f.p(X, Y).y);
+                    cmd.ClipRect.w = std::min(cmd.ClipRect.w, f.p(X + cwc, Y + chc).y);
+                }
+            }
+        }
+        // Keep the edge gradients in the same clip as the page.
+        static float edge_alpha[2] = {0, 0};
+        float duration = t.manual_edge_fade;
+        float step = duration > 0 ? dt / duration : 1.0f;
+        const float edge_target[2] = { v.line > 0 ? 1.0f : 0.0f, v.line < lc ? 1.0f : 0.0f };
+        for (int edge = 0; edge < 2; ++edge) {
+            float& opacity = edge_alpha[edge];
+            if (new_topic)
+                opacity = edge_target[edge];
+            opacity += std::clamp(edge_target[edge] - opacity, -step, step);
+            PresentFade id = edge == 0 ? ManualTopFade : ManualBottomFade;
+            bool vk_fade = fade_in_presenter(id, edge_target[edge], duration, opacity);
+            if (!vk_fade && opacity <= 0)
+                continue;
+            int first = f.dl->VtxBuffer.Size;
+            unsigned solid = fade(t.panel | 0xFF000000u, vk_fade ? 1.0f : opacity);
+            unsigned clear = t.panel & 0x00FFFFFFu;
+            if (edge == 0)
+                f.dl->AddRectFilledMultiColor(f.p(X, Y), f.p(X + cwc, Y + 16), solid, solid, clear, clear);
+            else
+                f.dl->AddRectFilledMultiColor(f.p(X, Y + chc - 16), f.p(X + cwc, Y + chc), clear, clear, solid, solid);
+            if (vk_fade)
+                fade_vertices(id, f.dl, first, f.dl->VtxBuffer.Size);
+        }
     }
     f.dl->PopClipRect();
     if (!reading) { // the preview: a click reads it
@@ -475,7 +525,8 @@ void draw_manual(const Frame& f, const ui::Theme& t, float top, float dt, bool f
     }
     card_end(f, t, card, py + 40);
     hits.json += "]";
-    pc_ui_manual_set_draw(k, size, over, art, art_prompts, hits.json.c_str());
+    if (!visual_pass())
+        pc_ui_manual_set_draw(k, size, over, art, art_prompts, hits.json.c_str());
 
     // footer
     out.crumb = "System > Quick manual";

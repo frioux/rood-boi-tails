@@ -57,6 +57,10 @@ int pc_hud_classic_rename_grid = 1, pc_hud_classic_rename_box = 1;
 int pc_hud_classic_file_menu = 1, pc_hud_classic_file_element = 1;
 // MENUF's screens (the congratulations, the time attack, the cube puzzle) and their uploads: on (their tours are green).
 int pc_hud_classic_menuf = 1, pc_hud_classic_menuf_load = 1;
+// The map's rooms (MENU5): on (its tour is green).
+int pc_hud_classic_map_rooms = 1;
+// The field's area map (the minimap in the corner): on.
+int pc_hud_classic_minimap = 1;
 int pc_hud_classic_default(int kind)
 {
     switch (kind) {
@@ -102,6 +106,8 @@ int pc_hud_classic_default(int kind)
     case PC_HUD_FILE_ELEMENT: return pc_hud_classic_file_element != 0;
     case PC_HUD_MENUF: return pc_hud_classic_menuf != 0;
     case PC_HUD_MENUF_LOAD: return pc_hud_classic_menuf_load != 0;
+    case PC_HUD_MAP_ROOMS: return pc_hud_classic_map_rooms != 0;
+    case PC_HUD_MINIMAP: return pc_hud_classic_minimap != 0;
     }
     return 0;
 }
@@ -133,14 +139,14 @@ Hold holds[PC_HUD_KINDS];
 
 const char* const KINDS[PC_HUD_KINDS] = { "", "status", "chain", "buff", "damage", "travel", "notice",
     "name_window", "gauges", "figure", "status_icons", "battle_mode", "ability_icons", "actor_word", "timer", "emote", "text_frame", "text_band", "box_text", "image", "target_row", "target_line", "target_marker",
-    "menu_background", "menu_command", "menu_row", "menu_cursor", "menu_tabs", "option_value", "items_category", "items_status_button", "equip_stats", "dp_pp_bars", "gem_slots", "stat_page", "ok_mark", "storage_buttons", "storage_counts", "loot_capacities", "discard_count", "rename_grid", "rename_box", "file_menu", "file_element", "menuf", "menuf_load" };
+    "menu_background", "menu_command", "menu_row", "menu_cursor", "menu_tabs", "option_value", "items_category", "items_status_button", "equip_stats", "dp_pp_bars", "gem_slots", "stat_page", "ok_mark", "storage_buttons", "storage_counts", "loot_capacities", "discard_count", "rename_grid", "rename_box", "file_menu", "file_element", "menuf", "menuf_load", "map_rooms", "minimap" };
 const char* const TIMINGS[] = { "too_fast", "fast", "success", "slow", "too_slow" };
 // BATTLE.PRG vs_battle_drawAbilityTimingResult's words and colours (PS1 BGR, 0x80 full).
 const char* const TIMING_WORDS[] = { "TOO FAST!", "FAST!", "", "SLOW!", "TOO SLOW!" };
 const char* const SUCCESS_WORDS[] = { "COOL!", "GOOD!", "EXCELLENT!", "RIGHT ON!", "PERFECT!", "WELL TIMED!", "NICE!",
     "GREAT!" };
 const unsigned TIMING_COLOURS[] = { 0x808000, 0x608020, 0x408040, 0x208060, 0x8080 };
-// D_80069144's and D_8006917C's words (hud_bridge.c), the damage pools
+// vs_battle_statChangeFirstWordRects's and vs_battle_statChangeSecondWordRects's words (hud_bridge.c), the damage pools
 const char* const SLOTS[] = { "WEAPON", "SHIELD", "R.ARM", "L.ARM", "HEAD", "BODY", "LEGS" };
 const char* const STATS[] = { "HUMAN", "BEAST", "UNDEAD", "PHANTOM", "DRAGON", "EVIL", "PHYSICS", "AIR", "FIRE",
     "EARTH", "WATER", "LIGHT", "DARKNESS" };
@@ -173,7 +179,7 @@ bool single(int kind)
         || kind == PC_HUD_ITEMS_CATEGORY || kind == PC_HUD_ITEMS_STATUS_BUTTON || kind == PC_HUD_EQUIP_STATS
         || kind == PC_HUD_DP_PP_BARS || kind == PC_HUD_GEM_SLOTS || kind == PC_HUD_STAT_PAGE || kind == PC_HUD_OK_MARK
         || kind == PC_HUD_STORAGE_BUTTONS || kind == PC_HUD_STORAGE_COUNTS || kind == PC_HUD_LOOT_CAPACITIES
-        || kind == PC_HUD_DISCARD_COUNT || kind == PC_HUD_RENAME_GRID || kind == PC_HUD_MENUF || kind == PC_HUD_MENUF_LOAD;
+        || kind == PC_HUD_DISCARD_COUNT || kind == PC_HUD_RENAME_GRID || kind == PC_HUD_MENUF || kind == PC_HUD_MENUF_LOAD || kind == PC_HUD_MAP_ROOMS || kind == PC_HUD_MINIMAP;
 }
 
 Appearance appeared[64];
@@ -240,7 +246,7 @@ void synthetic_fields(int kind, const ShowArgs& a, pc_hud_fields& f)
         f.x = 44, f.y = 69;
         f.rgb = full(0x1040A0);
         break;
-    case PC_HUD_BUFF: { // func_8009695C at (8, 172): two words, a sign, the digits
+    case PC_HUD_BUFF: { // vs_battle_drawEquipmentStatChange at (8, 172): two words, a sign, the digits
         f.slot = a.slot, f.stat = a.stat, f.sign = a.sign, f.value = a.value;
         std::snprintf(f.text, sizeof f.text, "%s %s %c%s", SLOTS[a.slot], STATS[a.stat], a.sign < 0 ? '-' : '+',
             digits);
@@ -254,7 +260,7 @@ void synthetic_fields(int kind, const ShowArgs& a, pc_hud_fields& f)
         f.rgb = a.sign < 0 ? 0xFF8000 : 0x0080FF;
         break;
     }
-    case PC_HUD_DAMAGE: { // func_80094B0C over an actor: the picture's middle here
+    case PC_HUD_DAMAGE: { // vs_battle_drawActorValueLabel over an actor: the picture's middle here
         f.value = a.value, f.sign = a.sign, f.pool = a.pool, f.stat = a.stat;
         std::snprintf(f.text, sizeof f.text, "%s", digits);
         float half = 3.0f * (float)std::strlen(digits);
@@ -266,7 +272,7 @@ void synthetic_fields(int kind, const ShowArgs& a, pc_hud_fields& f)
         f.rgb = colours[(a.pool == 1 ? 2 : 0) + (a.sign > 0)];
         break;
     }
-    case PC_HUD_NAME_WINDOW: // text box 7: a band across the bottom (func_800CD158), 43 rows for one line
+    case PC_HUD_NAME_WINDOW: // text box 7: a band across the bottom (vs_menu_drawInformationBoxBackdrop), 43 rows for one line
         std::snprintf(f.text, sizeof f.text, "%s", a.text[0] ? a.text : "NAME WINDOW");
         f.variant = a.variant, f.value = a.value;
         f.w = 320, f.h = 43;

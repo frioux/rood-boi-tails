@@ -15,8 +15,8 @@ From the title menu (no card: the cursor on New Game), RPC cutscene start
   - capture: a PNG of the frame; capture next 3: three PNGs, frames N..N+2;
   - repro: written at N (the state at the mark before N, the log, the
     settings), the take moved elsewhere, the repro opened (RPC jump): at N
-    again, the same hashes and native picture (the file carries the renderer's target as it was: exactly the same at the internal
-    resolution 1, the default here; ROOD_TEST_SCALE=N runs it at N with a tolerance for the resolution the file does not hold);
+    again, the same hashes and native picture (the repro's state is a mark far enough before N for the log to draw the frame again:
+    a state holds no picture; ROOD_TEST_SCALE=N runs it at N with a tolerance);
   - slow motion: 1/4 plays 24 frames in no less than about 4x their time;
   - instant replay: a rolling take while playing on (input included), the
     hotkey freezes it, back 200 frames and forward again: the same state;
@@ -24,10 +24,12 @@ From the title menu (no card: the cursor on New Game), RPC cutscene start
 Then the opening in 16:9 (a session of its own: ROOD_WIDESCREEN=1, a 1024x576
 window), Circle every 120 frames from frame 0, seeks in steps of 60: the
 credits' jagged tear wipes (the event's screen image, vs_render_drawGimScanlineWipe) cross
-the whole 16:9 view as they cross the 4:3 screen. Captured at 6530 and 10250
+the whole 16:9 view as they cross the 4:3 screen. Captured at 6346 and 10002
 the credits card's black still reaches the view's right edge (it stopped at
-the 4:3 edge, x = 896 of 1024, the next shot showing past it); at 6560 and
-10280 the tear's bars reach the view's edge where they reach the 4:3 one.
+the 4:3 edge, x = 896 of 1024, the next shot showing past it); at 6370 and
+10032 the tear's bars reach the view's edge where they reach the 4:3 one.
+(The wipes start at frames 6358 and 10028 since disc loads are immediate,
+184 and 248 frames sooner than with the drive's two-field latency.)
 With --card (the tests' pinned card), a warp scene from the catalog too: from
 the card's save room, the Room Browser's warp with scripts on reaches it, its
 entry event runs in the take, and going back and forward again gives the
@@ -72,7 +74,10 @@ def main():
             failures.append(message)
         return ok
 
+    settings = out / "capture-settings.cfg"
+    settings.write_text("disc_log_reads 1\n")
     game = launch_at("title", fast=True, log=out / "game.log", socket_path=socket, extra_env={
+        "ROOD_SETTINGS": str(settings), "ROOD_HW_METER": "1",
         "ROOD_CARD1": str(out / "absent-card1.mcd"), "ROOD_CARD2": str(out / "absent-card2.mcd"),
         "ROOD_CUTSCENES": str(cutscenes), "ROOD_PHOTOS": str(out / "photos"), "ROOD_WINDOW": "640x480",
         "ROOD_SCALE": str(SCALE)})
@@ -109,10 +114,9 @@ def main():
         return np.asarray(Image.open(path).convert("RGB")).astype(int)
 
     def same_picture(a, b):
-        """A loaded state's picture and the live one. The file carries the target's pixels at the 1x grid: at the internal resolution 1 a
-        loaded repro matches the live frame exactly; at a larger one each saved texel stands for scale x scale target pixels, so what a
-        draw blended over at the finer grid differs (the fire's glow over the castle): ROOD_TEST_SCALE=2 or more accepts at most 3% of
-        the pixels differing and at most 1% beyond 16 levels (measured at 2: 2% and 0.45%)."""
+        """A repro's picture and the live one. A state holds no picture: the repro starts at a mark far enough before its frame for the log
+        to draw the frame again. At the internal resolution 1 that is the live frame exactly; ROOD_TEST_SCALE=2 or more keeps the tolerance it
+        had for the 1x picture states used to carry (at most 3% of the pixels differing, at most 1% beyond 16 levels) until it is measured."""
         d = abs(a - b).max(2)
         if SCALE == 1:
             return not d.any()
@@ -179,12 +183,24 @@ def main():
         check(s["frame"] == N - 1, f"<1: one frame back lands on {N - 1} ({s['frame']})")
         go(N)
 
+        renders = game.call("photo")["renders"]
+        meter = game.call("hw_meter")
+        log = out / "game.log"
+        offset = log.stat().st_size
         cs(action="capture", count=1)
         s = settle("capture")
         png = pathlib.Path(s["last_capture"])
         check(not s["capture_error"] and png.exists() and png.read_bytes()[:4] == b"\x89PNG"
               and png.parent == cutscenes / "opening" and png.name.startswith(f"f{N:06d}"),
               f"capture frame: {png} ({s['capture_error']})")
+        game.wait_presents(2)
+        photo = game.call("photo")
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            reads = sum(line.startswith(b"[disc] ") and b" LBA " in line for line in stream)
+        check(meter["on"] and meter["frames"] > 0 and game.call("hw_meter")["frames"] == meter["frames"]
+              and photo["renders"] >= renders + 2 and reads == 0,
+              f"capture drew the retained scene and restored the game view with zero game vsyncs and {reads} asset reads")
         cs(action="capture", count=3)
         s = settle("capture next 3")
         shots = sorted(p.name for p in (cutscenes / "opening").glob("f*.png"))
@@ -265,8 +281,8 @@ def main():
     return 0
 
 
-WIPE_COVERED = (6530, 10250)  # the card's black still over the screen's right side
-WIPE_BARS = (6560, 10280)  # the tear's bars across the screen's right side
+WIPE_COVERED = (6346, 10002)  # the card's black still over the screen's right side
+WIPE_BARS = (6370, 10032)  # frames whose live pictures still show the tear's bars
 
 
 def opening_wipe_widescreen(out, socket, check):

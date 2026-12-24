@@ -19,6 +19,7 @@
 
 #include "imgui.h"
 #include "emissive.h"
+#include "material_detail.h"
 #include "emissive_internal.h"
 #include "render.h"
 #include "materials.h"
@@ -408,10 +409,11 @@ Json pick_json(const TexturePick& p)
     }
     return j;
 }
-/* `entries` false: the switches, tunables and uses without the entries (a user
- * layer of hundreds of palette entries over a hundred rooms each outgrows one
- * reply; RPC material_instance list pages those). */
-Json list_json(bool with_entries = true)
+/* The switches, tunables and uses; the entries only when asked (`entries`: true for all,
+ * or an origin, "user", "curated" or "preview", for those alone). The shipped catalog
+ * (thousands of weapon and actor entries) outgrows one reply; RPC material_instance
+ * list pages the entries, and `entries` "user" answers a user layer. */
+Json list_json(bool with_entries = false, const std::string& origin = "")
 {
     Json j = Json::object();
     j.set("active", Json::boolean_(pc_material_active() != 0));
@@ -427,6 +429,9 @@ Json list_json(bool with_entries = true)
     j.set("bump_occlusion", Json::num(pc_bump_occlusion));
     j.set("relief_aniso", Json::num(pc_relief_aniso));
     j.set("relief_footprint", Json::num(pc_relief_footprint));
+    j.set("material_detail", Json::boolean_(pc_material_detail > 0));
+    j.set("material_detail_strength", Json::num(pc_material_detail_strength));
+    j.set("material_detail_roughness", Json::num(pc_material_detail_roughness));
     j.set("env_specular", Json::num(pc_env_specular));
     j.set("baked_energy", Json::num(pc_baked_energy));
     j.set("relief_baked", Json::num(pc_relief_baked));
@@ -463,7 +468,8 @@ Json list_json(bool with_entries = true)
     Json entries = Json::array();
     if (with_entries)
         for (const materials::Entry& e : materials::catalog_entries())
-            entries.items.push_back(entry_info(e));
+            if (origin.empty() || origin == (e.preview ? "preview" : e.user ? "user" : "curated"))
+                entries.items.push_back(entry_info(e));
     j.set("entries", entries);
     j.set("entry_count", Json::num((double)materials::catalog_entries().size()));
     Json presets = Json::object();
@@ -1305,7 +1311,8 @@ extern "C" int pc_material_rpc(const char* params_text, char* out, int size)
     };
     if (action == "list") {
         const Json* v = params.get("entries");
-        return reply(list_json(!(v && v->type == Json::Bool && !v->boolean)), out, size);
+        return reply(list_json(v && (v->type == Json::String || (v->type == Json::Bool && v->boolean)),
+                               v && v->type == Json::String ? v->string : std::string()), out, size);
     }
     if (action == "palettes") { /* the palettes drawn now, by CLUT slot */
         Json list = Json::array();
@@ -1399,10 +1406,10 @@ extern "C" int pc_material_rpc(const char* params_text, char* out, int size)
             || !number(params, "w", &w) || !number(params, "h", &h) || w < 1 || h < 1 || w > 4096 || h > 4096)
             return fail("material map_set: needs key, channel, w, h and data (base64, w x h bytes)", out, size);
         std::vector<uint8_t> values = unbase64(d->string);
-        if (values.size() != (size_t)w * (size_t)h)
-            return fail("material map_set: data is not w x h bytes", out, size);
         if (!materials::known_channel(c->string))
-            return fail("material map_set: channel is emissive, roughness, height or metal", out, size);
+            return fail("material map_set: channel is emissive, emissive_rgb, roughness, height or metal", out, size);
+        if (values.size() != (size_t)w * (size_t)h * (size_t)materials::channel_components(c->string))
+            return fail("material map_set: data is not w x h bytes (w x h x 3 for emissive_rgb)", out, size);
         if (!materials::set_live(k->string, o && o->type == Json::String ? o->string : "", c->string, (int)w, (int)h, values.data(), &error))
             return fail("material map_set: " + error, out, size);
         return reply(Json::object(), out, size);
@@ -1410,7 +1417,7 @@ extern "C" int pc_material_rpc(const char* params_text, char* out, int size)
     if (action == "map_clear") { /* {key, object?, channel}: a map_set map taken away (the layers' own map, or none, shows again) */
         const Json *k = params.get("key"), *c = params.get("channel"), *o = params.get("object");
         if (!k || k->type != Json::String || !c || c->type != Json::String || !materials::known_channel(c->string))
-            return fail("material map_clear: needs key and channel (emissive, roughness, height or metal)", out, size);
+            return fail("material map_clear: needs key and channel (emissive, emissive_rgb, roughness, height or metal)", out, size);
         if (!materials::clear_live(k->string, o && o->type == Json::String ? o->string : "", c->string, &error))
             return fail("material map_clear: " + error, out, size);
         return reply(Json::object(), out, size);
@@ -1528,7 +1535,8 @@ extern "C" int pc_material_rpc(const char* params_text, char* out, int size)
     if (action == "reload") { /* both catalogs and every map read again from disk */
         materials::reload();
         const Json* v = params.get("entries");
-        return reply(list_json(!(v && v->type == Json::Bool && !v->boolean)), out, size);
+        return reply(list_json(v && (v->type == Json::String || (v->type == Json::Bool && v->boolean)),
+                               v && v->type == Json::String ? v->string : std::string()), out, size);
     }
     if (action == "preview") {
         if (const Json* v = params.get("auto_height"); v && v->type == Json::Bool)

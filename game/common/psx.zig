@@ -1,4 +1,4 @@
-//! Guest memory helpers for owned code (pc/docs/Ownership.md): the PS1's
+//! Memory helpers for the game's Zig (pc/docs/porting/PORTING.md): the PS1's
 //! pointer-field accessors, bitfields at DWARF positions, C's integer
 //! conversions, and guest/host globals reached the way GCC's objects reach
 //! them (PC-relative, no .refptr stubs on Windows).
@@ -58,7 +58,7 @@ pub fn getBits(p: anytype, comptime name: []const u8) BitInt(bitSpec(@TypeOf(p),
 
 /// The bytes a bitfield spans, in the narrowest word that holds them: with a u64 for a 4-byte field,
 /// Zig 0.17's LLVM on i686 widened the truncated value back without its mask (a u26 `flags` kept the
-/// next field's bits; battle 32-bit, func_800D2ADC).
+/// next field's bits; battle 32-bit, vs_effects_emitParticleEvent).
 fn Word(comptime n: usize) type {
     return if (n <= 4) u32 else u64;
 }
@@ -120,6 +120,14 @@ pub fn GlobalMany(comptime T: type, comptime name: []const u8) type {
     };
 }
 
+/// Horizontal edges in the reference projection's units.
+pub inline fn worldViewSpan() [2]c_int {
+    const Span = *const fn (*[2]c_int) callconv(.c) void;
+    var edges = [2]c_int{ 0, 320 };
+    if (weak(Span, "pc_view_world_span_now")) |span| span(&edges);
+    return edges;
+}
+
 /// A host hook the C declares `__attribute__((weak))` and tests for null
 /// (PORTING.md §12): the address is laundered through a register so the
 /// test is not folded to "present". Not through memory: a frame that lives
@@ -135,10 +143,10 @@ pub inline fn weak(comptime F: type, comptime name: []const u8) ?F {
         @extern(F, .{ .name = name, .relocation = .pcrel, .visibility = .hidden })
     else
         @extern(?F, .{ .name = name, .linkage = .weak });
-    return @ptrFromInt(asm volatile (""
-        : [out] "=r" (-> usize),
-        : [in] "0" (@intFromPtr(f)),
-    ));
+    return asm volatile (""
+        : [out] "=r" (-> ?F),
+        : [in] "0" (f),
+    );
 }
 
 /// psx_set on a pointer field: the pointer, at the field's own alignment (a literal null clears an optional field).
@@ -176,53 +184,8 @@ pub fn absent(comptime T: type, comptime site: std.builtin.SourceLocation) *T {
     return @constCast(&Storage.object);
 }
 
-/// Struct names, one per line (or `raw`: base types of one byte, void, integers), that `byteAt` rejects at
-/// compile time. Empty except while pc/tools/pointer_sites.py runs: it lists every site that reaches a struct
-/// by byte offset, which a changed layout would read wrongly without any compile error.
-const audit = @embedFile("psx_audit.txt");
-
-fn auditBase(comptime Base: type) void {
-    @setEvalBranchQuota(100_000);
-    const T = switch (@typeInfo(Base)) {
-        .pointer => |p| p.child,
-        .optional => |o| switch (@typeInfo(o.child)) {
-            .pointer => |p| p.child,
-            else => o.child,
-        },
-        else => Base,
-    };
-    const name = @typeName(T);
-    const is_raw = switch (@typeInfo(T)) {
-        .int => true,
-        .@"opaque" => true,
-        .array => |a| @typeInfo(a.child) == .int,
-        else => false,
-    };
-    var lines = std.mem.tokenizeScalar(u8, audit, '\n');
-    while (lines.next()) |line| {
-        const hit = if (std.mem.eql(u8, line, "raw"))
-            is_raw
-        else
-            std.mem.eql(u8, name, line) or std.mem.endsWith(u8, name, "." ++ line) or
-                std.mem.endsWith(u8, name, ".struct_" ++ line);
-        if (hit) @compileError("byteAt: base " ++ name);
-    }
-}
-
-/// `(T*)((char*)base + off)`: an unaligned view at a byte offset.
-pub inline fn byteAt(comptime T: type, base: anytype, off: isize) *align(1) T {
-    if (comptime audit.len != 0) comptime auditBase(@TypeOf(base));
-    return @ptrFromInt(@intFromPtr(base) +% @as(usize, @bitCast(off)));
-}
-
-/// `(T*)((char*)field + off)`: a view at an offset from a named field of a pointer-free struct, for words that
-/// span or overlay its members (a bitfield run, a table inside an array). The anchor moves with a layout change.
-pub inline fn fieldAt(comptime T: type, field: anytype, off: isize) *align(1) T {
-    return @ptrFromInt(@intFromPtr(field) +% @as(usize, @bitCast(off)));
-}
-
 /// A word of a bitfield group (`_bits_*`): a T at byte `off` of the group, bounds-checked against the group's bytes at
-/// compile time (a read past the group is an error, which `fieldAt` accepted silently).
+/// compile time (a read past the group is an error, which a raw byte offset accepted silently).
 pub inline fn bitsAt(comptime T: type, group: anytype, comptime off: usize) *align(1) T {
     const A = @typeInfo(@TypeOf(group)).pointer.child;
     comptime {
@@ -264,14 +227,20 @@ fn AtResult(comptime P: type) type {
 /// `base` is a `*T`, `*[N]T`, `[*]T` or `[*c]T`.
 pub inline fn at(base: anytype, k: anytype) AtResult(@TypeOf(base)) {
     const R = AtResult(@TypeOf(base));
-    const E = @typeInfo(R).pointer.child;
+    const info = @typeInfo(R).pointer;
+    const Many = comptime blk: {
+        var attrs = info.attrs;
+        attrs.@"allowzero" = true;
+        break :blk @Pointer(.many, attrs, info.child, null);
+    };
+    const elements: Many = @ptrCast(base);
     const K = @TypeOf(k);
     const index: usize = switch (@typeInfo(K)) {
         .comptime_int => @bitCast(@as(isize, k)),
         .int => |i| if (i.signedness == .signed) @bitCast(@as(isize, k)) else @as(usize, k),
         else => @compileError("psx.at: index must be an integer"),
     };
-    return @ptrFromInt(@intFromPtr(base) +% index *% @sizeOf(E));
+    return @ptrCast(elements + index);
 }
 
 /// View to C pointer, checked at comptime for matching type name and size.
@@ -317,9 +286,8 @@ test "at: no bounds, signed and unsigned indices, wrapping, alignment kept" {
     const r = at(loose, @as(c_int, 1));
     try std.testing.expect(@typeInfo(@TypeOf(r)).pointer.attrs.@"align" == 1);
     try std.testing.expectEqual(@as(i16, 12), r.*);
-    // A guest address near 0x80000000 with a negative index wraps like C.
-    const guest: [*]align(1) u8 = @ptrFromInt(0x8000_0010);
-    try std.testing.expectEqual(@as(usize, 0x8000_0000), @intFromPtr(at(guest, @as(c_int, -16))));
+    const bytes: [17]u8 = @splat(0);
+    try std.testing.expectEqual(&bytes[0], at(&bytes[16], @as(c_int, -16)));
 }
 
 fn alignOfResult(comptime P: type) usize {
@@ -377,9 +345,7 @@ test "put stores a native pointer field the C way" {
     try std.testing.expectEqual(@as(?*u32, null), n.native);
 }
 
-test "byteAt and absent are unaligned views" {
-    var bytes = [_]u8{ 0, 0x34, 0x12, 0 };
-    try std.testing.expectEqual(@as(u16, 0x1234), byteAt(u16, &bytes, 1).*);
+test "absent returns a zeroed object" {
     try std.testing.expectEqual(@as(u32, 0), absent(u32, @src()).*);
 }
 

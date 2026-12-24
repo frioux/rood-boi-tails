@@ -132,7 +132,8 @@ def layout():
     if _table is None:
         import layout_table
         image = os.environ.get("ROOD_SYMBOLS") or str(BUILD / ("rood.exe" if WINDOWS else "rood_battle_probe"))
-        _table = layout_table.Table.for_binary(image)
+        override = os.environ.get("ROOD_LAYOUT")
+        _table = layout_table.Table.read(override) if override else layout_table.Table.for_binary(image)
     return _table
 
 
@@ -273,7 +274,7 @@ def egl_probe(device=None):
     bits, probe, library = found[0]
     if not probe.exists() or probe.stat().st_mtime < source.stat().st_mtime:
         probe.parent.mkdir(parents=True, exist_ok=True)
-        tmp = probe.with_name(f"egl_probe.{os.getpid()}")
+        tmp = probe.with_name(f"egl_probe.{os.getpid()}.{threading.get_ident()}")  # (threads of one test build it at once)
         built = subprocess.run(["gcc", f"-m{bits}", "-O1", str(source), "-I", str(ROOT / "pc/third_party/SDL3/include"),
                                 str(library), "-ldl", "-lm", "-lpthread", "-o", str(tmp)],
                                capture_output=True)
@@ -525,6 +526,14 @@ class Game:
         if card:
             env["ROOD_CARD1"] = card
         env.setdefault("ROOD_CARD2", str(OUT / "test-card2-absent.mcd"))
+        # run.py gives direct binary tests a private root. Tests using
+        # Game.launch can run several independent games in that suite.
+        if env.get("ROOD_SAVE_DIR") in (None, str(OUT / "direct-saves")):
+            env["ROOD_SAVE_DIR"] = str(OUT / "native-saves" / f"{os.getpid()}-{next(_launches)}")
+        if window:  # a test's desktop window never takes the focus from the game someone is playing (boot_window.c)
+            env.setdefault("ROOD_WINDOW_NOFOCUS", "1")
+        # Content generated from the disc (content_root.h) goes to a test tree, never the per-user folder.
+        env.setdefault("ROOD_CONTENT", str(OUT / "content"))
         env.update(extra_env or {})
         if snapshot:
             env["ROOD_SNAPSHOT"] = str(snapshot)
@@ -546,6 +555,10 @@ class Game:
                 xvfb, env["DISPLAY"] = start_xvfb()
                 env["SDL_VIDEO_DRIVER"] = "x11"  # the private display, not the desktop's Wayland
                 env.pop("WAYLAND_DISPLAY", None)
+                # A small window unless the caller names one: Xvfb has no GPU path, so a Vulkan present there is a CPU copy that
+                # grows with the image (NVIDIA: about 26 ms a frame at 960 x 720, over a field, 3 ms at 320 x 240), and a larger
+                # window makes every paced test's fields late however well the game keeps time.
+                env.setdefault("ROOD_WINDOW", "320x240")
                 processes.append(xvfb)
         if not is_tcp(socket_path) and os.path.exists(socket_path):
             if alive(socket_path):  # another game's: never take its socket away
@@ -578,6 +591,7 @@ class Game:
                 f.write(f"{start:.4f} {time.monotonic() - start:.4f} launch - {os.getpid()}\n")
         instance = cls(socket_path, processes)
         instance.log = log_file.name
+        instance.save_dir = pathlib.Path(env["ROOD_SAVE_DIR"])
         instance.display = env.get("DISPLAY")
         return instance
 
@@ -749,6 +763,15 @@ class Game:
         """Restore the checkpoint and stay paused at its vsync."""
         return self.call("snapshot", action="rewind")
 
+    def state_hash(self):
+        """The saved state's hashes (RPC snapshot hash), encoded: of the state as a
+        file holds it, links as region and offset, so two processes compare equal
+        wherever each placed the heap, the port arena and the stack."""
+        h = self.call("snapshot", action="hash", encoded=True)
+        if not h.get("encoded"):
+            raise RpcError(f"vsync {h['vsync']}: a link does not encode (the log says which)")
+        return h
+
     def run(self, vsyncs):
         """Run exactly `vsyncs` vsyncs, then stay paused (no wall-clock
         limit while the game advances; see wait_paused)."""
@@ -867,7 +890,7 @@ class Game:
     def write(self, address, data):
         return self.call("write", address=address, hex=bytes(data).hex())
 
-    # ---- state by name: the game resolves the path ("vs_battle_actors[3]->unk3C.hp", pc/tools/layout_table.py
+    # ---- state by name: the game resolves the path ("vs_battle_actors[3]->stats.hp", pc/tools/layout_table.py
     # has the grammar), so a tool never knows an address or an offset; a build older than the RPC answers through
     # its own layout table. ----
     def field(self, path, length=None, offset=0):
@@ -912,7 +935,10 @@ class Game:
         return f.value
 
     def data(self, path, length=None, offset=0):
-        """The bytes at `path` (its whole size, or `length` bytes from its address; `offset`: see field)."""
+        """The bytes at `path` (its whole size, or `length` bytes from its address; `offset`: see field). The game
+        answers up to 64 KiB a call: a longer `length` comes back in pieces."""
+        if length is not None and length > 0x10000:
+            return b"".join(self.data(path, min(0x10000, length - at), offset + at) for at in range(0, length, 0x10000))
         f = self.field(path, length, offset)
         if not f.readable:
             raise RpcError(f"{path} is not readable")

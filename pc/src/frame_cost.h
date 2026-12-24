@@ -25,6 +25,16 @@ enum {
     PC_COST_FENCE,     /* waiting for a frame in flight (Vulkan fences) */
     PC_COST_PRESENT,   /* the presenter (pc_window_frame) */
     PC_COST_DEBUG_PPM, /* the display's debug image (loading.ppm) */
+    /* Vulkan present path, one call each (inside draw / present; the same wall time is counted there too): */
+    PC_COST_ACQUIRE,   /* vkAcquireNextImageKHR */
+    PC_COST_SUBMIT,    /* vkQueueSubmit of a frame */
+    PC_COST_QPRESENT,  /* vkQueuePresentKHR */
+    PC_COST_ALLOC,     /* vkAllocateMemory / vkFreeMemory */
+    PC_COST_PIPELINE,  /* pipeline creation (vkCreate*Pipelines) */
+    PC_COST_IDLE,      /* vkDeviceWaitIdle / vkQueueWaitIdle */
+    PC_COST_POOL,      /* vkResetCommandPool and vkBeginCommandBuffer of a frame */
+    PC_COST_SWAPCHAIN, /* the swapchain recreated (make_swapchain, waits for idle included) */
+    PC_COST_OVERLAY,   /* the overlay's build (pc_overlay_frame: modern menus, HUD claims, panels, prompts, dev windows), once per game field */
     PC_COST_SECTIONS
 };
 enum {
@@ -36,6 +46,7 @@ enum {
     PC_COUNT_DEBUG_PPM,  /* debug images written */
     PC_COUNT_PASSES,     /* Vulkan: rendering begun (each a render pass on the GPU) */
     PC_COUNT_BARRIERS,   /* Vulkan: full memory barriers recorded */
+    PC_COUNT_FILE_STATS, /* stat calls on data files watched for changes (material detail's) */
     PC_COUNTERS
 };
 
@@ -54,6 +65,17 @@ void pc_cost_game_resumes(uint64_t start);
  * wall time unpaced); `extra` adds sections measured elsewhere (e.g.
  * "\"particles\":0.1000") or NULL. Returns the bytes written. */
 int pc_cost_json(char* out, int size, int reset, const char* extra);
+
+/* Where a long image went (ROOD_PERF; the presenter's thread only): pc_cost_marks_begin() as an image starts, pc_cost_mark("name")
+ * after each part of it (the time since the last mark is that part's), pc_cost_marks_end() when it is done. An image that took
+ * ROOD_PERF_STALL_MS (default 12) or more prints `[perf] present image 31.2 ms: sync 0.1, lit_pass 0.3, queue_present 29.4`
+ * with its parts of 0.2 ms or more and the rest unnamed, the first 300 of them. (The sections above name one call each and
+ * the slow-frame lines add them across threads; this names the order inside one image, so a wait no section covers shows as
+ * the part it follows.) RPC perf also reports each part's mean ms an image since its last reset ("cpu_marks": the images and each
+ * part by name), which tests bound where a long image's line would not print. With ROOD_PERF unset each call is a load and a branch. */
+void pc_cost_marks_begin(void);
+void pc_cost_mark(const char* name);
+void pc_cost_marks_end(void);
 
 #ifdef __cplusplus
 }

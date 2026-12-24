@@ -2,30 +2,32 @@
  * resumed in a new process (ROOD_SNAPSHOT=path at launch; RPC snapshot).
  *
  * The game is native C, so its state is not one emulator struct:
- *  - guest memory: RAM (0x80000000), scratchpad, the I/O page;
  *  - the native statics of the game's own units (src/ and the pc/src units
- *    built like them, the SDK layer, the CPU rasterizer and VRAM, GTE, CD
- *    drive, MDEC, XA): build_boot.py moves their .data/.bss into the sections
- *    rood_state_data / rood_state_bss; the overlays' statics are their
- *    rood_ovl_* sections (overlay_statics.c);
+ *    built like them, the SDK layer, GTE, XA): build_boot.py moves their
+ *    .data/.bss into the sections rood_state_data / rood_state_bss; the
+ *    overlays' statics are their rood_ovl_* sections (overlay_modules.c).
+ *    Each is a named region (CHUNK_MEMORY, keyed by name and section, not
+ *    by address); there is no PS1 RAM, scratchpad or I/O page to save;
+ *  - the texture memory (CHUNK_TEXMEM, state_cells.h): the game's 1024 x 512
+ *    texel array is not one of the saved statics; a state holds it as 64 x 16
+ *    cells (the texture provider's grid, empty cells absent) and a load hands
+ *    it back to its owner (pc_texmem_state_restore), so the file does not
+ *    depend on that array existing;
  *  - the software SPU (audio_spu.cpp: the sound driver reads envelopes back);
  *  - the interactive fog's fields (fog_sim.cpp: host state that follows the game);
  *  - the game's call stack: the game runs on a stack at a fixed address
  *    (boot_runtime.c) and hands control to the host once per vsync through
  *    pc_vsync_boundary (boot_sdk.c's pc_vblank_wait calls it instead of
- *    pc_tick). Every frame below that call is the game's, every frame above
- *    it the host's. The boundary records the game side's callee-saved
- *    registers and stack pointer; a snapshot is taken inside that vsync's
- *    pc_tick (dev_rpc.c's poll) and saves the stack from the boundary down,
- *    with those registers and the stack-protector canary. A new process
- *    copies the stack back and enters pc_tick_resumed as if the game had
- *    just called the boundary: the rest of that vsync runs on the new
- *    process's own host frames, then it returns into the game.
+ *    pc_tick). The boundary records the game's callee-saved registers and
+ *    stack pointer. A snapshot from the field's RPC phase saves those
+ *    registers, the game portion of the stack and its stack canary.
+ *    A restore reinstates that cut and services the restored field before
+ *    entering the game's saved return address.
  * Host state (window, renderer, lights, editor, settings, RPC, input) is not
  * saved: the new process starts its own, and caches derived from the game
  * (the hardware VRAM target, native room/actor data) rebuild from the
  * restored game state (pc_hw_resync and each subsystem's own change checks).
- * The memory card files are the launcher's (ROOD_CARD1/2): a snapshot is
+ * The card files the tests pin are the launcher's (ROOD_CARD1/2): a snapshot is
  * valid with the card contents it was made with (pc/tests/snapshots.py keys
  * its cache on them). The original run's log is replayed into the new one.
  *
@@ -57,8 +59,12 @@
  * {action:"autosave"} and RPC restart (dev_rpc.c). */
 #define _GNU_SOURCE
 #include "psx_types.h"
+#include "overlay_module.h"
 #include "platform.h" /* pc_replace_file */
+#include "snapshot.h"
 #include "snapshot_context.h"
+#include "movie.h"
+#include "state_cells.h"
 #include "state_diff.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -73,9 +79,26 @@
 
 extern unsigned pc_vsync_count(void);
 extern void pc_tick(void); /* boot_runtime.c */
+extern void pc_game_field_stack_check(void); /* boot_runtime.c */
+extern void pc_field_begin(void);
+extern void pc_field_rpc(void);
+extern void pc_field_reload(void);
+extern void pc_field_prepare(void);
+extern void pc_field_charge_skip(void);
+extern void pc_field_plugins(void);
+extern void pc_field_fog(void);
+extern void pc_field_media(void); /* boot_runtime.c */
+extern void pc_field_present(void); /* boot_runtime.c */
+extern void pc_window_poll_events(void); /* boot_window.c */
+extern void pc_window_pace_field(void); /* boot_window.c */
+extern void pc_window_sample_pad(void); /* boot_window.c */
 
 #if !(defined(__i386__) || defined(__x86_64__)) || (defined(_WIN32) && !defined(__x86_64__))
-void pc_vsync_boundary(void) { pc_tick(); }
+void pc_vsync_boundary(void)
+{
+    pc_tick();
+    pc_window_sample_pad();
+}
 int pc_state_ranges(pc_state_range* out, int max) { (void)out; (void)max; return 0; }
 int pc_snapshot_available(void) { return 0; }
 int pc_snapshot_point(const char* path, char* error, int size)
@@ -116,7 +139,8 @@ void pc_snapshot_restart(const char* path, int paused)
 /* ---- register context (snapshot_context.h) ---- */
 /* The game side of the current vsync's boundary: its callee-saved registers,
  * the stack pointer at the call (pointing at the return address) and that
- * return address (into pc_vblank_wait). */
+ * return address (into pc_vblank_wait). The normal and restored fields both
+ * yield at the end of the existing host work, before sampling input. */
 snap_context pc_snap_boundary;
 void pc_vsync_boundary(void);
 /* Load the registers of `c` and jump to `fn` with the stack pointer at the
@@ -154,7 +178,7 @@ __asm__(".text\n"
         "    movdqu %xmm13, 208(%rax)\n"
         "    movdqu %xmm14, 224(%rax)\n"
         "    movdqu %xmm15, 240(%rax)\n"
-        "    jmp pc_tick\n"
+        "    jmp pc_game_field_yield_after_tick\n"
         ".globl pc_snap_enter\n"
         ".def pc_snap_enter; .scl 2; .type 32; .endef\n"
         "pc_snap_enter:\n"
@@ -202,7 +226,7 @@ __asm__(".text\n"
         "    movq %rdx, 56(%rax)\n"
         "    stmxcsr 64(%rax)\n"
         "    fnstcw 68(%rax)\n"
-        "    jmp pc_tick\n"
+        "    jmp pc_game_field_yield_after_tick\n"
         ".size pc_vsync_boundary, .-pc_vsync_boundary\n"
         ".globl pc_snap_enter\n"
         ".type pc_snap_enter, @function\n"
@@ -239,7 +263,7 @@ __asm__(".text\n"
         "    movl %eax, pc_snap_boundary+20\n"
         "    stmxcsr pc_snap_boundary+32\n"
         "    fnstcw pc_snap_boundary+36\n"
-        "    jmp pc_tick\n"
+        "    jmp pc_game_field_yield_after_tick\n"
         ".size pc_vsync_boundary, .-pc_vsync_boundary\n"
         ".globl pc_snap_enter\n"
         ".type pc_snap_enter, @function\n"
@@ -316,22 +340,185 @@ static const char* text_range(size_t* size)
     return __executable_start;
 }
 #endif
+/* The owners' pointer fields (snapshot.h PC_SNAPSHOT_POINTERS). */
+#ifdef _WIN32
+__attribute__((section(".roodptr$a"))) static const pc_snapshot_pointer_field pointer_fields_start[0];
+__attribute__((section(".roodptr$z"))) static const pc_snapshot_pointer_field pointer_fields_stop[0];
+#define POINTER_FIELDS_START pointer_fields_start
+#define POINTER_FIELDS_STOP pointer_fields_stop
+#else
+extern const pc_snapshot_pointer_field __start_rood_pointer_fields[]; /* (strong: ld defines the bounds of a section only for a */
+extern const pc_snapshot_pointer_field __stop_rood_pointer_fields[];  /* strong reference; snapshot.c's own lines make it exist) */
+#define POINTER_FIELDS_START __start_rood_pointer_fields
+#define POINTER_FIELDS_STOP __stop_rood_pointer_fields
+#endif
+/* The battle AI's workspace pointers (set when its plans are rebuilt; native_imports.c places them). */
+extern void* vs_battle_aiCandidateExclusions __attribute__((weak));
+extern void* vs_battle_aiFallbackCandidates __attribute__((weak));
+extern void* vs_battle_aiPlanningPassCandidates __attribute__((weak));
+PC_SNAPSHOT_POINTERS(vs_battle_aiCandidateExclusions, 1);
+PC_SNAPSHOT_POINTERS(vs_battle_aiFallbackCandidates, 1);
+PC_SNAPSHOT_POINTERS(vs_battle_aiPlanningPassCandidates, 1);
+/* The field's background layout and legacy picture, and the battle's _etmData buffer (native_imports.c places them). */
+extern void* vs_field_loadedBackgroundLayout __attribute__((weak));
+extern void* vs_field_legacyBackgroundTimBuffer __attribute__((weak));
+extern void* _etmData __attribute__((weak));
+PC_SNAPSHOT_POINTERS(vs_field_loadedBackgroundLayout, 1);
+PC_SNAPSHOT_POINTERS(vs_field_legacyBackgroundTimBuffer, 1);
+PC_SNAPSHOT_POINTERS(_etmData, 1);
 /* snapshot_key.c (build_boot.py, 64 bits): the game's code and state layout. */
 extern const unsigned long long pc_snapshot_code_key __attribute__((weak));
 extern const unsigned long long pc_snapshot_layout_key __attribute__((weak));
-struct pc_overlay_statics {
-    const char* path;
-    int lba;
-    char *data_start, *data_end, *bss_start, *bss_end;
-};
-extern const struct pc_overlay_statics pc_overlay_statics[] __attribute__((weak));
-extern const int pc_overlay_statics_count __attribute__((weak));
+#pragma weak pc_overlay_modules /* absent in builds without the overlays (the studio host) */
+#pragma weak pc_overlay_modules_count
 extern char* pc_game_stack(size_t* size); /* boot_runtime.c */
+extern int pc_heap_commit(size_t bytes);  /* boot_runtime.c: the heap's first `bytes` made usable */
 extern void pc_game_stack_entered(void);  /* boot_runtime.c: Windows' stack bounds for it */
 extern void pc_input_rewound(void) __attribute__((weak)); /* input_record.c */
-extern void pc_tick_resumed(void);        /* boot_runtime.c: the rest of a resumed vsync */
-extern const uint16_t* pc_native_vram(void);
-extern uint64_t pc_vram_transfer_digest(uint64_t seed); /* boot_runtime.c: the game's array less the cells a primitive drew in (T5-6) */
+extern int pc_game_snapshot_safe(void) __attribute__((weak));
+extern void pc_engine_capture_field_frames(void) __attribute__((weak));
+
+/* The host return point and stack guard belong to this process, even after
+ * the saved game context, stack and guard have been restored. */
+static void* host_field_return[5];
+static void* host_restore_return[5];
+static uintptr_t host_canary, game_canary;
+static uint32_t host_mxcsr;
+static uint16_t host_fpu_cw;
+enum field_stage { GAME_RUNNING, FIELD_SUSPENDED, GAME_FINISHED };
+static enum field_stage field_stage;
+static int field_fresh;
+static int restore_explicit_field;
+static int owned_frames_safe;
+static int field_on_host;
+
+#ifdef _WIN32
+extern void pc_host_stack_remember(void);
+extern void pc_host_stack_entered(void);
+#endif
+
+void pc_snapshot_resume_if_requested(void);
+
+static __attribute__((noreturn)) void return_to_host(void** target)
+{
+    field_on_host = 1;
+    write_canary(host_canary);
+    __asm__ volatile("ldmxcsr %0" : : "m"(host_mxcsr));
+    __asm__ volatile("fldcw %0" : : "m"(host_fpu_cw));
+#ifdef _WIN32
+    pc_host_stack_entered();
+#endif
+    __builtin_longjmp(target, 1);
+}
+
+void pc_snapshot_game_finished(void)
+{
+    field_stage = GAME_FINISHED;
+    return_to_host(host_field_return);
+}
+
+static __attribute__((noreturn)) void capture_field(void)
+{
+    if (pc_engine_capture_field_frames)
+        pc_engine_capture_field_frames();
+    owned_frames_safe = !pc_game_snapshot_safe || pc_game_snapshot_safe();
+    game_canary = read_canary();
+    field_stage = FIELD_SUSPENDED;
+    return_to_host(host_field_return);
+}
+
+__attribute__((used, noreturn)) void pc_game_field_yield_after_tick(void)
+{
+    pc_game_field_stack_check();
+    field_fresh = !restore_explicit_field;
+    restore_explicit_field = 0;
+    capture_field();
+}
+
+/* A valid cut belongs to this field, including after a restore and during
+ * requests reached from the reload service. */
+int pc_snapshot_field_live(void)
+{
+    if (field_stage != FIELD_SUSPENDED)
+        return 0;
+    size_t size;
+    const char* stack = pc_game_stack(&size);
+    uintptr_t sp = CTX_SP(&pc_snap_boundary);
+    return stack && sp >= (uintptr_t)stack && sp <= (uintptr_t)stack + size - sizeof(uintptr_t)
+        && *(const uintptr_t*)sp == CTX_IP(&pc_snap_boundary);
+}
+
+int pc_snapshot_field_owned_safe(void)
+{
+    if (field_on_host)
+        return owned_frames_safe;
+    return !pc_game_snapshot_safe || pc_game_snapshot_safe();
+}
+
+/* pc_snap_enter jumps to this with the saved game's stack pointer and its
+ * return address in place. */
+static void return_to_game(void) { }
+
+/* Enter the game until it completes one field or leaves its program. */
+static int advance_game_field(void (*start)(void), void (*resume)(void))
+{
+    if (__builtin_setjmp(host_field_return) == 0) {
+        field_stage = GAME_RUNNING;
+        field_on_host = 0;
+        if (start) {
+            start();
+            return 0;
+        }
+        pc_game_stack_entered();
+        write_canary(game_canary);
+        pc_snap_enter(&pc_snap_boundary, resume);
+    }
+    return field_stage != GAME_FINISHED;
+}
+
+void pc_snapshot_run_fields(void (*start_game)(void))
+{
+#ifdef _WIN32
+    pc_host_stack_remember();
+#endif
+    host_canary = read_canary();
+    __asm__ volatile("stmxcsr %0" : "=m"(host_mxcsr));
+    __asm__ volatile("fnstcw %0" : "=m"(host_fpu_cw));
+    if (__builtin_setjmp(host_restore_return) == 0) {
+        pc_snapshot_resume_if_requested();
+        if (!advance_game_field(start_game, NULL))
+            return;
+    } else if (!advance_game_field(restore_explicit_field ? start_game : NULL, capture_field)) {
+        return;
+    }
+
+    do {
+        if (field_fresh)
+            pc_field_begin();
+        pc_field_rpc();
+        pc_field_reload();
+        pc_field_prepare();
+        pc_field_fog();
+        pc_field_plugins();
+        pc_field_charge_skip();
+        pc_window_poll_events();
+        pc_window_pace_field();
+        pc_field_media();
+        pc_field_present();
+        pc_window_sample_pad();
+    } while (advance_game_field(NULL, return_to_game));
+}
+
+/* Rewind and save-file restore replace the suspended game. Abandon the
+ * active host services and restart the restored field at its RPC point. */
+void pc_snap_resume_field(const snap_context* context)
+{
+    pc_snap_boundary = *context;
+    restore_explicit_field = 0;
+    field_fresh = 0;
+    return_to_host(host_restore_return);
+}
+extern uint64_t pc_vram_transfer_digest(uint64_t seed); /* boot_runtime.c: the texture memory less the cells a primitive drew in (T5-6) */
 /* Subsystems with state outside those ranges (weak: absent in some builds). */
 extern void pc_sound_lock(void) __attribute__((weak)), pc_sound_unlock(void) __attribute__((weak)); /* audio_output.c */
 extern int pc_spu_state_size(void) __attribute__((weak));
@@ -342,69 +529,1293 @@ extern int pc_spu_state_load(const void* in, int size) __attribute__((weak));
 extern int pc_fog_state_size(void) __attribute__((weak));
 extern void pc_fog_state_save(void* out) __attribute__((weak));
 extern int pc_fog_state_load(const void* in, int size) __attribute__((weak));
-extern void pc_cd_restored(void) __attribute__((weak));   /* cd_drive.c: reopen the disc */
-extern void pc_cd_release(void) __attribute__((weak));    /* cd_drive.c: close it before a load */
+extern int pc_ui_text_calls_size(void) __attribute__((weak)); /* ui_text.c: the printers' characters */
+extern void pc_ui_text_calls_save(void* out) __attribute__((weak));
+extern int pc_ui_text_calls_load(const void* in, int size) __attribute__((weak));
+extern void pc_stream_release(void) __attribute__((weak));    /* xa_audio.c: refresh stream resources after a load */
+extern const uint16_t* pc_texmem_state_view(void) __attribute__((weak));          /* boot_runtime.c: the game's texture memory, to save */
+extern void pc_texmem_state_restore(const uint16_t* image) __attribute__((weak)); /* boot_runtime.c: put a saved one back (the renderer's follows by the resync) */
 extern void pc_hwc_resync(void) __attribute__((weak));
-extern void pc_hwc_resync_picture(const uint8_t* picture) __attribute__((weak));     /* gpu_hw.c: the target from native VRAM */
+extern void pc_hwc_resync_texmem(const uint16_t* image) __attribute__((weak)); /* hw_cmd.c: the same from a state's texture memory */
 extern void pc_hw_forget_timeline(void) __attribute__((weak)); /* gpu_hw.c: what the host held for the frame the game was in */
 extern void pc_scene_forget_camera(void) __attribute__((weak)); /* scene_capture.c */
+extern void pc_gte_clear_projection_log(void) __attribute__((weak));
 extern void pc_photo_state_replaced(void) __attribute__((weak));
 extern void pc_rpc_restored(void) __attribute__((weak));  /* dev_rpc.c: listen, paused */
+extern void pc_window_resumed(unsigned vsync) __attribute__((weak)); /* boot_window.c: the fields a booted run had presented */
 extern void pc_rpc_set_paused(int value) __attribute__((weak));
+
+#include "field_continuation.h"
+extern int vs_main_phaseFieldWait __attribute__((weak));
+extern void* pc_field_phase_jump(unsigned*) __attribute__((weak));
+
+#include "snapshot_loot.h"
+#include "snapshot_events.h"
+#include "snapshot_catalog.h"
+#include "snapshot_actor.h"
+#include "snapshot_equipment.h"
+#include "snapshot_region_ref.h"
+#include "snapshot_navigation.h"
+#include "snapshot_audio_layout.h"
+
+#include "snapshot_effect_layout.h"
+
+enum { RESUME_STACK, RESUME_FIELD, RESUME_EFFECTS };
+
+struct snapshot_effect_instance;
+struct snapshot_effect_particle;
+struct snapshot_effect_package;
+extern struct snapshot_effect_instance* vs_effects_primaryInstances __attribute__((weak));
+extern struct snapshot_effect_instance* vs_effects_secondaryInstances __attribute__((weak));
+extern struct snapshot_effect_instance* vs_effects_currentInstance __attribute__((weak));
+extern struct snapshot_effect_particle* vs_effects_particlePool __attribute__((weak));
+extern struct snapshot_effect_particle* vs_effects_freeParticles __attribute__((weak));
+extern struct snapshot_effect_package* vs_effects_package __attribute__((weak));
+extern struct snapshot_effect_package* vs_effects_savedPackage __attribute__((weak));
+extern struct snapshot_effect_package vs_effects_actionPackage, vs_effects_secondaryPackage;
+#pragma weak vs_effects_actionPackage
+#pragma weak vs_effects_secondaryPackage
+extern void* vs_battle_pfileBuf __attribute__((weak));
+extern int vs_effects_particleCapacity __attribute__((weak));
+extern const snapshot_effect_layout pc_snapshot_effect_layout __attribute__((weak));
+extern int pc_snapshot_effect_resume_mode(void) __attribute__((weak));
+extern void* vs_battle_effectRenderers[8] __attribute__((weak));
+extern int pc_snapshot_effect_callback_link(void*, int) __attribute__((weak));
+extern int pc_snapshot_effect_payload(const void*, int, snapshot_effect_payload_layout*) __attribute__((weak));
+extern void* pc_snapshot_vibration_pattern(unsigned) __attribute__((weak));
+
+/* Native dispatch generated from BATTLE's verified function tables. */
+extern void* _hitFunctions[8] __attribute__((weak));
+extern void* _attackPrerequisiteFunctions[40] __attribute__((weak));
+extern void* _actionEffectMediators[70] __attribute__((weak));
+
+struct snapshot_gimmick;
+extern struct snapshot_gimmick* vs_field_gimmickInstances[SNAPSHOT_ACTOR_SLOTS] __attribute__((weak));
+
+extern void* _shpData __attribute__((weak));
+extern void* _wepFileData __attribute__((weak));
+extern void* vs_actors_sequenceWorkBuffer __attribute__((weak));
+extern void* vs_actors_primarySequenceBuffer __attribute__((weak));
+
+struct snapshot_menu_item;
+extern struct snapshot_menu_item* vs_battle_menuItems __attribute__((weak));
+/* The battle's GIM image set (load_gim.zig): three records in one heap block; the first holds the image's buffer and
+ * its disc queue slot. */
+extern void* vs_render_gimLayers __attribute__((weak));
+extern const struct {
+    size_t size, data, queue;
+} pc_snapshot_gim_layout __attribute__((weak));
+extern char* vs_battle_stringBuf __attribute__((weak));
+extern int* vs_battle_rowTypeBuf __attribute__((weak));
+extern unsigned int* _menuBgUnpackedBuf __attribute__((weak));
+extern unsigned short* vs_mainMenu_menu12Text __attribute__((weak));
+extern void* pc_snapshot_inventory_menu_text(void) __attribute__((weak));
+extern void* pc_snapshot_main_menu_list_text(void) __attribute__((weak));
+extern void* pc_snapshot_main_menu_sort_text(void) __attribute__((weak));
+extern void* pc_snapshot_status_modifier_target(void) __attribute__((weak));
+extern unsigned int vs_battle_execMode __attribute__((weak));
+
+extern unsigned int* vs_field_collisionProbeTile __attribute__((weak));
+extern unsigned short* vs_field_roomPalettes __attribute__((weak));
+extern void* vs_field_roomPrimitiveRangeStart __attribute__((weak));
+extern void* vs_field_roomPrimitiveRangeEnd __attribute__((weak));
+extern void* vs_field_weatherParticles __attribute__((weak));
+extern void* vs_battle_floatingLabels __attribute__((weak));
+extern void* vs_battle_placedLabelPositions __attribute__((weak));
+extern void* vs_battle_actionState __attribute__((weak));
+extern void* vs_event_camera __attribute__((weak));
+
+extern vs_main_HeapHeader heapA __attribute__((weak));
+extern vs_main_HeapHeader heapB __attribute__((weak));
+extern int _inGame __attribute__((weak));
+struct vs_battle_lootListNode;
+extern struct vs_battle_lootListNode* _lootListHead __attribute__((weak));
+extern struct vs_battle_lootListNode* vs_menu_frameworkLootLists __attribute__((weak));
+extern snapshot_event_handler _opcodeFunctionTable[SNAPSHOT_EVENT_OPCODES] __attribute__((weak));
+extern unsigned char* vs_event_threadCursors[] __attribute__((weak));
+extern unsigned char* vs_event_subroutineReturnCursor __attribute__((weak));
+extern unsigned char vs_event_specialSubroutineScript __attribute__((weak));
+extern unsigned char* pc_event_scriptBase __attribute__((weak));
+extern unsigned char* vs_event_jumpTarget __attribute__((weak));
+extern unsigned short* vs_event_dialogStrings __attribute__((weak));
+extern unsigned char* vs_event_textBoxFrameStyles[SNAPSHOT_EVENT_SCRIPT_STYLE_FIRST + SNAPSHOT_EVENT_SCRIPT_STYLES] __attribute__((weak));
+extern char* vs_event_vibrationPatterns[SNAPSHOT_EVENT_VIBRATION_PATTERNS] __attribute__((weak));
+extern void* vs_event_chainedEventBuffer __attribute__((weak));
+extern void* _mpdRoomDoorSection __attribute__((weak));
+extern void* _mpdClearedSection __attribute__((weak));
+extern void* vs_event_scriptBuffer __attribute__((weak));
+extern void* vs_event_vibrationPatternBuffer __attribute__((weak));
+extern snapshot_event_handler* vs_event_legacySkipHandlerCopy __attribute__((weak));
+extern const snapshot_event_handler* pc_snapshot_skip_opcode_handlers(void) __attribute__((weak));
+extern vs_main_CdQueueSlot _cdQueue[VS_CD_QUEUE_COUNT] __attribute__((weak));
+extern const int pc_asset_count __attribute__((weak));
+extern const char* pc_asset_path(int) __attribute__((weak));
+struct vs_battle_actor;
+extern struct vs_battle_actor* vs_battle_actors[SNAPSHOT_ACTOR_SLOTS] __attribute__((weak));
+extern struct vs_battle_actor* vs_battle_characterState __attribute__((weak));
+extern const snapshot_actor_layout pc_snapshot_actor_layout __attribute__((weak));
+
+struct vs_battle_wepModels;
+extern struct vs_battle_wepModels* vs_battle_wepModels[SNAPSHOT_WEAPON_SLOTS] __attribute__((weak));
+extern void* vs_battle_commonWepBuffs[SNAPSHOT_COMMON_WEAPON_BUFFERS] __attribute__((weak));
+extern const snapshot_weapon_layout pc_snapshot_weapon_layout __attribute__((weak));
+
+extern void pc_frame_book(void** start, size_t* size) __attribute__((weak));
+extern int pc_snapshot_draw_book_links(char* image, int (*link)(void*, char*), void* context)
+    __attribute__((weak));
+
+typedef struct {
+    size_t room_bytes, zone_bytes;
+    size_t room_links[24], zone_links[10];
+} snapshot_room_layout;
+
+struct snapshot_room;
+struct snapshot_zone;
+extern struct snapshot_room vs_battle_roomData __attribute__((weak));
+extern struct snapshot_zone _zoneContext __attribute__((weak));
+extern const snapshot_room_layout pc_snapshot_room_layout __attribute__((weak));
+
+struct snapshot_draw_scratch;
+extern struct snapshot_draw_scratch vs_scratch __attribute__((weak));
+extern void* vs_render_legacyOrderingTables[2] __attribute__((weak));
+extern void* vs_render_legacyPrimitiveBuffers[2] __attribute__((weak));
+extern void* vs_render_legacyCurrentOrderingTable __attribute__((weak));
+
+#define ACTOR_MODEL_ROOTS 17
+#define SHARED_SEQUENCE_BANKS 4
+#define SHARED_SEQUENCE_STREAMS 16
+
+struct snapshot_actor_model_record;
+extern struct snapshot_actor_model_record* vs_actors_actorRecords[ACTOR_MODEL_ROOTS] __attribute__((weak));
+extern void* vs_actors_sharedSequenceData[] __attribute__((weak));
+extern char* vs_actors_sharedSequenceAnimationData[SHARED_SEQUENCE_BANKS][SHARED_SEQUENCE_STREAMS]
+    __attribute__((weak));
+extern void* vs_content_legacySequenceFileBuffer __attribute__((weak));
+
+struct snapshot_nav;
+struct snapshot_ai_record;
+struct snapshot_ai_grid;
+
+extern struct snapshot_nav vs_nav __attribute__((weak));
+extern struct snapshot_ai_record* vs_battle_aiActorAiStates[] __attribute__((weak));
+extern struct snapshot_ai_grid* vs_battle_aiRoomAiState __attribute__((weak));
+extern unsigned short (*vs_battle_aiTileFlagMap)[32] __attribute__((weak));
+extern unsigned short (*vs_battle_roomNavigationFloorHeights)[32] __attribute__((weak));
+extern unsigned char* vs_battle_roomExitLinks __attribute__((weak));
+extern unsigned short (*vs_battle_roomNavigationPatrolRoutes)[8] __attribute__((weak));
+extern unsigned short* vs_battle_roomNavigationWaypoints __attribute__((weak));
+extern unsigned short* vs_battle_roomNavigationRouteGates __attribute__((weak));
+extern unsigned char* vs_battle_roomNavigationSettings __attribute__((weak));
+extern unsigned char* vs_battle_roomNavigationOccupancy __attribute__((weak));
+extern void* vs_battle_aiPlanningWorkspace __attribute__((weak));
+extern void* vs_battle_aiPlanningStatsSnapshot __attribute__((weak));
+extern const snapshot_ai_layout pc_snapshot_ai_layout __attribute__((weak));
+#define SNAPSHOT_STANDARD_AI_CALLBACKS 10
+typedef int (*snapshot_ai_callback)(void*);
+extern snapshot_ai_callback vs_battle_aiDecisionCallbacks[SNAPSHOT_STANDARD_AI_CALLBACKS] __attribute__((weak));
+extern void* pc_snapshot_ai_boss_callback(void) __attribute__((weak));
+
+typedef struct {
+    size_t bytes, bitmap;
+    size_t absent[5];
+} snapshot_navigation_layout;
+extern const snapshot_navigation_layout pc_snapshot_nav_layout __attribute__((weak));
+
+typedef struct {
+    size_t count, bytes;
+    size_t script_links[2];
+} snapshot_room_effect_layout;
+
+struct snapshot_room_effect_slot;
+extern struct snapshot_room_effect_slot vs_field_roomEffectInstances __attribute__((weak));
+extern const snapshot_room_effect_layout pc_snapshot_room_effect_layout __attribute__((weak));
+
+struct snapshot_sound_channel;
+extern struct snapshot_sound_channel g_ActiveMusicChannels __attribute__((weak));
+extern struct snapshot_sound_channel vs_audio_seqSavedMusicChannels __attribute__((weak));
+extern struct snapshot_sound_channel vs_audio_soundEffectsChannels __attribute__((weak));
+extern const snapshot_channel_layout pc_snapshot_channel_layout __attribute__((weak));
+
+struct snapshot_sound_config;
+struct snapshot_sound_files;
+extern struct snapshot_sound_config vs_audio_seqPrimaryMusicConfig __attribute__((weak));
+extern struct snapshot_sound_config g_PushedMusicConfig __attribute__((weak));
+extern struct snapshot_sound_files vs_main_soundData __attribute__((weak));
+extern const snapshot_sound_file_layout pc_snapshot_sound_file_layout __attribute__((weak));
 
 typedef struct {
     char* start;
     size_t size;
     const char* name;
+    const char* section; /* overlay data and bss have the same module name */
 } range;
 #define MAX_RANGES 160
 static int ranges(range* out)
 {
     int n = 0;
-    /* the game heap's arena: its used size is the original's (vs_main_initHeap's), rounded to a page */
-    out[n++] = (range) { (char*)(uintptr_t)ROOD_HEAP_BASE, (ROOD_HEAP_SIZE + 0xFFFu) & ~0xFFFu, "heap" };
+    /* the game heap's arena: its current capacity (vs_main_heapCapacity, game state), rounded to a page */
+    out[n++] = (range) { (char*)(uintptr_t)ROOD_HEAP_BASE, (snapshot_heap_capacity() + 0xFFFu) & ~(size_t)0xFFFu, "heap", "" };
     /* the port arena (decoded file objects, S6), all of it */
-    out[n++] = (range) { (char*)(uintptr_t)ROOD_PORT_BASE, ROOD_PORT_SIZE, "port" };
+    out[n++] = (range) { (char*)(uintptr_t)ROOD_PORT_BASE, ROOD_PORT_SIZE, "port", "" };
     if (__start_rood_state_data)
-        out[n++] = (range) { __start_rood_state_data, (size_t)(__stop_rood_state_data - __start_rood_state_data), "state_data" };
+        out[n++] = (range) { __start_rood_state_data, (size_t)(__stop_rood_state_data - __start_rood_state_data), "state_data", "" };
     if (__start_rood_state_bss)
-        out[n++] = (range) { __start_rood_state_bss, (size_t)(__stop_rood_state_bss - __start_rood_state_bss), "state_bss" };
-    if (&pc_overlay_statics_count)
-        for (int i = 0; i < pc_overlay_statics_count && n + 2 <= MAX_RANGES; i++) {
-            const struct pc_overlay_statics* o = &pc_overlay_statics[i];
+        out[n++] = (range) { __start_rood_state_bss, (size_t)(__stop_rood_state_bss - __start_rood_state_bss), "state_bss", "" };
+    if (&pc_overlay_modules_count)
+        for (int i = 0; i < pc_overlay_modules_count && n + 2 <= MAX_RANGES; i++) {
+            const struct pc_overlay_module* o = &pc_overlay_modules[i];
             int seen = 0; /* byte-identical overlay copies share one region */
             for (int j = 0; j < i; j++)
-                seen |= pc_overlay_statics[j].data_start == o->data_start;
+                seen |= pc_overlay_modules[j].data_start == o->data_start;
             if (seen)
                 continue;
             if (o->data_end > o->data_start)
-                out[n++] = (range) { o->data_start, (size_t)(o->data_end - o->data_start), o->path };
+                out[n++] = (range) { o->data_start, (size_t)(o->data_end - o->data_start), o->name, ".data" };
             if (o->bss_end > o->bss_start)
-                out[n++] = (range) { o->bss_start, (size_t)(o->bss_end - o->bss_start), o->path };
+                out[n++] = (range) { o->bss_start, (size_t)(o->bss_end - o->bss_start), o->name, ".bss" };
         }
     return n;
 }
 
-/* Oracle consumers share the snapshot's range list, including external VRAM. */
+enum {
+    LINK_HEAP, LINK_HEAP_HEAD, LINK_EMPTY_HEAD, LINK_IN_GAME, LINK_LOOT_HEAD, LINK_LOOT_MENU,
+    LINK_EVENT_OPCODES, LINK_CD_QUEUE, LINK_ACTOR_ROSTER, LINK_PLAYER,
+    LINK_EVENT_SCRIPT, LINK_EVENT_VIBRATION, LINK_EVENT_SKIP, LINK_EVENT_SKIP_OPCODES,
+    LINK_EVENT_THREADS, LINK_EVENT_RETURN, LINK_EVENT_CHAINED, LINK_EVENT_DOORS, LINK_EVENT_CLEARED,
+    LINK_EVENT_BASE, LINK_EVENT_JUMP, LINK_EVENT_DIALOG, LINK_EVENT_STYLES, LINK_EVENT_PATTERNS,
+    LINK_WEAPONS, LINK_WEAPON_BUFFERS,
+    LINK_DRAW_BOOK,
+    LINK_ROOM, LINK_ZONE,
+    LINK_DRAW_SCRATCH, LINK_DRAW_ORDERING, LINK_DRAW_PRIMITIVES, LINK_DRAW_CURRENT,
+    LINK_MODEL_ROOTS, LINK_SEQUENCE_BANKS, LINK_SEQUENCE_STREAMS, LINK_SEQUENCE_FILE,
+    LINK_NAV, LINK_AI_STATES, LINK_AI_GRID, LINK_AI_CELLS, LINK_AI_HEIGHTS, LINK_AI_EXITS,
+    LINK_AI_PATROL, LINK_AI_WAYPOINTS, LINK_AI_ROUTE_GATES, LINK_AI_OPTIONS, LINK_AI_OCCUPANCY,
+    LINK_AI_PLAN, LINK_AI_PLAN_STATS, LINK_AI_CALLBACK_TABLE,
+    LINK_ROOM_EFFECTS,
+    LINK_MUSIC_CHANNELS, LINK_SAVED_MUSIC_CHANNELS, LINK_SOUND_EFFECT_CHANNELS,
+    LINK_FIELD_COLLISION_TILE,
+    LINK_FIELD_PALETTES,
+    LINK_FIELD_PRIMITIVES_START,
+    LINK_FIELD_PRIMITIVES_END,
+    LINK_FIELD_WEATHER,
+    LINK_FIELD_FLOATING_LABELS,
+    LINK_FIELD_PLACED_LABELS,
+    LINK_FIELD_ACTION_STATE,
+    LINK_EVENT_CAMERA,
+    LINK_MUSIC_CONFIG, LINK_SAVED_MUSIC_CONFIG, LINK_SOUND_FILES,
+    LINK_FIELD_CONTINUATION, LINK_FIELD_PHASE_JUMP,
+    LINK_MODEL_SHP_FILE, LINK_MODEL_WEP_FILE, LINK_SEQUENCE_WORK, LINK_SEQUENCE_PRIMARY,
+    LINK_HIT_CALLBACKS, LINK_ATTACK_PREREQUISITES, LINK_HIT_MEDIATORS,
+    LINK_GIMMICK_MODELS,
+    LINK_FX_PRIMARY,
+    LINK_FX_SECONDARY,
+    LINK_FX_CURRENT,
+    LINK_FX_POOL,
+    LINK_FX_FREE,
+    LINK_FX_PACKAGE,
+    LINK_FX_SAVED_PACKAGE,
+    LINK_FX_FILE,
+    LINK_FX_CAPACITY,
+    LINK_FX_PRIMARY_PACKAGE, LINK_FX_SECONDARY_PACKAGE,
+    LINK_FX_VIBRATION_PAD0, LINK_FX_VIBRATION_PAD1, LINK_FX_RENDERERS,
+    LINK_MENU_ITEMS, LINK_MENU_STRINGS, LINK_MENU_ROW_TYPES, LINK_MENU_BACKGROUND,
+    LINK_MENU_ITEM_HELP, LINK_MENU_INVENTORY_TEXT, LINK_MENU_LIST_TEXT, LINK_MENU_SORT_TEXT,
+    LINK_STATUS_MODIFIER_TARGET, LINK_BATTLE_EXEC_MODE, LINK_GIM_LAYERS,
+    LINK_COUNT
+};
+
+typedef struct {
+    int region;
+    size_t offset, bytes;
+} link_location;
+
+typedef struct {
+    uintptr_t address;
+    size_t size;
+} link_field;
+
+/* Each link field's object: its address and size (0 when the build or the state has none). */
+static void link_field_table(link_field* out)
+{
+    void* book = NULL;
+    size_t book_bytes = 0;
+    if (pc_frame_book)
+        pc_frame_book(&book, &book_bytes);
+    unsigned jump_bytes = 0;
+    void* phase_jump = pc_field_phase_jump ? pc_field_phase_jump(&jump_bytes) : NULL;
+    size_t channel_bytes = &pc_snapshot_channel_layout ? pc_snapshot_channel_layout.bytes : 0;
+    const link_field fields[LINK_COUNT] = {
+        [LINK_HEAP] = { ROOD_HEAP_BASE, snapshot_heap_capacity() },
+        [LINK_HEAP_HEAD] = { (uintptr_t)&heapA, sizeof(heapA) },
+        [LINK_EMPTY_HEAD] = { (uintptr_t)&heapB, sizeof(heapB) },
+        [LINK_IN_GAME] = { (uintptr_t)&_inGame, sizeof(_inGame) },
+        [LINK_LOOT_HEAD] = { (uintptr_t)&_lootListHead, sizeof(_lootListHead) },
+        [LINK_LOOT_MENU] = { (uintptr_t)&vs_menu_frameworkLootLists, sizeof(vs_menu_frameworkLootLists) },
+        [LINK_EVENT_OPCODES] = { (uintptr_t)_opcodeFunctionTable, sizeof(_opcodeFunctionTable) },
+        [LINK_EVENT_SCRIPT] = { (uintptr_t)&vs_event_scriptBuffer, sizeof(vs_event_scriptBuffer) },
+        [LINK_EVENT_VIBRATION] = { (uintptr_t)&vs_event_vibrationPatternBuffer, sizeof(vs_event_vibrationPatternBuffer) },
+        [LINK_EVENT_SKIP] = { (uintptr_t)&vs_event_legacySkipHandlerCopy, sizeof(vs_event_legacySkipHandlerCopy) },
+        [LINK_EVENT_SKIP_OPCODES] = {
+            pc_snapshot_skip_opcode_handlers ? (uintptr_t)pc_snapshot_skip_opcode_handlers() : 0,
+            SNAPSHOT_EVENT_OPCODES * sizeof(snapshot_event_handler)
+        },
+        [LINK_EVENT_THREADS] = { (uintptr_t)vs_event_threadCursors,
+            SNAPSHOT_EVENT_THREADS * sizeof(*vs_event_threadCursors) },
+        [LINK_EVENT_RETURN] = { (uintptr_t)&vs_event_subroutineReturnCursor,
+            sizeof(vs_event_subroutineReturnCursor) },
+        [LINK_EVENT_BASE] = { (uintptr_t)&pc_event_scriptBase, sizeof(pc_event_scriptBase) },
+        [LINK_EVENT_JUMP] = { (uintptr_t)&vs_event_jumpTarget, sizeof(vs_event_jumpTarget) },
+        [LINK_EVENT_DIALOG] = { (uintptr_t)&vs_event_dialogStrings, sizeof(vs_event_dialogStrings) },
+        [LINK_EVENT_STYLES] = { vs_event_textBoxFrameStyles ?
+                (uintptr_t)vs_event_textBoxFrameStyles + SNAPSHOT_EVENT_SCRIPT_STYLE_FIRST * sizeof(void*) : 0,
+            SNAPSHOT_EVENT_SCRIPT_STYLES * sizeof(void*) },
+        [LINK_EVENT_PATTERNS] = { (uintptr_t)vs_event_vibrationPatterns,
+            SNAPSHOT_EVENT_VIBRATION_PATTERNS * sizeof(*vs_event_vibrationPatterns) },
+        [LINK_EVENT_CHAINED] = { (uintptr_t)&vs_event_chainedEventBuffer, sizeof(vs_event_chainedEventBuffer) },
+        [LINK_EVENT_DOORS] = { (uintptr_t)&_mpdRoomDoorSection, sizeof(_mpdRoomDoorSection) },
+        [LINK_EVENT_CLEARED] = { (uintptr_t)&_mpdClearedSection, sizeof(_mpdClearedSection) },
+        [LINK_WEAPONS] = { (uintptr_t)vs_battle_wepModels, sizeof(vs_battle_wepModels) },
+        [LINK_WEAPON_BUFFERS] = { (uintptr_t)vs_battle_commonWepBuffs, sizeof(vs_battle_commonWepBuffs) },
+        [LINK_DRAW_BOOK] = { (uintptr_t)book, book_bytes },
+        [LINK_ROOM] = { (uintptr_t)&vs_battle_roomData,
+            &pc_snapshot_room_layout ? pc_snapshot_room_layout.room_bytes : 0 },
+        [LINK_ZONE] = { (uintptr_t)&_zoneContext,
+            &pc_snapshot_room_layout ? pc_snapshot_room_layout.zone_bytes : 0 },
+        [LINK_DRAW_SCRATCH] = { (uintptr_t)&vs_scratch, 4 * sizeof(void*) },
+        [LINK_DRAW_ORDERING] = { (uintptr_t)vs_render_legacyOrderingTables, sizeof(vs_render_legacyOrderingTables) },
+        [LINK_DRAW_PRIMITIVES] = { (uintptr_t)vs_render_legacyPrimitiveBuffers, sizeof(vs_render_legacyPrimitiveBuffers) },
+        [LINK_DRAW_CURRENT] = { (uintptr_t)&vs_render_legacyCurrentOrderingTable,
+            sizeof(vs_render_legacyCurrentOrderingTable) },
+        [LINK_MODEL_ROOTS] = { (uintptr_t)vs_actors_actorRecords, sizeof(vs_actors_actorRecords) },
+        [LINK_SEQUENCE_BANKS] = { (uintptr_t)vs_actors_sharedSequenceData, SHARED_SEQUENCE_BANKS * sizeof(void*) },
+        [LINK_SEQUENCE_STREAMS] = { (uintptr_t)vs_actors_sharedSequenceAnimationData,
+            sizeof(vs_actors_sharedSequenceAnimationData) },
+        [LINK_SEQUENCE_FILE] = { (uintptr_t)&vs_content_legacySequenceFileBuffer,
+            sizeof(vs_content_legacySequenceFileBuffer) },
+        [LINK_NAV] = { (uintptr_t)&vs_nav, &pc_snapshot_nav_layout ? pc_snapshot_nav_layout.bytes : 0 },
+        [LINK_AI_STATES] = { (uintptr_t)vs_battle_aiActorAiStates,
+            SNAPSHOT_AI_ACTOR_SLOTS * sizeof(*vs_battle_aiActorAiStates) },
+        [LINK_AI_GRID] = { (uintptr_t)&vs_battle_aiRoomAiState, sizeof(vs_battle_aiRoomAiState) },
+        [LINK_AI_CELLS] = { (uintptr_t)&vs_battle_aiTileFlagMap, sizeof(vs_battle_aiTileFlagMap) },
+        [LINK_AI_HEIGHTS] = { (uintptr_t)&vs_battle_roomNavigationFloorHeights, sizeof(vs_battle_roomNavigationFloorHeights) },
+        [LINK_AI_EXITS] = { (uintptr_t)&vs_battle_roomExitLinks, sizeof(vs_battle_roomExitLinks) },
+        [LINK_AI_PATROL] = { (uintptr_t)&vs_battle_roomNavigationPatrolRoutes, sizeof(vs_battle_roomNavigationPatrolRoutes) },
+        [LINK_AI_WAYPOINTS] = { (uintptr_t)&vs_battle_roomNavigationWaypoints, sizeof(vs_battle_roomNavigationWaypoints) },
+        [LINK_AI_ROUTE_GATES] = { (uintptr_t)&vs_battle_roomNavigationRouteGates, sizeof(vs_battle_roomNavigationRouteGates) },
+        [LINK_AI_OPTIONS] = { (uintptr_t)&vs_battle_roomNavigationSettings, sizeof(vs_battle_roomNavigationSettings) },
+        [LINK_AI_OCCUPANCY] = { (uintptr_t)&vs_battle_roomNavigationOccupancy, sizeof(vs_battle_roomNavigationOccupancy) },
+        [LINK_AI_PLAN] = { (uintptr_t)&vs_battle_aiPlanningWorkspace, sizeof(vs_battle_aiPlanningWorkspace) },
+        [LINK_AI_CALLBACK_TABLE] = { (uintptr_t)vs_battle_aiDecisionCallbacks, sizeof(vs_battle_aiDecisionCallbacks) },
+        [LINK_AI_PLAN_STATS] = { (uintptr_t)&vs_battle_aiPlanningStatsSnapshot, sizeof(vs_battle_aiPlanningStatsSnapshot) },
+        [LINK_ROOM_EFFECTS] = { (uintptr_t)&vs_field_roomEffectInstances,
+            &pc_snapshot_room_effect_layout ?
+                pc_snapshot_room_effect_layout.count * pc_snapshot_room_effect_layout.bytes : 0 },
+        [LINK_MUSIC_CHANNELS] = { (uintptr_t)&g_ActiveMusicChannels,
+            channel_bytes * SNAPSHOT_MUSIC_CHANNELS },
+        [LINK_SAVED_MUSIC_CHANNELS] = { (uintptr_t)&vs_audio_seqSavedMusicChannels,
+            channel_bytes * SNAPSHOT_MUSIC_CHANNELS },
+        [LINK_SOUND_EFFECT_CHANNELS] = { (uintptr_t)&vs_audio_soundEffectsChannels,
+            channel_bytes * SNAPSHOT_SOUND_EFFECT_CHANNELS },
+        [LINK_FIELD_COLLISION_TILE] = { (uintptr_t)&vs_field_collisionProbeTile, sizeof(vs_field_collisionProbeTile) },
+        [LINK_FIELD_PALETTES] = { (uintptr_t)&vs_field_roomPalettes, sizeof(vs_field_roomPalettes) },
+        [LINK_FIELD_PRIMITIVES_START] = { (uintptr_t)&vs_field_roomPrimitiveRangeStart, sizeof(vs_field_roomPrimitiveRangeStart) },
+        [LINK_FIELD_PRIMITIVES_END] = { (uintptr_t)&vs_field_roomPrimitiveRangeEnd, sizeof(vs_field_roomPrimitiveRangeEnd) },
+        [LINK_FIELD_WEATHER] = { (uintptr_t)&vs_field_weatherParticles, sizeof(vs_field_weatherParticles) },
+        [LINK_FIELD_FLOATING_LABELS] = { (uintptr_t)&vs_battle_floatingLabels, sizeof(vs_battle_floatingLabels) },
+        [LINK_FIELD_PLACED_LABELS] = { (uintptr_t)&vs_battle_placedLabelPositions, sizeof(vs_battle_placedLabelPositions) },
+        [LINK_FIELD_ACTION_STATE] = { (uintptr_t)&vs_battle_actionState, sizeof(vs_battle_actionState) },
+        [LINK_EVENT_CAMERA] = { (uintptr_t)&vs_event_camera, sizeof(vs_event_camera) },
+        [LINK_MUSIC_CONFIG] = { (uintptr_t)&vs_audio_seqPrimaryMusicConfig,
+            &pc_snapshot_sound_file_layout ? pc_snapshot_sound_file_layout.config_bytes : 0 },
+        [LINK_SAVED_MUSIC_CONFIG] = { (uintptr_t)&g_PushedMusicConfig,
+            &pc_snapshot_sound_file_layout ? pc_snapshot_sound_file_layout.config_bytes : 0 },
+        [LINK_SOUND_FILES] = { (uintptr_t)&vs_main_soundData,
+            &pc_snapshot_sound_file_layout ? pc_snapshot_sound_file_layout.file_bytes : 0 },
+        [LINK_MODEL_SHP_FILE] = { (uintptr_t)&_shpData, sizeof(_shpData) },
+        [LINK_MODEL_WEP_FILE] = { (uintptr_t)&_wepFileData, sizeof(_wepFileData) },
+        [LINK_SEQUENCE_WORK] = { (uintptr_t)&vs_actors_sequenceWorkBuffer, sizeof(vs_actors_sequenceWorkBuffer) },
+        [LINK_SEQUENCE_PRIMARY] = { (uintptr_t)&vs_actors_primarySequenceBuffer, sizeof(vs_actors_primarySequenceBuffer) },
+        [LINK_HIT_CALLBACKS] = { (uintptr_t)_hitFunctions, sizeof(_hitFunctions) },
+        [LINK_ATTACK_PREREQUISITES] = { (uintptr_t)_attackPrerequisiteFunctions, sizeof(_attackPrerequisiteFunctions) },
+        [LINK_HIT_MEDIATORS] = { (uintptr_t)_actionEffectMediators, sizeof(_actionEffectMediators) },
+        [LINK_GIMMICK_MODELS] = { (uintptr_t)vs_field_gimmickInstances, sizeof(vs_field_gimmickInstances) },
+        [LINK_FX_PRIMARY] = { (uintptr_t)&vs_effects_primaryInstances, sizeof(vs_effects_primaryInstances) },
+        [LINK_FX_SECONDARY] = { (uintptr_t)&vs_effects_secondaryInstances, sizeof(vs_effects_secondaryInstances) },
+        [LINK_FX_CURRENT] = { (uintptr_t)&vs_effects_currentInstance, sizeof(vs_effects_currentInstance) },
+        [LINK_FX_POOL] = { (uintptr_t)&vs_effects_particlePool, sizeof(vs_effects_particlePool) },
+        [LINK_FX_FREE] = { (uintptr_t)&vs_effects_freeParticles, sizeof(vs_effects_freeParticles) },
+        [LINK_FX_PACKAGE] = { (uintptr_t)&vs_effects_package, sizeof(vs_effects_package) },
+        [LINK_FX_SAVED_PACKAGE] = { (uintptr_t)&vs_effects_savedPackage, sizeof(vs_effects_savedPackage) },
+        [LINK_FX_FILE] = { (uintptr_t)&vs_battle_pfileBuf, sizeof(vs_battle_pfileBuf) },
+        [LINK_FX_CAPACITY] = { (uintptr_t)&vs_effects_particleCapacity, sizeof(vs_effects_particleCapacity) },
+        [LINK_FX_PRIMARY_PACKAGE] = { (uintptr_t)&vs_effects_actionPackage,
+            &pc_snapshot_effect_layout ? pc_snapshot_effect_layout.package_bytes : 0 },
+        [LINK_FX_SECONDARY_PACKAGE] = { (uintptr_t)&vs_effects_secondaryPackage,
+            &pc_snapshot_effect_layout ? pc_snapshot_effect_layout.package_bytes : 0 },
+        [LINK_FX_RENDERERS] = { (uintptr_t)&vs_battle_effectRenderers, sizeof(vs_battle_effectRenderers) },
+        [LINK_FX_VIBRATION_PAD0] = { pc_snapshot_vibration_pattern ?
+            (uintptr_t)pc_snapshot_vibration_pattern(0) : 0, sizeof(void*) },
+        [LINK_FX_VIBRATION_PAD1] = { pc_snapshot_vibration_pattern ?
+            (uintptr_t)pc_snapshot_vibration_pattern(1) : 0, sizeof(void*) },
+        [LINK_MENU_ITEMS] = { (uintptr_t)&vs_battle_menuItems, sizeof(vs_battle_menuItems) },
+        [LINK_MENU_STRINGS] = { (uintptr_t)&vs_battle_stringBuf, sizeof(vs_battle_stringBuf) },
+        [LINK_MENU_ROW_TYPES] = { (uintptr_t)&vs_battle_rowTypeBuf, sizeof(vs_battle_rowTypeBuf) },
+        [LINK_STATUS_MODIFIER_TARGET] = { pc_snapshot_status_modifier_target ?
+            (uintptr_t)pc_snapshot_status_modifier_target() : 0, sizeof(void*) },
+        [LINK_BATTLE_EXEC_MODE] = { (uintptr_t)&vs_battle_execMode, sizeof(vs_battle_execMode) },
+        [LINK_GIM_LAYERS] = { (uintptr_t)&vs_render_gimLayers, sizeof(vs_render_gimLayers) },
+        [LINK_MENU_BACKGROUND] = { (uintptr_t)&_menuBgUnpackedBuf, sizeof(_menuBgUnpackedBuf) },
+        [LINK_MENU_ITEM_HELP] = { (uintptr_t)&vs_mainMenu_menu12Text, sizeof(vs_mainMenu_menu12Text) },
+        [LINK_MENU_INVENTORY_TEXT] = { pc_snapshot_inventory_menu_text ?
+            (uintptr_t)pc_snapshot_inventory_menu_text() : 0, sizeof(void*) },
+        [LINK_MENU_LIST_TEXT] = { pc_snapshot_main_menu_list_text ?
+            (uintptr_t)pc_snapshot_main_menu_list_text() : 0, sizeof(void*) },
+        [LINK_MENU_SORT_TEXT] = { pc_snapshot_main_menu_sort_text ?
+            (uintptr_t)pc_snapshot_main_menu_sort_text() : 0, sizeof(void*) },
+        [LINK_FIELD_CONTINUATION] = { (uintptr_t)&vs_main_phaseFieldWait, sizeof(vs_main_phaseFieldWait) },
+        [LINK_FIELD_PHASE_JUMP] = { (uintptr_t)phase_jump, jump_bytes },
+        [LINK_CD_QUEUE] = { (uintptr_t)_cdQueue, sizeof(_cdQueue) },
+        [LINK_ACTOR_ROSTER] = { (uintptr_t)vs_battle_actors, sizeof(vs_battle_actors) },
+        [LINK_PLAYER] = { (uintptr_t)&vs_battle_characterState, sizeof(vs_battle_characterState) },
+    };
+    memcpy(out, fields, sizeof fields);
+}
+
+static void link_locations(const range* ranges, int count, link_location* out)
+{
+    link_field fields[LINK_COUNT];
+    link_field_table(fields);
+    for (int f = 0; f < LINK_COUNT; f++) {
+        out[f] = (link_location) { .region = -1 };
+        if (!fields[f].address)
+            continue;
+        for (int i = 0; i < count; i++) {
+            uintptr_t start = (uintptr_t)ranges[i].start;
+            if (fields[f].address < start || fields[f].size > ranges[i].size)
+                continue;
+            uintptr_t offset = fields[f].address - start;
+            if (offset <= ranges[i].size - fields[f].size) {
+                out[f] = (link_location) { i, offset, fields[f].size };
+                break;
+            }
+        }
+    }
+}
+
+/* vs_main_initHeap started the heap over: every place in it is gone, those past the new capacity too (a grown heap
+ * shrinks back), and these words that still name one are cleared (a pointer to static data is left as it is):
+ *  - each owner's pointer slot (PC_SNAPSHOT_POINTERS; a word that may hold an id, PC_SNAPSHOT_ID_OR_POINTER, is its
+ *    owner's to rewrite). The title's card screen (MENU7) is never shut down before INITBTL starts the heap over;
+ *    a Game Over or a soft reset leaves the field's, the battle's and the menus' slots set;
+ *  - the codec's one-word links below: the menus' rows, texts and background, the GIM image set, the field's
+ *    workspaces, the model and sequence files and the effects' current instance, pool and file;
+ *  - the sound files and the sequencer's tables in them (vs_main_soundData's file links, the primary and pushed music
+ *    configs) and the music and sound effect channels' cursors and identity (a stopped channel keeps them). INITBTL
+ *    resets the sound before it starts the heap over; a soft reset does not, and the title reads none of them.
+ * Their owners set each again before reading it: INITBTL and the room load set the field's, the battle's and the
+ * sound's; the menus set theirs when they open; MENU7 loads the card data when its screen opens. A soft reset with the
+ * heap grown, then the title, Continue and New Game, run with these words poisoned instead of cleared without a fault
+ * (snapshot_stale_slots_smoke's path). */
+static void clear_heap_word(void* word)
+{
+    const uintptr_t lo = ROOD_HEAP_BASE, hi = lo + ROOD_HEAP_RESERVE;
+    uintptr_t value;
+    memcpy(&value, word, sizeof value);
+    if (value >= lo && value < hi)
+        memset(word, 0, sizeof value);
+}
+
+static void clear_channel_heap_words(char* channels, size_t count)
+{
+    const snapshot_channel_layout* layout = &pc_snapshot_channel_layout;
+    for (size_t i = 0; i < count; i++) {
+        char* channel = channels + i * layout->bytes;
+        for (size_t k = 0; k < sizeof layout->data_links / sizeof *layout->data_links; k++)
+            clear_heap_word(channel + layout->data_links[k]);
+        clear_heap_word(channel + layout->sound_identity);
+    }
+}
+
+void pc_snapshot_heap_restarted(void)
+{
+    for (const pc_snapshot_pointer_field* f = POINTER_FIELDS_START; f < POINTER_FIELDS_STOP; f++) {
+        if (!f->field || f->id_or_pointer)
+            continue;
+        for (unsigned k = 0; k < f->count; k++)
+            clear_heap_word((char*)f->field + k * (size_t)f->stride);
+    }
+    /* (the codec's one-word links to a heap block: their owners set each again before reading it, see below) */
+    static const int one_word[] = {
+        LINK_MENU_ITEMS, LINK_MENU_STRINGS, LINK_MENU_ROW_TYPES, LINK_MENU_BACKGROUND, LINK_MENU_ITEM_HELP,
+        LINK_MENU_INVENTORY_TEXT, LINK_MENU_LIST_TEXT, LINK_MENU_SORT_TEXT, LINK_STATUS_MODIFIER_TARGET, LINK_GIM_LAYERS,
+        LINK_FIELD_COLLISION_TILE, LINK_FIELD_PALETTES, LINK_FIELD_PRIMITIVES_START, LINK_FIELD_PRIMITIVES_END,
+        LINK_FIELD_WEATHER, LINK_FIELD_FLOATING_LABELS, LINK_FIELD_PLACED_LABELS, LINK_FIELD_ACTION_STATE,
+        LINK_EVENT_CAMERA, LINK_MODEL_SHP_FILE, LINK_MODEL_WEP_FILE, LINK_SEQUENCE_WORK, LINK_SEQUENCE_PRIMARY,
+        LINK_FX_CURRENT, LINK_FX_POOL, LINK_FX_FREE, LINK_FX_FILE,
+    };
+    link_field fields[LINK_COUNT];
+    link_field_table(fields);
+    for (size_t i = 0; i < sizeof one_word / sizeof *one_word; i++)
+        if (fields[one_word[i]].address && fields[one_word[i]].size == sizeof(void*))
+            clear_heap_word((void*)fields[one_word[i]].address);
+    if (&pc_snapshot_sound_file_layout) {
+        const snapshot_sound_file_layout* sound = &pc_snapshot_sound_file_layout;
+        for (size_t k = 0; k < sizeof sound->config_links / sizeof *sound->config_links; k++) {
+            clear_heap_word((char*)&vs_audio_seqPrimaryMusicConfig + sound->config_links[k]);
+            clear_heap_word((char*)&g_PushedMusicConfig + sound->config_links[k]);
+        }
+        for (size_t k = 0; k < sizeof sound->file_links / sizeof *sound->file_links; k++)
+            clear_heap_word((char*)&vs_main_soundData + sound->file_links[k]);
+    }
+    if (&pc_snapshot_channel_layout) {
+        clear_channel_heap_words((char*)&g_ActiveMusicChannels, SNAPSHOT_MUSIC_CHANNELS);
+        clear_channel_heap_words((char*)&vs_audio_seqSavedMusicChannels, SNAPSHOT_MUSIC_CHANNELS);
+        clear_channel_heap_words((char*)&vs_audio_soundEffectsChannels, SNAPSHOT_SOUND_EFFECT_CHANNELS);
+    }
+}
+
+extern const snapshot_loot_layout pc_snapshot_loot_layout __attribute__((weak));
+
+static int allocator_links(char** fields, int encode)
+{
+    size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+    return snapshot_heap_list(fields[LINK_HEAP], fields[LINK_HEAP_HEAD], units,
+               ROOD_HEAP_BASE, (uintptr_t)&heapA, encode)
+        && snapshot_heap_list(fields[LINK_HEAP], fields[LINK_EMPTY_HEAD], 0,
+               ROOD_HEAP_BASE, (uintptr_t)&heapB, encode);
+}
+
+static const char* heap_objects(char** fields, int encode)
+{
+    int active = 0;
+    if (fields[LINK_IN_GAME])
+        memcpy(&active, fields[LINK_IN_GAME], sizeof active);
+    if (pc_snapshot_skip_opcode_handlers) {
+        if (!fields[LINK_EVENT_SCRIPT] || !fields[LINK_EVENT_VIBRATION] ||
+            !fields[LINK_EVENT_SKIP] || !fields[LINK_IN_GAME])
+            return "missing battle event buffers";
+        if (!snapshot_event_buffers(fields[LINK_HEAP], fields[LINK_HEAP_HEAD],
+                fields[LINK_EVENT_SCRIPT], fields[LINK_EVENT_VIBRATION], fields[LINK_EVENT_SKIP],
+                ROOD_HEAP_BASE, pc_snapshot_skip_opcode_handlers(), active, encode))
+            return "invalid battle event buffer links";
+    }
+    if (&_lootListHead && &vs_menu_frameworkLootLists && &pc_snapshot_loot_layout) {
+        if (!fields[LINK_LOOT_HEAD] || !fields[LINK_LOOT_MENU] || !fields[LINK_IN_GAME])
+            return "missing battle loot roots";
+        if (!snapshot_loot_list(fields[LINK_HEAP], fields[LINK_HEAP_HEAD],
+                fields[LINK_LOOT_HEAD], fields[LINK_LOOT_MENU], ROOD_HEAP_BASE,
+                pc_snapshot_loot_layout, active, encode))
+            return "invalid battle loot links";
+    }
+    if (vs_battle_actors && &vs_battle_characterState && &pc_snapshot_actor_layout) {
+        if (!fields[LINK_ACTOR_ROSTER] || !fields[LINK_PLAYER] || !fields[LINK_IN_GAME])
+            return "missing battle actor roots";
+        if (!snapshot_actor_links(fields[LINK_HEAP], fields[LINK_HEAP_HEAD],
+                fields[LINK_ACTOR_ROSTER], fields[LINK_PLAYER], ROOD_HEAP_BASE,
+                pc_snapshot_actor_layout, active, encode))
+            return "invalid battle actor links";
+    }
+    if (&pc_snapshot_weapon_layout) {
+        if (!fields[LINK_WEAPONS] || !fields[LINK_WEAPON_BUFFERS] || !fields[LINK_IN_GAME])
+            return "missing equipment model roots";
+        size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+        if (!snapshot_weapon_models(fields[LINK_HEAP], fields[LINK_HEAP_HEAD], fields[LINK_WEAPONS],
+                fields[LINK_WEAPON_BUFFERS], ROOD_HEAP_BASE, units,
+                pc_snapshot_weapon_layout, active, encode))
+            return "invalid equipment model links";
+    }
+    return NULL;
+}
+
+typedef struct {
+    snapshot_region_ref refs[MAX_RANGES];
+    size_t count;
+    int encode;
+    size_t refused_offset;   /* named_object_links' last refusal: the field's offset in its object */
+    uintptr_t refused_value; /* (and the word it held) */
+} named_link_context;
+
+static int named_memory_link(void* context, char* field)
+{
+    named_link_context* links = context;
+    uintptr_t value;
+    memcpy(&value, field, sizeof value);
+    if (snapshot_region_pointer(field, links->refs, links->count, links->encode))
+        return 1;
+    links->refused_value = value;
+    return 0;
+}
+
+static int named_object_links(char* image, const size_t* offsets, size_t count,
+    named_link_context* links)
+{
+    if (!image)
+        return 0;
+    for (size_t i = 0; i < count; i++)
+        if (!named_memory_link(links, image + offsets[i])) {
+            links->refused_offset = offsets[i];
+            return 0;
+        }
+    return 1;
+}
+
+static int queue_destinations(char* image, named_link_context* links)
+{
+    vs_main_CdQueueSlot queue[VS_CD_QUEUE_COUNT];
+    memcpy(queue, image, sizeof queue);
+    for (size_t i = 0; i < VS_CD_QUEUE_COUNT; i++) {
+        /* A free or only allocated slot holds no place (vs_main_freeCdQueueSlot clears it; vs_main_cdEnqueue writes it). */
+        if (queue[i].state == vs_main_CdQueueStateFree || queue[i].state == vs_main_CdQueueStateAllocated) {
+            if (queue[i].dest)
+                return 0;
+        } else if (!named_memory_link(links, (char*)&queue[i].dest))
+            return 0;
+    }
+    memcpy(image, queue, sizeof queue);
+    return 1;
+}
+
+static int named_pointer_array(char* image, size_t count, named_link_context* links)
+{
+    if (!image)
+        return 0;
+    for (size_t i = 0; i < count; i++)
+        if (!named_memory_link(links, image + i * sizeof(uintptr_t)))
+            return 0;
+    return 1;
+}
+
+/* Shared animation rows are terminated by UINTPTR_MAX. The inactive tail
+ * can retain older stream pointers; the interpreter only uses this row up
+ * to its sentinel. All stored positions in the row are saved. */
+static int animation_stream_links(char* image, named_link_context* links)
+{
+    if (!image)
+        return 0;
+    for (size_t i = 0; i < SHARED_SEQUENCE_BANKS * SHARED_SEQUENCE_STREAMS; i++) {
+        char* field = image + i * sizeof(uintptr_t);
+        uintptr_t value;
+        memcpy(&value, field, sizeof value);
+        if (value != UINTPTR_MAX && !named_memory_link(links, field))
+            return 0;
+    }
+    return 1;
+}
+
+static int render_buffer_links(char** fields, named_link_context* links)
+{
+    const struct {
+        int location;
+        size_t count;
+    } roots[] = {
+        { LINK_DRAW_SCRATCH, 4 },
+        { LINK_DRAW_ORDERING, sizeof(vs_render_legacyOrderingTables) / sizeof(void*) },
+        { LINK_DRAW_PRIMITIVES, sizeof(vs_render_legacyPrimitiveBuffers) / sizeof(void*) },
+        { LINK_DRAW_CURRENT, 1 },
+    };
+    for (size_t i = 0; i < sizeof roots / sizeof *roots; i++)
+        if (!named_pointer_array(fields[roots[i].location], roots[i].count, links))
+            return 0;
+    return 1;
+}
+
+/* Dispatch IDs 1 through 10 use the original decision table order.
+ * The orbiting boss uses its own entry beyond that table. */
+static int ai_callback_link(void* opaque, char* field)
+{
+    const named_link_context* links = opaque;
+    uintptr_t value;
+    memcpy(&value, field, sizeof value);
+    if (!value)
+        return 1;
+    const unsigned boss_id = SNAPSHOT_STANDARD_AI_CALLBACKS + 1;
+    if (!vs_battle_aiDecisionCallbacks || !pc_snapshot_ai_boss_callback)
+        return 0;
+    if (links->encode) {
+        uintptr_t id = 0;
+        for (unsigned i = 0; i < SNAPSHOT_STANDARD_AI_CALLBACKS; i++)
+            if (value == (uintptr_t)vs_battle_aiDecisionCallbacks[i]) {
+                id = i + 1;
+                break;
+            }
+        if (!id && value == (uintptr_t)pc_snapshot_ai_boss_callback())
+            id = boss_id;
+        if (!id)
+            return 0;
+        value = id;
+    } else {
+        if (value > boss_id)
+            return 0;
+        value = value == boss_id ? (uintptr_t)pc_snapshot_ai_boss_callback() :
+            (uintptr_t)vs_battle_aiDecisionCallbacks[value - 1];
+        if (!value)
+            return 0;
+    }
+    memcpy(field, &value, sizeof value);
+    return 1;
+}
+
+static int ai_callback_table(char* image, named_link_context* links)
+{
+    if (!image)
+        return 0;
+    for (unsigned i = 0; i < SNAPSHOT_STANDARD_AI_CALLBACKS; i++)
+        if (!ai_callback_link(links, image + i * sizeof(uintptr_t)))
+            return 0;
+    return 1;
+}
+
+static int navigation_pointer(char* field, uintptr_t absent, named_link_context* links)
+{
+    uintptr_t value;
+    if (!field)
+        return 0;
+    memcpy(&value, field, sizeof value);
+    return value == absent || named_memory_link(links, field);
+}
+
+static int navigation_links(char** fields, named_link_context* links)
+{
+    const snapshot_navigation_layout* layout = &pc_snapshot_nav_layout;
+    const int sections[] = { LINK_AI_PATROL, LINK_AI_WAYPOINTS, LINK_AI_ROUTE_GATES,
+        LINK_AI_OPTIONS, LINK_AI_OCCUPANCY };
+    for (size_t i = 0; i < sizeof sections / sizeof *sections; i++)
+        if (!navigation_pointer(fields[sections[i]], layout->absent[i], links))
+            return 0;
+    const int roots[] = { LINK_AI_CELLS, LINK_AI_HEIGHTS, LINK_AI_EXITS, LINK_AI_PLAN, LINK_AI_PLAN_STATS };
+    for (size_t i = 0; i < sizeof roots / sizeof *roots; i++)
+        if (!named_pointer_array(fields[roots[i]], 1, links))
+            return 0;
+    char* nav = fields[LINK_NAV];
+    if (!nav)
+        return 0;
+    for (size_t offset = 0; offset < layout->bytes; offset += sizeof(uintptr_t)) {
+        uintptr_t absent = offset == layout->bitmap ? layout->absent[4] : 0;
+        if (!navigation_pointer(nav + offset, absent, links))
+            return 0;
+    }
+    return 1;
+}
+
+static int room_effect_links(char* image, named_link_context* links)
+{
+    const snapshot_room_effect_layout* layout = &pc_snapshot_room_effect_layout;
+    if (!image)
+        return 0;
+    for (size_t i = 0; i < layout->count; i++)
+        if (!named_object_links(image + i * layout->bytes, layout->script_links,
+                sizeof layout->script_links / sizeof *layout->script_links, links))
+            return 0;
+    return 1;
+}
+
+static int audio_channel_links(char* image, size_t count, named_link_context* links)
+{
+    const snapshot_channel_layout* layout = &pc_snapshot_channel_layout;
+    if (!image)
+        return 0;
+    for (size_t i = 0; i < count; i++) {
+        char* channel = image + i * layout->bytes;
+        if (!named_object_links(channel, layout->data_links,
+                sizeof layout->data_links / sizeof *layout->data_links, links)) {
+            links->refused_offset += i * layout->bytes;
+            return 0;
+        }
+        uintptr_t identity;
+        memcpy(&identity, channel + layout->sound_identity, sizeof identity);
+        if (identity > UINT16_MAX && !named_memory_link(links, channel + layout->sound_identity)) {
+            links->refused_offset = i * layout->bytes + layout->sound_identity;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The tables and the sequence the sequencer moves its cursors from when it switches buffers (sequenceBase: compared,
+ * never followed, so it can name a sequence since freed) are named links. */
+static int sound_config_links(char* image, named_link_context* links)
+{
+    const snapshot_sound_file_layout* layout = &pc_snapshot_sound_file_layout;
+    return named_object_links(image, layout->config_links, sizeof layout->config_links / sizeof *layout->config_links, links);
+}
+
+/* These tables are set by the linked image and never changed by combat.
+ * The slot identifies the linked function even when two slots share one. */
+static int combat_dispatch_links(char* image, void* const* dispatch, size_t bytes, int encode)
+{
+    if (!dispatch)
+        return 1;
+    if (!image)
+        return 0;
+    for (size_t i = 0; i < bytes / sizeof(*dispatch); i++) {
+        char* field = image + i * sizeof(*dispatch);
+        uintptr_t saved, callback = (uintptr_t)dispatch[i];
+        uintptr_t id = i + 1;
+        memcpy(&saved, field, sizeof saved);
+        if (saved != (encode ? callback : id))
+            return 0;
+        saved = encode ? id : callback;
+        memcpy(field, &saved, sizeof saved);
+    }
+    return 1;
+}
+
+/* Particles are addressed by slot inside their owning allocation. The free
+ * list retains previous links until a particle is allocated again. */
+static int effect_particle_link(char* field, uintptr_t base, size_t stride, size_t count, int encode)
+{
+    uintptr_t value;
+    memcpy(&value, field, sizeof value);
+    if (!value)
+        return 1;
+    if (encode && (value < base || (value - base) % stride))
+        return 0;
+    size_t slot = encode ? (value - base) / stride : value - 1;
+    if (slot >= count)
+        return 0;
+    value = encode ? slot + 1 : base + slot * stride;
+    memcpy(field, &value, sizeof value);
+    return 1;
+}
+
+static int effect_renderers(char* root, char* arena, const char* free_root, size_t units,
+    const snapshot_effect_layout* layout, named_link_context* links)
+{
+    uintptr_t id;
+    if (!snapshot_heap_payload_id(root, ROOD_HEAP_BASE, units, links->encode, &id))
+        return 0;
+    for (size_t remaining = units; id && remaining; remaining--) {
+        if (snapshot_heap_payload_size(arena, free_root, units, id) < layout->renderer_bytes)
+            return 0;
+        char* node = arena + id * VS_HEAP_UNIT;
+        char* callback = node + layout->renderer_callback;
+        snapshot_effect_payload_layout payload;
+        uintptr_t payload_id;
+        if (!pc_snapshot_effect_payload(callback, !links->encode, &payload) ||
+            !pc_snapshot_effect_callback_link(callback, links->encode) ||
+            !snapshot_heap_payload_id(node + layout->renderer_payload, ROOD_HEAP_BASE,
+                units, links->encode, &payload_id) || !payload_id ||
+            snapshot_heap_payload_size(arena, free_root, units, payload_id) < payload.bytes ||
+            !named_object_links(arena + payload_id * VS_HEAP_UNIT, payload.links, payload.count, links) ||
+            !snapshot_heap_payload_id(node + layout->renderer_next, ROOD_HEAP_BASE,
+                units, links->encode, &id))
+            return 0;
+    }
+    return !id;
+}
+
+static int effect_instances(char* root, char* arena, const char* free_root, size_t units,
+    uintptr_t particle_base, size_t particle_count, const snapshot_effect_layout* layout,
+    named_link_context* links)
+{
+    uintptr_t id;
+    if (!snapshot_heap_payload_id(root, ROOD_HEAP_BASE, units, links->encode, &id))
+        return 0;
+    for (size_t remaining = units; id && remaining; remaining--) {
+        if (snapshot_heap_payload_size(arena, free_root, units, id) < layout->instance_bytes)
+            return 0;
+        char* instance = arena + id * VS_HEAP_UNIT;
+        if (!effect_renderers(instance + layout->instance_renderer, arena, free_root, units, layout, links) ||
+            !named_object_links(instance, layout->instance_links, 2, links) ||
+            !effect_particle_link(instance + layout->instance_particles, particle_base,
+                layout->particle_bytes, particle_count, links->encode))
+            return 0;
+        uintptr_t timeline;
+        if (!snapshot_heap_payload_id(instance + layout->instance_timeline, ROOD_HEAP_BASE, units,
+                links->encode, &timeline))
+            return 0;
+        if (timeline) {
+            size_t bytes = snapshot_heap_payload_size(arena, free_root, units, timeline);
+            if (bytes < layout->timeline_bytes)
+                return 0;
+            char* record = arena + timeline * VS_HEAP_UNIT;
+            unsigned count = (unsigned char)record[layout->timeline_count];
+            if (count > (bytes - layout->timeline_bytes) / layout->track_bytes)
+                return 0;
+            for (size_t i = 0; i < count; i++)
+                if (!named_memory_link(links, record + layout->timeline_bytes + i * layout->track_bytes + layout->track_keys))
+                    return 0;
+        }
+        if (!snapshot_heap_payload_id(instance + layout->instance_next, ROOD_HEAP_BASE, units, links->encode, &id))
+            return 0;
+    }
+    return !id;
+}
+
+static int effect_pool(char** fields, named_link_context* links)
+{
+    const snapshot_effect_layout* layout = &pc_snapshot_effect_layout;
+    if (!layout || !fields[LINK_FX_RENDERERS] || !pc_snapshot_effect_payload || !pc_snapshot_effect_callback_link)
+        return 0;
+    for (size_t i = 0; i < sizeof(vs_battle_effectRenderers) / sizeof(void*); i++)
+        if (!pc_snapshot_effect_callback_link(fields[LINK_FX_RENDERERS] + i * sizeof(void*), links->encode))
+            return 0;
+    for (int i = LINK_FX_PRIMARY; i <= LINK_FX_SECONDARY_PACKAGE; i++)
+        if (!fields[i])
+            return 0;
+    for (int i = LINK_FX_CURRENT; i <= LINK_FX_FILE; i++) {
+        if (i != LINK_FX_POOL && i != LINK_FX_FREE && !named_pointer_array(fields[i], 1, links))
+            return 0;
+    }
+    if (!named_pointer_array(fields[LINK_FX_VIBRATION_PAD0], 1, links) ||
+        !named_pointer_array(fields[LINK_FX_VIBRATION_PAD1], 1, links))
+        return 0;
+    for (int i = LINK_FX_PRIMARY_PACKAGE; i <= LINK_FX_SECONDARY_PACKAGE; i++) {
+        char* image = fields[i];
+        if (!named_object_links(image, layout->package_links, 12, links) ||
+            !named_pointer_array(image + layout->package_curves, 32, links) ||
+            !named_pointer_array(image + layout->package_tables, 4, links))
+            return 0;
+    }
+
+    char* arena = fields[LINK_HEAP];
+    char* free_root = fields[LINK_HEAP_HEAD];
+    size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+    uintptr_t pool;
+    if (!snapshot_heap_payload_id(fields[LINK_FX_POOL], ROOD_HEAP_BASE, units, links->encode, &pool) || !pool)
+        return 0;
+    size_t bytes = snapshot_heap_payload_size(arena, free_root, units, pool);
+    int count;
+    memcpy(&count, fields[LINK_FX_CAPACITY], sizeof count);
+    if (count <= 0 || (size_t)count > bytes / layout->particle_bytes)
+        return 0;
+    char* particles = arena + pool * VS_HEAP_UNIT;
+    uintptr_t particle_base = ROOD_HEAP_BASE + pool * VS_HEAP_UNIT;
+    if (!effect_particle_link(fields[LINK_FX_FREE], particle_base, layout->particle_bytes, count, links->encode))
+        return 0;
+    for (int i = 0; i < count; i++) {
+        char* slot = particles + i * layout->particle_bytes;
+        if (!effect_particle_link(slot + layout->particle_chain[0], particle_base,
+                layout->particle_bytes, count, links->encode) ||
+            !effect_particle_link(slot + layout->particle_chain[1], particle_base,
+                layout->particle_bytes, count, links->encode) ||
+            !named_object_links(slot, layout->particle_sprite, 2, links))
+            return 0;
+    }
+    return effect_instances(fields[LINK_FX_PRIMARY], arena, free_root, units, particle_base, count, layout, links) &&
+           effect_instances(fields[LINK_FX_SECONDARY], arena, free_root, units, particle_base, count, layout, links);
+}
+
+static int actor_model_roots(char** fields, named_link_context* links, int resume_kind)
+{
+    char* roots = fields[LINK_MODEL_ROOTS];
+    if (!links->encode && !named_pointer_array(roots, ACTOR_MODEL_ROOTS, links))
+        return 0;
+
+    unsigned mode = 0;
+    if (fields[LINK_BATTLE_EXEC_MODE])
+        memcpy(&mode, fields[LINK_BATTLE_EXEC_MODE], sizeof mode);
+    if (resume_kind != RESUME_STACK && mode == 5 && &pc_snapshot_actor_layout) {
+        char* arena = fields[LINK_HEAP];
+        const char* free_root = fields[LINK_HEAP_HEAD];
+        const size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+        /* The menu loader allocates its actor and companion outside the battle roster. */
+        const unsigned slots[] = { 1, 16 };
+        for (size_t i = 0; i < sizeof slots / sizeof *slots; ++i) {
+            uintptr_t pointer, id;
+            memcpy(&pointer, roots + slots[i] * sizeof pointer, sizeof pointer);
+            if (!snapshot_heap_payload_id((char*)&pointer, ROOD_HEAP_BASE, units, 1, &id))
+                return 0;
+            if (id && !snapshot_actor_model_data(arena, free_root, units, ROOD_HEAP_BASE,
+                    arena + id * VS_HEAP_UNIT, snapshot_heap_payload_size(arena, free_root, units, id),
+                    pc_snapshot_actor_layout, 1, links->encode))
+                return 0;
+        }
+    }
+    return !links->encode || named_pointer_array(roots, ACTOR_MODEL_ROOTS, links);
+}
+
+/* The GIM image set (null when none is loaded): its place, and in its first record the image's buffer and disc queue
+ * slot (both places). The free list is in ID form. */
+static int gim_layer_links(char** fields, named_link_context* links)
+{
+    char* root = fields[LINK_GIM_LAYERS];
+    if (!root || !fields[LINK_HEAP] || !fields[LINK_HEAP_HEAD])
+        return 0;
+    if (!links->encode && !named_memory_link(links, root))
+        return 0;
+    const size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+    uintptr_t pointer, id;
+    memcpy(&pointer, root, sizeof pointer);
+    if (!snapshot_heap_payload_id((char*)&pointer, ROOD_HEAP_BASE, units, 1, &id))
+        return 0;
+    if (id) {
+        char* gim = fields[LINK_HEAP] + id * VS_HEAP_UNIT;
+        if (snapshot_heap_payload_size(fields[LINK_HEAP], fields[LINK_HEAP_HEAD], units, id) < pc_snapshot_gim_layout.size ||
+            !named_memory_link(links, gim + pc_snapshot_gim_layout.data) ||
+            !named_memory_link(links, gim + pc_snapshot_gim_layout.queue))
+            return 0;
+    }
+    return !links->encode || named_memory_link(links, root);
+}
+
+/* The region holding [field, field + bytes) and the field's offset in it; -1 if none does. */
+static int region_of(const range* regions, int count, const void* field, size_t bytes, size_t* offset)
+{
+    for (int i = 0; i < count; i++) {
+        uintptr_t start = (uintptr_t)regions[i].start, at = (uintptr_t)field;
+        if (at >= start && bytes <= regions[i].size && at - start <= regions[i].size - bytes) {
+            *offset = at - start;
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* The owners' pointer fields (PC_SNAPSHOT_POINTERS) in the images. */
+static int pointer_fields(char** images, const range* regions, int count, named_link_context* links)
+{
+    if (!POINTER_FIELDS_START)
+        return 1;
+    for (const pc_snapshot_pointer_field* f = POINTER_FIELDS_START; f < POINTER_FIELDS_STOP; f++) {
+        size_t offset;
+        if (!f->field)
+            continue; /* (a weak symbol this build lacks) */
+        const int i = region_of(regions, count, f->field, (f->count - 1) * (size_t)f->stride + sizeof(void*), &offset);
+        if (i < 0 || !images[i]) {
+            fprintf(stderr, "[snapshot] pointer field %p is in no saved region\n", f->field);
+            return 0;
+        }
+        for (unsigned k = 0; k < f->count; k++) {
+            char* word = images[i] + offset + k * (size_t)f->stride;
+            if (!named_memory_link(links, word) && !f->id_or_pointer) {
+                uintptr_t value;
+                memcpy(&value, word, sizeof value);
+                fprintf(stderr, "[snapshot] pointer field %p (#%u) holds %#llx, in no saved region\n", f->field, k,
+                    (unsigned long long)value);
+                return 0;
+            } /* (an id is kept: it lies in no region, and its high word names none) */
+        }
+    }
+    return 1;
+}
+
+static const char* memory_links(char** images, const link_location* locations,
+    const range* regions, const uint32_t* ids, int count, int encode, int resume_kind)
+{
+    char* fields[LINK_COUNT] = { 0 };
+    for (int i = 0; i < LINK_COUNT; i++)
+        if (locations[i].region >= 0)
+            fields[i] = images[locations[i].region] + locations[i].offset;
+
+    named_link_context links = { .count = (size_t)count, .encode = encode };
+    if (!combat_dispatch_links(fields[LINK_HIT_CALLBACKS], _hitFunctions, sizeof(_hitFunctions), encode) ||
+        !combat_dispatch_links(fields[LINK_ATTACK_PREREQUISITES], _attackPrerequisiteFunctions,
+            sizeof(_attackPrerequisiteFunctions), encode) ||
+        !combat_dispatch_links(fields[LINK_HIT_MEDIATORS], _actionEffectMediators, sizeof(_actionEffectMediators), encode))
+        return "invalid combat dispatch callback";
+    if (sizeof(uintptr_t) == sizeof(uint64_t)) {
+        for (int i = 0; i < count; i++)
+            links.refs[i] = (snapshot_region_ref) { (uintptr_t)regions[i].start, regions[i].size, ids[i] };
+        if (!pointer_fields(images, regions, count, &links))
+            return "invalid pointer field (PC_SNAPSHOT_POINTERS)";
+        if (pc_snapshot_draw_book_links && (!fields[LINK_DRAW_BOOK] ||
+            !pc_snapshot_draw_book_links(fields[LINK_DRAW_BOOK], named_memory_link, &links)))
+            return "invalid frame draw links";
+        if (&vs_scratch && vs_render_legacyOrderingTables && vs_render_legacyPrimitiveBuffers &&
+            &vs_render_legacyCurrentOrderingTable && !render_buffer_links(fields, &links))
+            return "invalid frame buffer or scratch link";
+
+        if (&pc_snapshot_room_layout) {
+            const snapshot_room_layout* layout = &pc_snapshot_room_layout;
+            const char* object = NULL;
+            int field = LINK_ROOM;
+            if (!named_object_links(fields[LINK_ROOM], layout->room_links,
+                    sizeof layout->room_links / sizeof *layout->room_links, &links))
+                object = "vs_battle_roomData";
+            else if (!named_object_links(fields[field = LINK_ZONE], layout->zone_links,
+                         sizeof layout->zone_links / sizeof *layout->zone_links, &links))
+                object = "_zoneContext";
+            if (object) {
+                /* (what was refused: the object, the field and the word, which names no saved region) */
+                static _Thread_local char refusal[160];
+                if (!fields[field])
+                    snprintf(refusal, sizeof refusal, "invalid room or zone links: %s is in no saved region", object);
+                else
+                    snprintf(refusal, sizeof refusal, "invalid room or zone links: %s+%#zx holds %#llx, in no saved region",
+                        object, links.refused_offset, (unsigned long long)links.refused_value);
+                return refusal;
+            }
+        }
+        if (vs_actors_sharedSequenceData && (!named_pointer_array(fields[LINK_SEQUENCE_BANKS],
+                SHARED_SEQUENCE_BANKS, &links) ||
+            !animation_stream_links(fields[LINK_SEQUENCE_STREAMS], &links) ||
+            !named_pointer_array(fields[LINK_SEQUENCE_FILE], 1, &links)))
+            return "invalid shared sequence link";
+
+        /* SHP and WEP loaders retain their last buffer address after
+         * release. Encode the reference without requiring a live block. */
+        for (int field = LINK_MODEL_SHP_FILE; field <= LINK_SEQUENCE_PRIMARY; field++) {
+            if (fields[field] && !named_pointer_array(fields[field], 1, &links))
+                return "invalid model or sequence file buffer link";
+        }
+
+        if (vs_field_gimmickInstances &&
+            !named_pointer_array(fields[LINK_GIMMICK_MODELS], SNAPSHOT_ACTOR_SLOTS, &links))
+            return "invalid room prop model roster link";
+
+        for (int field = LINK_MENU_ITEMS; field <= LINK_STATUS_MODIFIER_TARGET; field++) {
+            if (fields[field] && !named_pointer_array(fields[field], 1, &links)) {
+                static _Thread_local char refusal[120];
+                snprintf(refusal, sizeof refusal, "invalid game menu buffer link: link %d holds %#llx, in no saved region",
+                    field - LINK_MENU_ITEMS, (unsigned long long)links.refused_value);
+                return refusal;
+            }
+        }
+
+        if (&pc_snapshot_sound_file_layout) {
+            const char* object = NULL;
+            if (!sound_config_links(fields[LINK_MUSIC_CONFIG], &links))
+                object = "vs_audio_seqPrimaryMusicConfig";
+            else if (!sound_config_links(fields[LINK_SAVED_MUSIC_CONFIG], &links))
+                object = "g_PushedMusicConfig";
+            else if (!named_object_links(fields[LINK_SOUND_FILES], pc_snapshot_sound_file_layout.file_links,
+                         sizeof pc_snapshot_sound_file_layout.file_links / sizeof(size_t), &links))
+                object = "vs_main_soundData";
+            if (object) {
+                static _Thread_local char refusal[140];
+                snprintf(refusal, sizeof refusal, "invalid sound file or sequencer config link: %s+%#zx holds %#llx, in no saved region",
+                    object, links.refused_offset, (unsigned long long)links.refused_value);
+                return refusal;
+            }
+        }
+        if (&pc_snapshot_channel_layout) {
+            const char* object = NULL;
+            if (!audio_channel_links(fields[LINK_MUSIC_CHANNELS], SNAPSHOT_MUSIC_CHANNELS, &links))
+                object = "music channels";
+            else if (!audio_channel_links(fields[LINK_SAVED_MUSIC_CHANNELS], SNAPSHOT_MUSIC_CHANNELS, &links))
+                object = "saved music channels";
+            else if (!audio_channel_links(fields[LINK_SOUND_EFFECT_CHANNELS], SNAPSHOT_SOUND_EFFECT_CHANNELS, &links))
+                object = "sound effect channels";
+            if (object) {
+                static _Thread_local char refusal[140];
+                snprintf(refusal, sizeof refusal, "invalid audio channel data link: %s+%#zx holds %#llx, in no saved region",
+                    object, links.refused_offset, (unsigned long long)links.refused_value);
+                return refusal;
+            }
+        }
+        if (&pc_snapshot_room_effect_layout && !room_effect_links(fields[LINK_ROOM_EFFECTS], &links))
+            return "invalid room effect script link";
+        if (&pc_snapshot_nav_layout && !navigation_links(fields, &links))
+            return "invalid battle navigation link";
+
+        for (int field = LINK_FIELD_COLLISION_TILE; field <= LINK_EVENT_CAMERA; field++) {
+            if (fields[field] && !named_pointer_array(fields[field], 1, &links))
+                return "invalid field workspace link";
+        }
+
+        if (_cdQueue && (!fields[LINK_CD_QUEUE] || !queue_destinations(fields[LINK_CD_QUEUE], &links)))
+            return "invalid disc queue destination link";
+    }
+
+    if (_cdQueue) {
+        if (!fields[LINK_CD_QUEUE] || !&pc_asset_count || !pc_asset_path)
+            return "missing asset catalog or disc queue";
+        snapshot_catalog assets = { pc_asset_count, pc_asset_path };
+        if (!snapshot_queue_catalog(fields[LINK_CD_QUEUE], assets, encode))
+            return "invalid disc queue asset ID";
+    }
+    if (_opcodeFunctionTable && (!fields[LINK_EVENT_OPCODES] ||
+        !snapshot_event_opcodes(fields[LINK_EVENT_OPCODES], _opcodeFunctionTable, encode)))
+        return "invalid battle event opcode link";
+    if (pc_snapshot_skip_opcode_handlers && (!fields[LINK_EVENT_SKIP_OPCODES] ||
+        !snapshot_event_opcodes(fields[LINK_EVENT_SKIP_OPCODES], pc_snapshot_skip_opcode_handlers(), encode)))
+        return "invalid alternate battle event opcode link";
+    if (vs_event_threadCursors) {
+        const struct {
+            int field;
+            size_t count;
+        } cursors[] = {
+            { LINK_EVENT_THREADS, SNAPSHOT_EVENT_THREADS },
+            { LINK_EVENT_RETURN, 1 }, { LINK_EVENT_BASE, 1 },
+            { LINK_EVENT_JUMP, 1 }, { LINK_EVENT_DIALOG, 1 },
+            { LINK_EVENT_STYLES, SNAPSHOT_EVENT_SCRIPT_STYLES },
+            { LINK_EVENT_PATTERNS, SNAPSHOT_EVENT_VIBRATION_PATTERNS },
+        };
+        for (size_t i = 0; i < sizeof cursors / sizeof *cursors; i++) {
+            char* cursor = fields[cursors[i].field];
+            if (!cursor || !&vs_event_specialSubroutineScript ||
+                !snapshot_event_cursors(cursor, cursors[i].count, ROOD_HEAP_BASE, snapshot_heap_capacity(),
+                    (uintptr_t)&vs_event_specialSubroutineScript, encode))
+                return "invalid battle event cursor link";
+        }
+        /* These aliases can survive the free until the next room or event
+         * installs a replacement. Only the allocation position is saved. */
+        const int roots[] = { LINK_EVENT_CHAINED, LINK_EVENT_DOORS, LINK_EVENT_CLEARED };
+        const size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+        for (size_t i = 0; i < sizeof roots / sizeof *roots; i++) {
+            uintptr_t id;
+            if (!fields[roots[i]] ||
+                !snapshot_heap_payload_id(fields[roots[i]], ROOD_HEAP_BASE, units, encode, &id))
+                return "invalid room or chained event buffer link";
+        }
+    }
+    if (!&heapA || !&heapB)
+        return NULL;
+    if (!fields[LINK_HEAP] || !fields[LINK_HEAP_HEAD] || !fields[LINK_EMPTY_HEAD])
+        return "missing heap allocator region";
+    /* Heap object codecs read the allocator's ID form in both directions. */
+    if (encode) {
+        if (!allocator_links(fields, 1))
+            return "invalid heap allocator links";
+        /* Past the blocks' end (one unit short of the capacity) the heap is zero (vs_main_initHeap clears a grown heap's
+         * old layout there; _growHeap zeroes what it adds). */
+        const size_t end = (snapshot_heap_capacity() / VS_HEAP_UNIT - 1) * VS_HEAP_UNIT;
+        for (size_t i = end; i < snapshot_heap_capacity(); i++)
+            if (fields[LINK_HEAP][i])
+                return "the heap holds bytes past its blocks' end";
+    } else {
+        size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+        if (!snapshot_heap_list_check(fields[LINK_HEAP], fields[LINK_HEAP_HEAD], units) ||
+            !snapshot_heap_list_check(fields[LINK_HEAP], fields[LINK_EMPTY_HEAD], 0))
+            return "invalid heap allocator links";
+    }
+    if (sizeof(uintptr_t) == sizeof(uint64_t) && vs_actors_actorRecords &&
+        (!fields[LINK_MODEL_ROOTS] || !actor_model_roots(fields, &links, resume_kind)))
+        return "invalid actor model or menu preview link";
+    if (sizeof(uintptr_t) == sizeof(uint64_t) && &vs_render_gimLayers && &pc_snapshot_gim_layout &&
+        !gim_layer_links(fields, &links))
+        return "invalid GIM image set link";
+    if (resume_kind == RESUME_EFFECTS && !effect_pool(fields, &links))
+        return "invalid active effect pool links";
+    /* Idle effects: the last instance and the particle pool's free list are read while effects are idle (a particle
+     * drawn after its effect ends takes the instance as its parent; the pool's release splices onto the free list):
+     * places. */
+    if (resume_kind != RESUME_EFFECTS && sizeof(uintptr_t) == sizeof(uint64_t)) {
+        if (fields[LINK_FX_CURRENT] && !named_pointer_array(fields[LINK_FX_CURRENT], 1, &links))
+            return "invalid idle effect pool link";
+        if (fields[LINK_FX_FREE] && !named_pointer_array(fields[LINK_FX_FREE], 1, &links))
+            return "invalid idle effect pool link";
+    }
+    const char* why = heap_objects(fields, encode);
+    if (why)
+        return why;
+    if (&pc_snapshot_ai_layout && sizeof(uintptr_t) == sizeof(uint64_t)) {
+        if (!ai_callback_table(fields[LINK_AI_CALLBACK_TABLE], &links))
+            return "invalid battle AI callback table";
+        int active = 0;
+        if (!fields[LINK_AI_STATES] || !fields[LINK_AI_GRID] || !fields[LINK_IN_GAME])
+            return "missing AI state roots";
+        memcpy(&active, fields[LINK_IN_GAME], sizeof active);
+        if (!snapshot_ai_objects(fields[LINK_HEAP], fields[LINK_HEAP_HEAD],
+                snapshot_heap_capacity() / VS_HEAP_UNIT - 1, fields[LINK_AI_STATES],
+                fields[LINK_AI_GRID], ROOD_HEAP_BASE, pc_snapshot_ai_layout,
+                active, encode, named_memory_link, ai_callback_link, &links))
+            return "invalid AI state data link";
+    }
+    if (!encode && !allocator_links(fields, 0))
+        return "invalid heap allocator links";
+    return NULL;
+}
+
+/* Oracle consumers share the snapshot's range list. The texture memory is not one of the ranges: the oracle's digest of it is pc_vram_transfer_digest. */
 int pc_state_ranges(pc_state_range* out, int max)
 {
     range r[MAX_RANGES];
-    int n = ranges(r), count = n;
-    uintptr_t vram = (uintptr_t)pc_native_vram();
-    int inside = 0;
-    for (int i = 0; i < n; i++) {
-        if (out && i < max)
-            out[i] = (pc_state_range) { r[i].start, r[i].size, r[i].name };
-        uintptr_t start = (uintptr_t)r[i].start;
-        inside |= vram >= start && vram - start <= r[i].size
-            && 1024 * 512 * 2 <= r[i].size - (vram - start);
-    }
-    if (vram && !inside) {
-        if (out && n < max)
-            out[n] = (pc_state_range) { (char*)vram, 1024 * 512 * 2, "vram" };
-        ++count;
-    }
-    return count;
+    int n = ranges(r);
+    for (int i = 0; i < n && out && i < max; i++)
+        out[i] = (pc_state_range) { r[i].start, r[i].size, r[i].name };
+    return n;
 }
 
 static uint64_t fnv(const void* data, size_t size, uint64_t h)
@@ -451,9 +1862,38 @@ static uint64_t code_key(void)
 static uint64_t layout_key(void) { return &pc_snapshot_layout_key ? pc_snapshot_layout_key : code_key(); }
 
 /* ---- the file ---- */
+/* Older states are refused, not shimmed: a format 2 file holds the game's array inside the statics' range (a range this build does not have: the
+ * statics' layout moved with it, which the layout key also says), and a state is valid for one build of the game's code anyway. */
+#define OLD_FORMAT "save state format changed: make a new state"
 #define MAGIC "ROODSNAP"
-#define VERSION 2 /* 2: the stack from the vsync boundary, code and layout keys */
-enum { CHUNK_END, CHUNK_MEMORY, CHUNK_SPU, CHUNK_LOG, CHUNK_FOG, CHUNK_PICTURE }; /* PICTURE: the renderer's target as it was, 8 bits a channel at the 1x grid (1024 x 512 RGBA8) */
+#define VERSION 39 /* The heap is saved by its used extent: up to the header of the free block that ends it, the rest of its capacity zero on a resume. (38: The game's frame buffers name their frames (main.h vs_main_Frame: frame ids and a size, not rectangles). 37: no picture of the target; 36: the header records the heap's capacity.) */
+#define STACK_REGION 1u
+
+/* The name and section belong to the game's region, independent of its
+ * address and position in the linker or overlay table. Reserve 0 for
+ * non-memory chunks and 1 for the native stack image. */
+static uint32_t region_id(const range* r)
+{
+    uint64_t hash = fnv(r->name, strlen(r->name) + 1, FNV0);
+    return 2 + fnv(r->section, strlen(r->section), hash) % (UINT32_MAX - 1u);
+}
+
+static int region_ids(const range* r, int count, uint32_t* ids)
+{
+    for (int i = 0; i < count; i++) {
+        ids[i] = region_id(&r[i]);
+        for (int j = 0; j < i; j++)
+            if (ids[j] == ids[i])
+                return 0;
+    }
+    return 1;
+}
+/* TEXMEM: the game's texture memory (1024 x 512 16-bit texels: the pages, palettes and frame areas the game and the texture provider read), cell-sparse
+ * (state_cells.h: 64 x 16 cells, the provider's own grid, all-zero cells absent), so a state holds the texture data and not the owner's array;
+ * a load hands it to the owner (pc_texmem_state_restore) and the renderer's layers and palettes follow from it.
+ * TEXT: the printers' characters (ui_text.c pc_ui_text_calls_save), as a rewind mark keeps them.
+ * No chunk holds the renderer's picture: what a primitive drew is the game's next frames' to draw again (gpu_hw.c pc_hw_resync). */
+enum { CHUNK_END, CHUNK_MEMORY, CHUNK_SPU, CHUNK_LOG, CHUNK_FOG, CHUNK_TEXMEM, CHUNK_TEXT };
 typedef struct {
     char magic[8];
     uint32_t version, pointer_size;
@@ -461,15 +1901,18 @@ typedef struct {
     uint32_t vsync, reserved;
     snap_context boundary;
     uint64_t canary;
+    uint64_t heap_capacity; /* vs_main_heapCapacity: the heap range's size follows from it, so a load sets it first */
 } header;
 typedef struct {
-    uint32_t tag, reserved;
+    uint32_t tag, region;
+    /* Legacy address guard: the payload still holds native pointers.
+     * Restoration takes the destination from the region table. */
     uint64_t address, size;
 } chunk;
 
-static int write_chunk(FILE* f, uint32_t tag, const void* address, const void* data, uint64_t size)
+static int write_chunk(FILE* f, uint32_t tag, uint32_t region, const void* address, const void* data, uint64_t size)
 {
-    chunk c = { tag, 0, (uint64_t)(uintptr_t)address, size };
+    chunk c = { tag, region, (uint64_t)(uintptr_t)address, size };
     return fwrite(&c, sizeof c, 1, f) == 1 && (!size || fwrite(data, 1, (size_t)size, f) == size);
 }
 
@@ -518,7 +1961,114 @@ static void make_parent(const char* path)
         }
 }
 
-static const uint8_t* save_picture; /* pc_snapshot_point's picture of the target (CHUNK_PICTURE), while it writes */
+/* The regions as a state file holds them: a copy of each region with links, its links encoded (memory_links), NULL for a
+ * region with none (its bytes are saved as they are). 0, with nothing allocated, if a link does not encode. */
+static int encoded_images(const range* r, const uint32_t* ids, int n, int resume_kind, char** images)
+{
+    link_location locations[LINK_COUNT];
+    link_locations(r, n, locations);
+    int ok = 1;
+    for (int i = 0; i < n; i++)
+        images[i] = NULL;
+    for (int j = 0; j < LINK_COUNT && ok; j++) {
+        int i = locations[j].region;
+        if (i < 0 || images[i])
+            continue;
+        images[i] = malloc(r[i].size);
+        ok = images[i] != NULL;
+        if (ok)
+            memcpy(images[i], r[i].start, r[i].size);
+    }
+    for (const pc_snapshot_pointer_field* f = POINTER_FIELDS_START; POINTER_FIELDS_START && f < POINTER_FIELDS_STOP && ok; f++) {
+        size_t offset;
+        if (!f->field)
+            continue;
+        const int i = region_of(r, n, f->field, (f->count - 1) * (size_t)f->stride + sizeof(void*), &offset);
+        if (i < 0 || images[i])
+            continue; /* (outside every region: memory_links refuses it) */
+        images[i] = malloc(r[i].size);
+        ok = images[i] != NULL;
+        if (ok)
+            memcpy(images[i], r[i].start, r[i].size);
+    }
+    /* A free block's payload is not state: the allocator zeroes a block it hands out (main.c heap_zeroed). What a freed
+     * block keeps (raw addresses among it) is saved and hashed as zero, as the heap past its used extent is, before the
+     * codecs see the image: they see what a resume gives them. */
+    const int heap = locations[LINK_HEAP].region;
+    if (ok && heap >= 0 && images[heap] && &heapA) {
+        const uintptr_t base = (uintptr_t)r[heap].start;
+        const size_t size = r[heap].size;
+        size_t blocks = 0;
+        for (const vs_main_HeapHeader* h = heapA.next; h && h != &heapA && blocks++ < size / VS_HEAP_UNIT; h = h->next) {
+            const uintptr_t at = (uintptr_t)h - base;
+            if ((uintptr_t)h < base || at % VS_HEAP_UNIT || at >= size || !h->blockSz || h->blockSz > (size - at) / VS_HEAP_UNIT)
+                break; /* (a broken list: memory_links refuses it) */
+            memset(images[heap] + at + VS_HEAP_UNIT, 0, (size_t)(h->blockSz - 1) * VS_HEAP_UNIT);
+        }
+    }
+    if (ok) {
+        const char* why = memory_links(images, locations, r, ids, n, 1, resume_kind);
+        if (why)
+            fprintf(stderr, "[snapshot] %s\n", why);
+        ok = !why;
+    }
+    if (ok && resume_kind != RESUME_STACK) {
+        const link_location phase_jump = locations[LINK_FIELD_PHASE_JUMP];
+        ok = phase_jump.region >= 0;
+        if (ok)
+            memset(images[phase_jump.region] + phase_jump.offset, 0, phase_jump.bytes);
+    }
+    if (!ok)
+        for (int i = 0; i < n; i++) {
+            free(images[i]);
+            images[i] = NULL;
+        }
+    return ok;
+}
+
+/* How a state taken now resumes (the header's kind): at the phase loop when the field waits there, with the effect pool
+ * encoded when effects are live and relocatable; on the saved stack otherwise. */
+static int resume_kind_now(void)
+{
+    const int field_wait = &vs_main_phaseFieldWait && vs_main_phaseFieldWait;
+    const int effects = field_wait && pc_snapshot_effect_resume_mode ?
+        pc_snapshot_effect_resume_mode() : SNAPSHOT_EFFECTS_IDLE;
+    if (!field_wait || effects == SNAPSHOT_EFFECTS_PINNED)
+        return RESUME_STACK;
+    return effects == SNAPSHOT_EFFECTS_RELOCATABLE ? RESUME_EFFECTS : RESUME_FIELD;
+}
+
+/* The heap's used extent: its bytes up to the header of the free block that ends it (the free list is in address order,
+ * so that is heapA's last; vs_main_initHeap and _growHeap keep the blocks one unit short of the capacity). A save holds
+ * these bytes, and a resume zeroes the rest of the capacity: a free block's payload is never read (blocks are handed out
+ * zeroed), so the state is the same, and the heap digest is of the same bytes whatever the capacity or the old contents. */
+static size_t heap_used_extent(size_t range_size)
+{
+    if (!&heapA)
+        return range_size;
+    const vs_main_HeapHeader* last = heapA.prev;
+    const uintptr_t base = ROOD_HEAP_BASE;
+    const size_t units = snapshot_heap_capacity() / VS_HEAP_UNIT - 1;
+    if (!last || last == &heapA || (uintptr_t)last < base || ((uintptr_t)last - base) % VS_HEAP_UNIT)
+        return range_size;
+    const size_t index = ((uintptr_t)last - base) / VS_HEAP_UNIT;
+    if (index >= units || last->blockSz != units - index)
+        return range_size; /* (no free block ends it: all of it) */
+    return (index + 1) * VS_HEAP_UNIT;
+}
+
+static int write_memory(FILE* f, const range* r, const uint32_t* ids, int n, int resume_kind)
+{
+    char* images[MAX_RANGES];
+    int ok = encoded_images(r, ids, n, resume_kind, images);
+    for (int i = 0; i < n && ok; i++)
+        ok = write_chunk(f, CHUNK_MEMORY, ids[i], r[i].start,
+            images[i] ? images[i] : r[i].start, strcmp(r[i].name, "heap") ? r[i].size : heap_used_extent(r[i].size));
+    for (int i = 0; i < n; i++)
+        free(images[i]);
+    return ok;
+}
+
 static int write_file(const char* path, uintptr_t sp, char* error, int esize)
 {
     size_t stack_size;
@@ -530,6 +2080,13 @@ static int write_file(const char* path, uintptr_t sp, char* error, int esize)
     char* top = stack + stack_size;
     if (sp < (uintptr_t)stack || sp >= (uintptr_t)top) {
         snprintf(error, (size_t)esize, "not on the game stack");
+        return -1;
+    }
+    range r[MAX_RANGES];
+    int n = ranges(r);
+    uint32_t ids[MAX_RANGES];
+    if (!region_ids(r, n, ids)) {
+        snprintf(error, (size_t)esize, "duplicate snapshot region identity");
         return -1;
     }
     char part[1100];
@@ -548,23 +2105,28 @@ static int write_file(const char* path, uintptr_t sp, char* error, int esize)
     h.code_key = code_key();
     h.layout_key = layout_key();
     h.vsync = pc_vsync_count();
-    h.boundary = pc_snap_boundary;
-    h.canary = read_canary();
+    h.heap_capacity = snapshot_heap_capacity();
+    h.reserved = (uint32_t)resume_kind_now();
+    if (h.reserved != RESUME_STACK) {
+        h.boundary.mxcsr = pc_snap_boundary.mxcsr;
+        h.boundary.fpu_cw = pc_snap_boundary.fpu_cw;
+    } else {
+        h.boundary = pc_snap_boundary;
+        h.canary = game_canary;
+    }
     int ok = fwrite(&h, sizeof h, 1, f) == 1;
     if (pc_sound_lock)
         pc_sound_lock(); /* the audio thread ticks the driver: not while its state is copied */
-    range r[MAX_RANGES];
-    int n = ranges(r);
-    for (int i = 0; i < n && ok; i++)
-        ok = write_chunk(f, CHUNK_MEMORY, r[i].start, r[i].start, r[i].size);
-    ok = ok && write_chunk(f, CHUNK_MEMORY, (void*)sp, (void*)sp, (uint64_t)((uintptr_t)top - sp));
+    ok = ok && write_memory(f, r, ids, n, h.reserved);
+    if (h.reserved == RESUME_STACK)
+        ok = ok && write_chunk(f, CHUNK_MEMORY, STACK_REGION, (void*)sp, (void*)sp, (uint64_t)((uintptr_t)top - sp));
     if (ok && pc_spu_state_size) {
         int size = pc_spu_state_size();
         void* spu = malloc((size_t)size);
         ok = spu != NULL;
         if (ok) {
             pc_spu_state_save(spu);
-            ok = write_chunk(f, CHUNK_SPU, NULL, spu, (uint64_t)size);
+            ok = write_chunk(f, CHUNK_SPU, 0, NULL, spu, (uint64_t)size);
         }
         free(spu);
     }
@@ -576,18 +2138,33 @@ static int write_file(const char* path, uintptr_t sp, char* error, int esize)
         ok = fog != NULL;
         if (ok) {
             pc_fog_state_save(fog);
-            ok = write_chunk(f, CHUNK_FOG, NULL, fog, (uint64_t)size);
+            ok = write_chunk(f, CHUNK_FOG, 0, NULL, fog, (uint64_t)size);
         }
         free(fog);
+    }
+    if (ok && pc_ui_text_calls_size) { /* (the Map's labels are printed once, when it opens: their packets are drawn after that with no new call) */
+        const int size = pc_ui_text_calls_size();
+        void* text = malloc((size_t)size);
+        ok = text != NULL;
+        if (ok) {
+            pc_ui_text_calls_save(text);
+            ok = write_chunk(f, CHUNK_TEXT, 0, NULL, text, (uint64_t)size);
+        }
+        free(text);
+    }
+    if (ok && pc_texmem_state_view) { /* (a buffer for the write only: the host keeps no copy of the texture memory's words) */
+        uint8_t* cells = malloc(SC_HEAD + 1024 * 512 * 2);
+        ok = cells != NULL;
+        if (ok)
+            ok = write_chunk(f, CHUNK_TEXMEM, 0, NULL, cells, state_cells_pack(pc_texmem_state_view(), 2, cells));
+        free(cells);
     }
     size_t log_size;
     char* log = read_log(&log_size);
     if (ok && log)
-        ok = write_chunk(f, CHUNK_LOG, NULL, log, log_size);
+        ok = write_chunk(f, CHUNK_LOG, 0, NULL, log, log_size);
     free(log);
-    if (ok && save_picture)
-        ok = write_chunk(f, CHUNK_PICTURE, NULL, save_picture, (uint64_t)1024 * 512 * 4);
-    ok = ok && write_chunk(f, CHUNK_END, NULL, NULL, 0);
+    ok = ok && write_chunk(f, CHUNK_END, 0, NULL, NULL, 0);
     ok = !fclose(f) && ok;
     if (!ok || pc_replace_file(part, path)) {
         remove(part);
@@ -605,34 +2182,21 @@ int pc_snapshot_available(void)
     return pc_game_stack(&size) != NULL;
 }
 
-/* Save to `path`: 0 when saved, -1 with `error` when it failed. Called
- * inside pc_tick (dev_rpc.c's poll), whose vsync boundary is live: the game
- * stack from the boundary down is saved, the host frames above it are not. */
-extern int pc_game_snapshot_safe(void) __attribute__((weak));
+/* Save the suspended game's stack and registers at the field boundary. */
 extern void pc_hwc_drain(void) __attribute__((weak)); /* hw_cmd.c: the renderer has applied everything posted and its GPU work is done */
-extern int pc_hwc_capture_picture(uint8_t* rgba) __attribute__((weak)); /* hw_cmd.c: the target's own pixels, 1024 x 512 RGBA8 */
 __attribute__((noinline)) int pc_snapshot_point(const char* path, char* error, int size)
 {
     if (pc_hwc_drain)
-        pc_hwc_drain(); /* (a capture reads the game's state after the renderer's work on it has finished) */
-    /* The renderer draws every pixel of the frame (T5-6): what a primitive drew lives in the GPU target until something reads it back,
-     * and native VRAM, which the file holds, lacks it (a loaded state then showed the loading screen where the opening's picture stood:
-     * cutscene_player_smoke's repro). The target's own pixels are read into a picture of their own (the array and every state of the
-     * game and the renderer stay as they were) that the file carries as a chunk of its own; a load puts it back over the target. */
-    static uint8_t picture[1024 * 512 * 4];
-    save_picture = pc_hwc_capture_picture && pc_hwc_capture_picture(picture) ? picture : NULL;
-    if (pc_game_snapshot_safe && !pc_game_snapshot_safe()) {
+        pc_hwc_drain(); /* (the state is read after the renderer's work on it has finished) */
+    if (!pc_snapshot_field_owned_safe()) {
         snprintf(error, (size_t)size, "save refused: owned frame live or incomplete unwind");
         return -1;
     }
-    uintptr_t sp = CTX_SP(&pc_snap_boundary), here = (uintptr_t)__builtin_frame_address(0);
-    if (!sp || here >= sp || *(uintptr_t*)sp != CTX_IP(&pc_snap_boundary)) {
+    if (!pc_snapshot_field_live()) {
         snprintf(error, (size_t)size, "not inside a vsync of the game (pc_tick through pc_vsync_boundary)");
         return -1;
     }
-    int saved = write_file(path, sp, error, size);
-    save_picture = NULL;
-    return saved;
+    return write_file(path, CTX_SP(&pc_snap_boundary), error, size);
 }
 
 /* RPC snapshot {action:"autosave"}, restart and a clean quit: ROOD_AUTOSNAP,
@@ -739,14 +2303,18 @@ int pc_snapshot_check(const char* path, char* why, int size)
     const char* reason = "cannot open";
     int ok = 0;
     if (f) {
-        if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, MAGIC, 8) || h.version != VERSION)
-            reason = "not a snapshot of this version";
+        if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, MAGIC, 8))
+            reason = "not a snapshot";
+        else if (h.version != VERSION)
+            reason = OLD_FORMAT;
         else if (h.pointer_size != sizeof(void*))
             reason = h.pointer_size == 8 ? "made by the 64-bit build" : "made by the 32-bit build";
         else if (h.code_key != code_key())
             reason = "stale: the game's code changed since it was saved";
         else if (h.layout_key != layout_key())
             reason = "stale: the game state's layout changed since it was saved";
+        else if (h.heap_capacity < ROOD_HEAP_ORIGINAL || h.heap_capacity > ROOD_HEAP_RESERVE)
+            reason = "the heap's capacity is out of range";
         else
             ok = 1, reason = "";
         fclose(f);
@@ -759,6 +2327,8 @@ int pc_snapshot_check(const char* path, char* why, int size)
 typedef struct {
     chunk c;
     char* data;
+    char* region_at; /* resolved during preparation */
+    size_t region_size; /* the region's size: a heap chunk's data is its used extent, padded to this with zeros */
 } loaded;
 
 /* Read a whole snapshot and check it fits this build; NULL with `why`. */
@@ -770,9 +2340,21 @@ static loaded* load(const char* path, header* h, int* count, const char** why)
         return NULL;
     loaded* chunks = NULL;
     int n = 0, cap = 0;
-    *why = "not a snapshot of this version (made before resuming across rebuilds?)";
-    if (fread(h, sizeof *h, 1, f) != 1 || memcmp(h->magic, MAGIC, 8) || h->version != VERSION)
+    *why = "not a snapshot";
+    if (fread(h, sizeof *h, 1, f) != 1 || memcmp(h->magic, MAGIC, 8))
         goto fail;
+    if (h->version != VERSION) {
+        *why = OLD_FORMAT;
+        goto fail;
+    }
+    if (h->reserved > RESUME_EFFECTS) {
+        *why = "unknown continuation kind";
+        goto fail;
+    }
+    if (h->reserved != RESUME_STACK && (h->boundary.mxcsr & 0xffff0000U)) {
+        *why = "invalid continuation floating-point control";
+        goto fail;
+    }
     if (h->pointer_size != sizeof(void*)) {
         *why = h->pointer_size == 8 ? "made by the 64-bit build" : "made by the 32-bit build";
         goto fail;
@@ -786,6 +2368,10 @@ static loaded* load(const char* path, header* h, int* count, const char** why)
     if (h->layout_key != layout_key()) {
         *why = "the game state's layout changed since it was saved (a host unit's saved statics, "
                "or the linker)";
+        goto fail;
+    }
+    if (h->heap_capacity < ROOD_HEAP_ORIGINAL || h->heap_capacity > ROOD_HEAP_RESERVE) {
+        *why = "the heap's capacity is out of range";
         goto fail;
     }
     for (;;) {
@@ -850,40 +2436,128 @@ static const char* prepare(const char* path, prepared* p)
     int count = p->count;
     size_t game_stack_size;
     char* stack = pc_game_stack(&game_stack_size);
+    /* The heap's range is as large as the state's capacity: set before the ranges are taken (and put back if the file is refused). */
+    const unsigned kept_capacity = (unsigned)snapshot_heap_capacity();
+    if (chunks && &vs_main_heapCapacity)
+        vs_main_heapCapacity = (unsigned)hp->heap_capacity;
+    if (chunks && !pc_heap_commit(((size_t)hp->heap_capacity + 0xFFFu) & ~(size_t)0xFFFu))
+        why = "the game heap cannot hold the state's capacity";
     range r[MAX_RANGES];
-    int n = ranges(r), have_stack = 0;
+    int n = ranges(r), have_texmem = 0, memory_regions = 0;
+    uint32_t ids[MAX_RANGES];
+    unsigned char seen[MAX_RANGES] = { 0 };
     char* stack_at = NULL;
+    char* images[MAX_RANGES] = { 0 };
+    size_t heap_end = 0; /* a heap saved by its used extent: the id of the header that ends it */
+    if (chunks && !region_ids(r, n, ids))
+        why = "duplicate snapshot region identity";
     for (int i = 0; chunks && i < count && !why; i++) {
         const chunk* c = &chunks[i].c;
         if (c->tag == CHUNK_MEMORY) {
-            char* at = (char*)(uintptr_t)c->address;
-            int known = 0;
-            for (int j = 0; j < n; j++)
-                known |= r[j].start == at && r[j].size == c->size;
-            if (known)
+            if (c->region == STACK_REGION) {
+                uintptr_t base = (uintptr_t)stack;
+                uintptr_t sp = CTX_SP(&hp->boundary);
+                if (hp->reserved != RESUME_STACK || !stack || stack_at || c->address != sp || sp < base || sp - base >= game_stack_size
+                    || c->size != game_stack_size - (sp - base))
+                    why = "invalid game stack region";
+                else
+                    stack_at = (char*)sp;
                 continue;
-            if (stack && at >= stack && at + c->size == stack + game_stack_size && !have_stack
-                && (uintptr_t)at == CTX_SP(&hp->boundary)) {
-                have_stack = 1;
-                stack_at = at;
-            } else
-                why = "a memory range this build does not have";
-        } else if (c->tag != CHUNK_SPU && c->tag != CHUNK_FOG && c->tag != CHUNK_LOG && c->tag != CHUNK_PICTURE)
+            }
+            int j = 0;
+            while (j < n && ids[j] != c->region)
+                j++;
+            int moved_arena = j < n && hp->reserved != RESUME_STACK &&
+                (!strcmp(r[j].name, "heap") || !strcmp(r[j].name, "port"));
+            const int heap = j < n && !strcmp(r[j].name, "heap");
+            if (j == n || seen[j] || (heap ? c->size > r[j].size : c->size != r[j].size) ||
+                (!moved_arena && c->address != (uintptr_t)r[j].start)) {
+                why = "invalid named memory region";
+                continue;
+            }
+            if (heap && c->size < r[j].size) { /* its used extent: up to the header of the free block that ends the heap */
+                const size_t units = (size_t)hp->heap_capacity / VS_HEAP_UNIT - 1, at = (size_t)c->size / VS_HEAP_UNIT;
+                unsigned size = 0;
+                if (c->size % VS_HEAP_UNIT == 0 && at >= 1 && at <= units)
+                    memcpy(&size, chunks[i].data + c->size - VS_HEAP_UNIT + offsetof(vs_main_HeapHeader, blockSz), sizeof size);
+                if (!size || size != units - (at - 1)) {
+                    why = "the heap's used extent does not end at its capacity";
+                    continue;
+                }
+                /* Checked and resumed as the whole range, the rest zero: no link or block size read
+                   while checking can leave the image, and what is checked is what is written in. */
+                char* whole = realloc(chunks[i].data, r[j].size);
+                if (!whole) {
+                    why = "out of memory";
+                    continue;
+                }
+                memset(whole + c->size, 0, r[j].size - (size_t)c->size);
+                chunks[i].data = whole;
+                heap_end = at;
+            }
+            seen[j] = 1;
+            memory_regions++;
+            chunks[i].region_at = r[j].start;
+            chunks[i].region_size = r[j].size;
+            images[j] = chunks[i].data;
+        } else if (c->tag == CHUNK_TEXMEM) {
+            if (!state_cells_check((const uint8_t*)chunks[i].data, (size_t)c->size, 2))
+                why = "a damaged texture memory chunk";
+            have_texmem = 1;
+        } else if (c->tag != CHUNK_SPU && c->tag != CHUNK_FOG && c->tag != CHUNK_TEXT && c->tag != CHUNK_LOG)
             why = "unknown chunk";
     }
+    if (chunks && !why && pc_texmem_state_view && !have_texmem)
+        why = "no texture memory chunk";
     if (chunks && !why && !stack)
         why = "the game stack is not at its fixed address";
-    if (chunks && !why && !have_stack)
+    if (chunks && !why && hp->reserved == RESUME_STACK && !stack_at)
         why = "no game stack";
+    if (chunks && !why && memory_regions != n)
+        why = "missing ranges";
     if (chunks && !why) {
-        int memory = 0;
-        for (int i = 0; i < count; i++)
-            memory += chunks[i].c.tag == CHUNK_MEMORY;
-        if (memory != n + 1)
-            why = "missing ranges";
+        link_location locations[LINK_COUNT];
+        link_locations(r, n, locations);
+        if (hp->reserved != RESUME_STACK) {
+            const link_location loc = locations[LINK_FIELD_CONTINUATION];
+            int waiting;
+            if (loc.region < 0)
+                why = "missing field continuation";
+            else {
+                memcpy(&waiting, images[loc.region] + loc.offset, sizeof waiting);
+                if (waiting != 1)
+                    why = "invalid field continuation";
+            }
+        }
+        if (!why && heap_end) { /* that header is the free list's last (the list's own check then walks to it) */
+            const link_location loc = locations[LINK_HEAP_HEAD];
+            snapshot_heap_links root = { 0 };
+            if (loc.region >= 0)
+                memcpy(&root, images[loc.region] + loc.offset, sizeof root);
+            if (root.prev != heap_end)
+                why = "the heap's used extent does not end at its last free block";
+        }
+        if (!why)
+            why = memory_links(images, locations, r, ids, n, 0, hp->reserved);
     }
-    if (why)
+    if (chunks && !why && &vs_main_heapCapacity) { /* the capacity the state holds is the header's */
+        why = "the heap's capacity differs from the state's";
+        for (int j = 0; j < n; j++) {
+            uintptr_t at = (uintptr_t)&vs_main_heapCapacity, lo = (uintptr_t)r[j].start;
+            unsigned saved;
+            if (images[j] && at >= lo && at - lo <= r[j].size - sizeof saved) {
+                memcpy(&saved, images[j] + (at - lo), sizeof saved);
+                if (saved == hp->heap_capacity)
+                    why = NULL;
+                break;
+            }
+        }
+    }
+    if (why) {
+        if (&vs_main_heapCapacity)
+            vs_main_heapCapacity = kept_capacity;
         discard(p);
+    }
     p->stack_at = stack_at;
     return why;
 }
@@ -892,12 +2566,12 @@ static const char* prepare(const char* path, prepared* p)
  * step: it may be running on it), and free its chunks: the stack image is
  * returned (the caller frees it). Guest memory is written before the SPU is
  * checked, so a failure there exits. */
-static uint8_t restored_picture[1024 * 512 * 4]; /* a state file's picture (CHUNK_PICTURE), for the resync that ends the load */
-static int have_picture;
+static uint16_t restored_texmem[1024 * 512]; /* a state file's texture memory (CHUNK_TEXMEM) */
+static int have_texmem;
 static char* apply(prepared* p, const char* path, int replay_log, size_t* stack_bytes)
 {
     char* stack_image = NULL;
-    have_picture = 0;
+    have_texmem = 0;
     *stack_bytes = 0;
     if (pc_sound_lock)
         pc_sound_lock(); /* the audio thread ticks the driver: not while its state is copied */
@@ -905,22 +2579,24 @@ static char* apply(prepared* p, const char* path, int replay_log, size_t* stack_
         const chunk* c = &p->chunks[i].c;
         char* data = p->chunks[i].data;
         if (c->tag == CHUNK_MEMORY) {
-            if ((char*)(uintptr_t)c->address == p->stack_at) {
+            if (c->region == STACK_REGION) {
                 stack_image = data, *stack_bytes = (size_t)c->size;
                 continue;
             }
-            memcpy((void*)(uintptr_t)c->address, data, (size_t)c->size);
+            memcpy(p->chunks[i].region_at, data, p->chunks[i].region_size); /* (a heap's extent padded to it) */
         } else if (c->tag == CHUNK_SPU) {
             if (!pc_spu_state_load || !pc_spu_state_load(data, (int)c->size)) {
                 fprintf(stderr, "[snapshot] cannot resume %s: the SPU state does not fit\n", path);
                 exit(1); /* guest memory is already written */
             }
-        } else if (c->tag == CHUNK_PICTURE) {
-            if (c->size == sizeof restored_picture)
-                memcpy(restored_picture, data, sizeof restored_picture), have_picture = 1;
+        } else if (c->tag == CHUNK_TEXMEM) {
+            have_texmem = state_cells_unpack((const uint8_t*)data, (size_t)c->size, 2, restored_texmem);
         } else if (c->tag == CHUNK_FOG) {
             if (pc_fog_state_load && !pc_fog_state_load(data, (int)c->size))
                 fprintf(stderr, "[snapshot] the interactive fog's state does not fit: it starts at rest\n");
+        } else if (c->tag == CHUNK_TEXT) {
+            if (pc_ui_text_calls_load && !pc_ui_text_calls_load(data, (int)c->size))
+                fprintf(stderr, "[snapshot] the printers' characters do not fit: text printed before the save is set glyph by glyph until printed again\n");
         } else if (c->tag == CHUNK_LOG && replay_log) {
             fprintf(stderr, "[snapshot] the log of the run that saved %s:\n", path);
             fwrite(data, 1, (size_t)c->size, stderr);
@@ -931,33 +2607,122 @@ static char* apply(prepared* p, const char* path, int replay_log, size_t* stack_
     free(p->chunks);
     p->chunks = NULL;
     p->count = 0;
+    if (have_texmem && pc_texmem_state_restore)
+        pc_texmem_state_restore(restored_texmem);
+    if (pc_stream_release)
+        pc_stream_release(); /* refresh stream resources with the restored position */
     if (pc_sound_unlock)
         pc_sound_unlock();
-    if (pc_cd_restored)
-        pc_cd_restored();
+    pc_movie_restore();
     if (pc_photo_state_replaced)
         pc_photo_state_replaced();
     if (pc_hw_forget_timeline)
         pc_hw_forget_timeline();
     if (pc_scene_forget_camera)
         pc_scene_forget_camera(); /* (a resumed state keeps no camera: the next frame sets it) */
-    if (have_picture && pc_hwc_resync_picture)
-        pc_hwc_resync_picture(restored_picture); /* (the target as it was saved: the cells a primitive drew in are stale again) */
+    if (pc_gte_clear_projection_log)
+        pc_gte_clear_projection_log();
+    if (have_texmem && pc_hwc_resync_texmem) /* (the renderer's store is rebuilt from the state's cells; what a primitive drew is the game's to draw again) */
+        pc_hwc_resync_texmem(restored_texmem);
     else if (pc_hwc_resync)
         pc_hwc_resync();
     return stack_image;
 }
 
-/* The last step of a resume or a load: the game stack, the registers, and
- * into the game at the saved boundary (the rest of that vsync). */
+/* The normal game entry reaches this on the fresh game stack. */
+int pc_snapshot_enter_restored_phase(void)
+{
+    if (!restore_explicit_field)
+        return 0;
+    __asm__ volatile ("ldmxcsr %0; fldcw %1" : : "m"(pc_snap_boundary.mxcsr), "m"(pc_snap_boundary.fpu_cw));
+    return 1;
+}
+
+/* Restart the host field using the dispatcher or the supported stack context. */
 static __attribute__((noreturn)) void enter_saved(prepared* p, char* stack_image, size_t stack_bytes)
 {
+    if (p->h.reserved != RESUME_STACK) {
+        pc_snap_boundary = p->h.boundary;
+        restore_explicit_field = 1;
+        return_to_host(host_restore_return);
+    }
     memcpy(p->stack_at, stack_image, stack_bytes);
     free(stack_image);
-    write_canary((uintptr_t)p->h.canary);
-    pc_snap_boundary = p->h.boundary;
-    pc_game_stack_entered();
-    pc_snap_enter(&pc_snap_boundary, pc_tick_resumed);
+    game_canary = (uintptr_t)p->h.canary;
+    pc_snap_resume_field(&p->h.boundary);
+}
+
+static const char* requested_snapshot(int* strict)
+{
+    const char* path = getenv("ROOD_SNAPSHOT");
+    *strict = path && *path;
+    if (*strict)
+        return path;
+    path = getenv("ROOD_RESUME");
+    if (!path || !*path || !strcmp(path, "0"))
+        return NULL;
+    return !strcmp(path, "1") ? pc_snapshot_autosave_path() : path;
+}
+
+/* Before the graphics driver maps memory, pick the reservation policy.
+ * A field or effects state (no saved stack) resumes with its heap, port
+ * arena and stack where the system places them: its regions are bound by
+ * name and its links by region and offset (snapshot_equivalence proves
+ * it at every checkpoint, snapshot_census_smoke that no raw pointer is
+ * left). A stack state keeps its recorded addresses (C9). A plain boot
+ * uses the defaults, or the system's places under
+ * ROOD_TEST_SNAPSHOT_RELOCATE=1 (the census finds raw pointers by their
+ * values, which are then nothing like the small numbers near them). */
+void pc_snapshot_boot_mapping(uintptr_t* heap, uintptr_t* port, uintptr_t* stack)
+{
+    int strict;
+    const char* path = requested_snapshot(&strict);
+    const char* relocate = getenv("ROOD_TEST_SNAPSHOT_RELOCATE");
+    if (!path && relocate && !strcmp(relocate, "1")) {
+        *heap = *port = *stack = 0;
+        return;
+    }
+    FILE* f = path ? fopen(path, "rb") : NULL;
+    if (!f)
+        return;
+    header h;
+    if (fread(&h, sizeof h, 1, f) != 1 || memcmp(h.magic, MAGIC, 8) ||
+        h.version != VERSION || h.pointer_size != sizeof(void*) ||
+        h.code_key != code_key() || h.layout_key != layout_key()) {
+        fclose(f);
+        return;
+    }
+    if (h.reserved != RESUME_STACK)
+        *heap = *port = *stack = 0;
+    else {
+        uintptr_t heap_at = 0, port_at = 0, stack_at = 0;
+        const range heap_region = { .name = "heap", .section = "" }, port_region = { .name = "port", .section = "" };
+        const uint32_t heap_id = region_id(&heap_region), port_id = region_id(&port_region);
+        for (int i = 0; i < MAX_RANGES + 8 && (!heap_at || !port_at || !stack_at); i++) {
+            chunk c;
+            if (fread(&c, sizeof c, 1, f) != 1 || c.tag == CHUNK_END)
+                break;
+            if (c.tag == CHUNK_MEMORY && c.region == heap_id &&
+                c.size <= ((h.heap_capacity + 0xFFFu) & ~(uint64_t)0xFFFu) && c.address <= UINTPTR_MAX - ROOD_HEAP_RESERVE)
+                heap_at = (uintptr_t)c.address;
+            if (c.tag == CHUNK_MEMORY && c.region == port_id && c.size == ROOD_PORT_SIZE &&
+                c.address <= UINTPTR_MAX - ROOD_PORT_SIZE)
+                port_at = (uintptr_t)c.address;
+            if (c.tag == CHUNK_MEMORY && c.region == STACK_REGION &&
+                c.address == CTX_SP(&h.boundary) && c.size <= ROOD_STACK_SIZE &&
+                c.address <= UINTPTR_MAX - c.size &&
+                c.address + c.size >= ROOD_STACK_SIZE)
+                stack_at = (uintptr_t)(c.address + c.size - ROOD_STACK_SIZE);
+            if (c.size > ROOD_HEAP_RESERVE || fseek(f, (long)c.size, SEEK_CUR))
+                break;
+        }
+        if (heap_at && port_at && stack_at) {
+            *heap = heap_at;
+            *port = port_at;
+            *stack = stack_at;
+        }
+    }
+    fclose(f);
 }
 
 /* Called by main instead of starting the game, after the window, audio and
@@ -966,15 +2731,10 @@ static __attribute__((noreturn)) void enter_saved(prepared* p, char* stack_image
  * (the game boots). Does not return when it resumes. */
 void pc_snapshot_resume_if_requested(void)
 {
-    const char* path = getenv("ROOD_SNAPSHOT");
-    int strict = path && *path;
-    if (!strict) {
-        path = getenv("ROOD_RESUME");
-        if (!path || !*path || !strcmp(path, "0"))
-            return;
-        if (!strcmp(path, "1"))
-            path = pc_snapshot_autosave_path();
-    }
+    int strict;
+    const char* path = requested_snapshot(&strict);
+    if (!path)
+        return;
     static prepared p;
     const char* why = prepare(path, &p);
     if (why) {
@@ -985,10 +2745,12 @@ void pc_snapshot_resume_if_requested(void)
         return;
     }
     size_t stack_bytes;
-    /* This runs on the main thread's stack, not the game's: no side stack. */
+    /* This runs on the game thread's host stack, not the game's: no side stack. */
     char* stack_image = apply(&p, path, 1, &stack_bytes);
     if (pc_rpc_restored)
         pc_rpc_restored();
+    if (pc_window_resumed)
+        pc_window_resumed(p.h.vsync);
     /* The player's resume runs on, as it was (RPC restart {paused} keeps it paused). */
     const char* keep_paused = getenv("ROOD_RESUME_PAUSED");
     if (!strict && pc_rpc_set_paused && !(keep_paused && !strcmp(keep_paused, "1")))
@@ -999,17 +2761,14 @@ void pc_snapshot_resume_if_requested(void)
 }
 
 /* ---- loading in this process (the player's Load state) ---- */
-/* The game stack is replaced while the load runs, so the load runs on a side
- * stack: the bottom of the game stack's own reservation (inside the stack
- * bounds Windows keeps for this thread), far below anything the game uses. */
+/* Replace the game stack from the host stack, or from a side stack when a
+ * reload callback or a window event requests a load on the game stack. */
 #define SIDE_STACK (1u << 20)
 static prepared pending;
 static char pending_path[1024];
-static __attribute__((noreturn)) void load_on_side_stack(void)
+static __attribute__((noreturn)) void load_pending(void)
 {
     size_t stack_bytes;
-    if (pc_cd_release)
-        pc_cd_release(); /* this process's disc file: closed, not leaked */
     char* stack_image = apply(&pending, pending_path, 0, &stack_bytes);
     if (pc_input_rewound)
         pc_input_rewound(); /* a replay seeks again; held RPC input is dropped */
@@ -1022,19 +2781,18 @@ static __attribute__((noreturn)) void load_on_side_stack(void)
  * Called inside pc_tick (dev_rpc.c's poll), like pc_snapshot_point. */
 __attribute__((noinline)) int pc_snapshot_load_now(const char* path, char* error, int size)
 {
-    if (pc_game_snapshot_safe && !pc_game_snapshot_safe()) {
+    if (!pc_snapshot_field_owned_safe()) {
         snprintf(error, (size_t)size, "load refused: owned frame live or incomplete unwind");
         return -1;
     }
-    uintptr_t sp = CTX_SP(&pc_snap_boundary), here = (uintptr_t)__builtin_frame_address(0);
-    if (!sp || here >= sp || *(uintptr_t*)sp != CTX_IP(&pc_snap_boundary)) {
+    if (!pc_snapshot_field_live()) {
         snprintf(error, (size_t)size, "not inside a vsync of the game (pc_tick through pc_vsync_boundary)");
         return -1;
     }
     size_t game_stack_size;
     char* stack = pc_game_stack(&game_stack_size);
     const char* why = stack ? prepare(path, &pending) : "the game stack is not at its fixed address";
-    if (!why && pending.stack_at < stack + SIDE_STACK) {
+    if (!why && pending.h.reserved == RESUME_STACK && pending.stack_at < stack + SIDE_STACK) {
         discard(&pending);
         why = "the saved game stack reaches the loader's side stack";
     }
@@ -1043,7 +2801,9 @@ __attribute__((noinline)) int pc_snapshot_load_now(const char* path, char* error
         return -1;
     }
     snprintf(pending_path, sizeof pending_path, "%s", path);
-    pc_snap_call_on_stack(stack + SIDE_STACK, load_on_side_stack);
+    if (field_on_host)
+        load_pending();
+    pc_snap_call_on_stack(stack + SIDE_STACK, load_pending);
 }
 
 /* RPC snapshot {action: "ranges"}: each range's name, address, size and hash (where two runs' hashes differ). */
@@ -1068,28 +2828,124 @@ int pc_snapshot_ranges(char* out, int size, int dump, const char* path)
 }
 
 /* RPC snapshot {action: "hash"}: FNV-1a hashes of what a snapshot holds
- * (the arenas, native game statics, overlays, VRAM), for comparisons. */
-int pc_snapshot_hash(char* out, int size)
+ * (the arenas, native game statics, overlays, VRAM), for comparisons.
+ * encoded: of the regions as a state file holds them (links as region and
+ * offset, encoded_images), so two processes with their arenas at other
+ * addresses hash one game state alike; "encoded":false if a link does not
+ * encode (the raw hashes are given then). */
+int pc_snapshot_hash(char* out, int size, int encoded)
 {
     if (pc_hwc_drain)
         pc_hwc_drain();
     range r[MAX_RANGES];
     int n = ranges(r);
+    uint32_t ids[MAX_RANGES];
+    char* images[MAX_RANGES] = { 0 };
+    if (encoded && pc_sound_lock)
+        pc_sound_lock(); /* the audio thread ticks the driver: not while its state is copied */
+    const int sound_locked = encoded && pc_sound_lock;
+    encoded = encoded && sizeof(uintptr_t) == sizeof(uint64_t) && region_ids(r, n, ids) &&
+        encoded_images(r, ids, n, resume_kind_now(), images);
+    if (sound_locked && pc_sound_unlock)
+        pc_sound_unlock();
     uint64_t state = FNV0, overlays = FNV0, heap = FNV0;
     for (int i = 0; i < n; i++) {
-        if (!strcmp(r[i].name, "heap"))
-            heap = fnv_guard_free(r[i].start, r[i].size, FNV0);
+        const void* bytes = images[i] ? images[i] : r[i].start;
+        if (!strcmp(r[i].name, "heap")) /* its used extent, as a save holds it */
+            heap = fnv_guard_free(bytes, heap_used_extent(r[i].size), FNV0);
         else if (r[i].name[0] == 's') /* state_data, state_bss */
-            state = fnv_guard_free(r[i].start, r[i].size, state);
+            state = fnv_guard_free(bytes, r[i].size, state);
         else
-            overlays = fnv_guard_free(r[i].start, r[i].size, overlays);
+            overlays = fnv_guard_free(bytes, r[i].size, overlays);
+        free(images[i]);
     }
     return snprintf(out, (size_t)size,
         "{\"heap\":\"%016llx\",\"state\":\"%016llx\","
         "\"overlays\":\"%016llx\",\"vram\":\"%016llx\",\"vsync\":%u,\"code_key\":\"%016llx\","
-        "\"layout_key\":\"%016llx\",\"guard_free\":true}",
+        "\"layout_key\":\"%016llx\",\"guard_free\":true,\"encoded\":%s}",
         (unsigned long long)heap, (unsigned long long)state,
         (unsigned long long)overlays, (unsigned long long)pc_vram_transfer_digest(FNV0),
-        pc_vsync_count(), (unsigned long long)code_key(), (unsigned long long)layout_key());
+        pc_vsync_count(), (unsigned long long)code_key(), (unsigned long long)layout_key(), encoded ? "true" : "false");
+}
+
+/* RPC snapshot {action: "census"}: the raw pointers a state taken now would hold. Each 4-aligned 8-byte word of every region, as a
+ * file holds it (encoded_images), whose value is an address in a saved region, the game stack or the game image: a
+ * pointer no link encodes. "moved" counts those into the heap, the port arena and the stack, which a resume elsewhere
+ * (ROOD_TEST_SNAPSHOT_RELOCATE) leaves pointing at the old place; the rest point into the pinned image and its statics
+ * (by_target). Words in the payload of a free heap block are counted apart ("free": stale bytes, read by no one until
+ * the block is handed out and written). The first `limit` moved words are listed (snapshot_census_smoke.py names them). */
+/* The game image, its code and statics (a census target: pinned, so its words are counted apart). */
+static char* image_range(size_t* size)
+{
+#ifdef _WIN32
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)__ImageBase;
+    *size = ((const IMAGE_NT_HEADERS*)(__ImageBase + dos->e_lfanew))->OptionalHeader.SizeOfImage;
+    return __ImageBase;
+#else
+    extern char _end[];
+    *size = (size_t)(_end - __executable_start);
+    return __executable_start;
+#endif
+}
+int pc_snapshot_census(char* out, int size, int limit)
+{
+    if (pc_hwc_drain)
+        pc_hwc_drain();
+    range r[MAX_RANGES + 2];
+    int n = ranges(r);
+    uint32_t ids[MAX_RANGES];
+    char* images[MAX_RANGES] = { 0 };
+    const int kind = resume_kind_now();
+    if (pc_sound_lock)
+        pc_sound_lock(); /* the audio thread ticks the driver: not while its state is copied */
+    const int encoded = region_ids(r, n, ids) && encoded_images(r, ids, n, kind, images);
+    if (pc_sound_unlock)
+        pc_sound_unlock();
+    if (!encoded)
+        return snprintf(out, (size_t)size, "{\"error\":\"a link does not encode (the log says which)\"}");
+    int targets = n;
+    size_t stack_size;
+    char* stack = pc_game_stack(&stack_size);
+    if (stack)
+        r[targets++] = (range) { stack, stack_size, "stack", "" };
+    size_t image_size;
+    char* image = image_range(&image_size);
+    r[targets++] = (range) { image, image_size, "image", "" };
+    int count = 0, listed = 0, moved = 0, by_target[MAX_RANGES + 2] = { 0 };
+    int used = snprintf(out, (size_t)size, "{\"kind\":\"%s\",\"words\":[",
+        kind == RESUME_STACK ? "stack" : kind == RESUME_EFFECTS ? "effects" : "field");
+    for (int i = 0; i < n; i++) {
+        const char* bytes = images[i] ? images[i] : r[i].start;
+        const size_t skip = (4 - ((uintptr_t)r[i].start & 3)) & 3;
+        for (size_t at = skip; at + 8 <= r[i].size; at += 4) { /* (4-aligned: the PS1 layouts pack pointers into 4-byte slots) */
+            uintptr_t word;
+            memcpy(&word, bytes + at, sizeof word);
+            if (!word)
+                continue;
+            int t = 0;
+            while (t < targets && !(word >= (uintptr_t)r[t].start && word - (uintptr_t)r[t].start < r[t].size))
+                t++;
+            if (t == targets)
+                continue;
+            const int is_moved = t < 2 || !strcmp(r[t].name, "stack"); /* heap, port, stack: what a resume elsewhere moves */
+            count++;
+            by_target[t]++;
+            moved += is_moved;
+            if (is_moved && listed < limit && used < size - 200)
+                used += snprintf(out + used, (size_t)(size - used),
+                    "%s{\"at\":%llu,\"region\":\"%s%s\",\"offset\":%zu,\"to\":\"%s\",\"to_offset\":%llu}",
+                    listed++ ? "," : "", (unsigned long long)((uintptr_t)r[i].start + at), r[i].name, r[i].section, at,
+                    r[t].name, (unsigned long long)(word - (uintptr_t)r[t].start));
+        }
+    }
+    for (int i = 0; i < n; i++)
+        free(images[i]);
+    used += snprintf(out + used, (size_t)(size - used), "],\"count\":%d,\"moved\":%d,\"by_target\":{", count, moved);
+    for (int t = 0, first = 1; t < targets && used < size - 80; t++)
+        if (by_target[t]) {
+            used += snprintf(out + used, (size_t)(size - used), "%s\"%s%s\":%d", first ? "" : ",", r[t].name, r[t].section, by_target[t]);
+            first = 0;
+        }
+    return used + snprintf(out + used, (size_t)(size - used), "}}");
 }
 #endif

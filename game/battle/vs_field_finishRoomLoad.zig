@@ -3,24 +3,21 @@ const common = @import("common");
 const psx = common.psx;
 const v = @import("views_146C");
 const c = @import("c_146C");
+const roomScriptSetup = psx.Global(c_int, "vs_field_roomScriptSetup");
+
+pub fn begin(id: c_int) void {
+    if (psx.get(v.g._zoneContext().mpdCdFile) == null)
+        c._loadMpd(id);
+}
+
+pub fn loaded() bool {
+    return c.vs_main_cdSlotLoaded(@ptrCast(psx.get(v.g._zoneContext().mpdCdFile).?)) != 0;
+}
 
 /// orig: vs_field_finishRoomLoad (pc/src/game/BATTLE/BATTLE.PRG/146C.c)
 /// Loads the battle room from its MPD and sets up the scene, the camera and the screen transition.
-pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
-    var sp20: v.VECTOR = undefined;
-    var lookAt: v.VECTOR = undefined;
-    var sp40: v.func_8006EBF8_t = undefined;
-    var tempS4: c_int = undefined;
-    var a0: c_int = undefined;
+pub fn vs_field_finishRoomLoad(_: c_int) callconv(.c) void {
     const zone = v.g._zoneContext();
-
-    if (psx.get(zone.mpdCdFile) == null) {
-        c._loadMpd(arg0);
-    }
-
-    while (@as(c_int, psx.get(zone.mpdCdFile).?.state) != c.vs_main_CdQueueStateLoaded) {
-        _ = c.vs_main_gametimeUpdate(0);
-    }
 
     c.vs_main_freeCdQueueSlot(psx.cptr(c.vs_main_CdQueueSlot, psx.get(zone.mpdCdFile).?));
     psx.put(&zone.mpdCdFile, null);
@@ -39,11 +36,11 @@ pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
     zone.zndId = v.g.vs_field_pendingDestinationDoor().zndId;
     zone.mapId = v.g.vs_field_pendingDestinationDoor().mpdId;
 
-    a0 = c.vs_battle_getCurrentSceneId();
+    var a0 = c.vs_battle_getCurrentSceneId();
 
     if (a0 != zone.currentSceneId) {
         zone.currentSceneId = a0;
-        c.func_80088CAC();
+        c.vs_field_beginSceneActorTransition();
     }
 
     if (v.g.vs_state_sceneTimer().resetScope == 0) {
@@ -70,11 +67,11 @@ pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
     }
 
     {
-        // The zone's unk48..unk54 words: the first and third cleared whole, the second's and fourth's low halves.
-        zone.unk48 = 0;
-        zone.unk4C = @bitCast(@as(u32, @bitCast(zone.unk4C)) & 0xFFFF0000);
-        zone.unk50 = 0;
-        zone.unk54 = @bitCast(@as(u32, @bitCast(zone.unk54)) & 0xFFFF0000);
+        // The zone's reserved words at offsets 0x48 through 0x54: the first and third cleared whole, the second's and fourth's low halves.
+        zone.reserved48 = 0;
+        zone.reserved4c = @bitCast(@as(u32, @bitCast(zone.reserved4c)) & 0xFFFF0000);
+        zone.reserved50 = 0;
+        zone.reserved54 = @bitCast(@as(u32, @bitCast(zone.reserved54)) & 0xFFFF0000);
     }
 
     c.vs_render_captureRoomBackgroundColors();
@@ -83,7 +80,7 @@ pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
         _ = c._loadMpdLootSection(mpd.loot.data);
     }
 
-    tempS4 = c._loadMpdClearedScriptDoorSections(
+    roomScriptSetup.ptr().* = c._loadMpdClearedScriptDoorSections(
         mpd.cleared.data,
         @intCast(mpd.cleared.size),
         mpd.script.data,
@@ -105,12 +102,17 @@ pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
 
     c.vs_field_restoreRoomEnemyCache();
     c.vs_field_placeAshleyAtRoomEntrance();
-    c.pc_room_warp_room_loaded();
-    c.vs_field_spawnRoomActors();
+}
+
+pub fn finishAfterSpawns() void {
+    var sp20: v.VECTOR = undefined;
+    var lookAt: v.VECTOR = undefined;
+    var sp40: v.func_8006EBF8_t = undefined;
+    const zone = v.g._zoneContext();
     c.pc_room_warp_room_spawned();
 
     c.vs_field_snapRoomActorsToSupport();
-    c.func_80093FEC(
+    c.vs_battle_queueActorStatusLabels(
         0,
         0,
         psx.get(v.g.vs_battle_characterState().*.?.stats).?.statuses & 0x21000,
@@ -118,14 +120,14 @@ pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
     );
     c.vs_battle_removeActorStatuses(0x21000, @ptrCast(psx.get(v.g.vs_battle_characterState().*.?.stats)));
 
-    v.g.D_800F19C8().* = 0;
+    v.g.vs_field_roomGeometryDrawMode().* = 0;
     v.g._firstPersonViewEnabled().* = 0;
-    v.g.D_800F1A50()[0] = 1;
-    v.g.D_800F1868().* = 0;
+    v.g.vs_actors_ashleyMoveInput()[0] = 1;
+    v.g.vs_effects_effectBusyFlags().* = 0;
     _ = c.vs_actors_setOtherActorLogicEnabled(1);
-    v.g.D_8005E1D4().* = 0;
-    v.g.D_8005E244().* = 0;
-    v.g.D_8005E1C4().* = 0;
+    v.g.vs_state_roomLoadResetWordTwo().* = 0;
+    v.g.vs_state_roomLoadResetWordThree().* = 0;
+    v.g.vs_state_roomLoadResetWordOne().* = 0;
     v.g.vs_main_buttonRepeat().* = 0;
     v.g.vs_main_buttonsReleased().* = 0;
     v.g.vs_main_buttonsPressed().all = 0;
@@ -155,13 +157,13 @@ pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
     }
 
     cam.values.pitch = -384;
-    cam.unk24 = 0;
+    cam.zoomVelocity = 0;
 
     if ((zone.zndId == 27) and (zone.mapId == 1)) {
         cam.values.pitch = -128;
     }
 
-    v.g.D_800F1908().* = 0;
+    v.g.vs_field_roomResetWord().* = 0;
 
     _ = c.vs_actors_actorPlacement(0, &sp40);
 
@@ -177,30 +179,30 @@ pub fn vs_field_finishRoomLoad(arg0: c_int) callconv(.c) void {
     c._setCameraPositionFromAngles(psx.cptr(c._sphericalValues, &cam.values));
     _ = c.vs_actors_actorPlacement(0, &sp40);
     c.vs_field_updateCameraTileConstraint(0, @ptrCast(&sp40.location.packedTile.fields));
-    c.func_8007D360();
+    c.vs_render_resetFramebufferEffect();
     c.vs_main_commitClut();
     c.vs_render_configureFieldDisplay(0x140, 0xF0, v.g.vs_main_projectionDistance().*, 0, 0, 0);
 
-    if ((tempS4 << 16) != 0) {
-        _ = c.func_8008EA90(1);
+    if ((roomScriptSetup.ptr().* << 16) != 0) {
+        _ = c.vs_effects_initializeRoomWeather(1);
         c.vs_event_prepareCutsceneActors();
     } else {
         if (c.vs_event_evaluateRoomEventTriggers(1, 0, 0, 0) == 1) {
             _ = c.vs_event_requestEventStart();
-            _ = c.func_8008EA90(1);
+            _ = c.vs_effects_initializeRoomWeather(1);
             c.vs_event_prepareCutsceneActors();
         } else {
-            c.func_8007BF2C();
+            c.vs_field_showPrimaryRoomGeometry();
             c.vs_actors_enableAllActorModels();
-            _ = c.func_8008EA90(0);
+            _ = c.vs_effects_initializeRoomWeather(0);
             c.vs_field_restoreRoomEffectSoundVolume();
-            c.func_8006F5CC();
+            c.vs_field_enterFieldExplorationMode();
             c.vs_battle_setHudHidden(0);
             if (v.g._zoneContext().musicSlot != 0) {
                 _ = c.vs_audio_playMusicSlot(v.g._zoneContext().musicSlot, 0x7F, 0);
             }
             v.g.vs_battle_screenTransitionStep().* = 4;
-            c.func_80089CE4();
+            c.vs_render_showDisplay();
         }
     }
     c.vs_main_padDisconnectAll();

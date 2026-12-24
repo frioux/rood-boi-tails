@@ -2,13 +2,15 @@
 const c = @import("c_map_view");
 const v = @import("views_map_view");
 const common = @import("common");
-const pad = @import("common").pad;
 const psx = common.psx;
 const gte = @import("common").gte;
 
 const SpanShape = *const fn (c_int, c_int, f32, f32, f32, f32) callconv(.c) void;
 const sprite_item = common.sprite_item;
-const AnchorPackets = *const fn (?*const anyopaque, ?*const anyopaque, c_int) callconv(.c) void;
+const FrameCount = *const fn () callconv(.c) c_int;
+const ViewLayer = *const fn (c_int, c_int) callconv(.c) void;
+/// pc_range_disk_publish (pc/src/range_disk.c): the circle's centre and axes; 1 when the presenter paints the disk.
+const PublishDisk = *const fn (c_int, c_int, c_int, c_int, c_int, c_int, c_int) callconv(.c) c_int;
 
 /// orig: pc_map_partner (pc/src/map_view.c)
 /// The emitted span of row `row` overlapping [x0, x1] the most, or -1.
@@ -59,8 +61,8 @@ fn mapSpanShapes() void {
 /// 0x8000 / n, read past the table's end as the original does.
 fn mapRecip(dy: c_int) c_int {
     // 130 reciprocals, then the sphere's tables as words (the original read on through them): inside the 632-word block, else refused (0).
-    if (c.pc_table_index_ok("D_800EA130", dy, 632, "area map scanline count", 0, 0) == 0) return 0;
-    return @as(*const [632]u16, v.g.D_800EA130())[@intCast(dy)];
+    if (c.pc_table_index_ok("vs_battle_areaMapAndTargetSphereTables", dy, 632, "area map scanline count", 0, 0) == 0) return 0;
+    return @as(*const [632]u16, v.g.vs_battle_areaMapAndTargetSphereTables())[@intCast(dy)];
 }
 
 /// orig: pc_map_step (pc/src/map_view.c)
@@ -80,11 +82,11 @@ fn mapRtps(view: *const gte.View, xy: c_uint, z: c_int) c_uint {
     return @bitCast(mapProject(view, xy, z).sxy);
 }
 
-/// orig: pc_map_row (pc/src/map_view.c)
-/// A triangle/circle row buffer after the edge flags (the original never checks the scratchpad's end).
-fn mapRow(offset: c_int) [*]i16 {
-    if (offset < 0 or 0x1bc +% offset +% 2 > 0x400) c.pc_unimplemented("map row buffer beyond scratchpad");
-    return @ptrCast(@alignCast(pad.many(u8, 0x1bc) + @as(usize, @intCast(offset))));
+const TriangleBounds = [141][2]i16;
+
+fn triangleRow(bounds: *TriangleBounds, row: c_int) *[2]i16 {
+    if (row < 0 or row >= bounds.len) c.pc_unimplemented("map triangle exceeds scanline workspace");
+    return &bounds[@intCast(row)];
 }
 
 /// orig: pc_map_cell (pc/src/map_view.c)
@@ -195,13 +197,19 @@ fn spanRow(spans: [*]i16, row: c_int) [*]i16 {
 pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callconv(.c) void {
     const state = v.g.vs_battle_targetSphere().*.?;
     const view = gte.frame(); // the camera's view vs_render_loadFrameViewMatrix set for this frame
-    const grid: [*]u8 = pad.many(u8, 0x88);
-    const rows: [*]u8 = pad.many(u8, 0xdc);
-    const edges: [*]u8 = pad.many(u8, 0x1bc);
+    var cell_heights: [84]u8 = @splat(1);
+    cell_heights[83] = 0;
+    var row_counts: [224]u8 = @splat(0);
+    var edge_flags: [180]u8 = @splat(0);
+    var edge_ends: [180]u8 = @splat(0);
+    var bounds: TriangleBounds = undefined;
+    var projected_points: [64]c_uint = undefined;
+    const grid: [*]u8 = &cell_heights;
+    const rows: [*]u8 = &row_counts;
+    const edges: [*]u8 = &edge_flags;
+    const points: [*]c_uint = &projected_points;
     const cells: [*]c_uint = @ptrCast(&state.cellValues);
     const spans: [*]i16 = @ptrCast(@alignCast(&state.spans));
-    const points: [*]c_uint = @ptrCast(@alignCast(edges));
-    const grid_words: [*]c_uint = @ptrCast(@alignCast(grid));
     const y: c_int = origin.vy;
     var k: c_int = undefined;
     var row: c_int = undefined;
@@ -211,14 +219,8 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
     var index: c_int = undefined;
     var i: c_int = undefined;
 
-    i = 0x14;
-    while (i >= 0) : (i -%= 1) grid_words[@intCast(i)] = 0x01010101;
-    grid[0x53] = 0;
-    i = 0x15;
-    while (i < 0x7a) : (i +%= 1) grid_words[@intCast(i)] = 0;
-
     k = 0;
-    const view_turn: c_int = state.unk22;
+    const view_turn: c_int = state.cameraYaw;
     switch (((view_turn -% 0x200) >> 10) & 3) {
         0 => {
             row = 0;
@@ -303,7 +305,7 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
         t2 +%= 0x8000;
         var t5: c_int = t3 >> 16;
         t3 = @bitCast((@as(c_uint, @bitCast(t3)) << 16) | 0x8000);
-        const e_b4 = psx.at(e, 0xb4);
+        const e_b4 = &edge_ends[@intCast(i)];
         if (@as(c_uint, @bitCast(t1 -% t5 +% 2)) < 5) {
             e.* = if (t3 < t2) 0xff else 0x7f;
             e_b4.* = psx.conv(u8, t1);
@@ -366,7 +368,7 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
         const e = psx.at(edges, i);
         const a2: c_int = e.*;
         if (a2 == 0) continue;
-        const pair: c_uint = v.g.D_800EA6B0()[@intCast(i)];
+        const pair: c_uint = v.g.vs_battle_areaMapEdgeCellPairs()[@intCast(i)];
         var t9: c_int = @as(c_int, psx.at(grid, pair & 0xff).*) +% @as(c_int, psx.at(grid, pair >> 8).*);
         if (t9 < 2) continue;
         var t0: c_uint = outline[@intCast(i)];
@@ -383,7 +385,7 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
         var t5: c_int = t3 >> 16;
         if (t5 <= 0) continue;
         t3 = @bitCast((@as(c_uint, @bitCast(t3)) << 16) | 0x8000);
-        const e_b4 = psx.at(e, 0xb4);
+        const e_b4 = &edge_ends[@intCast(i)];
         if ((a2 & 0x7f) == 0x7f) {
             t2 = t9;
             t5 = e_b4.*;
@@ -460,7 +462,7 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
                     while (t1 < t5) : ({
                         t1 +%= 1;
                         t2 +%= step;
-                    }) mapRow(0x12 +% (t1 -% top) *% 4)[0] = psx.conv(i16, t2 >> 16);
+                    }) triangleRow(&bounds, t1 -% top)[1] = psx.conv(i16, t2 >> 16);
                 } else {
                     step = mapStep(t2 -% t3, t1 -% t5);
                     if (t1 >= 0xe1) t1 = 0xe0;
@@ -471,30 +473,34 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
                     while (t5 < t1) : ({
                         t5 +%= 1;
                         t3 +%= step;
-                    }) mapRow(0x10 +% (t5 -% top) *% 4)[0] = psx.conv(i16, t3 >> 16);
+                    }) triangleRow(&bounds, t5 -% top)[0] = psx.conv(i16, t3 >> 16);
                 }
             }
             k = top;
             while (k < bottom) : (k +%= 1) {
-                const bounds = mapRow(0x10 +% (k -% top) *% 4);
-                mapCut(psx.at(rows, k), spanRow(spans, k), bounds[0], bounds[1]);
+                const limit = triangleRow(&bounds, k -% top);
+                mapCut(psx.at(rows, k), spanRow(spans, k), limit[0], limit[1]);
             }
         }
     }
 
     // 32-point circle of radius `scale` around the origin, in camera space
     // (SXY, SZ >> 2 per point); remember the topmost on-screen point.
+    // With the range disk as a decal (range_disk.c) the presenter paints the circle on the scene: the game's rows of lines (cut by the
+    // collision map's tiles) are not made, only this circle is handed over.
+    var native_disk = false;
     {
         const ax: c_int = (@as(c_int, m.m[0][0]) *% scale +% 0x800) >> 12;
         const az: c_int = (@as(c_int, m.m[2][0]) *% scale +% 0x800) >> 12;
         const bx: c_int = (@as(c_int, m.m[0][2]) *% scale +% 0x800) >> 12;
         const bz: c_int = (@as(c_int, m.m[2][2]) *% scale +% 0x800) >> 12;
+        if (psx.weak(PublishDisk, "pc_range_disk_publish")) |publish| native_disk = publish(origin_x, y, origin_z, ax, az, bx, bz) != 0;
         top = 0xe0;
         top_index = 9; // stale $s2 from the triangle loop when nothing is above row 0xE0
         i = 0;
         while (i < 32) : (i +%= 1) {
-            const cc: c_int = v.g.D_800EA818()[@intCast(i +% 8)];
-            const ss: c_int = v.g.D_800EA818()[@intCast(i)];
+            const cc: c_int = v.g.vs_battle_areaMapSineTable()[@intCast(i +% 8)];
+            const ss: c_int = v.g.vs_battle_areaMapSineTable()[@intCast(i)];
             const dx: c_int = (ax *% cc +% az *% ss +% 0x800) >> 12;
             const dz: c_int = (bx *% cc +% bz *% ss +% 0x800) >> 12;
             const projected = mapProject(&view, (@as(c_uint, @bitCast(origin_x +% dx)) & 0xffff) | y_hi, origin_z +% dz);
@@ -554,7 +560,7 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
     }
 
     // Walk the right side downwards and emit the spans left of it.
-    const first_packet = common.scratch.get().unk0.?; // (the markers the rows' items link are in [first_packet, the cursor))
+    const first_item = psx.weak(FrameCount, "pc_frame_count").?();
     v.g.pc_map_emitted_count().* = 0;
     index = (top_index +% 1) & 31;
     while (true) {
@@ -585,9 +591,9 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
         }
         while (true) {
             const depth: c_int = z >> 16;
-            if (@as(c_uint, @bitCast(depth)) < 0x800) {
+            if (!native_disk and @as(c_uint, @bitCast(depth)) < 0x800) {
                 const color: c_uint = @as(c_uint, @bitCast((t1 >> 1) << 8));
-                const ot: [*]c_uint = @ptrCast(@alignCast(common.scratch.get().unk4.?));
+                const ot: [*]c_uint = @ptrCast(@alignCast(common.scratch.get().depthOt.?));
                 const ot_slot = psx.at(ot, depth);
                 const x = t2 >> 16;
                 var n: c_int = psx.at(rows, t1).*;
@@ -632,8 +638,7 @@ pub fn drawAreaMapScreen(origin: *c.SVECTOR, m: *c.MATRIX, scale: c_int) callcon
         }
         index = (index +% 1) & 31;
     }
-    // Widescreen: the spans are made from the narrowed projections: drawn
-    // where they are (gpu_hw.c), not compressed as screen furniture.
-    if (psx.weak(AnchorPackets, "pc_hw_anchor_packets")) |anchor| anchor(first_packet, common.scratch.get().unk0.?, c.PC_ANCHOR_PROJECTED);
+    // The span coordinates already include the viewport projection.
+    psx.weak(ViewLayer, "pc_frame_view_layer").?(first_item, c.PC_LAYER_PROJECTED);
     mapSpanShapes();
 }

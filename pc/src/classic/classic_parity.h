@@ -33,23 +33,23 @@ enum {
     PC_CLASSIC_NONE = 0,
     PC_CLASSIC_STATUS = 1, /* the timing word (BATTLE.PRG vs_battle_drawAbilityTimingResult) */
     PC_CLASSIC_CHAIN = 2,  /* 3 CHAINS (vs_battle_drawChainCount) */
-    PC_CLASSIC_BUFF = 3,   /* WEAPON HUMAN +1 (func_8009695C) */
-    PC_CLASSIC_DAMAGE = 4, /* a number over an actor (func_80094B0C) */
+    PC_CLASSIC_BUFF = 3,   /* WEAPON HUMAN +1 (vs_battle_drawEquipmentStatChange) */
+    PC_CLASSIC_DAMAGE = 4, /* a number over an actor (vs_battle_drawActorValueLabel) */
     PC_CLASSIC_GAUGES = 8, /* the HP / MP / RISK gauges, digits, labels or RISK ZERO inside the panel (hud.h PC_HUD_GAUGES) */
     PC_CLASSIC_FIGURE = 9, /* Ashley's five limb sprites (hud.h PC_HUD_FIGURE) */
     PC_CLASSIC_STATUS_ICONS = 10, /* status carousel and count indicators */
     PC_CLASSIC_BATTLE_MODE = 11, /* sliding BATTLE MODE notice */
     PC_CLASSIC_ABILITY_ICONS = 12, /* ability label groups, cross and face buttons */
-    PC_CLASSIC_ACTOR_WORD = 13, /* MISS and the combat labels over the actors (func_8009506C, func_80095258) */
+    PC_CLASSIC_ACTOR_WORD = 13, /* MISS and the combat labels over the actors (vs_battle_drawLockedFloatingLabel, vs_battle_drawActorStatusLabel) */
     PC_CLASSIC_TIMER = 14, /* the time attack's timer (5BF94.c _renderTimer) */
-    PC_CLASSIC_EMOTE = 15, /* the emote balloons over the actors (2842C.c func_80095C18, func_8009651C) */
+    PC_CLASSIC_EMOTE = 15, /* the emote balloons over the actors (2842C.c vs_battle_drawActorMarker, vs_battle_drawDirectionalGroundMarker) */
     PC_CLASSIC_TEXT_FRAME = 16, /* a text box's frame: the talk bubbles' and the info box's (vs_menu_drawTextBoxFrame) */
-    PC_CLASSIC_TEXT_BAND = 17, /* a text box's band: the name window's (func_800CD158) */
+    PC_CLASSIC_TEXT_BAND = 17, /* a text box's band: the name window's (vs_menu_drawInformationBoxBackdrop) */
     PC_CLASSIC_BOX_TEXT = 18, /* a text box's text as _printVariableWidthFont sets it (its glyphs) */
     PC_CLASSIC_IMAGE = 19, /* a portrait or still (vs_render_drawGimLayer) */
-    PC_CLASSIC_TARGET_ROW = 20, /* a target row: a part's name and its plate (58578.c func_800C1DC4) */
-    PC_CLASSIC_TARGET_LINE = 21, /* a selected row's leader lines (func_800C16FC, func_800C1A40) */
-    PC_CLASSIC_TARGET_MARKER = 22, /* the area target's marker (func_800C28AC) */
+    PC_CLASSIC_TARGET_ROW = 20, /* a target row: a part's name and its plate (58578.c vs_battle_drawSphereTargetLabel) */
+    PC_CLASSIC_TARGET_LINE = 21, /* a selected row's leader lines (vs_battle_drawRightTargetLabelLink, vs_battle_drawLeftTargetLabelLink) */
+    PC_CLASSIC_TARGET_MARKER = 22, /* the area target's marker (vs_battle_drawSpherePositionCursor) */
     PC_CLASSIC_MENU_BACKGROUND = 23, /* MAINMENU's background (58EC.c _renderBackground) */
     PC_CLASSIC_MENU_COMMAND = 24, /* the command title's sprite (_renderMenuCommand) */
     PC_CLASSIC_MENU_ROW = 25, /* a menu row (_renderMenuItems' emit: its window, label, counts, icons) */
@@ -64,7 +64,7 @@ enum {
     PC_CLASSIC_STAT_PAGE = 34, /* the class / affinity / type table (C48.c _renderStatPage) */
     PC_CLASSIC_OK_MARK = 35, /* the pulsing OK beside a menu's last choice (MENUC _drawOk, MENUD's top menu) */
     PC_CLASSIC_STORAGE_BUTTONS = 36, /* Storage's button strip (MENUD vs_menuD_exec) */
-    PC_CLASSIC_STORAGE_COUNTS = 37, /* Storage's category counts (MENUD func_80106464's callers) */
+    PC_CLASSIC_STORAGE_COUNTS = 37, /* Storage's category counts (MENUD vs_menu_containerDrawCapacityCount's callers) */
     PC_CLASSIC_LOOT_CAPACITIES = 38, /* Loot's capacities strip (MENUB _displayInventoryCapacities) */
     PC_CLASSIC_DISCARD_COUNT = 39, /* a misc item's discard amount (items1.h _discardMenu, MENUD's copy) */
     PC_CLASSIC_RENAME_GRID = 40, /* the rename grid (MENU8 _renderRenameMenu) */
@@ -73,8 +73,10 @@ enum {
     PC_CLASSIC_FILE_ELEMENT = 43, /* a card's or a file's panel in it (_drawFileMenuElement: at once) */
     PC_CLASSIC_MENUF = 44, /* MENUF's screens (3B8.c: their sprite leaves, draw areas and prompt; currentMenu 15) */
     PC_CLASSIC_MENUF_LOAD = 45, /* MENUF's VRAM uploads (its TIMs, the pulsed CLUT row: at once) */
-    PC_CLASSIC_STATUS_PANEL = 46, /* the whole status display (vs_battle_drawBattleHud): captured only */
-    PC_CLASSIC_KINDS = 47
+    PC_CLASSIC_MAP_ROOMS = 46, /* the map's rooms and their markers (MENU5 4D8.c _renderMap's room loop) */
+    PC_CLASSIC_MINIMAP = 47, /* the field's area map in the corner (146C.c vs_field_drawRoomScene: its rooms by vs_field_drawMinimapScene) */
+    PC_CLASSIC_STATUS_PANEL = 48, /* the whole status display (vs_battle_drawBattleHud): captured only */
+    PC_CLASSIC_KINDS = 49
 };
 const char* pc_classic_kind_name(int kind); /* "status", ...; "" for none */
 int pc_classic_kind_of(const char* name);   /* 0 unknown */
@@ -93,7 +95,7 @@ typedef struct {
     void* user;
 } pc_classic_walker;
 /* The game's: links are guest addresses (| 0x80000000; the host maps them
- * there), anchors from gpu_hw.c's pending ranges (pc_hw_anchor_of). */
+ * there), with placement carried by the items. */
 pc_classic_walker pc_classic_guest(void); /* (made at the call: no host data points at the
                                               * engine library's functions, which reload in place) */
 
@@ -235,6 +237,7 @@ typedef struct {
     short x, y;
     int a, b;
     unsigned colour[2];
+    unsigned char layer; /* pc_view_layer for the piece this call draws */
 } pc_classic_menuf_call;
 #define PC_CLASSIC_MENUF_CALLS 128
 #define PC_CLASSIC_MENUF_ENDING 16 /* (a screen: ENDING's, past MENUF's submenus 0..6) */

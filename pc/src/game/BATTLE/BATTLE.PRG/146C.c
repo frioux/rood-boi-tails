@@ -1,6 +1,7 @@
 #include "pc/src/gte_value_core.h"
 #include "common.h"
 #include "146C.h"
+#include "pc/src/snapshot.h"
 #include "2842C.h"
 #include "2EA3C.h"
 #include "30DB0.h"
@@ -35,16 +36,11 @@ int pc_charge_skip_hold(void);
 void pc_charge_skip_name(int now);
 #endif
 
-/* The block-scope static of the original function: the Zig reaches this storage through the views
- * (battle_statics.py, STATE.tsv). */
-/* Passed as a 32-bit int: needs a guest-range address. */
-static char func_80074860__sp20[4] __attribute__((used));
-
 typedef struct {
     u_char targetActor;
     signed char targetLimb;
     char hitThreshold;
-    char unk3;
+    char impactKind;
     short hp;
     short mp;
 } func_8008631C_t2;
@@ -72,12 +68,12 @@ typedef struct {
     u_int agilityEffect : 2;
     u_int maxHpEffect : 2;
     u_int maxMpEffect : 2;
-    u_int unk1C_16 : 2;
+    u_int statStatusEffect : 2;
     u_int weaponDpEffect : 2;
     u_int weaponPpEffect : 2;
     u_int armorDpEffect : 2;
     u_int shieldPpEffect : 2;
-    u_int unk1C_26 : 2;
+    u_int sourceResult : 2;
     u_int unk1C_28 : 4;
     union {
         limbEffects_t effects;
@@ -87,61 +83,61 @@ typedef struct {
     short weaponPp;
     short armorDp;
     short shieldPp;
-    int unk40;
+    int kind;
 } _hitEntity_t;
 
 typedef struct {
     u_short actionIndex;
-    char unk2;
-    char unk3;
+    char affinity;
+    char damageType;
     _hitEntity_t primaryTarget;
-    u_short unk48;
+    u_short targetRedirected;
     u_short targetCount;
     _hitEntity_t targets[30];
-    SVECTOR unk844;
+    SVECTOR focusPosition;
 } vs_battle_ActionRequest;
 
 typedef struct {
-    SVECTOR unk0;
-    char unk8;
-    char unk9;
-    char unkA;
+    SVECTOR position;
+    char kind;
+    char actorId;
+    char limb;
     char unkB;
     char unkC;
     char unkD;
-    short unkE;
-    int unk10;
+    short hitChance;
+    int removedStatuses;
     int unk14;
 } D_800F19CC_t5;
 
 typedef struct {
-    u_int unk0;
-    u_int unk4;
-    vs_battle_ActionRequest unk8;
+    u_int queueIndex;
+    u_int chainStep;
+    vs_battle_ActionRequest selection;
     vs_battle_ActionRequest queue[4];
-    int unk2984;
-    int unk2988;
-    u_char unk298C;
-    u_char unk298D;
-    char unk298E;
+    int isPlayerAction;
+    int sourceActorId;
+    u_char selectedTargetPreviewIndex;
+    u_char highlightedTargetPreviewIndex;
+    char actionSelectionWaitFrames;
     char unk298F;
-    SVECTOR unk2990;
-    SVECTOR unk2998;
-    char unk29A0;
-    char unk29A1;
-    short unk29A2;
+    SVECTOR savedAreaCenter;
+    SVECTOR pendingAreaTargetCenter;
+    char rangeShape;
+    char rangeKind;
+    short rangeFacing;
     char rangeX;
     char rangeY;
     char rangeZ;
     char rangeAngle;
     SVECTOR rangeOrigin;
-    char unk29B0;
-    char unk29B1;
-    short unk29B2;
+    char areaShape;
+    char areaKind;
+    short areaFacing;
     char areaX;
     char areaY;
     char areaZ;
-    char unk29B7;
+    char areaAngle;
     SVECTOR areaOrigin;
     D_800F19CC_t5 previews[23];
     int unk2BE8;
@@ -151,21 +147,21 @@ typedef struct {
     int unk2BF8;
     int unk2BFC;
     u_short previewCount;
-    char unk2C02;
+    char previousChainButtons;
     char chainAbilitySlot;
     char previousChainInput;
     char battleAbilityInputSuccessful;
     char battleAbilityInputAttempted;
-    char unk2C07;
+    char defenseContinued;
     u_short battleAbilityTimer;
     u_short battleAbilityTargetWindow;
-    short unk2C0C;
-    short unk2C0E;
+    short preferredCameraDistance;
+    short cameraZoomState;
 } vs_battle_ActionState;
 
 typedef struct {
     char spawnSlot;
-    char unk1;
+    char isHidden;
     short aiFlags;
     short currentHP;
     short maxHP;
@@ -180,17 +176,17 @@ typedef struct {
 } vs_actors_RoomActorRecordWrite;
 
 typedef struct {
-    _mpdRoomSectionA* unk0;
-    func_8006EBF8_t unk4;
+    _mpdRoomSectionA* triggerRecord;
+    func_8006EBF8_t actorQuery;
 } vs_field_InteractionFocus;
 
 typedef struct {
-    signed char unk0;
-    signed char unk1;
-    signed char unk2;
+    signed char red;
+    signed char green;
+    signed char blue;
     char unk3;
-    short unk4;
-    short unk6;
+    short strength;
+    short isActive;
 } vs_field_RoomTint;
 
 typedef struct {
@@ -200,29 +196,29 @@ typedef struct {
 } func_8006EBF8_t2;
 
 typedef struct {
-    short unk0;
-    short unk2;
-    short unk4;
+    short positionX;
+    short positionY;
+    short positionZ;
     short unk6;
-    short unk8;
-    short unkA;
-    char unkC;
-    char unkD;
-    char unkE;
-    char unkF;
+    short screenX;
+    short screenY;
+    char hasLanded;
+    char swayPhase;
+    char fallShift;
+    char speed;
 } D_800F1DD4_t;
 
 typedef struct {
-    short unk0;
-    short unk2;
-    short unk4;
+    short positionX;
+    short height;
+    short positionZ;
     short unk6;
     int unk8;
-    char unkC[3][4];
+    char vertexShades[3][4];
     int unk18;
     int unk1C;
     int unk20;
-    char unk24[4];
+    char lastVertexShade[4];
 } D_800E8594_t;
 
 /* The packed room-geometry record vs_field_drawRoomTriggerMarker hands vs_render_drawRoomGeometry (the floor marker's animated quad), 0x7c bytes at
@@ -254,33 +250,33 @@ typedef struct {
 typedef struct {
     char unk0;
     char unk1;
-    char unk2;
-    char unk3;
+    char hitThreshold;
+    char impactKind;
     int unk4;
     int unk8;
     int unkC;
     int unk10;
-    int unk14;
-    int unk18;
-    int unk1C;
+    int inflictStatuses;
+    int removeStatuses;
+    int effectFlags;
     int unk20[8];
-    int unk40;
+    int kind;
 } func_80085A34_t;
 
 typedef struct {
-    short unk0;
-    char unk2;
-    char unk3;
-    short unk4;
+    short effectId;
+    char count;
+    char otherCount;
+    short sourceType;
     short unk6;
     char targetActor;
     char unk9;
-    char unkA;
+    char sourcePart;
     char unkB;
     int unkC;
-    short unk10;
-    short unk12;
-    func_8008631C_t2 unk14;
+    short targetType;
+    short targetAffinity;
+    func_8008631C_t2 targetValue;
     int unk18[50];
 #ifdef ROOD_PC
     /* vs_effects_beginSecondaryEffects copies 0xE8 bytes (func_800CF0E8_t) from this request; the PS1 local is 0xE4 and the last four
@@ -291,15 +287,15 @@ typedef struct {
 } func_8006C4C4_t;
 
 typedef struct {
-    int unk0;
-    _mpdRoomSectionA* unk4;
+    int jobKind;
+    _mpdRoomSectionA* target;
 } vs_field_GimmickAnimationJob;
 
 typedef struct {
-    short unk0;
-    short unk1;
-    short unk2;
-    short unk3;
+    short x;
+    short y;
+    short z;
+    short id;
 } func_8008D2C0_t;
 
 typedef struct {
@@ -308,19 +304,19 @@ typedef struct {
     short unk8;
     char unkA;
     char effect;
-    short unkC;
-    short unkE;
-    int unk10;
-    char unk14;
-    char unk15;
-    char unk16;
+    short previewAmount;
+    short hitChance;
+    int removedStatuses;
+    char actionKind;
+    char damageType;
+    char affinity;
     char enemyClass;
 } func_8006F630_t1;
 
 typedef struct {
     u_short actionId;
-    char unk2;
-    char unk3;
+    char affinity;
+    char damageType;
 } func_8006F630_t2;
 
 typedef struct {
@@ -351,9 +347,9 @@ typedef struct {
     u_char item2Count;
     u_char item3Count;
     u_char facing;
-    u_char unk24;
+    u_char retainAfterDefeat;
     u_char variant;
-    u_char unk26;
+    u_char combatPose;
     u_char sceneTest;
 } mpdEnemySpawn;
 
@@ -399,14 +395,14 @@ typedef struct {
     u_char actorId : 4;
     char unk0_4 : 4;
     char unk1;
-    char unk2;
+    char hitThreshold;
     char unk3;
-    short unk4;
-    short unk6;
+    short hp;
+    short mp;
     int unk8;
     int unkC;
     int unk10;
-    int unk14;
+    int inflictStatuses;
 } func_8006F630_t3;
 
 typedef struct {
@@ -462,11 +458,11 @@ int _loadMpdRoomSection(int, void* data);
 int _dropMisc(vs_battle_loot*, vs_battle_uiMisc*);
 int _dropMiscRand(vs_battle_loot*, vs_battle_uiMiscRand*);
 void _snapLookAtToPosition(VECTOR*);
-void func_8006C350(void);
+void vs_field_pauseFieldForObjectInteraction(void);
 void vs_field_pauseFieldForMenu(void);
 void vs_field_resumeFieldAfterMenu(void);
 int vs_battle_playWeaponHitSounds(int);
-void func_80069DEC(int, int);
+void vs_actors_clearSavedEnemyStatesForRoom(int, int);
 int _removeActorAtIndex(u_int, int);
 void _applyAccessoryStats(vs_battle_uiAccessory*, _accessoryIntermediate*);
 void _applyArmorStats(vs_battle_uiArmor* arg0, _armorIntermediate* arg1);
@@ -484,7 +480,7 @@ void vs_field_updateCameraOrbitInput(void);
 void _computeCameraTransition(VECTOR*);
 int _stepCameraTransition(void);
 void _setRoomSeen(void);
-void func_8006F5CC(void);
+void vs_field_enterFieldExplorationMode(void);
 void vs_battle_beginPendingAbilityReward(void);
 void vs_battle_grantPendingAbilityUnlock(void);
 void vs_battle_advanceBattleAbilitySequence(void);
@@ -519,11 +515,11 @@ void vs_render_transformActorColors(int arg0, int arg1, int arg2, short arg3, sh
 void vs_battle_beginRewardPause(void);
 void vs_battle_showPendingRewardUnlock(void);
 void vs_battle_endRewardPause(void);
-void func_8007B508(void);
+void vs_battle_checkRewardUnlocks(void);
 void vs_battle_openPendingLootRewards(void);
-void func_8007B7DC(void);
+void vs_battle_setRewardCameraMode(void);
 void vs_state_resetSceneTimer(void);
-int func_8007BD8C(int arg0);
+int vs_battle_setUiHidden(int arg0);
 void vs_actors_enableActorModel(int);
 void vs_actors_disableActorModel(int);
 void vs_battle_setActorBattleMode(int, int);
@@ -533,7 +529,7 @@ int vs_field_teleportToLocation(int, int, int, int, int);
 void vs_battle_initialiseCameraFromSpherical(
     VECTOR* arg0, VECTOR* arg1, int arg2, int arg3);
 int _getLocationId(int, int);
-void func_8007D360(void);
+void vs_render_resetFramebufferEffect(void);
 void _calculateWeaponClassAffinity(vs_battle_actor2*);
 int vs_battle_itemIdIsInInventory(int);
 short _getDefenseGemBuff(vs_action_t*, vs_battle_actor2*, int);
@@ -563,10 +559,10 @@ void _applyBattleAbilityEffect(_hitEntity_t*);
 void vs_battle_updateActorStatusTimers(vs_battle_actor2*);
 int vs_state_advanceSceneTimer(void);
 int vs_battle_updateActorVitals(void);
-void func_80088CA0(void);
+void vs_battle_resetTargetingRiskPenaltyTimer(void);
 void vs_field_spawnRoomActors(void);
-void func_80089CE4(void);
-void func_80089D04(void);
+void vs_render_showDisplay(void);
+void vs_render_hideDisplay(void);
 void vs_items_clearRoomLootList(void);
 int vs_field_releaseOwnedRoomSections(int arg0);
 void vs_field_uploadRoomPalettes(void);
@@ -591,7 +587,7 @@ int vs_field_beginDoorToggle(_mpdRoomSectionA* arg0);
 int vs_field_startDoorAnimation(_mpdRoomSectionA*);
 void vs_field_queueGimmickAnimation(int arg0, _mpdRoomSectionA* arg1);
 int vs_field_finishDoorAnimation(_mpdRoomSectionA* arg0);
-int func_8008C2C0(int arg0, int arg1, int arg2, int arg3);
+int vs_field_applyCameraGeometryOcclusion(int arg0, int arg1, int arg2, int arg3);
 int vs_field_setMovingPlatformActor(int, int);
 void vs_field_initializeMovingPlatforms(void);
 void vs_field_resetMovingPlatformWaypoint(int, int);
@@ -599,7 +595,7 @@ _mpdRoomSection9* vs_field_findRoomTriggerAtTile(int, int, int);
 _mpdRoomSection13* vs_items_treasureChestAtTile(int arg0, int arg1, int arg2);
 void vs_field_freezeMovingPlatforms(int);
 void vs_field_setMovingPlatformsPaused(int arg0);
-void func_8008D5FC(_mpdRoomSectionA* arg0);
+void vs_field_operateRoomLock(_mpdRoomSectionA* arg0);
 void vs_field_toggleRoomSwitch(_mpdRoomSectionA*);
 void vs_items_restoreRoomChestStates(void);
 int _getDoorId(int);
@@ -608,48 +604,48 @@ short vs_field_floorHeightAt(int arg0, int arg1);
 void vs_field_setRoomTriggerEnabled(_mpdRoomSection9* arg0, int arg1);
 void vs_field_drawRoomTriggerMarker(int arg0, int arg1, short arg2, u_int arg3);
 _mpdRoomSection13* vs_items_roomTreasureChests(int* arg0);
-_mpdRoomSectionA* func_8008E3B8(int* arg0);
+_mpdRoomSectionA* vs_field_roomInteractiveDoors(int* arg0);
 void vs_audio_setRoomAmbienceDucked(int arg0);
-void func_800E4C64(int);
+void vs_battle_aiAlertActor(int);
 void vs_field_setPlatformFreezeAppearance(int);
 void _loadMpdLootSection(void* arg0);
 void vs_field_markSigilDoorUnlocked(int);
-void func_8008E8F8(void);
+void vs_effects_allocateWeatherParticles(void);
 void vs_field_initializeRoomBackgroundColors(void);
-int func_8008EA90(int arg0);
+int vs_effects_initializeRoomWeather(int arg0);
 int vs_field_releaseTiledBackground(void);
-void func_8008FA14(D_800F1DD4_t*);
-void func_80090A1C(D_800F1DD4_t*);
+void vs_effects_resetRisingEmberParticle(D_800F1DD4_t*);
+void vs_effects_initializeFallingWeatherParticle(D_800F1DD4_t*);
 void vs_field_releaseWeatherParticles(void);
 int* vs_field_findRoomGeometryGroup(int);
-void func_80091AC0(int);
+void vs_field_disableRoomGeometryGroup(int);
 int vs_field_startRoomEffect(int);
 void vs_field_releaseRoomEffects(void);
 int vs_field_isRoomEffectActive(int);
 void vs_field_finishRoomTiltRotation(int);
 void vs_field_restoreRoomEffectSoundVolume(void);
 void vs_battle_queueWorldLockedLabel(void*);
-void func_80093B68(int arg0, int arg1, int arg2, int arg3);
+void vs_battle_queueActorValueLabel(int arg0, int arg1, int arg2, int arg3);
 int vs_battle_renderBattleAbilityTimingResult(int);
-void func_80093FEC(int, int, int, int);
+void vs_battle_queueActorStatusLabels(int, int, int, int);
 void vs_field_swapRoomGeometryRedGreen(int);
 void vs_battle_setActorMarker(int, int);
-void func_80096768(int, int, int);
-void func_80096FF0(int);
-void func_800971D4(void);
+void vs_battle_queueEquipmentStatChangeLabel(int, int, int);
+void vs_battle_showAbilityTimingCue(int);
+void vs_battle_activateQueuedEquipmentStatLabels(void);
 void vs_render_drawRoomGeometry(void*, int);
 void vs_render_setRoomTextureLodDepth(int);
 void vs_render_updateRoomGroupTransforms(void*);
 void vs_render_tintRoomGeometryPrimitives(void*, void*, vs_field_RoomTint*, int);
 void vs_field_setGimmickPaletteTable(u_short*);
-void func_8009D458(void);
+void vs_field_afterAshleyPlacedHook(void);
 void vs_actors_resetAllActorMovement(void);
-void func_8009D7E8(int, int);
-void func_8009DF3C(int, int);
-void func_8009E070(int, short*, int);
-int func_8009E480(void);
+void vs_battle_setActorSway(int, int);
+void vs_battle_setEnemyCombatPose(int, int);
+void vs_actors_playActorActionPose(int, short*, int);
+int vs_actors_isAshleyTransitionPose(void);
 u_int vs_actors_isActorActionAnimationBusy(int);
-void func_8009EA14(int, SVECTOR*);
+void vs_battle_playActorDamageReaction(int, SVECTOR*);
 
 void vs_battle_aiSetActorVerticalMovementSteps(int, int, int);
 
@@ -659,13 +655,11 @@ extern u_char vs_battle_statusParams13Duration;
 extern u_char vs_battle_statusParams14TickInterval;
 extern u_char vs_battle_statusParams17TickInterval;
 extern u_char vs_battle_statusParams19Duration;
-extern char D_8005FFAF;
-extern D_800F18EC_t* D_800F18EC;
+extern char vs_battle_scoreWeaponKillStreakAlias;
+extern D_800F18EC_t* vs_battle_actionSelection;
 extern int vs_field_legacyBackgroundGradientPackets[];
-extern char D_800E8184[];
-extern char _wepIdCategories[];
-extern u_char D_800E8200[];
-extern int D_800E8204[];
+extern char vs_battle_actionCategoryUsesTargeting[];
+extern char _wepIdCategories[12];
 extern u_short vs_battle_bladePpDamageBonuses[];
 extern int (*_hitFunctions[])(vs_action_t*, _hitEntity_t*, _hitEntity_t*, int, int);
 extern int (*_attackPrerequisiteFunctions[])(vs_action_t*, char*);
@@ -677,50 +671,49 @@ extern int vs_battle_regeneratingLimb;
 extern int vs_battle_targetingRiskTimer;
 extern short vs_field_lockedDoorIndexRanges[8]; /* the first row of each of the 7 sigil door sections, then the end: 0 2 8 15 20 21 22 23 */
 extern char vs_field_lockedDoorRoomPairs[23][4]; /* (zone, map) pairs of two rooms a locked door joins */
-extern RECT D_800E85C4;
+extern RECT vs_field_triggerMarkerPaletteSource;
 extern int vs_field_isMenuRequestQueued;
 extern int vs_effects_tintedActor;
-extern int D_800F1860;
-extern int D_800F1864;
-extern int D_800F1868;
+extern int vs_battle_lootMenuOpened;
+extern int vs_battle_rewardsFollowAction;
+extern int vs_effects_effectBusyFlags;
 extern void* vs_render_legacyCurrentOrderingTable;
 extern int _firstPersonViewEnabled;
-extern void* D_800F18E4;
 extern u_int _cameraMode;
 extern char vs_content_overlayWorkspaceOwner;
-extern int D_800F18FC;
-extern int D_800F1908;
+extern int vs_battle_recoveryRewardMode;
+extern int vs_field_roomResetWord;
 extern int vs_field_isFieldRenderingEnabled;
 vs_field_InteractionFocus vs_field_interactionFocus;
-extern vs_battle_actor* D_800F192C;
-extern int D_800F1968;
-extern u_int D_800F196C;
+extern vs_battle_actor* vs_field_auxiliaryActor;
+extern int vs_field_isInteractionPaused;
+extern u_int vs_battle_execMode;
 extern int vs_field_isRoomVisitPending;
 extern char vs_render_legacyTexturePageReservations[];
-extern int D_800F19C8;
+extern int vs_field_roomGeometryDrawMode;
 extern vs_battle_ActionState* vs_battle_actionState;
-extern u_int D_800F1A00;
-extern u_int D_800F1A04;
+extern u_int vs_battle_hitPrerequisiteResult;
+extern u_int vs_battle_actionTargetHitResult;
 extern u_int _lastValue;
 extern int vs_battle_criticalHitOccurred;
 extern short _armorDpAdjustmentAmounts[];
-extern int D_800F1A20;
+extern int vs_render_framebufferEffectParameter;
 extern short vs_render_framebufferEffectRotation[];
 extern short vs_render_framebufferEffectRoll;
 extern int vs_render_framebufferEffectScale[];
 extern int vs_render_framebufferEffectUsesPreviousFrame;
 extern u_int vs_render_framebufferEffectDepth;
-extern int D_800F1A50[6]; /* 24 bytes to vs_render_framebufferEffectOffset */
+extern int vs_actors_ashleyMoveInput[6]; /* 24 bytes to vs_render_framebufferEffectOffset */
 extern vs_render_FramebufferEffectTranslation vs_render_framebufferEffectOffset;
 extern P_CODE vs_render_framebufferEffectTint;
-extern char D_800F1A9C[];
+extern char vs_render_framebufferEffectResetBytes[];
 extern int vs_render_framebufferEffectState;
 extern int vs_render_framebufferEffectBlendMode;
 extern u_short vs_field_areRoomUpdatesPaused;
-extern vs_field_RoomTint D_800F1BB0;
+extern vs_field_RoomTint vs_field_roomTintState;
 extern short vs_field_isRoomTintActive;
-extern void* D_800F1BB8;
-extern char D_800F1BBC;
+extern void* vs_field_roomPrimitiveRangeEnd;
+extern char vs_field_reservedResetByte;
 extern short vs_battle_doorEntered;
 /* Defined here: the room and zone records hold pointers among their words, so they cannot be imports (LP64). */
 _mpdRoomSection vs_battle_roomData;
@@ -729,27 +722,30 @@ vs_view_t vs_view;
  * the GTE's registers. */
 vs_gte_view vs_frame_view;
 vs_scratch_t vs_scratch;
-unsigned char vs_pad[0x408] __attribute__((aligned(16)));
 vs_nav_t vs_nav;
 vs_move_t vs_move;
 unsigned char vs_xform[0xA4] __attribute__((aligned(16)));
+PC_SNAPSHOT_ID_OR_POINTER(VS_XFORM(vs_xform_links_t)->parent); /* (scratch.h: ids or places) */
+PC_SNAPSHOT_ID_OR_POINTER(VS_XFORM(vs_xform_links_t)->model);
 unsigned char vs_collision[0x4C] __attribute__((aligned(16)));
+PC_SNAPSHOT_POINTERS(VS_COLLISION(vs_collision_links_t)->actor, 1); /* (scratch.h) */
 _zoneContext_t _zoneContext;
 extern u_short vs_field_entranceDoorPlatformFlags;
-extern void* D_800F1CC0;
+extern void* vs_field_roomPrimitiveRangeStart;
 extern char vs_field_isMinimapVisible;
 extern u_short vs_field_roomAnimationTicks;
 vs_field_DoorMatchList vs_field_matchingDoorRecords;
+PC_SNAPSHOT_POINTERS(vs_field_matchingDoorRecords.values[0], 32); /* (the room's door sections) */
 vs_field_GimmickAnimationJob vs_field_gimmickAnimationQueue[8];
 extern short vs_field_pendingGimmickAnimationCount;
 extern u_short vs_field_triggerMarkerFrameTicks;
 extern int vs_field_backgroundGradientColors[5];
-extern char D_800F1DC7;
+extern char vs_field_screenWeatherFade;
 extern short vs_field_platformFreezeFrames;
 extern signed char vs_field_areMovingPlatformsPaused;
 extern char vs_field_isPlatformFreezeTintActive;
 extern u_char vs_field_platformBounceFrames[];
-extern short D_800F1D98[];
+extern short vs_field_weatherParameters[];
 extern vs_main_CdQueueSlot* vs_field_backgroundTextureDiscRequest;
 extern vs_main_CdQueueSlot* vs_field_backgroundLayoutDiscRequest;
 extern short vs_field_backgroundOffsetX;
@@ -769,18 +765,18 @@ extern char vs_field_isWeatherVariationEnabled;
 extern vs_battle_backgroundLayout* vs_field_loadedBackgroundLayout;
 extern u_long* vs_field_legacyBackgroundTimBuffer;
 extern D_800F1DD4_t* vs_field_weatherParticles;
-extern short D_800F5160;
-extern short D_8005FFB0;
+extern short vs_battle_recoveryResetWord;
+extern short vs_battle_scoreChainStreakAlias;
 
 void vs_battle_armDefenseAbilityTimingWindow(int arg0);
 
-void func_80069D14(void);
+void vs_battle_releaseQueuedActorAttacks(void);
 
 void vs_field_updateCameraFacingState(void);
 
 void vs_actors_clearRoomEnemyMemory(void);
 
-void func_80069DEC(int mapId, int zndId);
+void vs_actors_clearSavedEnemyStatesForRoom(int mapId, int zndId);
 
 void* vs_actors_findRememberedEnemy(int arg0);
 
@@ -858,45 +854,45 @@ void vs_actors_freezeAllActorAnimations(void);
 
 void vs_actors_unfreezeAllActorAnimations(void);
 
-void func_8006C2FC(void);
+void vs_field_pauseFieldForInteractionDialog(void);
 
-void func_8006C350(void);
+void vs_field_pauseFieldForObjectInteraction(void);
 
 void vs_field_pauseFieldForMenu(void);
 
 void vs_field_resumeFieldAfterMenu(void);
 
-void func_8006C480(int arg0, int arg1);
+void vs_effects_makeWeaponTrailRequest(int arg0, int arg1);
 
-void func_8006C4A4(int arg0, int arg1);
+void vs_effects_fadeWeaponTrails(int arg0, int arg1);
 
-void func_8006C4C4(int arg0, _hitEntity_t* arg1, int targetLimb);
+void vs_effects_queueActionHitEffect(int arg0, _hitEntity_t* arg1, int targetLimb);
 
 int vs_battle_playWeaponHitSounds(int arg0);
 
-int func_8006C84C(int arg0);
+int vs_effects_queueActionImpactEffects(int arg0);
 
 void vs_battle_applyActionSourceEffects(int arg0, func_8006CE70_t* arg1);
 
 /* PC only: the decomp's exact-matching C for vs_battle_applyActionTargetEffects (rood-reverse
  * .work/ultracode/r12-e/cb9.c, score 0). The decomp rejected it upstream only
  * for its conditional dead store, which is harmless here. */
-extern u_char D_800E8194[];
+extern u_char vs_battle_actionCategoryUsesAreaTargeting[];
 void vs_battle_applyActionTargetEffects(int arg0, func_8006CE70_t* arg1);
 
-void func_8006CD60(u_int* arg0, int arg1, int arg2);
+void vs_audio_playRandomActorImpactSound(u_int* arg0, int arg1, int arg2);
 
-void func_8006CDB8(int arg0);
+void vs_effects_signalActorEffectAnimation(int arg0);
 
 void vs_field_disableTrapAtPosition(func_8006CE70_t* arg0);
 
-void func_8006CE50(void);
+void vs_field_freezeRoomGimmicksTemporarily(void);
 
 void vs_field_applyUnlockEffectToRoomObject(func_8006CE70_t* arg0);
 
-void func_8006D028(int arg0);
+void vs_effects_tintActionActorRed(int arg0);
 
-void func_8006D064(void);
+void vs_effects_restoreActionActorTint(void);
 
 void _drawScreenTransition(void* ot);
 
@@ -913,7 +909,7 @@ int _stepTowardTarget(SVECTOR* targetPos, int transformFlag, int maxSpeed);
 void _snapLookAtToPosition(VECTOR* arg0);
 
 #define CAMERA_INPUT_LOCKED()                                                           \
-    ((D_800F196C == 3) || ((D_800F196C == 2) && ((_cameraMode == 4) || (_cameraMode == 11))))
+    ((vs_battle_execMode == 3) || ((vs_battle_execMode == 2) && ((_cameraMode == 4) || (_cameraMode == 11))))
 
 void vs_field_updateCameraOrbitInput(void);
 
@@ -925,12 +921,8 @@ int vs_field_updateAshleyFollowCamera(void);
 
 /* First-person up/down, inverted by the PC port's setting qol_fp_invert_y
  * (project_settings.cpp); the original's directions in the PS1 build. */
-#ifdef ROOD_PC
 extern int pc_qol_fp_invert_y;
 #define FP_INVERT_Y pc_qol_fp_invert_y
-#else
-#define FP_INVERT_Y 0
-#endif
 
 void vs_field_updateFirstPersonCamera(void);
 
@@ -940,21 +932,21 @@ void _computeCameraTransition(VECTOR* targetPosition);
 
 int _stepCameraTransition(void);
 
-void func_8006F450(func_800CF0E8_t* arg0);
+void vs_effects_spawnGroundPlaneImpactEffect(func_800CF0E8_t* arg0);
 
-void func_8006F4B0(vs_actors_ActorLocation* arg0);
+void vs_effects_spawnTrapTileEffect(vs_actors_ActorLocation* arg0);
 
 void _setRoomSeen(void);
 
-void func_8006F5CC(void);
+void vs_field_enterFieldExplorationMode(void);
 
-void func_8006F5FC(void);
+void vs_battle_beginPostActionMovementWait(void);
 
 void vs_battle_populateActionTargetPreview(func_8006F630_t1* arg0, func_8006F630_t2* arg1, func_8006F630_t3* arg2);
 
 int _isArtOrAbilityUnlocked(void);
 
-void func_8006F848(void);
+void vs_effects_spawnAbilityLearnedEffect(void);
 
 void vs_battle_beginPendingAbilityReward(void);
 
@@ -969,13 +961,13 @@ void vs_battle_beginActionTrailFade(void);
 void vs_battle_finishBattleAbilitySequence(void);
 
 void vs_battle_aiNotifyActionRelationshipChanges(vs_battle_ActionRequest*);
-void func_80093F24(u_int);
+void vs_battle_queueChainCount(u_int);
 
 void vs_battle_advanceBattleAbilitySequence(void);
 
 void vs_battle_startActionAnimation(void);
 
-void func_800704B0(void);
+void vs_battle_advanceActionEffectPhase(void);
 
 void vs_battle_returnToBattleActionMenu(void);
 
@@ -989,7 +981,7 @@ typedef struct {
     } targets[23];
 } actionTargetContextView;
 extern unsigned char vs_battle_categoryTargetsBodyParts[];
-void func_800C0700(void*);
+void vs_battle_setSecondarySphereVolume(void*);
 void vs_battle_setSphereTargets(int, void*, int);
 int vs_battle_previewActionAgainstLimb(int, int, int, int, void*);
 
@@ -1013,7 +1005,7 @@ typedef struct {
     unsigned short count;
     environmentTarget targets[30];
 } environmentTargetList;
-_mpdRoomSection9* func_8008E400(int*);
+_mpdRoomSection9* vs_field_activeRoomTriggers(int*);
 int vs_field_collectMovingPlatformPositions(func_8008D2C0_t*);
 void vs_battle_collectEnvironmentActionTargets(void);
 
@@ -1045,14 +1037,14 @@ typedef struct {
 
 void vs_battle_startActionPresentation(void);
 
-void func_800719DC(int arg0 __attribute__((unused)));
+void vs_battle_commitLiveSelectedAction(int arg0 __attribute__((unused)));
 
-extern unsigned char D_800E81B4[], D_800E81D4[];
+extern unsigned char vs_battle_actionCategoryIncludesSource[], vs_battle_actionCategoryTargetActorMasks[];
 void vs_actors_anchorPoint(int, int, void*, int);
 void vs_battle_collectSourceAreaActionTargets(int arg0 __attribute__((unused)));
 
 /* 573B8.c stores the target list's guest address (arg3) in an int field. */
-void func_800C05EC(void*, void*, int, void*);
+void vs_battle_setSphereVolumes(void*, void*, int, void*);
 
 void vs_battle_collectDirectActionTargets(int arg0);
 
@@ -1064,20 +1056,57 @@ typedef struct {
     u_char flags;
 } actionHeaderView;
 
-extern unsigned char D_800E8194[];
+extern unsigned char vs_battle_actionCategoryUsesAreaTargeting[];
 
 void vs_battle_initializeActionTargeting(int action);
 
 void vs_battle_beginActorActionSelection(int arg0, u_short arg1);
-/* The start of an actor's action (the base attack's, a cast's, the enemies' abilities'), named for the dev RPC action (pc/src/action_driver.c). */
-void pc_action_start_actor(int actor, int action)
+/* The entry of an actor's ability table (stats->armor[row][column], as row * 4 + column) that the dev RPC action (pc/src/action_driver.c)
+ * starts `action` from. The game starts an actor's ability by the actor command that names the entry carrying it (actor_commands.zig,
+ * opcode 24: commandArg0 holds the row and the column), and the cast reads that entry again for the caster's own sequence of the ability
+ * (start_cast.zig armorModel: the entry's effectModelId, a sequence of the actor's own file). So: the entry that carries the action
+ * (*carried 1); for an action the actor does not carry (an effect shown on another caster), an entry with no sequence of its own, so the
+ * caster plays none (*carried 0). -1 when there is no actor in the slot or no such entry. */
+int pc_action_actor_entry(int actor, int action, int* carried)
 {
-    /* An enemy's ability starts after its AI's targeting commands chose who it is for (unk10: the target actor, the limb in the high half):
-     * vs_battle_collectDirectActionTargets then picks the target list entry that choice names, and with none (unk298C stays 0xFF) the AI does not carry the ability
-     * out. The driver has no such command: Ashley (actor 0) is the choice, as it is for an enemy with no other to choose. */
-    if (actor != 0 && vs_battle_actors[actor])
-        vs_battle_actors[actor]->unk10.s32 = 0;
+    vs_battle_actor2* stats;
+    int free = -1;
+    *carried = 0;
+    if (actor < 0 || actor >= 16 || !vs_battle_actors[actor] || !(stats = vs_battle_actorStats(vs_battle_actors[actor])))
+        return -1;
+    for (int i = 0; i < 24; i++) {
+        vs_battle_actor_unk8C0* entry = &stats->armor[i / 4][i % 4];
+        if ((u_short)entry->id == action) {
+            *carried = 1;
+            return i;
+        }
+        if (free < 0 && entry->effectModelId == 0)
+            free = i;
+    }
+    return free;
+}
+/* The start of an actor's action (the base attack's, a cast's, the enemies' abilities') from its ability table's entry `entry`
+ * (pc_action_actor_entry), named for the dev RPC action (pc/src/action_driver.c). */
+int vs_actors_startHeadTracking(int, int, SVECTOR*, int);
+void pc_action_start_actor(int actor, int action, int entry)
+{
+    vs_battle_actor* self = vs_battle_actors[actor];
+    if (actor == 0) { /* Ashley's base attack, as the battle loop starts it: no actor command */
+        vs_battle_beginActorActionSelection(0, (u_short)action);
+        return;
+    }
+    /* An enemy's: as its actor command 24 runs it (actor_commands.zig), that command made the actor's own, so nothing the AI had queued
+     * runs later with the driver's arguments. Its first argument is the entry (the row in the low half, the column in the high): left as it
+     * was, the word is the last command's (a movement's angle and speed) and the cast reads an entry past the table for the caster's
+     * sequence. The second is who the ability is for (the target actor, the limb in the high half), which the AI's targeting commands
+     * chose: vs_battle_collectDirectActionTargets picks the target list entry it names, and with none (unk298C stays 0xFF) the ability is
+     * not carried out. The driver has no such command: Ashley (actor 0) is the choice, as it is for an enemy with no other to choose. */
+    self->commandOpcode = 24;
+    self->commandArg0 = entry / 4 | entry % 4 << 16;
+    self->commandArg1.s32 = 0;
+    vs_actors_startHeadTracking(actor, -2, NULL, -1);
     vs_battle_beginActorActionSelection(actor, (u_short)action);
+    self->commandState = (vs_battle_actionState->selectedTargetPreviewIndex == 0xFF) << 3;
 }
 /* The player's action committed (what the menus' target confirmation calls), likewise. */
 void pc_action_start_player(int kind) { vs_battle_commitSelectedAction(kind); }
@@ -1086,11 +1115,11 @@ void _initBattleCameraTransition(void);
 
 void _endBattleCameraTransition(void);
 
-void func_80073484(void);
+void vs_battle_restoreFieldAfterStandaloneEffect(void);
 
 void vs_battle_beginAshleyWeaponToggle(void);
 
-void func_8007350C(void);
+void vs_field_returnToFieldExploration(void);
 
 void vs_field_beginShortcutMenu(void);
 
@@ -1106,7 +1135,7 @@ void vs_event_prepareCutsceneActors(void);
 
 void vs_event_startPreparedCutscene(void);
 
-void func_80073898(void);
+void vs_event_enterQueuedOrPreparedCutscene(void);
 
 void vs_event_endFieldCutscene(void);
 
@@ -1130,11 +1159,11 @@ int vs_field_stepTrapCameraFocus(void);
 
 void vs_field_dispatchTrapOrChestInteraction(void);
 
-int func_8007424C(void);
+int vs_field_isChestAnimationReady(void);
 
-int func_80074294(void);
+int vs_effects_actionEffectBusyFlags(void);
 
-void func_800742A4(void);
+void vs_field_finishChestInteraction(void);
 
 void vs_field_finishTrapInteraction(void);
 
@@ -1180,7 +1209,7 @@ void vs_render_configureFieldDisplay(int arg0, int arg1, int arg2, int arg3, int
 
 int vs_render_presentFieldFrame(u_long* otag);
 
-void func_8007647C(int arg0, int arg1);
+void vs_actors_buildPlaceholderActorStats(int arg0, int arg1);
 
 vs_battle_actor* vs_actors_createAuxiliaryActor( int index, int actorId, vs_battle_objectData_flags* arg2, int material, int arg4);
 
@@ -1219,15 +1248,15 @@ void vs_battle_actionCameraMidpoint(SVECTOR* arg0);
 
 void vs_battle_stepCameraTowardActionMidpoint(int arg0);
 
-void func_80078248(void);
+void vs_battle_waitToCommitInitialTarget(void);
 
-void func_800782E4(void);
+void vs_battle_waitToFilterAreaTargets(void);
 
-void func_80078364(void);
+void vs_battle_waitToCommitFinalTarget(void);
 
 void _handleCombatCameraZoom(void);
 
-void func_80078748(void);
+void vs_battle_waitForActionEffectReady(void);
 
 void vs_battle_startReadyActionAnimation(void);
 
@@ -1235,11 +1264,11 @@ int vs_battle_canTriggerBattleAbility(int arg0);
 
 void vs_battle_updateBattleAbilityTiming(void);
 
-void func_80079030(void);
+void vs_battle_startLiveActionPresentation(void);
 
-void func_80079050(void);
+void vs_battle_waitForActionResolution(void);
 
-void func_800790BC(void);
+void vs_battle_waitForTargetRecovery(void);
 
 int vs_battle_resolveActorDefeat(int arg0, int arg1, int arg2);
 
@@ -1257,7 +1286,7 @@ void _finishLoadZnd(int id);
 void vs_field_finishRoomLoad(int arg0);
 int vs_field_updateMovingPlatforms(void);
 int vs_battle_updateRoomActorVitals(void);
-void func_80088B8C(void);
+void vs_battle_updateTargetingRiskPenalty(void);
 void vs_field_drawRoomBackground(VECTOR* arg0);
 void vs_field_drawRoomScene(void);
 void vs_field_advanceRoomAnimationClock(void);
@@ -1298,9 +1327,9 @@ void vs_render_buildCameraViewMatrix(void);
 
 void vs_battle_lookAt(VECTOR* from, VECTOR* to, MATRIX* mat);
 
-void func_8007B0FC(void);
+void vs_battle_noOpForClearCommandFlag(void);
 
-void func_8007B104(void);
+void vs_battle_noOpForSetCommandFlag(void);
 
 void vs_render_transformRoomPalettes(int arg0, int arg1, int arg2, short arg3, short arg4);
 
@@ -1310,11 +1339,9 @@ void vs_render_transformActorColors(int arg0, int arg1, int arg2, short arg3, sh
 
 void vs_render_transformBackgroundColors(int arg0, int arg1, short arg2, short arg3, short arg4);
 
-void vs_render_startRoomPaletteTransition(int arg0, u_short* arg1, int arg2, int arg3) __attribute__((unused));
-void vs_render_startRoomPaletteTransition(int arg0, u_short* arg1, int arg2, int arg3);
 
-void func_8007B3D0(int arg0, int arg1, u_short* arg2, int arg3) __attribute__((unused));
-void func_8007B3D0(int arg0, int arg1, u_short* arg2, int arg3);
+void vs_render_startSharedPaletteTransition(int arg0, int arg1, u_short* arg2, int arg3) __attribute__((unused));
+void vs_render_startSharedPaletteTransition(int arg0, int arg1, u_short* arg2, int arg3);
 
 void vs_battle_beginRewardPause(void);
 
@@ -1322,13 +1349,13 @@ void vs_battle_endRewardPause(void);
 
 void vs_battle_resumeAfterRewards(void);
 
-void func_8007B508(void);
+void vs_battle_checkRewardUnlocks(void);
 
 void vs_battle_showPendingRewardUnlock(void);
 
 void vs_battle_openPendingLootRewards(void);
 
-void func_8007B7DC();
+void vs_battle_setRewardCameraMode();
 
 void vs_battle_updateRewardResultsDialog(void);
 
@@ -1346,7 +1373,7 @@ int vs_battle_updateRewardSequence(void);
 
 void vs_items_presentScriptedLoot(int id0, int count0, int id1, int count1);
 
-void func_8007BBB8(int arg0, int arg1);
+void vs_battle_forgetZoneEnemies(int arg0, int arg1);
 
 void vs_state_startSceneTimer(int arg0, int arg1, int arg2);
 
@@ -1354,25 +1381,25 @@ void vs_state_resetSceneTimer(void);
 
 void vs_state_setSceneTimerPaused(int arg0);
 
-int func_8007BD8C(int arg0);
+int vs_battle_setUiHidden(int arg0);
 
 int vs_field_setFirstPersonViewDisabled(int arg0);
 
 int vs_audio_setZoneMusicSwitchEnabled(int arg0);
 
-void func_8007BE20(int arg0, int arg1);
+void vs_effects_startScriptedActorEffect(int arg0, int arg1);
 
-void func_8007BEC4(int arg0);
+void vs_effects_releaseScriptedEffectTrigger(int arg0);
 
-int func_8007BEE4(void);
+int vs_effects_scriptedEffectPlaybackState(void);
 
-void func_8007BF04(void);
+void vs_effectNop(void);
 
-int func_8007BF0C(void);
+int vs_effects_isScriptedEffectTriggerReady(void);
 
-void func_8007BF2C(void);
+void vs_field_showPrimaryRoomGeometry(void);
 
-void func_8007BF4C(void);
+void vs_field_hidePrimaryRoomGeometry(void);
 
 void vs_actors_enableActorModel(int arg0);
 
@@ -1390,15 +1417,15 @@ void vs_actors_restoreActorVitals(int arg0);
 
 void vs_battle_preserveAshleyStatuses(void);
 
-void func_8007C348(int arg0, int arg1);
+void vs_battle_triggerActorDeath(int arg0, int arg1);
 
 int vs_state_selectTickSpeed(int arg0);
 
 int vs_field_screenTransitionPhase(void);
 
-void func_8007C404(void);
+void vs_event_showFieldDisplay(void);
 
-void func_8007C424(void);
+void vs_event_hideFieldDisplay(void);
 
 void vs_field_configureScreenTransition(int arg0, int arg1, int arg2);
 
@@ -1426,7 +1453,7 @@ int vs_battle_getCurrentRoomId(void);
 
 void vs_audio_playActorScriptSound(int arg0, int arg1);
 
-int func_8007C8F8(int arg0);
+int vs_actors_queueAshleyModelLoad(int arg0);
 
 int vs_actors_queueScriptedActorSpawn(u_int arg0, int arg1, vs_battle_objectData_flags* arg2);
 
@@ -1446,7 +1473,7 @@ void vs_actors_releaseSequenceEffectTextures(int arg0);
 
 void vs_actors_setSharedSequenceBank(int arg0);
 
-int func_8007CCAC(void);
+int vs_battle_queryFreeObjectDataSlot(void);
 
 void vs_battle_setNearClip(int arg0);
 
@@ -1458,7 +1485,7 @@ void vs_battle_initialiseCameraFromSpherical( VECTOR* outputPos, VECTOR* outputL
 
 void vs_field_setCameraPitchPreset(int arg0);
 
-void func_8007CEA0(int arg0);
+void vs_actors_returnActorToIdle(int arg0);
 
 void vs_actors_returnAllActorsToIdle(void);
 
@@ -1470,7 +1497,7 @@ int vs_actors_countActorsByDisposition(int arg0);
 
 char vs_actors_isActorRetainedAfterDefeat(int arg0);
 
-void func_8007CFF8(int arg0, SVECTOR* arg1);
+void vs_battle_walkActorToCoordinate(int arg0, SVECTOR* arg1);
 
 int vs_actors_isScriptedActorPathFinished(int arg0);
 
@@ -1480,7 +1507,7 @@ int vs_actors_setOtherActorLogicEnabled(int arg0);
 
 void vs_actors_setActorDetached(int arg0, int arg1);
 
-void func_8007D260(int arg0);
+void vs_actors_resetActorMovement(int arg0);
 
 int vs_battle_isActionUnlocked(u_int arg0);
 
@@ -1488,7 +1515,7 @@ void vs_battle_setActionUnlocked(u_int arg0);
 
 void vs_actors_removeActorAtSlot(int arg0);
 
-void func_8007D360(void);
+void vs_render_resetFramebufferEffect(void);
 
 void vs_render_drawFramebufferEffect(void* arg0);
 
@@ -1514,7 +1541,7 @@ void vs_render_readFramebufferEffectTint(P_CODE* arg0);
 
 void vs_render_readFramebufferEffectOffset(vs_render_FramebufferEffectTranslation* arg0);
 
-void func_8007DF40(void);
+void vs_field_emptyRoomUnloadHook(void);
 
 void vs_render_advanceTexturePageRetirements(void);
 
@@ -1522,9 +1549,9 @@ int vs_render_reserveTexturePages(u_int arg0, u_int arg1, int arg2);
 
 int vs_render_retireTexturePages(u_int arg0, u_int arg1, int arg2);
 
-int func_8007E180(int arg0);
+int vs_content_acquireOverlayWorkspace(int arg0);
 
-int func_8007E1C0(int arg0);
+int vs_content_releaseOverlayWorkspace(int arg0);
 
 void _calculateArmorClassAffinity(vs_battle_actor2* arg0, int arg1);
 
@@ -1532,7 +1559,6 @@ void _calculateShieldClassAffinity(vs_battle_actor2* arg0);
 
 void _calculateWeaponClassAffinity(vs_battle_actor2* arg0);
 
-extern u_int _itemCategorySizes[];
 
 int vs_battle_itemIdIsInInventory(int id);
 
@@ -1612,9 +1638,9 @@ static short _getPhysicalAttackDamage(vs_action_t* action, _hitEntity_t* source,
     int defense;
 
     vs_battle_actor2* sourceActor =
-        vs_battle_actors[source->target.targetActor]->unk3C;
+        vs_battle_actorStats(vs_battle_actors[source->target.targetActor]);
     vs_battle_actor2* targetActor =
-        vs_battle_actors[target->target.targetActor]->unk3C;
+        vs_battle_actorStats(vs_battle_actors[target->target.targetActor]);
     int limb = target->target.targetLimb;
 
     sp18.sourceClass = sourceActor->enemyClass;
@@ -1786,7 +1812,7 @@ static short _getPhysicalAttackDamage(vs_action_t* action, _hitEntity_t* source,
         }
 
         if (nHit == 0) {
-            if (target->unk40 == 0) {
+            if (target->kind == 0) {
                 vs_items_growAttackerWeaponRatings(action, sourceActor, (targetActor->enemyClass) + 1,
                     sp18.targetAffinity + 1);
                 vs_items_growDefenderEquipmentRatings(action, targetActor, (sourceActor->enemyClass) + 1,
@@ -1857,11 +1883,11 @@ int vs_battle_updateActorVitals(void);
 
 int vs_battle_updateRoomActorVitals(void);
 
-void func_80088B8C(void);
+void vs_battle_updateTargetingRiskPenalty(void);
 
-void func_80088CA0(void);
+void vs_battle_resetTargetingRiskPenaltyTimer(void);
 
-void func_80088CAC(void);
+void vs_field_beginSceneActorTransition(void);
 
 void _loadMpdLbas(void* arg0, int size);
 
@@ -1869,21 +1895,17 @@ void _loadZndEnemies(psx_long* data, int arg1 __attribute__((unused)));
 
 static void _loadZnd(int id)
 {
-    vs_main_CdFile cdFile;
-
-    cdFile.lba = vs_main_zndFiles[id].lba;
-    cdFile.size = vs_main_zndFiles[id].size;
     if (_zoneContext.zndCdFile != 0) {
         vs_main_nop9(0x87, 0);
     }
-    _zoneContext.zndCdFile = vs_main_allocateCdQueueSlot(&cdFile);
+    _zoneContext.zndCdFile = vs_main_allocateAssetFileSlot(&vs_main_zndFiles[id]);
     if (_zoneContext.zndData != NULL) {
         vs_main_nop9(0x88, 0);
     }
-    _zoneContext.zndData = vs_main_allocHeapR(cdFile.size);
+    _zoneContext.zndData = vs_main_allocHeapR(vs_main_zndFiles[id].size);
     vs_main_cdEnqueuePriority(
         _zoneContext.zndCdFile, _zoneContext.zndData);
-    if (_zoneContext.unk30 != 0) {
+    if (_zoneContext.musicFadeEnabled != 0) {
         int temp_s0 = vs_field_zoneMusicIds[id];
         if (vs_main_getCurrentMusicId() != temp_s0) {
             vs_audio_fadeMusicSlotVolume(vs_main_soundData.currentMusicSlot, 0, 0x78);
@@ -1895,7 +1917,7 @@ void _finishLoadZnd(int id);
 
 void vs_field_releaseZoneData(void);
 
-int func_80089104(void);
+int vs_field_getZoneSoundFileId(void);
 
 
 void vs_field_spawnRoomActors(void);
@@ -1906,9 +1928,9 @@ void vs_field_restoreRoomEnemyCache(void);
 
 void _loadMpdEnemySection(void* data, u_int dataLen);
 
-void func_80089CE4(void);
+void vs_render_showDisplay(void);
 
-void func_80089D04(void);
+void vs_render_hideDisplay(void);
 
 void _loadMpd(int id);
 
@@ -1957,7 +1979,7 @@ void vs_field_buildMinimapRotation(MATRIX* arg0, int arg1);
 
 void vs_field_resetGimmickAnimationQueue(void);
 
-void* func_8008B6FC(void);
+void* vs_field_roomAuxiliaryData(void);
 
 int _getCollisionMapDimensions(int arg0 __attribute__((unused)));
 
@@ -1965,7 +1987,7 @@ _zoneContextBounds* _getMapBounds(int arg0 __attribute__((unused)));
 
 _mpdRoomSection3* vs_field_collisionCellAt(u_int width, u_int height, int arg2);
 
-int func_8008B808(int arg0, int arg1, int arg2, int arg3);
+int vs_battle_setTileBlocked(int arg0, int arg1, int arg2, int arg3);
 
 void vs_field_setEntranceDoorRecord(char (*arg0)[12]);
 
@@ -1987,13 +2009,10 @@ void vs_field_updateGimmickAnimationQueue(void);
 
 int vs_field_finishDoorAnimation(_mpdRoomSectionA* arg0);
 
-int func_8008C2C0(int arg0, int arg1, int arg2, int arg3);
+int vs_field_applyCameraGeometryOcclusion(int arg0, int arg1, int arg2, int arg3);
 
 void vs_field_clearGeometryOcclusion(void);
 
-#ifndef ROOD_PC
-void func_8008C458(int arg0) { vs_render_sampleRoomLighting(arg0, 0); }
-#endif
 
 int vs_field_setMovingPlatformActor(int arg0, int arg1);
 
@@ -2027,7 +2046,7 @@ void vs_field_setMovingPlatformsPaused(int arg0);
 
 void vs_field_freezeMovingPlatforms(int arg0);
 
-void func_8008D5FC(_mpdRoomSectionA* arg0);
+void vs_field_operateRoomLock(_mpdRoomSectionA* arg0);
 
 void vs_field_toggleRoomSwitch(_mpdRoomSectionA* arg0);
 
@@ -2061,15 +2080,15 @@ u_int vs_field_movingPlatformDwellTicks(int arg0);
 
 _mpdRoomSection13* vs_items_roomTreasureChests(int* arg0);
 
-_mpdRoomSectionA* func_8008E3B8(int* arg0);
+_mpdRoomSectionA* vs_field_roomInteractiveDoors(int* arg0);
 
-_mpdRoomSection9* func_8008E400(int* arg0);
+_mpdRoomSection9* vs_field_activeRoomTriggers(int* arg0);
 
 int vs_field_isRoomAudioSequenceAbsent(void);
 
 void vs_audio_setRoomAmbienceDucked(int arg0);
 
-short func_8008E4AC(void);
+short vs_field_roomFlightCeilingParameter(void);
 
 static int _getRoomTrapLevel(void)
 {
@@ -2082,19 +2101,19 @@ void _loadMpdLootSection(void* data);
 
 void vs_field_markSigilDoorUnlocked(int arg0);
 
-void func_8008E8F8(void);
+void vs_effects_allocateWeatherParticles(void);
 
 void vs_field_initializeRoomBackgroundColors(void);
 
 void vs_field_setRoomWeather(int);
 
-int func_8008EA90(int arg0);
+int vs_effects_initializeRoomWeather(int arg0);
 
 void vs_field_setBackgroundParallaxScale(int arg0, int arg1);
 
 void vs_field_setTiledBackgroundEnabled(int arg0);
 
-void func_8008EB04(int* arg0, int* arg1);
+void vs_effects_roomWeatherStateOf(int* arg0, int* arg1);
 
 void vs_field_setRoomBackgroundColors(int* arg0);
 
@@ -2106,35 +2125,25 @@ int vs_field_finishTiledBackgroundLoad(void);
 
 int vs_field_releaseTiledBackground(void);
 
-void func_8008F29C(int arg0, int arg1);
+void vs_effects_initializeFallingWeatherParticles(int arg0, int arg1);
 
-void func_8008F30C(int arg0, int arg1);
+void vs_effects_initializeScreenWeatherParticles(int arg0, int arg1);
 
-void func_8008F440(void);
+void vs_effects_drawRainParticles(void);
 
-void func_8008F9A4(int arg0, int arg1);
+void vs_effects_initializeRisingEmberParticles(int arg0, int arg1);
 
-/* The screen's X range for the weather particles drawn as 2D at projected
- * points: in widescreen (port) the 16:9 view's (pc/src/widescreen.h). */
-#ifdef ROOD_PC
-#define WEATHER_LEFT (-PC_WIDESCREEN_MARGIN)
-#define WEATHER_RIGHT (320 + PC_WIDESCREEN_MARGIN)
-#else
-#define WEATHER_LEFT 0
-#define WEATHER_RIGHT 320
-#endif
+void vs_effects_resetRisingEmberParticle(D_800F1DD4_t* arg0);
 
-void func_8008FA14(D_800F1DD4_t* arg0);
+void vs_effects_drawRisingEmberParticles(void);
 
-void func_8008FAC8(void);
+void vs_effects_drawSnowParticles(void);
 
-void func_8008FDC4(void);
+void vs_effects_drawScreenWeatherParticles(void);
 
-void func_80090434(void);
+void vs_effects_initializeFallingWeatherParticle(D_800F1DD4_t* arg0);
 
-void func_80090A1C(D_800F1DD4_t* arg0);
-
-void func_80090B28(void);
+void vs_effects_updateWeatherWindVector(void);
 
 INCLUDE_RODATA("build/src/BATTLE/BATTLE.PRG/nonmatchings/146C", vs_field_legacyBackgroundGradientPackets);
 
@@ -2143,8 +2152,12 @@ extern void pc_story_frame(void);
 extern void pc_frame_begin(void);
 extern void pc_scene_room(const void*);
 extern void pc_room_warp_room_loaded(void);
+extern void pc_room_load_begin(void);
+extern void pc_room_load_audible(int);
+extern void pc_load_mark(const char*);
 extern int pc_fast_travel_begin(int packed);
 extern void pc_battle_frame_complete(void);
+extern void pc_field_frame_draw(u_long*);
 
 /* Declared for the Zig's c module (the C bodies that declared them are gone). */
 extern int pc_weapon_slots_process_pad(void);
@@ -2154,6 +2167,15 @@ extern void pc_room_warp_room_spawned(void);
 /* Declared for the Zig's c module (the C bodies that declared them are gone). */
 extern int pc_room_warp_poll(void);
 extern int pc_action_poll(void); /* pc/src/action_driver.c: the dev RPC action */
+extern int pc_enemy_spawn_poll(void); /* pc/src/enemy_spawn.c: the training spawns (RPC spawn_enemy) */
+/* pc/src/battle_targeting.c: a plugin's attack and action mode's ○ (rood.battle), the hidden selection. */
+extern int pc_battle_attack_button(int ready);
+extern void pc_battle_attack_idle(void);
+extern int pc_battle_targets_hidden(void);
+extern void pc_battle_targets_closed(void);
+extern void pc_battle_targets_begin(int action);
+/* project_settings.cpp: the L2 shortcut menu held (0) or tapped open and closed (1). */
+extern int pc_shortcut_menu;
 extern void pc_action_capture(const void* state, int kind, int mode, int menu);
 
 void vs_mpd_decode(vs_mpd_file* out, const void* file)

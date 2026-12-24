@@ -24,8 +24,6 @@ int pc_fast_travel_poll(void); /* fast_travel.c */
 void pc_fast_travel_room_loaded(void);
 int pc_room_warp_warped(int* zone, int* room); /* room_catalog.c */
 int pc_story_field_poll(void); /* story_boot.c */
-void pc_story_room_loaded(void);
-void pc_tails_room_loaded(void); /* tails.c */
 
 /* savePointStates when a chain of warps started. A warp with scripts on runs
  * the room's entry script, and a Circle's room script records the Circle
@@ -51,8 +49,8 @@ static vs_main_mapStatus_t map_before;
  * actor ops (vs_actors_moveActorToTileAtRate, vs_actors_moveActorToPositionAtRate, ...) dereferenced NULL. Instead
  * they are benched whenever no event script runs, with the two halves of
  * what the scripts' own op 0x23 (vs_event_scriptSetActorGroupFlags) does to take an actor out
- * of a scene: unlinked from the combatants (vs_actors_setActorDetached: nothing targets
- * them and they engage no one) and not drawn (vs_actors_setActorDisplayFlags with their
+ * of a scene: unlinked from the combatants (vs_actors_setActorDetached: they engage no one), untargetable
+ * (allegiance 0x8000, as a defeated actor's) and not drawn (vs_actors_setActorDisplayFlags with their
  * display flags less bit 1). Whether they are active and frozen stays the
  * game's: a script that moves them waits for them to arrive (13/6's door
  * script hung on benched actors that were also made inactive). A script
@@ -80,13 +78,17 @@ static void bench_enemies(void)
         if (!(benched & (1 << i)) || actor == NULL || vs_actors_actorRecords[i] == NULL)
             continue;
         /* 1: active, 2: drawn, 4: frozen, 0x1800: weapon models drawn; 0x40
-         * (unk9_7) is not reported, so it is carried over as it is */
+         * (soundEnabled) is not reported, so it is carried over as it is */
         flags = vs_actors_actorStateFlags(i);
         if (!(flags & 2) && !linked(actor))
             continue;
-        pc_room_warp_benched(i, actor->unk18);
+        pc_room_warp_benched(i, actor->modelId);
         vs_actors_setActorDetached(i, 1);
-        vs_actors_setActorDisplayFlags(i, (flags & 0x1805) | (vs_actors_actorRecords[i]->unk0.unk9_7 << 6));
+        /* the target screens (vs_battle_collectDirectActionTargets and the area ones) list any active actor of a
+         * reachable allegiance: 0x8000, the game's own "untargetable" (vs_actors_setActorLogicEnabled), keeps a
+         * benched one off them */
+        actor->allegiance |= 0x8000;
+        vs_actors_setActorDisplayFlags(i, (flags & 0x1805) | (vs_actors_recordAppearance(vs_actors_actorRecords[i])->instance.soundEnabled << 6));
     }
 }
 
@@ -170,9 +172,7 @@ static u_short actor_slots(void)
  * runs next. */
 void pc_room_warp_room_loaded(void)
 {
-    pc_story_room_loaded(); /* the cutscene viewer's scene (story_boot.c) */
     pc_fast_travel_room_loaded(); /* a fast travel trip arrives (fast_travel.c) */
-    pc_tails_room_loaded(); /* the second player is put beside her (tails.c) */
     bench = 0;
     benched = 0;
     if (!pc_room_warp_arrived())
@@ -206,7 +206,7 @@ void pc_room_warp_room_spawned(void)
         return;
     benched = actor_slots() & ~occupied;
     for (i = 0; i < 16; ++i) /* the room's objects (mpdObjectSpawn) stay */
-        if ((benched & (1 << i)) && vs_battle_actors[i]->unk1C == 0x10)
+        if ((benched & (1 << i)) && vs_battle_actors[i]->allegiance == 0x10)
             benched &= ~(1 << i);
     if (!(_mpdScriptSection & 1) && !entry_trigger())
         bench_enemies();

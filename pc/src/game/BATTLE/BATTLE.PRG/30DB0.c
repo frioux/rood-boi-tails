@@ -19,7 +19,7 @@
 #endif
 
 typedef struct {
-    u_char unk0[0x1FE0]; /* the next import, D_800F4438, follows it: the u_short that was named unk1FE0 here was D_800F4438's x */
+    u_char unk0[0x1FE0]; /* the next import, vs_actors_roomActorScale, follows it: the u_short that was named unk1FE0 here was vs_actors_roomActorScale's x */
 } D_800F2458_t;
 
 typedef struct {
@@ -32,15 +32,15 @@ typedef struct {
 } func_800A0024_t;
 
 typedef struct {
-    int unk0;
-    int unk4;
-    int unk8;
-    int unkC;
+    int instanceFlags;
+    int instanceWord4;
+    int polygonCount;
+    int modelDataSize;
 } D_800E8FB4_t;
 
 typedef struct {
     u_char unk0[0x84];
-    SVECTOR unk84;
+    SVECTOR rotationAngles;
 } D_1F80035C_t;
 
 void vs_field_setMovingPlatformActor(int, int);
@@ -63,11 +63,11 @@ void vs_actors_applyActorSoundOverrides(int, D_800F4538_unk64*);
 void vs_actors_headTrackingSpeed(D_800F4538_t* arg0);
 int vs_field_setGimmickOrientation(int, int);
 void vs_actors_beginActorShadowBlend(D_800F4538_t*, int);
-void func_800A11D8(int, int, MATRIX*, u_long*);
+void vs_actors_readBoneTransformAndArmature(int, int, MATRIX*, u_long*);
 /* 38C1C.c takes the output vector's address as an int. */
-int func_800A141C(int arg0, int arg1, void* arg2, int arg3);
-int func_800A152C(int, int, int);
-void func_800A2C48(D_800F4538_t*);
+int vs_actors_getBoneScreenPosition(int arg0, int arg1, void* arg2, int arg3);
+int vs_actors_findBoneIndex(int, int, int);
+void vs_actors_cancelActorTeleportTransition(D_800F4538_t*);
 void vs_actors_clearActorMovementRequest(D_800F4538_t*);
 int vs_field_sampleActorSupportHeight(short*, int, int, int);
 int vs_field_findTopGimmickAtTile(int, int, int);
@@ -86,52 +86,52 @@ void vs_battle_aiRemoveAiTileOccupant(D_800F45E0_t*);
 
 extern u_short _shpLbaOffsets[];
 extern u_char _shpFileSectorSizes[];
-extern u_char D_800E8960[];
+extern u_char vs_actors_sharedSequenceIdsByKind[];
 extern u_short _etmLbaOffsets[];
 extern u_char _etmFileSectorSizes[];
 extern u_char _wepFileSectorOffsets[];
 extern u_short vs_content_legacyWepDiscOffsets[];
 extern u_char vs_battle_chainAbilityAnimationGroups[];
 extern u_char _loadShpState;
-extern u_char D_800E8F29;
+extern u_char vs_content_modelParsePass;
 extern u_char vs_actors_sharedSequenceBankIndex;
 extern u_char _loadEtmState;
-extern u_char D_800E8FA8[12]; /* by min(actor id, 5) * 2 */
+extern u_char vs_field_gimmickPaletteParameters[12]; /* by min(actor id, 5) * 2 */
 extern void* vs_field_gimmickModelTemplates[3]; /* the three object models the disc uses (event_table_scan.py); index-checked */
-extern char D_800E8FC0;
-extern int D_800E8FC4;
+extern char vs_actors_forceTransitionBlend;
+extern int vs_content_assetQueuePeakTicks;
 extern u_char _weaponMaterialPaletteMap[];
 extern u_char vs_field_gimmickOrientationRotations[];
-extern u_char D_800E9090[];
-extern u_char D_800E909C[0xD0]; /* see 40564.c: bytes up to D_800E916C */
+extern u_char vs_actors_drawnWeaponAnimationBases[];
+extern u_char vs_actors_sheathedWeaponAnimationBases[0xD0]; /* see 40564.c: bytes up to vs_actors_secondarySlotSequences */
 extern u_char vs_field_gimmickTemplateIndices[8]; /* by actor id 0..7: index-checked */
 extern void* _wepFileData;
 extern int _wepFileLoaded;
-extern vs_main_CdFile _wepFile;
+extern vs_main_AssetFile _wepFile;
 extern vs_main_CdQueueSlot* _wepCdSlot;
 extern void* _shpData;
 extern int _shpAllocated;
-extern vs_main_CdFile _shpFile;
+extern vs_main_AssetFile _shpFile;
 extern vs_main_CdQueueSlot* _shpCdSlot;
 extern u_short* _etmData;
-extern vs_main_CdFile _etmFile;
+extern vs_main_AssetFile _etmFile;
 extern vs_main_CdQueueSlot* _etmFileCdSlot;
 extern u_char vs_actors_sequenceTexturePagesOneBased[];
-extern u_char D_800F2450[];
-extern D_800F2458_t D_800F2458;
-extern VECTOR D_800F4438;
+extern u_char vs_actors_sharedSequenceBankTexturePages[];
+extern D_800F2458_t vs_actors_modelRenderContext;
+extern VECTOR vs_actors_roomActorScale;
 extern char vs_field_gimmickPaletteColors[224]; /* 7 palettes of 32 bytes (the 0xE0 vs_field_setGimmickPaletteTable copies), by actor id: index-checked */
 extern void pc_table_index_refused(const char*, long, long, const char*, unsigned long, unsigned long);
 /* An index a room object supplies for a table sized from the disc's data: 1 when inside, else logged once and refused (the caller fails the object). */
 int pc_gimmick_index_ok(const char* table, int length, int index, int object);
-extern int D_800F457C;
-extern int D_800F4580;
-extern int D_800F45D8;
+extern int vs_content_lastLoadPhaseSnapshot;
+extern int vs_content_assetQueueFrameTicks;
+extern int vs_content_lastAssetRequestType;
 extern short vs_actors_sharedSequenceAnimationIds[4][16];
 extern char* vs_actors_sharedSequenceAnimationData[4][16];
-extern short D_800F4938[4][16];
+extern short vs_actors_sharedSequenceEntryParams[4][16];
 extern int vs_battle_chainAbilityAnimationSide;
-extern u_int D_800F49E0;
+extern u_int vs_actors_stateFlagsScratch;
 
 int vs_battle_getEmptyObjectDataSlot(void);
 
@@ -161,10 +161,10 @@ inline int vs_content_findSharedActorModel(vs_battle_objectData* arg0);
 
 int _loadShp(vs_battle_objectData* arg0);
 
-extern u_char D_800F22B8;
-extern int D_800F22BC;
-extern int D_800F22C0;
-extern int D_800F22C4;
+extern u_char vs_content_legacyShpClutCount;
+extern int vs_content_legacyShpHeaderWord;
+extern int vs_content_legacyShpTextureWidth;
+extern int vs_content_legacyShpTextureHeight;
 extern void* vs_actors_sharedSequenceData[];
 
 void vs_content_bindSharedActorSequence(D_800F4538_t* arg0, int arg1);
@@ -181,8 +181,8 @@ int vs_content_updateActorSequenceLoad(vs_battle_objectData* object);
 
 inline void vs_content_copyWeaponSequence(func_8009C378_t* arg0, func_8009C378_t* arg1);
 
-extern u_char D_800E8F2B;
-extern void* D_800F4768;
+extern u_char vs_content_legacySequenceParsePhase;
+extern void* vs_actors_sequenceWorkBuffer;
 
 int _loadSeq(vs_battle_objectData* object);
 
@@ -202,15 +202,15 @@ int vs_content_releaseSequenceEffectTexture(int arg0);
 
 int _loadEtm(vs_battle_objectData* objdata);
 
-void func_8009D458(void);
+void vs_field_afterAshleyPlacedHook(void);
 
 void vs_actors_resetActorMotionState(int arg0, int arg1);
 
 void vs_actors_resetAllActorMovement(void);
 
-void func_8009D7E8(int arg0, int arg1);
+void vs_battle_setActorSway(int arg0, int arg1);
 
-void func_8009D854(int arg0);
+void vs_actors_requestActorAnimationAdvance(int arg0);
 
 void vs_actors_resetActorWeaponVisibilityBlend(int arg0);
 
@@ -224,29 +224,29 @@ void vs_actors_clearActorMovementModes(int arg0);
 
 void vs_battle_playMeleeAttackAnimation(int arg0, SVECTOR* arg1, int arg2);
 
-void func_8009DDF4(int arg0, SVECTOR* arg1);
+void vs_battle_playWeaponDrawnAttack(int arg0, SVECTOR* arg1);
 
-void func_8009DF3C(int arg0, int arg1);
+void vs_battle_setEnemyCombatPose(int arg0, int arg1);
 
-void func_8009E070(int arg0, SVECTOR* arg1, int arg2);
+void vs_actors_playActorActionPose(int arg0, SVECTOR* arg1, int arg2);
 
 int vs_actors_actorFacingDeltaToPoint(D_800F4538_t* arg0, SVECTOR* arg1);
 
 int vs_actors_pitchToPoint(D_800F4538_t* arg0, SVECTOR* arg1);
 
-void func_8009E2E0(int arg0, SVECTOR* arg1, int arg2);
+void vs_battle_playSpellCastAnimation(int arg0, SVECTOR* arg1, int arg2);
 
-int func_8009E480(void);
+int vs_actors_isAshleyTransitionPose(void);
 
 int vs_actors_isActorActionAnimationBusy(int arg0);
 
-void func_8009E5C4(int arg0);
+void vs_actors_restoreActorIdlePose(int arg0);
 
 void vs_actors_restoreActorNeutralPose(int arg0);
 
 void vs_actors_restoreActorBasePose(int actorId, int animation);
 
-void func_8009EA14(int arg0, SVECTOR* arg1);
+void vs_battle_playActorDamageReaction(int arg0, SVECTOR* arg1);
 
 void vs_battle_playChainAbilityAnimation(int arg0, SVECTOR* arg1, int arg2, int arg3);
 
@@ -254,9 +254,9 @@ void vs_battle_playDefenseAbilityAnimation(int arg0, SVECTOR* arg1, int arg2);
 
 extern char vs_battle_specialActionPitch;
 
-void func_8009EFEC(int actorId, SVECTOR* target, int mode);
+void vs_battle_playSpecialActionAnimation(int actorId, SVECTOR* target, int mode);
 
-void func_8009F298(int arg0, SVECTOR* arg1, int arg2);
+void vs_battle_playBreakArtAnimation(int arg0, SVECTOR* arg1, int arg2);
 
 void vs_audio_playGimmickSoundPair(void*, int, int);
 
@@ -272,7 +272,7 @@ void vs_actors_setWeaponBrightnessOverride(int arg0, int arg1, int arg2);
 
 int vs_actors_animationBattleWindowFrame(int arg0);
 
-void func_8009F940(int arg0, int arg1, D_800F4538_unk58_2* arg2, D_800F4538_unk58_2* arg3);
+void vs_battle_setActorEdgeHighlight(int arg0, int arg1, D_800F4538_unk58_2* arg2, D_800F4538_unk58_2* arg3);
 
 void vs_actors_setActorSoundOverrides(int arg0, D_800F4538_unk64* arg1);
 
@@ -290,7 +290,7 @@ int vs_actors_disableModelPalettePulse(int arg0, int arg1);
 
 void vs_actors_attachActorToParentBone(int arg0, int arg1, int arg2, int arg3);
 
-int func_8009FFA8(int arg0, int arg1);
+int vs_battle_detachActor(int arg0, int arg1);
 
 int vs_field_gimmickPlacement(int arg0, func_800A0024_t* arg1);
 
@@ -306,7 +306,7 @@ void vs_actors_beginActorShadowBlend(D_800F4538_t* arg0, int arg1);
 
 int vs_actors_setActorTint(int arg0, D_800F4538_unk58_2* arg1);
 
-void func_800A0870(int arg0);
+void vs_actors_setActorTransitionMode(int arg0);
 
 void vs_actors_setActorDisplayFlags(int actorId, int arg1);
 
@@ -322,9 +322,9 @@ u_int vs_actors_actorStateFlags(int actorId);
 
 int vs_actors_actorPlacement(int arg0, void* arg1);
 
-int func_800A1178(int arg0, int arg1, MATRIX* arg2, u_long* arg3);
+int vs_actors_findTaggedBoneTransform(int arg0, int arg1, MATRIX* arg2, u_long* arg3);
 
-void func_800A11D8(int arg0, int arg1, MATRIX* arg2, u_long* arg3);
+void vs_actors_readBoneTransformAndArmature(int arg0, int arg1, MATRIX* arg2, u_long* arg3);
 
 int vs_actors_targetPoint(int arg0, int arg1, SVECTOR* arg2, int arg3);
 

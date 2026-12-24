@@ -3,6 +3,7 @@
 #include <string>
 
 #include "ui/menu_light.h"
+#include "ui/model_host.h"
 
 namespace ui {
 
@@ -54,7 +55,22 @@ struct ScoreTheme {
         {56, 820}, {852, 1224}, {56, 520}, {552, 1224}, {56, 560}, {592, 1224}};
     ScoreLayout narrow = {{32, 112}, {120, 168}, {184, 640}, {56, 500}, {524, 904}, {56, 500}, {524, 904},
         {56, 600}, {624, 904}, {56, 420}, {444, 904}, {56, 440}, {464, 904}};
-    const ScoreLayout& layout(float W) const { return W < 1100 ? narrow : wide; }
+    // (narrower than 960 at large interface sizes: the narrow layout's columns squeezed to W)
+    ScoreLayout layout(float W) const
+    {
+        if (W >= 1100)
+            return wide;
+        ScoreLayout L = narrow;
+        if (W < 960) {
+            float k = (W - 112) / (960 - 112);
+            float* xs[] = {L.home_card, L.home_list, L.titles_list, L.titles_detail, L.records_table,
+                L.records_detail, L.trials_list, L.trials_panel, L.bestiary_list, L.bestiary_detail};
+            for (float* r : xs)
+                for (int i = 0; i < 2; ++i)
+                    r[i] = 56 + (r[i] - 56) * k;
+        }
+        return L;
+    }
 };
 // The Score group's keys, for the RPC (ui_menu score_tune): a number ("row_h") or a rect's end
 // ("wide.titles_list", index 0 or 1). False: no such key (or index).
@@ -65,12 +81,32 @@ bool score_key_set(ScoreTheme& s, const char* key, int index, float value);
 bool score_tune(const char* key, int index, float value);
 // The group as shown, for the RPC: appends ,"tunables":{...},"tune_overrides":["key[index]", ...].
 void score_json(std::string& j);
+// The live models' framing (theme.json "model": "ashley", "bestiary"; model_host.h has the keys).
+struct ModelFraming {
+    pc_ui_model_framing kind[PC_UI_MODEL_KINDS];
+    ModelFraming()
+    {
+        for (int i = 0; i < PC_UI_MODEL_KINDS; ++i)
+            pc_ui_model_framing_defaults(i, &kind[i]);
+    }
+};
 inline pc_menu_light menu_light_defaults()
 {
     pc_menu_light l;
     pc_ui_menu_model_light_defaults(&l);
     return l;
 }
+
+// The Map frame's native map (theme.json "map"; ui_map_render.cpp): sizes in layout units, alphas 0..1.
+struct MapLook {
+    float grid_step = 48, grid_alpha = 0.45f;                    // the survey grid on the ground
+    float glow_width = 7, glow_alpha = 0.32f, outline_width = 1.8f; // a room's outline: glow, core line
+    float line_width = 1.2f, line_alpha = 0.3f;                  // a room's thin lines
+    float cross_size = 5.5f, cross_width = 2, lock_dot = 2.2f;   // a door's cross (half its arm), a lock's dot
+    float ring_size = 7, ring_grow = 5, ring_width = 1.6f;       // the pulsing ring of the door Ashley came by
+    float tag_size = 9, label_size = 14;                         // the tags' words, the names' plates
+    float plate_alpha = 0.92f, label_plate_alpha = 0.9f;         // the tags' and the names' plates
+};
 
 struct Theme {
     // colours as ImU32 (0xAABBGGRR)
@@ -84,8 +120,13 @@ struct Theme {
     // sizes in layout units (1280 x 720 or 960 x 720)
     float tab_size = 15, label_size = 11, name_size = 19, body_size = 14.5f, hint_size = 12;
     float margin_x = 56, top = 34, tab_height = 44, row_height = 46, rail_width = 448;
+    // the smallest layout the screens are laid out for (settings ui_scale grows the menus as far as the picture
+    // still holds it: ui_draw.cpp pc_ui_layout_scale)
+    float layout_min_w = 720, layout_min_h = 405;
+    // how far a page taller than the designed 720 may grow (the Ashley tab with its card under a row)
+    float page_max_h = 2160;
     // seconds
-    float tab_slide = 0.24f, focus_grow = 0.16f;
+    float tab_slide = 0.24f, focus_grow = 0.16f, confirm_fade = 0.16f, map_chrome_fade = 0.12f, data_load_fade = 1.0f, manual_edge_fade = 0.18f;
     // font files (relative to the repository root)
     std::string font_name = "pc/third_party/fonts/Alegreya/Alegreya[wght].ttf";
     std::string font_label = "pc/third_party/fonts/AsapCondensed/AsapCondensed-Bold.ttf";
@@ -93,6 +134,10 @@ struct Theme {
     ScoreTheme score;
     // the menu model's studio light ("menu_model_light"; menu_light.h)
     pc_menu_light menu_light = menu_light_defaults();
+    // the live models' framing ("model"; model_host.h)
+    ModelFraming model;
+    // the native map's look ("map")
+    MapLook map;
 };
 
 // Parse theme JSON over `t` (missing keys keep their values). False on a syntax or value error.

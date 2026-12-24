@@ -20,9 +20,10 @@ pub fn vs_actors_updatePalettePulse(actor_in: ?*v.D_800F4538_t, object: [*c]u8, 
         }
     }
 
-    // state = base + 0x64: state[1] is the fade value, state[2] bit 1 the fade direction.
-    const s1 = psx.byteAt(u8, base, 0x65);
-    const s2 = psx.byteAt(u8, base, 0x66);
+    // The pulse state is the model instance's palettePulse: level is the fade value, flags bit 1 the fade direction.
+    const model: *v.vs_actors_ModelInstance = @ptrCast(@alignCast(base));
+    const s1 = &model.palettePulse.pulse.level;
+    const s2 = &model.palettePulse.pulse.flags;
     var value: c_int = @as(c_int, s1.*);
 
     if (v.g.vs_gametime_tickspeed().* == 4) {
@@ -51,15 +52,15 @@ pub fn vs_actors_updatePalettePulse(actor_in: ?*v.D_800F4538_t, object: [*c]u8, 
     }
     s1.* = psx.conv(u8, value);
 
-    // The actor's colour tables are in unk1424 (the second 0x280 bytes in); the object's are its records 6 and 7 (0x12C and 0x14C on the
-    // PS1; after its 8-byte model pointer here: those offsets were four bytes short, the pulse read and wrote across two records).
-    const object_tables: usize = @offsetOf(v.D_800F45E0_t, "unk6C") + 6 * @sizeOf(v.D_800F4538_t2);
-    const src: [*]u8 = if (actor_in) |a| @ptrCast(&a.unk1424) else @as([*]u8, @ptrCast(base)) + object_tables;
-    const dst: [*]u8 = if (actor_in) |a| @as([*]u8, @ptrCast(&a.unk1424)) + 0x280 else @as([*]u8, @ptrCast(base)) + object_tables + @sizeOf(v.D_800F4538_t2);
+    // The actor's colour tables are in basePalette (the second 0x280 bytes in); the object's are its palette's
+    // reference and current colours.
+    const obj: *v.D_800F45E0_t = @ptrCast(@alignCast(base));
+    const src: [*]align(1) u16 = if (actor_in) |a| @ptrCast(&a.basePalette) else @ptrCast(&obj.modelData.palette.reference);
+    const dst: [*]align(1) u16 = if (actor_in) |a| @ptrCast(@as([*]u8, @ptrCast(&a.basePalette)) + 0x280) else @ptrCast(&obj.modelData.palette.current);
 
     var i: c_int = 0;
     while (i < count) : (i +%= 1) {
-        var color: c_int = @as(c_int, psx.fieldAt(u16, src, 2 * @as(isize, i)).*);
+        var color: c_int = @as(c_int, src[@intCast(i)]);
         if (color != 0) {
             var r: c_int = color & 31;
             var g: c_int = (color >> 5) & 31;
@@ -89,16 +90,15 @@ pub fn vs_actors_updatePalettePulse(actor_in: ?*v.D_800F4538_t, object: [*c]u8, 
             if (b > 31) {
                 b = 31;
             }
-            psx.fieldAt(u16, dst, 2 * @as(isize, i)).* =
-                psx.conv(u16, color | (b << 10) | (g << 5) | r);
+            dst[@intCast(i)] = psx.conv(u16, color | (b << 10) | (g << 5) | r);
         }
     }
 
     // The CLUT source is the colour table just written (object or actor).
     const img: [*c]const u16 = @ptrCast(@alignCast(dst));
     if (actor == null) {
-        c.vs_main_loadClut(img, 31, psx.conv(c_uint, @as(c_int, psx.byteAt(u8, object, 15).*) *% 16), psx.conv(c_uint, count));
+        c.vs_main_loadClut(img, 31, psx.conv(c_uint, @as(c_int, model.slot) *% 16), psx.conv(c_uint, count));
     } else {
-        c.vs_main_loadClut(img, psx.conv(c_uint, @as(c_int, psx.byteAt(u8, actor, 15).*) +% 22), 0, psx.conv(c_uint, count));
+        c.vs_main_loadClut(img, psx.conv(c_uint, @as(c_int, model.slot) +% 22), 0, psx.conv(c_uint, count));
     }
 }

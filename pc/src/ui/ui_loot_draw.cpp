@@ -34,7 +34,7 @@ const char* const CAT_ONE[PC_UI_ITEM_CATEGORIES] = {"Weapon", "Blade", "Grip", "
 const char* const NEXT = " \xe2\x80\xba "; // " › "
 const char* const TIMES = "\xc3\x97";      // "×"
 
-const float BOTTOM = 720 - 64;
+#define BOTTOM (layout_h() - 64.0f)
 const float ROW_H = 48;
 const float RING_R = 16;
 const float MENU_ROW = 30;
@@ -529,6 +529,7 @@ void draw_loot(const Frame& f, const ui::Theme& t, float top, float dt, bool fre
     case PC_UI_LOOT_CONFIRM: {
         const char* head = v.ask == PC_UI_LOOT_ASK_DISASSEMBLE ? "Disassemble"
             : v.ask == PC_UI_LOOT_ASK_CONSOLIDATE              ? "Consolidate"
+            : v.ask == PC_UI_LOOT_ASK_OVERFLOW                 ? "Take all"
                                                                : "Leave";
         confirm_pop(f, t, x0, x1, y, row_y, head, v.text, v.menu == 0, m);
         break;
@@ -547,7 +548,7 @@ void draw_loot(const Frame& f, const ui::Theme& t, float top, float dt, bool fre
         const char* labels[PC_UI_LOOT_BAG_ACTION_MAX];
         bool en[PC_UI_LOOT_BAG_ACTION_MAX];
         for (int i = 0; i < v.bag_actions; ++i) {
-            labels[i] = NAMES[v.bag_action_kind[i]];
+            labels[i] = v.bag_action_label[i] ? v.bag_action_label[i] : NAMES[v.bag_action_kind[i]];
             en[i] = v.bag_action_enabled[i] != 0;
         }
         const char* why = v.menu >= 0 && v.menu < v.bag_actions && !en[v.menu] ? v.bag_action_reason[v.menu] : nullptr;

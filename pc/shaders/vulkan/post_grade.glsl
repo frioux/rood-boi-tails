@@ -46,6 +46,7 @@
 #define PG_SHARPEN_GAIN PG(30).x /* post sharpen_gain */
 #define PG_VIGNETTE_GAIN PG(30).y /* post vignette_gain */
 #define PG_SHOULDER PG(30).zw /* post shoulder_start, shoulder_width */
+#define PG_DITHER PG(31).z /* post dither: 8-bit levels of triangular noise */
 #define PG_VIGNETTE_ROUND PG(31).x /* post vignette_roundness: 1 a circle, 0 the frame's shape */
 #define PG_DISTORTION PG(31).y /* post lens_distortion: > 0 barrel, < 0 pincushion */
 
@@ -178,6 +179,15 @@ float pg_noise(vec2 p, float channel)
 
 // The grade of one (3D) pixel: its lit colour `centre`; uv: 0..1 over the view (v down); st: where the
 // includer samples it, st_per_uv its direction ((1, 1) Vulkan, (1, -1) OpenGL).
+vec3 pg_screen_fade(vec3 outc, vec2 uv, float level)
+{
+    // The game's screen fade (a full-screen quad that subtracts or, negative, adds: gpu_hw.c BLEND_FADE, BLEND_FADE_ADD), as the PS1 blends it on display values.
+    // Where it covers: the whole view, or (widescreen without the cover fix) the 4:3 middle.
+    if (level != 0.0 && all(greaterThanEqual(uv, PG(29).xy)) && all(lessThanEqual(uv, PG(29).zw)))
+        outc -= level;
+    return clamp(outc, 0.0, 1.0);
+}
+
 vec3 pg_pixel(vec4 centre, vec2 uv, vec2 st, vec2 st_per_uv)
 {
     // Lens distortion: the pixel samples the lit image along its radius (r 1 at the corners, aspect-true),
@@ -245,10 +255,11 @@ vec3 pg_pixel(vec4 centre, vec2 uv, vec2 st, vec2 st_per_uv)
         float response = PG(2).x * s + PG(2).z * h + PG(2).y * max(1.0 - s - h, 0.0);
         outc += n * PG_GRAIN * response * 0.12;
     }
-    // The game's screen fade (a full-screen subtractive quad, gpu_hw.c BLEND_FADE), as the PS1 subtracts it.
-    // Where it covers: the whole view, or (widescreen without the cover fix) the 4:3 middle.
-    if (PG(28).x > 0.0 && all(greaterThanEqual(uv, PG(29).xy)) && all(lessThanEqual(uv, PG(29).zw)))
-        outc = max(outc - PG(28).x, vec3(0.0));
-    return clamp(outc, 0.0, 1.0);
+    // Dither: triangular noise of PG_DITHER levels of 8 bits, fixed to the view's pixels (a still picture stays still), before the 8-bit write.
+    if (PG_DITHER > 0.0) {
+        vec2 px = floor(uv * PG_VIEW);
+        outc += (pg_hash(vec3(px, 17.0)) + pg_hash(vec3(px, 41.0)) - 1.0) * PG_DITHER / 255.0;
+    }
+    return pg_screen_fade(outc, uv, PG(28).z); // (3D pixels: their own level, PG(28).z)
 }
 #endif

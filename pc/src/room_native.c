@@ -17,10 +17,17 @@
  * rewritten between calls (position, brightness), so their meshes are keyed
  * by a hash of the whole block and kept for a few frames. */
 #define _POSIX_C_SOURCE 200809L
+#include "view.h"
 #include "psx_types.h"
 #include "render.h"
+#include "photo_actor_pose.h"
+#include "photo_room.h"
 #include "room_editor.h"
 #include "room_effects.h"
+#include "scene_capture.h"
+#include "blend_style.h"
+#include "gameplay_walls.h" /* pc_gameplay_walls_outside: a wall's dark outside */
+#include "see_player.h" /* seeing Ashley through walls: the cut and its region list */
 #include <math.h>
 #include "view_state.h"
 #include <stdint.h>
@@ -30,7 +37,6 @@
 
 #include "gte_value_core.h" /* vs_gte_screen_current: the projection the game set */
 extern float pc_gte_view_ofx(void);
-extern int pc_gte_widescreen;
 extern int pc_hw_active;
 extern const void* pc_scene_room_data(void) __attribute__((weak));
 /* scene_capture.c (scene_capture.h): the loaded room block, group geometry. */
@@ -52,6 +58,10 @@ typedef struct {
 typedef struct {
     unsigned word, keep; /* a geometry word and the bits of it compared */
 } word_mask;
+/* The save point's light left out of the room's vertex colours (pc_room_savelight): the floor polygons around it take the room's own floor
+ * colour in place of the pool of light the data bakes into them; the mesh is written again under the new setting. */
+static unsigned savelight_serial; /* 0: the colours as the data has them; else the setting in force (changes with each set) */
+static void savelight_apply(const void* data, render_polygon* polygons, int count);
 typedef struct {
     unsigned offset, shift;
     render_mesh mesh;
@@ -60,6 +70,7 @@ typedef struct {
     unsigned words; /* the geometry block's (counts and polygons) */
     unsigned* snapshot; /* its words when the mesh was written */
     uint32_t checked; /* frame serial of the last comparison (mesh_follow) */
+    unsigned savelight; /* the save light setting (pc_room_savelight) the mesh was written under */
     /* Animated materials (room_effects.c): the effects' generation the mesh
      * was tagged with, and the UV bytes they rewrite (not compared; sorted
      * by word). */
@@ -190,6 +201,7 @@ static uint8_t* tag_mesh(const void* data, unsigned offset, const unsigned* geom
  * NULL; `tags` (may be NULL): each polygon's animated material, whose
  * polygons keep the effect's base UVs. Returns the polygon count (0: none or
  * out of memory). */
+extern float pc_stage_crease; /* studio_stage.c */
 static int decode_polygons(const unsigned* geometry, unsigned shift, render_polygon** out_polygons, int16_t* map,
     const uint8_t* tags)
 {
@@ -198,7 +210,7 @@ static int decode_polygons(const unsigned* geometry, unsigned shift, render_poly
     *out_polygons = polygons;
     if (!polygons)
         return 0;
-    int count = 0;
+    int count = 0, any_smooth = 0;
     const unsigned* poly = geometry + 2;
     for (unsigned i = 0; i < total; ++i) {
         int quad = i >= tris;
@@ -243,8 +255,13 @@ static int decode_polygons(const unsigned* geometry, unsigned shift, render_poly
          * semi-transparent (drawn at translucent markers). */
         out->code = (uint8_t)(code & 0xfe);
         out->flags = (uint8_t)((quad ? RENDER_POLY_QUAD : 0) | (code & 1 ? RENDER_POLY_DOUBLE_SIDED : 0));
+        /* The studio's stage (untextured: no page, palette or texel coordinates) is smooth: its vertices share the normal of the surface the polygons approximate. */
+        if (pc_stage_crease > 0 && !(code & 4) && !poly[6] && !poly[7])
+            out->flags |= RENDER_POLY_SMOOTH, any_smooth = 1;
         poly += quad ? 10 : 8;
     }
+    if (any_smooth)
+        render_polygons_smooth(polygons, count, pc_stage_crease);
     return count;
 }
 /* One mesh per distinct geometry block (groups may share one): all of its
@@ -267,6 +284,8 @@ static group_mesh* mesh_for(room_block* b, unsigned offset, unsigned shift)
         map = malloc(total * sizeof *map);
         uint8_t* tags = b->room ? tag_mesh(b->data, offset, geometry, &mask, &masks) : NULL;
         int count = map ? decode_polygons(geometry, shift, &polygons, map, tags) : 0;
+        if (count && b->room && savelight_serial)
+            savelight_apply(b->data, polygons, count);
         if (count)
             mesh = render_mesh_create(polygons, count);
         if (mesh && b->room)
@@ -308,6 +327,7 @@ static group_mesh* mesh_for(room_block* b, unsigned offset, unsigned shift)
     g->mask_count = masks;
     g->generation = pc_uv_effects_generation();
     g->checked = render_frame_serial();
+    g->savelight = b->room ? savelight_serial : 0;
     return g;
 }
 /* Room texture animations rewrite polygons in the room data while it is
@@ -342,10 +362,12 @@ static void mesh_follow(room_block* b, group_mesh* g)
         if (w < g->words)
             g->snapshot[w] = (g->snapshot[w] & keep) | (geometry[w] & ~keep);
     }
-    if (!memcmp(g->snapshot, geometry, (size_t)g->words * sizeof *geometry) && generation == g->generation) {
+    unsigned light = b->room ? savelight_serial : 0;
+    if (!memcmp(g->snapshot, geometry, (size_t)g->words * sizeof *geometry) && generation == g->generation && light == g->savelight) {
         free(tags);
         return;
     }
+    g->savelight = light;
     memcpy(g->snapshot, geometry, (size_t)g->words * sizeof *geometry); /* (a failed update is not retried) */
     if (!tags && b->room) {
         word_mask* unused;
@@ -356,6 +378,8 @@ static void mesh_follow(room_block* b, group_mesh* g)
     g->generation = generation;
     render_polygon* polygons = NULL;
     int count = decode_polygons(geometry, g->shift, &polygons, NULL, tags);
+    if (count && light)
+        savelight_apply(b->data, polygons, count);
     if (count)
         render_mesh_update(g->mesh, polygons, count);
     free(polygons);
@@ -436,15 +460,29 @@ static room_block* list_block;
 static const unsigned* list_first; /* the first packet of the call (tint range) */
 static double camera_inverse[3][3], camera_translation[3];
 static int near_bucket, far_bucket;
-static uint32_t last_list;
+static uint32_t last_list, room_candidate_list;
+static uint32_t see_list_last; /* the last call's see-through list (its tint follows the room's) */
 static int instance_index; /* of the group being walked (-1: none) */
 static const group_mesh* instance_mesh;
 static int translucent_failed;
 static float next_cut, next_cut_previous; /* pc_room_native_group_cut */
-static int next_cut_ghost;
+/* See-through cut walls (pc_room_native_see_through): this call's list (0: none yet), made with the room list's
+ * camera and rules. */
+static uint32_t see_list;
+/* Seeing Ashley through walls (render_rules.hole 2): this call's region list (0: none yet), the
+ * room list's instances again; the last call's (its tint follows the room's). */
+static uint32_t hole_list, hole_list_last;
+static render_camera list_camera;
+static render_rules list_rules;
 
 extern int pc_live_camera_active(void) __attribute__((weak));
+extern int pc_camera_float(const void* view_matrix, double rotation[3][3], double translation[3]); /* actor_native.c */
 extern int pc_photo_hide_savepoints __attribute__((weak)); /* photo_ui.cpp */
+static const signed char* save_point_groups(const void* data);
+static const signed char* list_save_points;
+static void room_candidates(const unsigned char* data, unsigned count);
+static unsigned photo_room_traits(const void* data, unsigned index);
+
 /* vs_render_drawRoomGeometry begins: returns 2 when the native list takes this block's opaque
  * polygons (the semi-transparent ones stay packets with a marker), 0 to draw them
  * all as packets (the hardware path is off). */
@@ -453,7 +491,9 @@ int pc_room_native_begin(const void* data, unsigned mode, const unsigned* first)
     list = 0;
     instance_index = -1;
     instance_mesh = NULL;
-    next_cut = next_cut_previous = 0, next_cut_ghost = 0;
+    next_cut = next_cut_previous = 0;
+    see_list = 0;
+    hole_list = 0;
     /* The room's texture effects this frame (animated materials, and the
      * ray-traced scene's UVs). */
     pc_uv_effects_frame(data);
@@ -472,16 +512,22 @@ int pc_room_native_begin(const void* data, unsigned mode, const unsigned* first)
      * and the GTE projection. */
     const gte_matrix* view = (const gte_matrix*)PC_VIEW_MATRIX;
     render_camera camera;
-    double r[3][3];
+    double r[3][3], exact[3][3], exact_t[3];
     for (int a = 0; a < 3; a++) {
         for (int b = 0; b < 3; b++)
             camera.rotation[a][b] = (float)(r[a][b] = view->m[a][b] / 4096.0);
         camera.translation[a] = (float)(camera_translation[a] = view->t[a]);
     }
+    if (pc_camera_float(view, exact, exact_t)) /* the camera as built without the game's truncations (actor_native.c) */
+        for (int a = 0; a < 3; a++) {
+            for (int b = 0; b < 3; b++)
+                camera.rotation[a][b] = (float)exact[a][b];
+            camera.translation[a] = (float)exact_t[a];
+        }
     camera.h = (float)((unsigned)vs_gte_screen_current().h & 0xffff);
     camera.ofx = pc_gte_view_ofx(); /* widescreen: as narrowed (PsyX_GTE.cpp) */
     camera.ofy = vs_gte_screen_current().ofy / 65536.0f;
-    camera.widescreen = pc_gte_widescreen;
+    camera.view_n = pc_view_n();
     double c[3][3] = {
         { r[1][1] * r[2][2] - r[1][2] * r[2][1], r[0][2] * r[2][1] - r[0][1] * r[2][2], r[0][1] * r[1][2] - r[0][2] * r[1][1] },
         { r[1][2] * r[2][0] - r[1][0] * r[2][2], r[0][0] * r[2][2] - r[0][2] * r[2][0], r[0][2] * r[1][0] - r[0][0] * r[1][2] },
@@ -515,15 +561,21 @@ int pc_room_native_begin(const void* data, unsigned mode, const unsigned* first)
      * is the table's); the renderer clips at its own near plane instead, so
      * flying close to or far from the room keeps it. The game's own tests
      * for the semi-transparent polygons it keeps still apply. */
-    if (pc_live_camera_active && pc_live_camera_active()) {
-        rules.near_bucket = 0;
-        rules.far_bucket = 1 << 20;
+    if (pc_live_camera_active && pc_live_camera_active())
+        render_rules_free_camera(&rules);
+    /* Seeing Ashley through walls: the current room's surfaces between the eye and him are cut (see_player.c). */
+    if (room) {
+        float hole = pc_see_player_frame(pc_live_camera_active && pc_live_camera_active());
+        if (hole > 0)
+            rules.hole = 1, rules.hole_strength = hole;
     }
     list = render_list_begin(&camera, &rules);
     if (!list)
         return 0;
+    list_camera = camera, list_rules = rules;
     if (room) {
         int effects = 0;
+        pc_room_texture_motion(list);
         const render_uv_effect* table = pc_uv_effects_table(&effects);
         if (effects)
             render_list_uv_effects(list, table, effects);
@@ -534,27 +586,31 @@ int pc_room_native_begin(const void* data, unsigned mode, const unsigned* first)
     list_first = first;
     instance_index = -1;
     translucent_failed = 0;
+    list_save_points = room ? save_point_groups(data) : NULL;
+    if (room)
+        room_candidates(data, count);
     return list_mode;
 }
-/* The next group's dithered share left out (gameplay_walls.c's fades and
- * ghosts; room_geometry.c sets it before each pc_room_native_group). */
-void pc_room_native_group_cut(float cut, float cut_previous, int ghost)
+/* The next group's dithered share left out (gameplay_walls.c's fades;
+ * draw_room_groups.zig sets it before each pc_room_native_group). */
+void pc_room_native_group_cut(float cut, float cut_previous)
 {
-    next_cut = cut, next_cut_previous = cut_previous, next_cut_ghost = ghost;
+    next_cut = cut, next_cut_previous = cut_previous;
 }
-/* A visible group (room_geometry.c decided): its camera-composed matrix
- * (group + 0x20) and the packet flags `gp` (bias in the top half,
- * subdivision level in bits 13-14). */
-void pc_room_native_group(const void* group_record, unsigned gp)
+/* The next group is one the game's mask cuts, drawn all the same (a wall piece out of the way, the cutaway
+ * angle): its dark outside is left out and its back faces drawn (RENDER_SEE_SOLID; draw_room_groups.zig, before
+ * pc_room_native_group). */
+static int next_masked;
+void pc_room_native_group_masked(void)
 {
-    instance_mesh = NULL;
-    if (!list)
-        return;
-    const unsigned char* group = group_record;
+    next_masked = 1;
+}
+static group_mesh* room_instance(const unsigned char* group, unsigned gp, render_instance* out)
+{
     unsigned flags = *(const unsigned*)group;
     group_mesh* m = mesh_for(list_block, *(const unsigned*)(group + 0x1c), flags & 0x800 ? 0 : 3);
     if (!m || !m->mesh)
-        return;
+        return NULL;
     mesh_follow(list_block, m);
     const gte_matrix* mv = (const gte_matrix*)(group + 0x20);
     render_instance instance;
@@ -573,13 +629,122 @@ void pc_room_native_group(const void* group_record, unsigned gp)
             sum += camera_inverse[a][k] * ((double)mv->t[k] - camera_translation[k]);
         instance.translation[a] = (float)sum;
     }
+    /* The group's own position and angles (vs_render_buildRoomGeometryViewMatrix: the translation is the camera
+     * times the group's position, truncated to whole view units, so deriving the world position from it moves each
+     * group by up to a unit of view space, differently as the camera moves: seams between groups and groups that
+     * shimmer against each other). The position the game started from is exact. */
+    if (!pc_vertex_snap && !(flags & 0x400)) {
+        const short* position = (const short*)(group + 4);
+        const int words[3] = { position[0], position[2], position[4] };
+        const short* angles = (const short*)(group + 0x10);
+        if (!(angles[0] | angles[2] | angles[4])) {
+            for (int a = 0; a < 3; a++) {
+                for (int b = 0; b < 3; b++)
+                    instance.rotation[a][b] = a == b;
+                instance.translation[a] = (float)words[a];
+            }
+        }
+    }
     instance.bias = (int)gp >> 16;
     instance.subdivision_level = (int)((gp >> 13) & 3);
-    instance.cut = next_cut, instance.cut_previous = next_cut_previous, instance.cut_ghost = next_cut_ghost;
-    next_cut = next_cut_previous = 0, next_cut_ghost = 0;
+    *out = instance;
+    return m;
+}
+
+static void room_candidates(const unsigned char* data, unsigned count)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        const unsigned char* group = data + 4 + i * 0x40;
+        unsigned flags = *(const unsigned*)group;
+        if (flags & 0x100)
+            continue; /* no view matrix and never submitted, even for the whole room */
+        unsigned gp = (flags & 0xffff6000) | (flags & 0x800 ? 0 : 3);
+        render_instance instance;
+        if (room_instance(group, gp, &instance)) {
+            const short* position = (const short*)(group + 4);
+            const short* angles = (const short*)(group + 0x10);
+            const gte_matrix* view = (const gte_matrix*)(group + 0x20);
+            const photo_room_pose pose = {
+                .position = {position[0], position[2], position[4]},
+                .angles = {angles[0], angles[2], angles[4]},
+                .fixed_axes = {view->m[0][2], view->m[1][2], view->m[2][0], view->m[2][1]},
+            };
+            render_list_room_candidate(list, i, flags, photo_room_traits(data, i), &instance, &pose);
+        }
+    }
+}
+
+/* Seeing Ashley through walls: a group of the room list into this call's region list (render_rules.hole 2), which
+ * draws what the room list cut back over what it hid (blended, or the dither's share), and keeps it solid where
+ * nothing is behind it. */
+static void hole_region_add(const render_instance* instance)
+{
+    if (!hole_list) {
+        render_rules rules = list_rules;
+        rules.layered = 1, rules.hole = 2;
+        hole_list = render_list_begin(&list_camera, &rules);
+        if (!hole_list)
+            return;
+        pc_room_texture_motion(hole_list);
+        int effects = 0;
+        const render_uv_effect* table = pc_uv_effects_table(&effects);
+        if (effects)
+            render_list_uv_effects(hole_list, table, effects);
+    }
+    render_list_add(hole_list, instance);
+}
+
+/* The group the live game's hide, facing and smart-wall tests selected. */
+void pc_room_native_group(const void* group_record, unsigned gp)
+{
+    instance_mesh = NULL;
+    if (!list)
+        return;
+    render_instance instance;
+    group_mesh* m = room_instance(group_record, gp, &instance);
+    if (!m)
+        return;
+    if (list_save_points) {
+        unsigned index = (unsigned)((const unsigned char*)group_record - (const unsigned char*)list_block->data - 4) / 0x40;
+        if (list_save_points[index])
+            instance.blend_effect = PC_BLEND_EFFECT_SAVE_POINT;
+    }
+    instance.cut = next_cut, instance.cut_previous = next_cut_previous;
+    instance.see_faces = next_masked ? RENDER_SEE_SOLID | pc_gameplay_walls_outside() << 8 | pc_gameplay_walls_back() << 16 : 0;
+    next_cut = next_cut_previous = 0;
+    next_masked = 0;
     render_list_add(list, &instance);
     ++instance_index;
     instance_mesh = m;
+    if (list_rules.hole == 1)
+        hole_region_add(&instance);
+}
+/* A cut wall of the current room drawn see-through (gameplay_walls_see_through, draw_room_groups.zig): into this
+ * call's see-through list (render_rules.see_through: layered over everything else of the frame, its marker the
+ * room's last), `faces` RENDER_SEE_BOTH or RENDER_SEE_BACK, the region applying `strength` (1 fully) now and in
+ * the game frame before. Its semi-transparent polygons are not drawn. */
+void pc_room_native_see_through(const void* group_record, unsigned gp, int faces, float strength, float strength_previous)
+{
+    if (!list || !list_block || !list_block->room)
+        return;
+    if (!see_list) {
+        render_rules rules = list_rules;
+        rules.layered = 1, rules.see_through = 1;
+        see_list = render_list_begin(&list_camera, &rules);
+        if (!see_list)
+            return;
+        pc_room_texture_motion(see_list);
+        int effects = 0;
+        const render_uv_effect* table = pc_uv_effects_table(&effects);
+        if (effects)
+            render_list_uv_effects(see_list, table, effects);
+    }
+    render_instance instance;
+    if (!room_instance(group_record, gp, &instance))
+        return;
+    instance.see_faces = faces | pc_gameplay_walls_outside() << 8 | pc_gameplay_walls_back() << 16;
+    instance.cut = strength, instance.cut_previous = strength_previous;
+    render_list_add(see_list, &instance);
 }
 /* room_geometry.c kept semi-transparent polygon `index` of the current
  * group: its packet was just linked at `ot_entry` (the bucket `bucket`, or
@@ -634,17 +799,40 @@ unsigned* pc_room_native_end(unsigned* packet, unsigned* ot)
         render_list_translucent_clear(list);
     }
     packet = render_list_link(list, ot + bucket, packet);
+    /* The see-through walls after everything else in the table (the characters, effects and the room's
+     * semi-transparent polygons): its marker in the nearest bucket, linked first so drawn last there. */
+    if (see_list)
+        packet = render_list_link(see_list, ot, packet);
+    see_list_last = see_list;
+    see_list = 0;
+    /* Seeing Ashley through walls: the region list in the same bucket, drawn before the see-through walls. */
+    if (hole_list)
+        packet = render_list_link(hole_list, ot, packet);
+    hole_list_last = hole_list;
+    hole_list = 0;
     last_list = list_block && list_block->room ? list : 0;
+    if (last_list)
+        room_candidate_list = last_list;
     list = 0;
     instance_mesh = NULL;
     return packet;
 }
+void pc_room_native_shadow_candidate(render_mesh mesh, const render_transform* transform, int actor,
+    const photo_bone_pose pose[2])
+{
+    render_list_shadow_candidate(room_candidate_list, mesh, transform, actor, pose);
+}
+
 /* vs_render_tintRoomGeometryPrimitives tints the room packets of [start, ...): the same tint for
  * the native list built with them. */
 void pc_room_native_tint(const unsigned* start, int dr, int dg, int db, int fade)
 {
     if (last_list && start == list_first) {
         render_list_tint(last_list, dr, dg, db, fade);
+        if (see_list_last)
+            render_list_tint(see_list_last, dr, dg, db, fade);
+        if (hole_list_last)
+            render_list_tint(hole_list_last, dr, dg, db, fade);
         static int logged[4];
         if (memcmp(logged, (int[4]) { dr, dg, db, fade }, sizeof logged)) {
             memcpy(logged, (int[4]) { dr, dg, db, fade }, sizeof logged);
@@ -806,6 +994,7 @@ static void group_bounds(const void* data, unsigned index, int box[6], int* semi
         poly += quad ? 10 : 8;
     }
 }
+static int save_lo[3], save_hi[3], save_found; /* the save point's groups' bounds (work_out_save_points) */
 static void work_out_save_points(const void* data)
 {
     static int box[EDITOR_MAX_GROUPS][6];
@@ -832,12 +1021,29 @@ static void work_out_save_points(const void* data)
             }
         }
     }
+    save_found = 0;
+    for (unsigned i = 0; i < editor_count; i++) {
+        if (!editor_save[i] || box[i][0] > box[i][3])
+            continue;
+        for (int k = 0; k < 3; k++) {
+            save_lo[k] = save_found ? (save_lo[k] < box[i][k] ? save_lo[k] : box[i][k]) : box[i][k];
+            save_hi[k] = save_found ? (save_hi[k] > box[i][k + 3] ? save_hi[k] : box[i][k + 3]) : box[i][k + 3];
+        }
+        save_found = 1;
+    }
 }
 static int group_is_save_point(const void* data, unsigned index)
 {
     if (editor_save[index] < 0)
         work_out_save_points(data);
     return editor_save[index];
+}
+static const signed char* save_point_groups(const void* data)
+{
+    if (!editor_block(data))
+        return NULL;
+    group_is_save_point(data, 0); /* fills the classification for the loaded room */
+    return editor_save;
 }
 /* vs_render_drawRoomGeometry, while the photo mode hides save points (photo.h): 1 when group `index` of block `data` is
  * the save point's circle or column. */
@@ -847,26 +1053,23 @@ int pc_room_savepoint_hidden(const void* data, unsigned index)
         return 0;
     return group_is_save_point(data, index);
 }
+static unsigned photo_room_traits(const void* data, unsigned index)
+{
+    if (!list_save_points || index >= editor_count)
+        return 0;
+    return (group_is_black(data, index) ? PHOTO_ROOM_BLACK : 0)
+        | (editor_hidden[index] ? PHOTO_ROOM_OUTLINER_HIDDEN : 0)
+        | (list_save_points[index] ? PHOTO_ROOM_SAVE_POINT : 0);
+}
+
 /* The facing mask vs_render_drawRoomGeometry tests while the free camera flies: the bits
  * scene_submit.inc sets for a game camera with the free camera's yaw (from
  * the view matrix vs_render_buildCameraViewMatrix built from it), or 0x10000 (as first-person
  * view: every group) with pc_editor_game_cutaway off. */
 unsigned pc_room_editor_facing(void)
 {
-    if (!pc_editor_game_cutaway || pc_room_photo_whole())
-        return 0x10000;
     const gte_matrix* view = (const gte_matrix*)PC_VIEW_MATRIX;
-    /* Row 2 is the view direction in world space; the game's yaw is that of
-     * the direction from the target to the camera, ratan2(x, z). */
-    double x = -view->m[2][0], z = -view->m[2][2];
-    if (x == 0 && z == 0)
-        return 0x10000; /* straight down or up: no yaw */
-    double turns = atan2(x, z) / (2 * 3.14159265358979323846);
-    int yaw = ((int)floor(turns * 4096 + 0.5) + 4096) & 0xfff;
-    unsigned left = 1u << (((0x9c0 - yaw) & 0xfff) >> 9);
-    unsigned right = 1u << (((0x840 - yaw) & 0xfff) >> 9);
-    unsigned front = 1u << (((0x900 - yaw) & 0xfff) >> 9);
-    return left | right | front;
+    return photo_room_facing(view->m[2], pc_editor_game_cutaway && !pc_room_photo_whole());
 }
 /* vs_render_drawRoomGeometry, free camera: 1 when group `index` of block `data` is left
  * out (a black shell, or hidden in the Outliner). */
@@ -916,4 +1119,104 @@ void pc_room_editor_set_hidden(int index, int hidden)
         memset(editor_hidden, 0, sizeof editor_hidden);
     else if ((unsigned)index < editor_count)
         editor_hidden[index] = hidden != 0;
+}
+
+/* ---- the save point's light left out (save_picture.h: its capture only) ---- */
+static float savelight_radius = 320, savelight_strength = 1;
+static const void* savelight_for; /* the room block the values below were worked out for */
+static unsigned savelight_scene;
+static int savelight_ok;
+static float savelight_centre[3], savelight_ambient[3];
+static float smooth01(float x) { x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); }
+static int floor_polygon(const float p[3][3])
+{
+    float a[3], b[3], n[3];
+    for (int k = 0; k < 3; k++)
+        a[k] = p[1][k] - p[0][k], b[k] = p[2][k] - p[0][k];
+    n[0] = a[1] * b[2] - a[2] * b[1], n[1] = a[2] * b[0] - a[0] * b[2], n[2] = a[0] * b[1] - a[1] * b[0];
+    float l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+    return l > 1e-3f && fabsf(n[1]) / l > 0.7f;
+}
+/* The room's own floor colour: the mean of the lit floor vertices beyond the pool, level with the save point. */
+static void savelight_prepare(const void* data)
+{
+    savelight_for = data, savelight_scene = (unsigned)pc_scene_serial(), savelight_ok = 0;
+    if (!editor_block(data))
+        return;
+    group_is_save_point(data, 0);
+    if (!save_found)
+        return;
+    savelight_centre[0] = 0.5f * (save_lo[0] + save_hi[0]);
+    savelight_centre[1] = (float)save_hi[1]; /* the floor under the sigil (y points down) */
+    savelight_centre[2] = 0.5f * (save_lo[2] + save_hi[2]);
+    int count = 0;
+    const scene_triangle* tris = pc_scene_triangle_data(&count);
+    double sum[3] = { 0, 0, 0 }, weight = 0;
+    for (int pass = 0; pass < 2 && weight <= 0; pass++)
+        for (int i = 0; i < count; i++) {
+            const scene_triangle* t = &tris[i];
+            float p[3][3];
+            if (t->code & 2)
+                continue;
+            for (int j = 0; j < 3; j++)
+                memcpy(p[j], t->vertex[j].position, sizeof p[j]);
+            if (!floor_polygon(p))
+                continue;
+            for (int j = 0; j < 3; j++) {
+                float dx = p[j][0] - savelight_centre[0], dz = p[j][2] - savelight_centre[2];
+                float d = sqrtf(dx * dx + dz * dz);
+                if (fabsf(p[j][1] - savelight_centre[1]) > 160 || d < (pass ? 0.5f : 1.0f) * savelight_radius)
+                    continue;
+                float lum = 0.299f * t->vertex[j].rgb[0] + 0.587f * t->vertex[j].rgb[1] + 0.114f * t->vertex[j].rgb[2];
+                if (lum < 8)
+                    continue; /* (black voids) */
+                for (int k = 0; k < 3; k++)
+                    sum[k] += t->vertex[j].rgb[k];
+                weight += 1;
+            }
+        }
+    if (weight <= 0)
+        return;
+    for (int k = 0; k < 3; k++)
+        savelight_ambient[k] = (float)(sum[k] / weight);
+    savelight_ok = 1;
+    fprintf(stderr, "[save light] centre %.0f %.0f %.0f radius %.0f, floor colour %.0f %.0f %.0f from %.0f vertices\n", savelight_centre[0], savelight_centre[1],
+        savelight_centre[2], savelight_radius, savelight_ambient[0], savelight_ambient[1], savelight_ambient[2], weight);
+}
+static void savelight_apply(const void* data, render_polygon* polygons, int count)
+{
+    if (savelight_for != data || savelight_scene != (unsigned)pc_scene_serial())
+        savelight_prepare(data);
+    if (!savelight_ok)
+        return;
+    for (int i = 0; i < count; i++) {
+        render_polygon* poly = &polygons[i];
+        int corners = (poly->flags & RENDER_POLY_QUAD) ? 4 : 3;
+        if ((poly->code & 2) || !floor_polygon(poly->position))
+            continue;
+        for (int k = 0; k < corners; k++) {
+            const float* p = poly->position[k];
+            float dx = p[0] - savelight_centre[0], dz = p[2] - savelight_centre[2];
+            if (fabsf(p[1] - savelight_centre[1]) > 160)
+                continue;
+            float d = sqrtf(dx * dx + dz * dz);
+            float w = smooth01((savelight_radius - d) / (0.4f * savelight_radius)) * savelight_strength;
+            for (int c = 0; c < 3; c++) {
+                float v = poly->rgb[k][c] + (savelight_ambient[c] - poly->rgb[k][c]) * (w > 1 ? 1 : w);
+                poly->rgb[k][c] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v + 0.5f);
+            }
+        }
+    }
+}
+/* The save point's light off (radius: world units around the sigil; strength 0..1) or back on. The room's floor meshes are written again
+ * the next time they are drawn (mesh_follow). */
+void pc_room_savelight(int off, float radius, float strength)
+{
+    unsigned want = off ? savelight_serial | 1u : 0;
+    if (off && (savelight_serial == 0 || radius != savelight_radius || strength != savelight_strength)) {
+        savelight_radius = radius < 64 ? 64 : radius, savelight_strength = strength;
+        savelight_for = NULL;
+        want = (savelight_serial + 2) | 1u;
+    }
+    savelight_serial = want;
 }

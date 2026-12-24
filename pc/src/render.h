@@ -1,5 +1,4 @@
-/* Native 3D submission (phase 2 of pc/docs/Modernization_Plan.md; design
- * notes in pc/docs/Native_Rendering.md).
+/* Native 3D submission (design notes in pc/docs/Native_Rendering.md).
  *
  * Game-side code registers immutable meshes once (PS1 polygons: positions,
  * normals, UVs, baked vertex colours, texture page/CLUT, GPU code and
@@ -39,11 +38,21 @@ enum {
      * was at depth `offset_depth` (they scale with offset_depth / depth, as
      * the game's sprites do). Drawn facing the camera at the centre's depth. */
     RENDER_POLY_SPRITE = 8,
+    /* Smooth shading: `vnormal` holds a normal for each vertex (model space), interpolated across the polygon; without the flag the polygon has the one normal. A
+     * polygon marked for render_polygons_smooth before the call has them made by it. */
+    RENDER_POLY_SMOOTH = 16,
+    /* A ribbon's quad (effect trails, the particles' ribbons, lines): vertices 0 and 1 are the segment's two samples, 2 and 3 the samples before and after
+     * it (bone points in the world). `vnormal[v]` holds sample v's jitter (x, y: pixels of the game's screen from its projection) and, for 0 and 1, the pixels
+     * each side of it (z); vnormal[2].z the PC_RIBBON_* join bits (draw_items.h). The quad's corners 0 and 2 are the first sample's projection, moved by the
+     * jitter, plus and minus its width across the ribbon's direction on the screen there (the segment's, or with a neighbour sample the join of the two
+     * segments' angles), 1 and 3 the second's, each at its sample's depth: the ribbon faces whichever camera looks and keeps its width in pixels. */
+    RENDER_POLY_RIBBON = 32,
 };
 #define RENDER_MAX_BONES 64
 typedef struct {
     float position[4][3]; /* model (bone) space; [3] unused for triangles */
     float normal[3]; /* model space; zero: computed from the positions */
+    float vnormal[4][3]; /* RENDER_POLY_SMOOTH: a normal for each vertex (model space) */
     uint8_t uv[4][2];
     uint8_t rgb[4][3]; /* baked PS1 vertex colour (128 = texel as is) */
     uint16_t tpage, clut; /* GPU texture page (blend mode bits 5-6, depth 7-8) and CLUT */
@@ -57,6 +66,7 @@ typedef struct {
      * of the list's UV effect table whose offset the vertices' UVs take
      * (uv = (uv + offset) & 255 per vertex, as the game writes them). */
     uint8_t uv_effect;
+    int8_t actor_sort_offset; /* signed bucket adjustment from the actor model record */
     /* What emitted it, for glows (glows.c): a particle system's tag
      * (effect_native.c), 0 for none (the instance's mesh stands for it). */
     uint32_t source;
@@ -65,6 +75,9 @@ typedef struct {
  * handle stays invalid even after its slot is reused. */
 typedef uint32_t render_mesh;
 render_mesh render_mesh_create(const render_polygon* polygons, int count);
+/* The vertex normals of the polygons marked RENDER_POLY_SMOOTH: the average, weighted by area, of the face normals of the marked polygons that share the vertex
+ * (its position) and lie within `crease_degrees` of this polygon's face; a crease sharper than that stays an edge. The polygons' positions stay as they are. */
+void render_polygons_smooth(render_polygon* polygons, int count, float crease_degrees);
 /* A mesh for this frame only (effects rebuilt every frame): destroyed by the
  * renderer once the frames that may replay it are gone. */
 render_mesh render_mesh_transient(const render_polygon* polygons, int count);
@@ -89,7 +102,10 @@ typedef struct {
     uint8_t quad;
 } render_posed_triangle;
 int render_mesh_posed(render_mesh mesh, render_posed_triangle* out, int max);
+/* Model-space triangles in the bind pose. Untextured faces are returned with tpage = UINT16_MAX. */
+int render_mesh_bind_triangles(render_mesh mesh, render_posed_triangle* out, int max);
 int render_mesh_variants(render_mesh mesh, const uint16_t* ids);
+int render_mesh_rest(render_mesh mesh, const float (*offset)[3], int bones); /* a skinned model's bind pose: each bone's origin (material detail's one object frame) */
 int render_mesh_polygon_texture(render_mesh mesh, int index, unsigned* tpage, unsigned* clut, unsigned char box[4]);
 
 /* ---- cameras and lists ---- */
@@ -99,7 +115,7 @@ typedef struct {
      * rows keep the GTE matrix's scales (X carries the pixel aspect). */
     float rotation[3][3], translation[3];
     float h, ofx, ofy; /* GTE H and screen offset (pixels) */
-    int widescreen; /* 16:9 Hor+: H x * 3/4 (ofx: pc_gte_view_ofx, narrowed about the screen centre) */
+    int view_n; /* viewport narrowing captured with the lens and pose */
 } render_camera;
 /* The PS1 rules room polygons follow (BATTLE/2EA3C.s): a polygon is kept when
  * its sort bucket (largest vertex depth >> 2, plus the instance's bias) lies
@@ -124,6 +140,21 @@ typedef struct {
      * vs_field_drawRoomTriggerMarker's): no depth reset; depth-tested against the room and the
      * objects before it and added to them, as object lists are. */
     int layered;
+    /* A layered list of cut walls drawn see-through (gameplay_walls_see_through, Native_Rendering.md "See-through
+     * cut walls"; room_native.c pc_room_native_see_through): linked after everything else of the room's ordering
+     * table, solid outside a soft region around the camera's line to Ashley (and enemies) and, inside it, one
+     * layer (the nearest surface) blended over or dithered into what is there (vk_render.inc vk_draw_region).
+     * Its polygons are the room's own (render_list_triangles gives none). OpenGL does not draw it. */
+    int see_through;
+    /* Seeing Ashley through walls (see_player.h, Native_Rendering.md "Seeing Ashley through walls"; Vulkan): 1 the
+     * current room's list, whose surfaces inside the tube from the eye to his chest are left out (all of the cut in
+     * the soft look, a dithered share in the dither look); 2 its region list (room_native.c: the same instances,
+     * layered, linked after everything else of the room's ordering table like the see-through walls), which draws
+     * only those surfaces, the nearest per pixel, blended back over what they hid at the cut's opacity. Its polygons
+     * are the room's own (render_list_triangles gives none). OpenGL draws neither the cut nor the region list.
+     * hole_strength: how much of the cut applies (0..1, the camera's weight), fixed when the list began. */
+    int hole;
+    float hole_strength;
     /* An effects list (RENDER_EFFECTS_*): translucent entries only (every
      * polygon of it, semi-transparent or not, is drawn at translucent
      * markers; the list itself has no marker). Its markers draw once the
@@ -133,13 +164,35 @@ typedef struct {
      * unlit (G-buffer normal alpha 0) with their depth. */
     int effects;
 } render_rules;
+
+/* A flying view clips native surfaces geometrically. Marker placement
+ * still uses the scene's own bucket range. */
+static inline void render_rules_free_camera(render_rules* rules)
+{
+    rules->near_bucket = 0;
+    rules->far_bucket = 1 << 20;
+}
+
 enum {
     RENDER_EFFECTS_SHADOWS = 1, /* drop shadows (actor_shadow.c), platforms' squares (room_shadows.inc) */
     RENDER_EFFECTS_SPRITES = 2, /* particles and effect sprites */
+    RENDER_EFFECTS_OVERLAY = 4, /* effect surfaces the game's ordering table alone orders (rings, grids, trails: effect_native.c pc_effect_patch_native): never hidden behind a surface of the room, as the game's own never were */
 };
 typedef struct {
     float rotation[3][3], translation[3];
 } render_transform;
+/* A grid of points in waves (the effect grids, effect_native.c): bone b of an instance that has one is the point of row `row0 + b / cols`,
+ * column `b % cols`, at `transform` (grid space to world) of (x[c] + amplitude[0] sin(a), y, z[r] + amplitude[1] cos(b)) for
+ * a = phase[0] + r row_step[0] + c column_step[0] and b likewise with [1] (angles in 4096ths of a turn). */
+typedef struct {
+    render_transform transform;
+    float x[9], z[9], y;
+    float amplitude[2], phase[2], row_step[2], column_step[2];
+} render_wave_state;
+typedef struct {
+    render_wave_state was, now; /* the two game frames' states (phases unwrapped: now's are was's plus the step) */
+    int row0, cols;
+} render_wave;
 enum {
     RENDER_OVERRIDE_COLOR = 1, /* every vertex takes `color` (flat-shaded models) */
     /* texture page `tpage` | the polygon's tpage bits, CLUT `clut` + the
@@ -154,6 +207,7 @@ enum {
 #define RENDER_BLEND(mode) (1 + ((mode) & 3))
 typedef struct {
     render_mesh mesh;
+    render_mesh previous_mesh; /* same model and topology before a SEQ vertex edit */
     float rotation[3][3], translation[3]; /* model -> world (no palette) */
     int bias; /* ordering-table bias (buckets) */
     int subdivision_level; /* 0-3 */
@@ -178,24 +232,61 @@ typedef struct {
      * frame (t = 1) is then drawn partway too. */
     float blend_offset, blend_scale;
     /* A share of the instance's pixels left out by an ordered dither (room
-     * groups under gameplay_walls smart: fades and ghosts,
-     * gameplay_walls.c): 0 solid. `cut_previous` is the share in the frame
-     * before (frame interpolation blends the two); `cut_ghost` keeps the
-     * polygons' edges and marks the pixels drawn as a ghost (G-buffer). */
+     * groups of a wall piece fading, gameplay_walls.c): 0 solid.
+     * `cut_previous` is the share in the frame before (frame interpolation
+     * blends the two). In a see-through walls list (render_rules.see_through)
+     * the pair is instead how far the see-through region applies (1 fully). */
     float cut, cut_previous;
-    int cut_ghost;
+    /* See-through walls lists: which faces draw (RENDER_SEE_BOTH: a wall the game cuts, both sides; RENDER_SEE_BACK:
+     * a wall the cutaway angle keeps, only its back faces, the outside the game never shows). In the room list
+     * RENDER_SEE_SOLID: a wall the game's mask cuts drawn because it is out of the way (gameplay_walls.c), both
+     * faces. In all three bits 8-15 are the outside's shade: polygons not raw-textured whose every vertex colour is
+     * at most it are the wall's outside and are never drawn (gameplay_walls_outside_shade). */
+    int see_faces;
+    int blend_effect; /* pc_blend_effect for native translucent draws (0: global settings) */
+    /* With `previous`: the bones are a wave grid's points, which an in-between image evaluates from the two frames' states blended at t (the
+     * waves keep their height) in place of blending the palettes. The palettes stay the frames' own points (copied by render_list_add). */
+    const render_wave* wave;
+    /* A character's rim light (actor_rim.h; Vulkan): rim[0..2] the colour its edge's texels take (texel x rim / 1, the
+     * game's flat copy: companionColor / 128), rim[3] > 0 on; rim_offset the game's copy's offset (world units, xyz),
+     * the side the edge lights. */
+    float rim[4], rim_offset[4];
 } render_instance;
+enum { RENDER_SEE_BOTH = 1, RENDER_SEE_BACK = 2, RENDER_SEE_SOLID = 3 };
 /* Start a list for this frame; returns its id (nonzero), 0 when native
  * drawing is unavailable. The camera and rules are copied. */
 uint32_t render_list_begin(const render_camera* camera, const render_rules* rules);
+/* Studio owns one room and up to three model lists while the game is held. */
+uint32_t render_list_studio_begin(int slot, const render_camera* camera, const render_rules* rules);
+void render_list_studio_clear(void);
 /* The camera list `id` was begun with (the camera its frame is drawn with);
  * 0 when the list is gone. */
 int render_list_camera(uint32_t list, render_camera* out);
+/* Candidates for a held room, in room group order. The live draw list
+ * still carries the game-camera selection and its per-group fades. */
+struct photo_room_pose;
+void render_list_room_candidate(uint32_t list, unsigned group, unsigned flags, unsigned traits,
+    const render_instance* instance, const struct photo_room_pose* pose);
+struct photo_bone_pose;
+void render_list_shadow_candidate(uint32_t list, render_mesh mesh,
+    const render_transform* transform, int actor, const struct photo_bone_pose* pose);
+
 void render_list_add(uint32_t list, const render_instance* instance);
+/* Keep the ordering table displacement relative to this actor list's first draw. */
+struct photo_projection;
+struct photo_matrix;
+struct photo_model_vertex;
+void render_list_add_actor(uint32_t list, const render_instance* instance, int bucket_shift,
+    const struct photo_projection* projection, const struct photo_matrix* matrices,
+    const struct photo_model_vertex* vertices, int vertex_count,
+    const struct photo_bone_pose* pose, int inherited, int actor_slot, int attachment);
 /* Vertex colour adjustment for the whole list (vs_render_tintRoomGeometryPrimitives on the room
  * packets): fade toward each colour's luminance by fade/4096, then add the
  * signed offsets, clamped to 0..255. */
 void render_list_tint(uint32_t list, int dr, int dg, int db, int fade);
+/* A gain on the lists' vertex colours (the Vulkan native shader; a replay between two game frames whose texture palettes were scaled, the field's dim and the light coming back:
+ * the picture's gain at this image; NULL or 1, 1, 1: none). The next draws take it, until it is set again. */
+void render_gain(const float* rgb);
 /* Object lists: the polygons of the list's instances in the order the PS1
  * draws them this frame (its ordering-table order; entries are instance
  * index << 16 | polygon index; copied, replacing an earlier order). The list
@@ -213,26 +304,23 @@ void render_list_order(uint32_t list, const uint32_t* order, int count);
  * (`shift`: the unwrapped motion since the previous game frame; 0 snaps),
  * texels past the effect's window (`base` + `size` texels on each axis,
  * size 0: none) wrapping back by `period` texels, as the game's scroll
- * wraps. Smooth scrolls (pc_interp_uv 2) draw offset + lead - (1 - t) *
- * smooth instead: `lead` is how far the effect's tick counter is towards
- * its next step (in texels), `smooth` the motion of offset + lead since the
- * previous game frame, so an effect stepping every few game frames moves
- * at a constant speed. Copied; replaces an earlier table. */
+ * wraps; every game frame is exact. Copied; replaces an earlier table. */
 #define RENDER_MAX_UV_EFFECTS 64
 typedef struct {
     int16_t offset[2];
     float shift[2];
-    float lead[2], smooth[2];
     uint8_t base[2];
     uint16_t size[2], period[2];
 } render_uv_effect;
 void render_list_uv_effects(uint32_t list, const render_uv_effect* effects, int count);
-/* Animated materials under frame interpolation: 0 the UV offsets step with
- * the game's frames; 1 (default) drawn partway between game frames, every
- * game frame exact; 2 smooth: a constant speed through the frames an
- * effect holds between steps (game frames are then exact only where the
- * effect steps; off without frame interpolation). */
-extern int pc_interp_uv;
+/* An animated texture copy. X and widths count packed VRAM words. */
+#define RENDER_ACTOR_TEXTURE_PARTS 4
+typedef struct {
+    int16_t destination[4]; /* x, y, width, height */
+    int16_t source[4]; /* previous x, y and current x, y; circular: origin x, y and old/new row */
+    int16_t period_y; /* circular strips wrap at this height; 0 for a moving window */
+} render_texture_motion;
+void render_list_texture_motion(uint32_t list, const render_texture_motion* parts, int count);
 /* Whether list `id` uses the object rules (1), the room's (0), is a layered
  * room block (2), an effects list (3), or is gone (-1). */
 int render_list_objects(uint32_t list);
@@ -252,8 +340,12 @@ int render_list_triangles_where(uint32_t list, int (*keep)(void* context, uint32
  * (a run of equal pairs once), and returns nonzero to stop. Returns 1 when stopped, 0 when the walk finished, -1 when the list is gone. Costs a walk of the
  * polygons, no transform: for the texture resources (gpu_hw.c tex_list_pure). */
 int render_list_pages(uint32_t list, int (*visit)(void* context, unsigned tpage, unsigned clut), void* context);
-/* Finished frames so far (game-side code keys "the previous frame" on it). */
+/* The frames the game drew so far (game-side code keys "this frame" and "the previous frame" on it). */
 uint32_t render_frame_serial(void);
+/* The game drew a frame (an ordering table), and a field's present follows (boot_runtime.c pc_field_present): with a frame drawn the serial
+ * advances by one and the meshes no list names go. Game thread only; nothing on the renderer thread. */
+void render_frame_drawn(void);
+void render_frame_sync(void);
 /* Link the list into a PS1 ordering table: writes a three-word marker
  * packet (a GPU no-op on any other path) at `packet` and links it at the
  * head of `*ot_entry`. Returns the word after the packet. */
@@ -307,15 +399,9 @@ const render_polygon* render_emit_polygon(void);
 int render_emit_polygon_index(void);
 
 /* Blend two palettes of one model (bones each) at t as frame interpolation
- * does (pc_interp_skeleton: rotations through the skeleton found in them;
- * else linear). */
+ * does (rotations through the skeleton found in them). */
 void render_blend_palette(const render_transform* was, const render_transform* now, int bones, float t,
     render_transform* out);
-/* Frame interpolation switches: rotations through the skeleton (1, default)
- * or linear matrix blending (0); poses held for 1-3 game frames between
- * changes (an animation keyed below the game's frame rate) spread over the
- * whole hold (1, default; actor_native.c) or stepped (0). */
-extern int pc_interp_skeleton, pc_interp_holds;
 
 /* ---- animation trace (RPC anim_trace) ----
  * For the next `count` presented images, every object instance of the lists
@@ -327,8 +413,21 @@ extern int pc_interp_skeleton, pc_interp_holds;
 int render_anim_trace(const char* path, int count);
 /* Presented images still to trace (0: idle). */
 int render_anim_trace_remaining(void);
+/* The newest frame's effects lists (the world-space effects), for the trace. */
+int render_effect_lists(uint32_t* ids, int max);
+extern int render_anim_trace_effects; /* the trace takes the effects' lists too (RPC anim_trace `effects`) */
 /* Called once per presented image by the hardware path. */
 void render_anim_trace_present(unsigned vsync, int replayed, float t, const uint32_t* lists, int count);
+
+/* ---- vertex trace (RPC vertex_trace) ----
+ * For the next `count` presented images, a few vertices of every instance of
+ * the lists shown, as the shaders place them: the view-space position through
+ * the presented camera and the instance's palette as drawn, unsnapped and as
+ * the classic path floors it, and the screen position of each (text, one line
+ * per vertex; pc/tools/vertex_jitter.py reads it). */
+int render_vertex_trace(const char* path, int count);
+int render_vertex_trace_remaining(void);
+void render_vertex_trace_present(unsigned vsync, float t, const uint32_t* lists, int count);
 
 /* ---- statistics (the last finished frame) ---- */
 
@@ -365,6 +464,8 @@ typedef struct {
      * the hardware target for readers (StoreImage, textures, copies) since
      * startup, and areas stale at the end of the frame. */
     int vram_syncs, stale_rects;
+    long long list_bytes; /* the bytes the lists' arrays hold (render.c trim_list keeps them near what recent lists used) */
+    unsigned lists_begun; /* the next list id (it counts the lists begun, wrapping at 2^24) */
 } render_stats;
 void render_stats_get(render_stats* stats);
 
@@ -396,6 +497,9 @@ extern int pc_native_occlusion;
  * room_order (room_slack, room_slack_units
  * tune pc_native_room_slack: relative, GTE units). */
 extern int pc_native_room_order;
+/* Vertex positions (settings key vertex_snap, RPC graphics vertex_snap, ROOD_VERTEX_SNAP): 1 as the PS1 has them (view-space positions floored to
+ * whole units, the game's whole-unit camera and group translations), 0 smooth: positions stay sub-unit end to end. */
+extern int pc_vertex_snap;
 extern float pc_native_room_slack[2];
 #ifdef __cplusplus
 }

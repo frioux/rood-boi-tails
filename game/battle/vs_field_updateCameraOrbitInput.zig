@@ -5,7 +5,7 @@ const v = @import("views_146C");
 
 /// CAMERA_INPUT_LOCKED: the camera ignores turn and zoom input in these battle states.
 fn cameraInputLocked() bool {
-    const phase = v.g.D_800F196C().*;
+    const phase = v.g.vs_battle_execMode().*;
     const mode = v.g._cameraMode().*;
     return phase == 3 or (phase == 2 and (mode == 4 or mode == 11));
 }
@@ -115,19 +115,19 @@ pub fn vs_field_updateCameraOrbitInput() callconv(.c) void {
                 return;
             }
             if (cam.values.distance <= cam.initialDistance +% 0xA0) {
-                if (cam.unk24 < -16) {
-                    cam.unk24 +%= 16;
+                if (cam.zoomVelocity < -16) {
+                    cam.zoomVelocity +%= 16;
                 } else {
-                    cam.unk24 = -16;
+                    cam.zoomVelocity = -16;
                 }
-            } else if (cam.unk24 >= -63) {
-                cam.unk24 -%= 16;
-                if (cam.unk24 < -64) {
-                    cam.unk24 = -64;
+            } else if (cam.zoomVelocity >= -63) {
+                cam.zoomVelocity -%= 16;
+                if (cam.zoomVelocity < -64) {
+                    cam.zoomVelocity = -64;
                 }
             }
             if (cam.values.distance > cam.initialDistance) {
-                cam.values.distance +%= cam.unk24;
+                cam.values.distance +%= cam.zoomVelocity;
             }
         },
         1 => {},
@@ -138,19 +138,19 @@ pub fn vs_field_updateCameraOrbitInput() callconv(.c) void {
                 return;
             }
             if (cam.values.distance >= cam.initialDistance -% 0xA0) {
-                if (cam.unk24 > 16) {
-                    cam.unk24 -%= 16;
+                if (cam.zoomVelocity > 16) {
+                    cam.zoomVelocity -%= 16;
                 } else {
-                    cam.unk24 = 16;
+                    cam.zoomVelocity = 16;
                 }
-            } else if (cam.unk24 < 64) {
-                cam.unk24 +%= 16;
-                if (cam.unk24 > 64) {
-                    cam.unk24 = 64;
+            } else if (cam.zoomVelocity < 64) {
+                cam.zoomVelocity +%= 16;
+                if (cam.zoomVelocity > 64) {
+                    cam.zoomVelocity = 64;
                 }
             }
             if (cam.values.distance < cam.initialDistance) {
-                cam.values.distance +%= cam.unk24;
+                cam.values.distance +%= cam.zoomVelocity;
             }
         },
         else => {},

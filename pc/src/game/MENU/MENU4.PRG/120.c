@@ -1,4 +1,7 @@
+#include "pc/src/item_catalog.h"
+#include "pc/src/fixed_angle.h"
 #ifdef ROOD_PC
+#include "pc/src/draw_items.h"
 #include "pc/src/widescreen.h"
 #endif
 #include "120.h"
@@ -21,10 +24,12 @@
 #include "gpu.h"
 #include "pc/src/game/menuItem.h"
 #include <libetc.h>
+#include "pc/src/disc_text.h"
 
 static u_short _statusStrings[] = {
 #include "build/assets/MENU/MENU4.PRG/status.vsString"
 };
+PC_DISC_TEXT(_statusStrings, "MENU/MENU4.PRG/status");
 
 /**
  * Renders stats for the supplied weapon.
@@ -45,7 +50,7 @@ static void _drawWeaponInfo(vs_battle_uiWeapon* weapon)
             sizeof weapon->classAffinityBaseline);
 
         vs_mainMenu_equipmentStats[63] =
-            weapon == &vs_battle_characterState->unk3C->weapon;
+            weapon == &vs_battle_actorStats(vs_battle_characterState)->weapon;
 
         for (i = 0; i < 4; ++i) {
             vs_mainMenu_equipmentStats[i + 32] = weapon->grip.types[i];
@@ -86,7 +91,7 @@ static void _drawShieldInfo(vs_battle_uiShield* shield)
             sizeof shield->classAffinityBaseline);
 
         vs_mainMenu_equipmentStats[63] =
-            shield == &vs_battle_characterState->unk3C->shield;
+            shield == &vs_battle_actorStats(vs_battle_characterState)->shield;
 
         for (i = 0; i < 4; ++i) {
             vs_mainMenu_equipmentStats[i + 32] = shield->types[i];
@@ -125,7 +130,7 @@ static void _drawArmorInfo(vs_battle_uiArmor* armor)
 
         for (i = 0; i < 5; ++i) {
             vs_mainMenu_equipmentStats[63] |=
-                armor == &vs_battle_characterState->unk3C->limbs[i].armor;
+                armor == &vs_battle_actorStats(vs_battle_characterState)->limbs[i].armor;
         }
 
         for (i = 0; i < 4; ++i) {
@@ -236,19 +241,15 @@ static void _initBladeDescription(vs_battle_uiEquipment* blade, char* menuText[]
 {
     char* str;
 
-    vs_battle_stringContext.strings[9] = vs_mainMenu_itemNames[blade->material - 1 + VS_ITEMNAME_BIN_INDEX_wood];
-    vs_battle_stringContext.strings[8] = (char*)&vs_mainMenu_itemHelp
-            [vs_mainMenu_itemHelp[blade->category + VS_ITEMHELP_BIN_INDEX_dagger - 1]];
-    vs_battle_stringContext.strings[7] = (char*)&vs_mainMenu_itemHelp
-            [vs_mainMenu_itemHelp[blade->damageType + VS_ITEMHELP_BIN_INDEX_blunt - 1]];
-    vs_battle_stringContext.strings[6] = (char*)&vs_mainMenu_itemHelp
-            [vs_mainMenu_itemHelp[vs_mainMenu_weaponHands[blade->category - 1]
-                                  + VS_ITEMHELP_BIN_INDEX_oneHanded]];
+    vs_battle_stringContext.strings[9] = pc_item_name_text(blade->material - 1 + VS_ITEMNAME_BIN_INDEX_wood);
+    vs_battle_stringContext.strings[8] = pc_item_help_text(blade->category + VS_ITEMHELP_BIN_INDEX_dagger - 1);
+    vs_battle_stringContext.strings[7] = pc_item_help_text(blade->damageType + VS_ITEMHELP_BIN_INDEX_blunt - 1);
+    vs_battle_stringContext.strings[6] = pc_item_help_text(vs_mainMenu_weaponHands[blade->category - 1] + VS_ITEMHELP_BIN_INDEX_oneHanded);
 
     str = vs_battle_printf(vs_battle_stringBuf,
-        (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp[blade->id - 1]]);
+        pc_item_help_text(blade->id - 1));
     vs_battle_printf(
-        str, (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_weaponDescTemplate]);
+        str, pc_item_help_text(VS_ITEMHELP_BIN_INDEX_weaponDescTemplate));
 
     menuText[1] = vs_battle_stringBuf;
 }
@@ -263,13 +264,12 @@ static void _initGripInfo(
 
     u_short* gripId = &grip->id;
 
-    vs_battle_stringContext.strings[5] = (char*)&vs_mainMenu_itemHelp
-            [vs_mainMenu_itemHelp[grip->category + VS_ITEMHELP_BIN_INDEX_shortGrip - 1]];
+    vs_battle_stringContext.strings[5] = pc_item_help_text(grip->category + VS_ITEMHELP_BIN_INDEX_shortGrip - 1);
 
     str = vs_battle_printf(vs_battle_stringBuf,
-        (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp[*gripId - 6]]);
+        pc_item_help_text(*gripId - 6));
     vs_battle_printf(
-        str, (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_gripTemplate]);
+        str, pc_item_help_text(VS_ITEMHELP_BIN_INDEX_gripTemplate));
 
     menuText[1] = vs_battle_stringBuf;
 }
@@ -281,8 +281,7 @@ static void _initGemInfo(
     vs_battle_uiEquipment* gem, char* menuText[], int rowTypes[] __attribute__((unused)))
 {
     vs_battle_memcpy(vs_battle_stringBuf,
-        &vs_mainMenu_itemHelp[vs_mainMenu_itemHelp[gem->id - 261
-                                                   + VS_ITEMHELP_BIN_INDEX_gemFeldspar]],
+        pc_item_help_text(gem->id - 261 + VS_ITEMHELP_BIN_INDEX_gemFeldspar),
         96);
 
     menuText[1] = vs_battle_stringBuf;
@@ -300,7 +299,7 @@ static char* _drawWeaponInfoRow(int row, vs_battle_uiWeapon* weapon)
     char* menuText[2];
     int rowType;
 
-    menuText[1] = (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_noGems];
+    menuText[1] = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_noGems);
 
     switch (row) {
     case 0:
@@ -346,7 +345,7 @@ static char* _drawShieldInfoRow(int row, vs_battle_uiShield* shield)
     char* menuText[2];
     int rowType;
 
-    menuText[1] = (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_noGems];
+    menuText[1] = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_noGems);
 
     if (row == 0) {
         vs_mainMenu_setShieldRow(shield, menuText, &rowType, vs_battle_stringBuf);
@@ -560,7 +559,7 @@ static int _getNextValidActor(int currentActor, int targetActor)
         temp_a0 = vs_actors_actorStateFlags(currentActor);
 
         if ((vs_battle_actors[currentActor] != NULL)
-            && (vs_battle_actors[currentActor]->unk1C < 5)
+            && (vs_battle_actors[currentActor]->allegiance < 5)
             && (temp_a0 & 0x01000001) == 1) {
             break;
         }
@@ -610,7 +609,7 @@ static int _switchCurrentActor(int init)
         _selectedActor = init & 0xF;
 
         vs_battle_setMenuItem(4, 180, 18, 140, 8,
-            vs_battle_actors[_selectedActor - 1]->unk3C->name)
+            vs_battle_actorStats(vs_battle_actors[_selectedActor - 1])->name)
             ->selected = 1;
 
         return 0;
@@ -735,7 +734,7 @@ static void _renderStatBar(int colorIndex, int current, int max, int xy)
     current <<= 6;
 
     vs_battle_renderStatBar(colorIndex & 0xFF, ((current + max) - 1) / max,
-        vs_scratch.unk4 - 0xC, xy);
+        vs_scratch_menu()->orderingTable - 0xC, xy);
 }
 
 /**
@@ -745,8 +744,11 @@ static void _renderBasicStats(void)
 {
     int i;
     int y;
-    vs_battle_actor2* actor = vs_battle_actors[_selectedActor - 1]->unk3C;
-    u_long* insertBefore = vs_scratch.unk4 - 0xC;
+    vs_battle_actor2* actor = vs_battle_actorStats(vs_battle_actors[_selectedActor - 1]);
+    u_long* insertBefore = vs_scratch_menu()->orderingTable - 0xC;
+#ifdef ROOD_PC
+    int previousStats = _basicStatsAnimState;
+#endif
 
     switch (_renderBasicStatsState) {
     case 0:
@@ -761,14 +763,14 @@ static void _renderBasicStats(void)
             }
         } else {
             --_basicStatsAnimState;
-            actor = vs_battle_actors[_previousActor - 1]->unk3C;
+            actor = vs_battle_actorStats(vs_battle_actors[_previousActor - 1]);
         }
         break;
 
     case 2:
         if (_basicStatsAnimState != 0) {
             --_basicStatsAnimState;
-            actor = vs_battle_actors[_previousActor - 1]->unk3C;
+            actor = vs_battle_actorStats(vs_battle_actors[_previousActor - 1]);
         } else if (_basicStatsAnimDelay == 0) {
             _renderBasicStatsState = 3;
         } else {
@@ -799,6 +801,9 @@ static void _renderBasicStats(void)
         return;
     }
 
+#ifdef ROOD_PC
+    int statsFirst = pc_frame_count();
+#endif
     y = ((_basicStatsAnimState * 8) - 22) << 16;
 
     if (actor->isAnalyzed) {
@@ -827,7 +832,7 @@ static void _renderBasicStats(void)
 
     for (i = 0; i < 3; ++i) {
         vs_battle_spriteItem(insertBefore, 384, vs_battle_hudGaugeLabelPositions[i] + ((_basicStatsAnimState - 4) << 0x13),
-            vs_battle_hudGaugeLabelWidths[i] | 0x90000, VS_SPRITE_PAGE, D_800EBC00[i] | 0x37F60000);
+            vs_battle_hudGaugeLabelWidths[i] | 0x90000, VS_SPRITE_PAGE, vs_battle_hudGaugeLabelTextureOffsets[i] | 0x37F60000);
     }
 
     y += -8 << 16;
@@ -839,6 +844,12 @@ static void _renderBasicStats(void)
     y += 4 << 16;
 
     _renderStatBar(i | 2, actor->risk, 100, y | 10);
+#ifdef ROOD_PC
+    { /* (the gauges come down from above the screen 8 pixels a game frame, and go back up: a window the present pass slides between the frames) */
+        static const char gauges;
+        pc_ui_window_moved(&gauges, statsFirst, pc_frame_count(), 0, (_basicStatsAnimState - previousStats) * 8);
+    }
+#endif
 }
 
 /**
@@ -859,12 +870,15 @@ void _drawStatusIndicator(int colorIndex, int xy, int subdued)
  * Draws the lines extending from the model to the limb name.
  */
 static void _drawLimbLeaderLine(
-    int limb, int xy, int arg2 __attribute__((unused)), int opaque)
+    int limb, int xy, int labelX __attribute__((unused)), int opaque)
 {
     int temp_t2;
     int temp_v0;
     int x;
 
+#ifdef ROOD_PC
+    int leaderKey = limb; /* (the limb: its lines' ends the game frame before are kept by it) */
+#endif
     opaque = (0x687018 << opaque) | ((33 - opaque) << 25);
     temp_t2 = limb * 16 + 42;
     limb = ((xy >> 16) - temp_t2);
@@ -879,8 +893,23 @@ static void _drawLimbLeaderLine(
 
     temp_v0 = ((x + ((limb * 2) / 3)) & 0xFFFF) | (temp_t2 << 0x10);
     /* (the line and its second leg: the draw mode set, then the horizontal line; the second leg first as submitted) */
+#ifdef ROOD_PC
+    /* menu_edges: the limb list (its label end of the line) holds the right edge in 16:9; the end on the model stays on it. The line
+     * stays centre-compressed, as before (PC_ANCHOR_CENTRE inside the list's range), and its label end moves out by what the list
+     * does (anchored to the edge a point lands 160 / 3 game pixels further out than compressed about the centre). */
+    {
+        int pcLabelEnd = labelX + pc_view_half_extra(pc_view_n());
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_CENTER, {
+            int first = pc_frame_count();
+            vs_menu_line(-1, 0xE1000000, (opaque >> 24) & 2, opaque, temp_v0, (temp_t2 << 0x10) | pcLabelEnd);
+            vs_menu_line(-1, 0xE1000000, (opaque >> 24) & 2, opaque, xy, temp_v0);
+            pc_ui_follow_lines_publish(first, pc_frame_count(), leaderKey); /* (drawn at each image's moment: on the model as it is drawn) */
+        });
+    }
+#else
     vs_menu_line(-1, 0xE1000000, (opaque >> 24) & 2, opaque, temp_v0, (temp_t2 << 0x10) | 216);
     vs_menu_line(-1, 0xE1000000, (opaque >> 24) & 2, opaque, xy, temp_v0);
+#endif
 }
 
 /**
@@ -889,41 +918,49 @@ static void _drawLimbLeaderLine(
  */
 static void _renderStatusIcons(vs_battle_actor2* actor, int animationStep)
 {
-    int i;
-
-    u_int flags = vs_battle_getStatusFlags(actor);
+    u_int statusFlags = vs_battle_getStatusFlags(actor);
     int statusCount = 0;
+    const int iconPitch = 16;
 
-    for (i = 0; i < 32; ++i) {
+    for (int statusBit = 0; statusBit < 32; ++statusBit) {
+        if (!((statusFlags >> statusBit) & 1))
+            continue;
 
-        int column = statusCount & 7;
+        int column = (statusCount & 7) * iconPitch;
+        int row = statusCount >> 3;
+        ++statusCount;
 
-        if ((flags >> i) & 1) {
-            int x;
-            int y;
-            int new_var = 16;
-            int row = statusCount >> 3;
-            ++statusCount;
-            column *= 16;
-            x = column - (animationStep - new_var);
-            y = ((row * new_var) + 144) << new_var;
+        int x = column - (animationStep - iconPitch);
+        int y = ((row * iconPitch) + 144) << iconPitch;
 
-            if (i >= new_var) {
-                // Element indicator
-                vs_battle_spriteItem(vs_scratch.unk4 - 8, 128, ((x + 8) & 0xFFFF) | y, vs_getWH(8, 8),
-                    VS_SPRITE_PAGE, ((((i & 3) * 8) + 0x3068) | (getClut(1008, 223) << 16)));
-            }
-
-            // 0x0F0F906A = Flags for toggling the icon palette
-            vs_battle_spriteItem(vs_scratch.unk4 - 8, 128, (x & 0xFFFF) | y, vs_getWH(16, 16), VS_SPRITE_PAGE,
-                (vs_battle_statusIconTexOffsets[i]
-                    | (((0x0F0F906A >> i) & 1) ? (getClut(912, 223) << 16) : (getClut(896, 223) << 16))));
-            // 0x37F90000 : 0x37F80000
+        if (statusBit >= iconPitch) {
+            /* Element indicator */
+            vs_battle_spriteItem(vs_scratch_menu()->orderingTable - 8, 128,
+                ((x + 8) & 0xFFFF) | y, vs_getWH(8, 8), VS_SPRITE_PAGE,
+                (((statusBit & 3) * 8) + 0x3068) | (getClut(1008, 223) << 16));
         }
+
+        /* 0x0F0F906A = Flags for toggling the icon palette */
+        vs_battle_spriteItem(vs_scratch_menu()->orderingTable - 8, 128,
+            (x & 0xFFFF) | y, vs_getWH(16, 16), VS_SPRITE_PAGE,
+            (vs_battle_statusIconTexOffsets[statusBit]
+                | (((0x0F0F906A >> statusBit) & 1)
+                    ? (getClut(912, 223) << 16)
+                    : (getClut(896, 223) << 16))));
+        /* 0x37F90000 : 0x37F80000 */
     }
 }
 
 static u_char _selectedElement;
+
+static vs_battle_actor2* statusModifersCurrentTarget;
+
+#ifdef ROOD_PC
+void* pc_snapshot_status_modifier_target(void)
+{
+    return &statusModifersCurrentTarget;
+}
+#endif
 
 /**
  * Updates the description box and ensures status navigation is
@@ -936,7 +973,6 @@ static int _navigateStatusModifiers(vs_battle_actor2* actor, int arg1)
     static u_char selectedStatusModifier;
     static u_char statusModifierCount;
     static char _[2] __attribute__((unused));
-    static vs_battle_actor2* statusModifersCurrentTarget;
 
     int yPos;
     int xPos;
@@ -1087,7 +1123,7 @@ static int _getLimbCount(int actor)
     int i;
 
     for (i = 0; i < 6; ++i) {
-        if (vs_battle_actors[actor]->unk3C->limbs[i].nameIndex == 0) {
+        if (vs_battle_actorStats(vs_battle_actors[actor])->limbs[i].nameIndex == 0) {
             break;
         }
     }
@@ -1103,7 +1139,7 @@ static int _getLimbCount(int actor)
 static int _getEquipmentListRowCount(void)
 {
     return _getLimbCount(_selectedActor - 1) + 2
-         + (vs_battle_actors[_selectedActor - 1]->unk3C->accessory.accessory.id
+         + (vs_battle_actorStats(vs_battle_actors[_selectedActor - 1])->accessory.accessory.id
              != 0);
 }
 
@@ -1115,7 +1151,16 @@ enum _renderLimbUiState { _renderLimbUiNone, _renderLimbUiInit };
  * @param init
  * @return Current state if init == -3, 0 otherwise.
  */
+static int _renderLimbUiBody(int init);
+/* menu_edges: the limb list holds the screen's right edge (the slide's anchor is the weaker). */
 static int _renderLimbUi(int init)
+{
+    int result;
+    PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, result = _renderLimbUiBody(init));
+    return result;
+}
+
+static int _renderLimbUiBody(int init)
 {
     static char state = 0;
     static u_char tempSelectedActor = 0;
@@ -1133,12 +1178,12 @@ static int _renderLimbUi(int init)
     int i;
     int step;
 
-    actor = vs_battle_actors[tempSelectedActor]->unk3C;
+    actor = vs_battle_actorStats(vs_battle_actors[tempSelectedActor]);
     limbCount = _getLimbCount(tempSelectedActor);
 
     if (init != 0) {
         if (init > 0) {
-            vs_menu_frameworkMenuMemory.unk51[49] = init - 1;
+            vs_menu_frameworkMenuMemory.limbSelectionAndDimming[49] = init - 1;
             return 0;
         }
 
@@ -1161,22 +1206,35 @@ static int _renderLimbUi(int init)
     }
 
 #ifdef ROOD_PC
-    /* PC_ANCHOR_SLIDE (widescreen.h): the limb list slides in from, and out to, the screen's right edge (the cases that step
+    /* the limb list slides in from, and out to, the screen's right edge (the cases that step
      * limbAnimSteps: the first and the last): their items travel the whole 16:9 view. */
     int pcSlideFirst = pc_frame_count();
     int pcSlideCase = state;
+    /* (the status icons and each limb's label slide as windows of their own: pc_ui_window_at keeps their offsets by these) */
+    static const char pcStatusIcons;
+    static const int pcLimbLabels[6][16];
+    int iconsFirst;
 #endif
     switch (state) {
     case _renderLimbUiNone:
         break;
 
     case _renderLimbUiInit:
+#ifdef ROOD_PC
+        iconsFirst = pc_frame_count();
+#endif
         _renderStatusIcons(actor, vs_battle_rowAnimationSteps[limbAnimSteps[0]]);
+#ifdef ROOD_PC
+        pc_ui_window_at(&pcStatusIcons, iconsFirst, pc_frame_count(), -vs_battle_rowAnimationSteps[limbAnimSteps[0]], 0);
+#endif
 
         for (i = 0; i < limbCount; ++i) {
 
             limb = &actor->limbs[i];
             step = limbAnimSteps[i];
+#ifdef ROOD_PC
+            int labelFirst = pc_frame_count();
+#endif
 
             vs_battle_renderTextRaw(vs_battle_limbNames[limb->nameIndex],
                 (vs_battle_rowAnimationSteps[step] + 216) | ((34 + i * 16) << 16), NULL);
@@ -1188,9 +1246,12 @@ static int _renderLimbUi(int init)
             vs_battle_renderTextRaw(_limbStatuses[limbStatus],
                 (vs_battle_rowAnimationSteps[step] + 224) | ((34 + i * 16) << 16), 0);
 
+#ifdef ROOD_PC
+            pc_ui_window_at(pcLimbLabels[i], labelFirst, pc_frame_count(), vs_battle_rowAnimationSteps[step], 0);
+#endif
             if (step < 8) {
-                func_800A13EC(1, limb->anchorBone, lineXy, 0);
-                _drawLimbLeaderLine(i, lineXy[0], 8 - step, 0);
+                vs_actors_projectBoneEndpoint(1, limb->anchorBone, lineXy, 0);
+                _drawLimbLeaderLine(i, lineXy[0], 216 + vs_battle_rowAnimationSteps[step], 0);
             }
 
             limbStatus = 0;
@@ -1209,13 +1270,22 @@ static int _renderLimbUi(int init)
         break;
 
     case 2:
+#ifdef ROOD_PC
+        iconsFirst = pc_frame_count();
+#endif
         _renderStatusIcons(actor, 0);
+#ifdef ROOD_PC
+        pc_ui_window_at(&pcStatusIcons, iconsFirst, pc_frame_count(), 0, 0); /* (at rest: where the slide out starts from) */
+#endif
 
-        step = vs_menu_frameworkMenuMemory.unk51[49];
+        step = vs_menu_frameworkMenuMemory.limbSelectionAndDimming[49];
 
         for (i = 0; i < limbCount; ++i) {
 
             limb = &actor->limbs[i];
+#ifdef ROOD_PC
+            int labelFirst = pc_frame_count();
+#endif
             temp_s6 = step >> 7;
             sp20 = step - 128;
             sp24 = temp_s6 - 1;
@@ -1235,23 +1305,36 @@ static int _renderLimbUi(int init)
                 i == sp20 ? vs_getRGB888(128, 128, 128) >> sp24
                           : vs_getRGB888(128, 128, 128) >> temp_s6,
                 0);
+#ifdef ROOD_PC
+            pc_ui_window_at(pcLimbLabels[i], labelFirst, pc_frame_count(), 0, 0);
+#endif
 
-            func_800A13EC(1, limb->anchorBone, lineXy, 0);
+            vs_actors_projectBoneEndpoint(1, limb->anchorBone, lineXy, 0);
 
             if (!(step & 0x80) && ((_fadeScreen | _drawBackgroundFirst) == 0)) {
-                _drawLimbLeaderLine(i, lineXy[0], 8, i == step);
+                _drawLimbLeaderLine(i, lineXy[0], 216, i == step);
             }
         }
         break;
 
     case 3:
+#ifdef ROOD_PC
+        iconsFirst = pc_frame_count();
+#endif
         _renderStatusIcons(actor, limbAnimSteps[0] << 5);
+#ifdef ROOD_PC
+        pc_ui_window_at(&pcStatusIcons, iconsFirst, pc_frame_count(), -(limbAnimSteps[0] << 5), 0);
+#endif
 
         for (i = 0; i < limbCount; ++i) {
             if (limbAnimSteps[i] < 8) {
 
                 limb = &actor->limbs[i];
                 ++limbAnimSteps[i];
+#ifdef ROOD_PC
+                int labelFirst = pc_frame_count();
+                int labelX = limbAnimSteps[i] << 5;
+#endif
 
                 vs_battle_renderTextRaw(vs_battle_limbNames[limb->nameIndex],
                     ((limbAnimSteps[i] << 5) + 216) | ((34 + i * 16) << 16), 0);
@@ -1262,6 +1345,9 @@ static int _renderLimbUi(int init)
                     ((limbAnimSteps[i] << 5) + 216) | ((36 + i * 16) << 16), 0);
                 vs_battle_renderTextRaw(_limbStatuses[limbStatus],
                     ((limbAnimSteps[i] << 5) + 224) | ((34 + i * 16) << 16), 0);
+#ifdef ROOD_PC
+                pc_ui_window_at(pcLimbLabels[i], labelFirst, pc_frame_count(), labelX, 0);
+#endif
             } else {
                 state = 0;
             }
@@ -1270,7 +1356,7 @@ static int _renderLimbUi(int init)
     }
 #ifdef ROOD_PC
     if (pcSlideCase == _renderLimbUiInit || pcSlideCase == 3)
-        pc_frame_anchor(pcSlideFirst, pc_frame_count(), PC_ANCHOR_SLIDE);
+        pc_frame_view_layer(pcSlideFirst, PC_LAYER_SLIDING_MENU);
 #endif
     return 0;
 }
@@ -1360,7 +1446,7 @@ static void _setWeaponRow(int row, vs_battle_uiWeapon* weapon, int init)
 
         if (xOffset < gemSlots) {
             menuText[1] = 0;
-            menuText[0] = (char*)&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_none];
+            menuText[0] = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_none);
             rowType = rowTypeGem;
 
             if (weapon->gems[xOffset].id != 0) {
@@ -1406,7 +1492,7 @@ static void _setShieldRow(int row, vs_battle_uiShield* shield, int init)
     if (gemSlot < shield->base.gemSlots) {
 
         menuText[1] = NULL;
-        menuText[0] = (char*)(&vs_mainMenu_itemHelp[VS_ITEMHELP_BIN_OFFSET_none]);
+        menuText[0] = (char*)(pc_item_help_text(VS_ITEMHELP_BIN_INDEX_none));
         rowType = rowTypeGem;
 
         if (shield->gems[gemSlot].id != 0) {
@@ -1486,7 +1572,7 @@ static int _equipmentDetailScreen(int row)
     vs_battle_menuItem_t* menuItem;
     unsigned char state;
 
-    vs_battle_actor2* actor = vs_battle_actors[_selectedActor - 1]->unk3C;
+    vs_battle_actor2* actor = vs_battle_actorStats(vs_battle_actors[_selectedActor - 1]);
 
     if (row != 0) {
         _selectedEquipmentRow = row - 1;
@@ -1762,23 +1848,19 @@ static int _equipmentDetailScreen(int row)
         }
 
         if (newSelection < 2) {
-            var_s3 = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                    [VS_ITEMHELP_BIN_INDEX_phantomPointsDesc - newSelection]];
+            var_s3 = pc_item_help_text(VS_ITEMHELP_BIN_INDEX_phantomPointsDesc - newSelection);
         } else if (newSelection < 9) {
             switch (vs_mainMenu_itemStatPage) {
             case statPageClass:
-                var_s3 = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                        [newSelection + VS_ITEMHELP_BIN_INDEX_damagePointsDesc]];
+                var_s3 = pc_item_help_text(newSelection + VS_ITEMHELP_BIN_INDEX_damagePointsDesc);
                 break;
 
             case statPageAffinity:
-                var_s3 = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                        [newSelection + VS_ITEMHELP_BIN_INDEX_evilClassDesc - 1]];
+                var_s3 = pc_item_help_text(newSelection + VS_ITEMHELP_BIN_INDEX_evilClassDesc - 1);
                 break;
 
             case statPageType:
-                var_s3 = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                        [newSelection + VS_ITEMHELP_BIN_INDEX_darkAffinityDesc - 1]];
+                var_s3 = pc_item_help_text(newSelection + VS_ITEMHELP_BIN_INDEX_darkAffinityDesc - 1);
                 break;
             }
         } else if (newSelection < 16) {
@@ -1802,16 +1884,13 @@ static int _equipmentDetailScreen(int row)
             }
         } else {
 
-            var_s3 = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                    [newSelection + VS_ITEMHELP_BIN_INDEX_humanClassDesc]];
+            var_s3 = pc_item_help_text(newSelection + VS_ITEMHELP_BIN_INDEX_humanClassDesc);
 
             if (newSelection >= 18) {
                 if (_selectedEquipmentRow == 0) {
-                    var_s3 = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                            [newSelection + VS_ITEMHELP_BIN_INDEX_shortGrip - 1]];
+                    var_s3 = pc_item_help_text(newSelection + VS_ITEMHELP_BIN_INDEX_shortGrip - 1);
                 } else if ((_selectedEquipmentRow - 2) < limbs) {
-                    var_s3 = (char*)&vs_mainMenu_itemHelp[vs_mainMenu_itemHelp
-                            [newSelection + VS_ITEMHELP_BIN_INDEX_polearmGrip]];
+                    var_s3 = pc_item_help_text(newSelection + VS_ITEMHELP_BIN_INDEX_polearmGrip);
                 }
             }
         }
@@ -1882,7 +1961,7 @@ static int _equipmentScreen(int element)
     vs_battle_menuItem_t* menuItem;
     int new_var;
 
-    vs_battle_actor2* temp_s6 = vs_battle_actors[_selectedActor - 1]->unk3C;
+    vs_battle_actor2* temp_s6 = vs_battle_actorStats(vs_battle_actors[_selectedActor - 1]);
     vs_battle_uiEquipment_limb* limbs = temp_s6->limbs;
 
     limbCount = _getLimbCount(_selectedActor - 1);
@@ -1944,6 +2023,9 @@ static int _equipmentScreen(int element)
         temp_s1_2 = vs_main_settings.cursorMemory;
         vs_main_settings.cursorMemory = 1;
 
+#ifdef ROOD_PC
+        vs_mainMenu_itemsListShoulders = PC_LIST_SHOULDERS_OWN; /* L1 / R1 change the character (handleInput) */
+#endif
         vs_mainmenu_setMenuRows(rowCount, 0x19142, (char**)rowStrings, rowTypes);
 
         vs_main_settings.cursorMemory = temp_s1_2;
@@ -2072,8 +2154,8 @@ static int _screenQuad(unsigned* slot, int semi, int x0, int x1, int u0, int u1,
  */
 static void _fadeScreenLeft(void)
 {
-    unsigned* slot = (unsigned*)vs_scratch.unk4 - 1;
-    int tpage = vs_getUV1Tpage(96, 0, vs_main_frameBuf == 0 ? 320 : 0, 0, direct16Bit, semiTransparencyHalf) >> 16;
+    unsigned* slot = (unsigned*)vs_scratch_menu()->orderingTable - 1;
+    int tpage = pc_frames_page(vs_main_frameBuf == 0 ? PC_FRAME_1 : PC_FRAME_0, 0, 0, semiTransparencyHalf);
     int item;
 
     if (_fadeScreen == 0) {
@@ -2090,12 +2172,12 @@ static void _fadeScreenLeft(void)
  */
 static void _drawMenuBackground(void)
 {
-    unsigned* slot = (unsigned*)((char*)vs_scratch.unk4 + 0x1FF4);
-    int tpage = vs_getUV1Tpage(160, 0, vs_main_frameBuf == 0 ? 320 : 0, 0, direct16Bit, semiTransparencyHalf) >> 16;
+    unsigned* slot = (unsigned*)((char*)vs_scratch_menu()->orderingTable + 0x1FF4);
+    int tpage = pc_frames_page(vs_main_frameBuf == 0 ? PC_FRAME_1 : PC_FRAME_0, 0, 0, semiTransparencyHalf);
     int item;
 
     if (_drawBackgroundFirst != 0) {
-        slot = (unsigned*)vs_scratch.unk4 - 1;
+        slot = (unsigned*)vs_scratch_menu()->orderingTable - 1;
     }
 
     /* The items link at the slot's head as the packets did (the last made draws first): the dark picture over everything (the draw
@@ -2131,13 +2213,13 @@ static void _drawScreen(void)
 #endif
     vs_camera_t* camera = &vs_view.camera;
 
-    camera->lookAt.vx = ((-rsin(_xPos) * xOffset) >> 8) * z;
+    camera->lookAt.vx = ((-vs_core_mathSineQ12(_xPos) * xOffset) >> 8) * z;
     camera->lookAt.vy = -(x * ONE / 2);
-    camera->lookAt.vz = ((rcos(_xPos) * xOffset) >> 8) * z;
-    camera->position.vx = camera->lookAt.vx + ((rcos(_xPos) * rcos(_yPos)) >> 0xA) * z;
-    camera->position.vy = camera->lookAt.vy - rsin(_yPos) * z * 4;
+    camera->lookAt.vz = ((vs_core_mathCosineQ12(_xPos) * xOffset) >> 8) * z;
+    camera->position.vx = camera->lookAt.vx + ((vs_core_mathCosineQ12(_xPos) * vs_core_mathCosineQ12(_yPos)) >> 0xA) * z;
+    camera->position.vy = camera->lookAt.vy - vs_core_mathSineQ12(_yPos) * z * 4;
 
-    temp_lo_5 = (rsin(_xPos) * rcos(_yPos) >> 0xA) * z;
+    temp_lo_5 = (vs_core_mathSineQ12(_xPos) * vs_core_mathCosineQ12(_yPos) >> 0xA) * z;
     camera->angles.vx = 0;
     camera->angles.vy = 0;
     camera->angles.vz = 0;
@@ -2164,7 +2246,7 @@ static void _drawScreen(void)
 static void _renderSelectedLimbCondition(void)
 {
     vs_battle_uiEquipment_limb* limb =
-        &vs_battle_actors[_selectedActor - 1]->unk3C->limbs[_selectedElement];
+        &vs_battle_actorStats(vs_battle_actors[_selectedActor - 1])->limbs[_selectedElement];
     vs_battle_stringContext.strings[0] = (char*)&vs_battle_statusStrings[vs_battle_statusStrings[limb->nameIndex]];
     vs_battle_stringContext.strings[1] = (char*)&_statusStrings[_statusStrings[vs_battle_getLimbStatus(limb)
                                               + VS_status_INDEX_critical]];
@@ -2181,7 +2263,7 @@ static void _renderSelectedLimbStats(void)
 {
     int i;
     vs_battle_uiEquipment_limb* limb =
-        &vs_battle_actors[_selectedActor - 1]->unk3C->limbs[_selectedElement];
+        &vs_battle_actorStats(vs_battle_actors[_selectedActor - 1])->limbs[_selectedElement];
 
     for (i = 0; i < 16; ++i) {
         vs_mainMenu_equipmentStats[i + 16] = limb->affinities[i & 7];
@@ -2218,7 +2300,7 @@ int vs_menu4_exec(u_char* state)
         0x005400A0, 0x006400A0, 0x00920098, 0x009C0098, 0x00A60098, 0x0004FFFC,
         0x00040042, 0x000CFFFC, 0x000C0042 };
 
-    static int D_801080FC[] = { 0x000A010A, 0x010A0200, 0x020A0301, 0x030A0402,
+    static int vs_menu_statusLimbNavigation[] = { 0x000A010A, 0x010A0200, 0x020A0301, 0x030A0402,
         0x040A0503, 0x050A0604, 0x060D0705, 0x070D0806, 0x080D0807, 0x0A090B09,
         0x0009000A, 0x000B0D09 };
 
@@ -2244,7 +2326,7 @@ int vs_menu4_exec(u_char* state)
         screenEnabled = 0;
         _animationIndex = 10;
 
-        if (vs_mainMenu_itemNames == NULL) {
+        if (vs_mainMenu_menu12Text == NULL) {
             vs_mainMenu_loadItemText(1);
         }
 
@@ -2252,7 +2334,7 @@ int vs_menu4_exec(u_char* state)
             break;
         }
 
-        D_800EB9AE = 1;
+        vs_battle_hudStatusIconsHidden = 1;
 
         vs_field_setFieldRenderingEnabled(0);
         vs_mainMenu_setBackgroundRenderPriority(2046, 128);
@@ -2315,7 +2397,7 @@ int vs_menu4_exec(u_char* state)
         var_s5 = 0;
 
         if ((_selectedActor == 1)
-            || vs_battle_actors[_selectedActor - 1]->unk3C->isAnalyzed) {
+            || vs_battle_actorStats(vs_battle_actors[_selectedActor - 1])->isAnalyzed) {
             var_s5 = 1;
         }
 
@@ -2426,7 +2508,7 @@ int vs_menu4_exec(u_char* state)
                 } else {
 
                     userInput = _selectedElement;
-                    limbs = D_801080FC[userInput];
+                    limbs = vs_menu_statusLimbNavigation[userInput];
 
                     if (vs_main_buttonRepeat & PADLup) {
                         userInput = limbs;
@@ -2447,7 +2529,7 @@ int vs_menu4_exec(u_char* state)
 
                     if (userInput == 13) {
                         if (_navigateStatusModifiers(
-                                vs_battle_actors[_selectedActor - 1]->unk3C, 1)
+                                vs_battle_actorStats(vs_battle_actors[_selectedActor - 1]), 1)
                             == 0) {
                             vs_battle_playMenuChangeSfx();
                             *state = 6;
@@ -2528,7 +2610,7 @@ int vs_menu4_exec(u_char* state)
         var_s5 = 0;
 
         if ((_selectedActor == 1)
-            || vs_battle_actors[_selectedActor - 1]->unk3C->isAnalyzed) {
+            || vs_battle_actorStats(vs_battle_actors[_selectedActor - 1])->isAnalyzed) {
             var_s5 = 1;
         }
 
@@ -2536,7 +2618,7 @@ int vs_menu4_exec(u_char* state)
             if (_switchCurrentActor(0)) {
 
                 _navigateStatusModifiers(
-                    vs_battle_actors[_selectedActor - 1]->unk3C, 0);
+                    vs_battle_actorStats(vs_battle_actors[_selectedActor - 1]), 0);
 
                 animWait = 0;
 
@@ -2588,7 +2670,7 @@ int vs_menu4_exec(u_char* state)
 
                 animWait = 1;
 
-                if (vs_battle_getStatusFlags(vs_battle_actors[userInput]->unk3C)
+                if (vs_battle_getStatusFlags(vs_battle_actorStats(vs_battle_actors[userInput]))
                     == 0) {
                     *state = 5;
                 }
@@ -2726,7 +2808,7 @@ int vs_menu4_exec(u_char* state)
         vs_menu_frameworkReleaseActorPreview();
         vs_mainMenu_setBackgroundRenderPriority(-2, 128);
 
-        D_800EB9AE = 0;
+        vs_battle_hudStatusIconsHidden = 0;
         animWait = 8;
         screenEnabled = 0;
         ++*state;
@@ -2782,10 +2864,12 @@ int vs_menu4_exec(u_char* state)
 
         userInput = vs_battle_rowAnimationSteps[_animationIndex];
 
-        vs_mainmenu_renderButtonBackground(16 - userInput, 38, 88, 10);
-        vs_mainmenu_renderButton(buttonIdSquare, 8 - userInput, 36, 0);
-        vs_battle_renderTextRawColor(
-            "STATUS", ((0x1C - userInput) & 0xFFFF) | 0x260000, 0x404040 << var_s6, 0);
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_LEFT, { /* (the STATUS strip holds the left edge) */
+            vs_mainmenu_renderButtonBackground(16 - userInput, 38, 88, 10);
+            vs_mainmenu_renderButton(buttonIdSquare, 8 - userInput, 36, 0);
+            vs_battle_renderTextRawColor(
+                "STATUS", ((0x1C - userInput) & 0xFFFF) | 0x260000, 0x404040 << var_s6, 0);
+        });
     }
 
     return 0;

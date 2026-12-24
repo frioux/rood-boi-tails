@@ -4,6 +4,7 @@
 
 #include "psx/libgte.h"
 #include "psx/gtereg.h"
+#include "../../../../src/view.h"
 
 #include <math.h>
 #include <string.h>
@@ -14,11 +15,10 @@ GTE_THREAD GTERegisters gte_scratch;
 GTE_THREAD GTERegisters* gte_cur = 0;
 
 /* ROOD: widescreen projection and a log of projected screen positions.
- * pc_gte_widescreen scales projected X about the screen centre by 3/4 (16:9 Hor+); the
+ * the view record (pc/src/view.h) scales projected X about the screen centre by 3/4 (16:9 Hor+); the
  * renderer then tells GTE-projected (3D) vertices from 2D ones by looking
  * their screen positions up in this short-lived log. */
 extern "C" {
-int pc_gte_widescreen;
 /* Set while the game projects a point it places 2D at (labels and icons over
  * characters, pc/src/widescreen.h): those projections are not narrowed (the
  * renderer compresses that 2D like the rest). ROOD_WIDESCREEN_LAYOUT=0
@@ -27,20 +27,16 @@ int pc_gte_anchored;
 extern int pc_widescreen_layout __attribute__((weak));
 static int rood_narrow(void)
 {
-	return pc_gte_widescreen && !(pc_gte_anchored > 0 && (!&pc_widescreen_layout || pc_widescreen_layout != 0));
+	return pc_view_n() && !(pc_gte_anchored > 0 && (!&pc_widescreen_layout || pc_widescreen_layout != 0));
 }
-/* The screen's centre in GTE X (pc_display_env: half the display width).
- * Narrowing is about it, not about OFX: a projection centred elsewhere (the
- * menus draw Ashley left of the middle) keeps its place in the 4:3 layout,
- * where the 2D compressed about the same centre expects it, and the view
- * widens evenly on both sides. ROOD_WIDESCREEN_LAYOUT=0: about OFX (as
- * before). */
-int pc_gte_centre = 160;
+/* The viewport widens about the centre of the game's projection space.
+ * OFX can lie elsewhere (for example, a menu draws Ashley left of centre).
+ * The legacy layout toggle makes OFX the pivot instead. */
 static long long rood_centre16(void)
 {
 	if (&pc_widescreen_layout && pc_widescreen_layout == 0)
 		return (long long)C2_OFX;
-	return (long long)pc_gte_centre << 16;
+	return (long long)(PC_VIEW_BASE_W / 2) << 16;
 }
 /* OFX as a renderer projecting with H * 3/4 sees it in widescreen: centre +
  * (OFX - centre) * 3/4, so sx = OFX' + 3/4 H x / z narrows about the centre
@@ -49,10 +45,11 @@ extern "C" int rood_screen_ofx(void); /* the game's screen record (pc/src/gte_va
 float pc_gte_view_ofx(void)
 {
 	float ofx = (float)rood_screen_ofx() / 65536.0f;
-	if (!pc_gte_widescreen)
+	int n = pc_view_n();
+	if (!n)
 		return ofx;
 	float c = (float)rood_centre16() / 65536.0f;
-	return c + (ofx - c) * 0.75f;
+	return c + (ofx - c) * ((float)(1000000 - n) / 1000000.0f);
 }
 /* 256K slots, probed sixteen deep (a room re-projects each shared vertex for
  * every polygon using it, so a frame logs many entries per pixel; a shallower
@@ -64,12 +61,24 @@ float pc_gte_view_ofx(void)
  * packets that stand at a projected point: pc_gte_projected). */
 #define ROOD_PROJECTED_SLOTS 262144
 #define ROOD_SLOT_SHIFT 14 /* 32 - log2(slots) */
-static unsigned rood_projected_key[ROOD_PROJECTED_SLOTS];
-static unsigned short rood_projected_depth[ROOD_PROJECTED_SLOTS];
-static unsigned char rood_projected_age[ROOD_PROJECTED_SLOTS];
-static unsigned rood_projected_sequence[ROOD_PROJECTED_SLOTS], rood_sequence;
+/* Renderer bookkeeping: replay cameras can project extra vertices while
+ * building Map and minimap variants. Save the game registers and camera
+ * without carrying these packet-classification entries across timelines. */
+#define PROJECTION_CACHE __attribute__((section(".bss.rood_host")))
+static unsigned rood_projected_key[ROOD_PROJECTED_SLOTS] PROJECTION_CACHE;
+static unsigned short rood_projected_depth[ROOD_PROJECTED_SLOTS] PROJECTION_CACHE;
+static unsigned char rood_projected_age[ROOD_PROJECTED_SLOTS] PROJECTION_CACHE;
+static unsigned rood_projected_sequence[ROOD_PROJECTED_SLOTS] PROJECTION_CACHE, rood_sequence PROJECTION_CACHE;
+static unsigned char rood_generation __attribute__((section(".data.rood_host"))) = 1;
+#undef PROJECTION_CACHE
+
+void pc_gte_clear_projection_log(void)
+{
+	memset(rood_projected_age, 0, sizeof rood_projected_age);
+	rood_generation = 1;
+	rood_sequence = 0;
+}
 #define ROOD_PROBES 16
-static unsigned char rood_generation = 1;
 static int rood_fresh(unsigned slot)
 {
 	unsigned char age = rood_projected_age[slot];
@@ -78,7 +87,7 @@ static int rood_fresh(unsigned slot)
 static void rood_record_projection(int sx, int sy, int sz)
 {
 	/* (The renderer leaves projected 2D packets uncompressed in widescreen: gpu_hw.c pc_hw_set_narrowed.) */
-	if (!pc_gte_widescreen)
+	if (!pc_view_n())
 		return;
 	unsigned key = ((unsigned)sx & 0xffff) | ((unsigned)sy << 16);
 	unsigned slot = (key * 2654435761u) >> ROOD_SLOT_SHIFT;
@@ -114,11 +123,12 @@ static void rood_record_projection(int sx, int sy, int sz)
  * for 2D placed at a projected point (pc/src/widescreen.h). */
 int pc_gte_unnarrow_x(int sx)
 {
-	if (!pc_gte_widescreen || (&pc_widescreen_layout && pc_widescreen_layout == 0))
+	long long n = pc_view_n(), k = 1000000 - n;
+	if (!n || (&pc_widescreen_layout && pc_widescreen_layout == 0))
 		return sx;
 	int c = (int)(rood_centre16() >> 16);
-	int d = sx - c;
-	return c + (d >= 0 ? (d * 4 + 1) / 3 : -((-d * 4 + 1) / 3));
+	long long d = sx - c;
+	return c + (int)(d >= 0 ? (d * 1000000 + k / 3) / k : -((-d * 1000000 + k / 3) / k));
 }
 /* Advance once per drawn ordering table. */
 void pc_gte_new_generation(void)
@@ -517,8 +527,9 @@ int PGXP_GetCacheData(PGXPVData* out, uint lookup, ushort indexhint)
 #endif // USE_PGXP
 
 /* The last RotTransPers's screen position before the registers cut it to whole pixels (narrowed as the registers are in widescreen):
- * for shapes the port draws finer than the PS1 could (the targeting sphere's wire, pc_frame_wire). Not saturated. */
-static float rood_last_sxf, rood_last_syf;
+ * for shapes the port draws finer than the PS1 could (the targeting sphere's wire, pc_frame_wire). Not saturated. Host scratch, read right
+ * after the projection that wrote it, not saved state: the host's own projections (a presenter's at the display's rate) write it too. */
+static float rood_last_sxf __attribute__((section(".data.rood_host"))), rood_last_syf __attribute__((section(".data.rood_host")));
 extern "C" void pc_gte_last_projection(float* x, float* y)
 {
 	*x = rood_last_sxf, *y = rood_last_syf;
@@ -544,7 +555,7 @@ int GTE_RotTransPers(int idx, int lm)
 		long long sx = (long long)C2_OFX + (long long)C2_IR1 * h_over_sz3;
 		if (rood_narrow()) {
 			long long c = rood_centre16();
-			sx = c + (sx - c) * 3 / 4; /* ROOD: 16:9 Hor+ */
+			sx = c + (sx - c) * (1000000 - pc_view_n()) / 1000000; /* ROOD: Hor+ (view.h; 3/4 at 16:9) */
 		}
 		C2_SX2 = Lm_G1(F(sx) >> 16);
 		rood_last_sxf = (float)((double)sx / 65536.0); /* ROOD: the unrounded screen position (the registers keep the whole pixel) */

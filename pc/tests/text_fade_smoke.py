@@ -15,7 +15,7 @@ The opening's first talk bubble (checkpoint first_bubble), made type 0 by an
 RPC write once it has settled, then closed (Circle until it does), with the
 settings of the report (ui_upscale mmpx, ui_text font, ui_text_overlay auto,
 widescreen, aa msaa2+fxaa) in a 1280 x 720 window. In the internal-resolution
-target (RPC gpu_dump) inside the box's rectangle (the displayed frame buffer), the
+composed target (RPC gpu_dump) inside the box's rectangle (the displayed frame buffer), the
 share of scale x scale blocks of one exact colour (an upload of PS1 pixels:
 every block):
   - while it closes stays near the open frame's (BLOCK_SLACK), with the text
@@ -30,7 +30,12 @@ every block):
   - ROOD_OPACITY_2D=0 (the game's read-back and upload, a session of its
     own): the check sees the rectangle (BLOCK_BUG and more).
 
-    python3 pc/tests/text_fade_smoke.py [--out DIR]
+  - a field message box (CAUTION: "No target in range!", a band box: its text fades out as it closes and its band shrinks back down the
+    screen) closing, on a simulated 144 Hz display (ROOD_PRESENT_SIM_HZ), render thread 2, in 1440x1080, 1920x1080, 2520x1080 and 1760x1216 windows: the bottom of the picture (text and band) changes on
+    at least 0.9 of the adjacent image pairs of the close, and the game's memory is the same vsync by vsync when the close is played again
+    at the game's rate (interpolation off).
+
+    python3 pc/tests/text_fade_smoke.py [--out DIR] [--card CARD] [--skip-caution]
 """
 import argparse
 import os
@@ -93,12 +98,12 @@ class Session:
         self.game.store(self.base + ".flags", (b["flags"] & ~0xF) | kind)
 
     def dump(self, name):
-        """The target, and the displayed frame buffer's VRAM X (the frame just drawn)."""
+        """The selected composed image and the origin of its display rectangle."""
         path = self.out / f"{name}.ppm"
-        self.game.call("gpu_dump", path=str(path))
+        image = self.game.call("gpu_dump", path=str(path), composed=True)
         im = np.asarray(Image.open(path)).astype(np.int32)
         path.unlink()
-        return im, self.game.call("ui_upscale")["display"][0]
+        return im, image["display"][:2]
 
     def redraw(self):
         """Back to the mark; both frame buffers drawn again (a rewind leaves the target VRAM's upload)."""
@@ -111,8 +116,8 @@ class Session:
 
 def crop(frame, b, k):
     """The box's rectangle (PS1 pixels) in the frame buffer the dump displays, at scale k."""
-    im, display_x = frame
-    x, y = b["x"] + display_x, b["y"]
+    im, (display_x, display_y) = frame
+    x, y = b["x"] + display_x, b["y"] + display_y
     return im[y * k:(y + b["h"]) * k, x * k:(x + b["w"]) * k]
 
 
@@ -159,14 +164,88 @@ def fade_case(s, b, k):
     return base, worst, d_open, d_first, d_last, len(frames)
 
 
+CAUTION_STEP = 0.1  # (the ramp's slope is a few tenths of a level an image over the picture's bottom)
+CAUTION_AT_LEAST = 0.9  # the share of adjacent image pairs that change while the CAUTION box closes at 144 Hz
+
+
+def caution_run(out, card, window, wide):
+    """The attack with no target in reach (a CAUTION box over the field), then its close at 144 Hz: the images of the close, cropped to the
+    bottom of the picture (the text and the band), and whether the game's memory is the same vsync by vsync when the close is played again
+    at the game's rate (present_steps.both_rates)."""
+    import present_steps as PS
+    os.environ["ROOD_WINDOW"] = window
+    r = PS.Run(out, card, 144.0, True, checkpoint="save_room", tag=f"caution_{window}",
+               settings=f"widescreen {wide}\naspect {'0' if wide else '4:3'}\n")
+    try:
+        g = r.g
+        g.call("room_goto", zone=9, room=18, enemies=True, scripts=False)
+        for _ in range(80):
+            g.run(20)
+            if g.call("room_goto", action="status")["phase"] in (0, 4):
+                break
+        g.run(30)
+        g.press("circle", vsyncs=3, settle=40)  # the weapon drawn
+        g.run(100)
+        g.press("circle", vsyncs=3, settle=10)  # attack: no target in reach
+        g.run(50)
+
+        def band_box():
+            for i in range(8):  # (the band box: type 4, open)
+                if g.value(f"vs_battle_textBoxes[{i}].state") > 0 and g.value(f"vs_battle_textBoxes[{i}].flags") & 7 == 4:
+                    return i
+            return None
+
+        box = band_box()
+        if box is None:
+            raise RpcError("no message box (type 4) opened for the attack with no target")
+        action = lambda: (g.press("circle", vsyncs=2, settle=0), g.run(60))
+        frames, _, same_memory, state, _ = PS.both_rates(g, "caution", int(PS.COUNT * 1.5), action, r.dir)
+        return [f[int(0.70 * f.shape[0]):] for f in frames], same_memory, state
+    finally:
+        r.close()
+
+
+CAUTION_WINDOWS = [("1440x1080", 0), ("1920x1080", 1), ("2520x1080", 1), ("1760x1216", 1)]  # (window, widescreen)
+
+
+def caution_closing(out, card):
+    for window, wide in CAUTION_WINDOWS:
+        caution_closing_at(out, card, window, wide)
+
+
+def caution_closing_at(out, card, window, wide):
+    import present_steps as PS
+    on, same_memory, state = caution_run(out, card, window, wide)
+    # The box's own close is the ramp from the dark band (its low) to the picture: until the first image that repeats the one before. The
+    # field's lighting returning after it steps at the game's frames (slice 2 of the fade sweep makes it a ramp too), so the run is cut there.
+    mean = [float(f.astype("float32").mean()) for f in on]
+    low = mean.index(min(mean))
+    end = next((i for i in range(low, len(mean) - 1) if abs(mean[i + 1] - mean[i]) < 0.02), len(mean) - 1)
+    on = on[:end + 1]
+    r_on, mean_on = PS.luma_series(on, 144.0, CAUTION_STEP)
+    (out / f"caution_series_{window}.txt").write_text(" ".join(f"{x:.2f}" for x in mean_on) + "\n")
+    print(f"  CAUTION box closing {window}: the bottom of the picture changes on {r_on.get('changing')} of the image pairs ({len(on)} images)", flush=True)
+    check(len(on) >= 20, f"CAUTION closing {window}: the run gave its images of the close ({len(on)})")
+    check(same_memory, f"CAUTION closing {window}: the game's memory is the same vsync by vsync at the game's rate ({state.get('ticks')} vsyncs)")
+    check(r_on.get("changing") is not None and r_on["changing"] >= CAUTION_AT_LEAST,
+          f"CAUTION closing {window}: its text and band change on every image ({r_on.get('changing')}, at least {CAUTION_AT_LEAST})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out")
+    ap.add_argument("--card", default=str(ROOT / "pc/build/test-card1.mcd"))
+    ap.add_argument("--skip-caution", action="store_true")
+    ap.add_argument("--only-caution", action="store_true")
     args = ap.parse_args()
     out = pathlib.Path(args.out) if args.out else OUT / "text_fade"
     shutil.rmtree(out, ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
 
+    if args.only_caution:
+        caution_closing(out, args.card)
+        print(f"{len(failures)} failure(s)" if failures else "text_fade_smoke: all checks passed")
+        return 1 if failures else 0
     s = Session(out, "fix", {})
     try:
         if not s.game.call("graphics").get("hardware"):
@@ -205,7 +284,7 @@ def main():
         six = s.dump("type6")
         base, worst = blocks(opened, b, k), blocks(six, b, k)
         ink, ink6 = bright(opened, b, k), bright(six, b, k)
-        check(worst <= base + BLOCK_SLACK and ink6 >= 0.5 * ink,
+        check(worst <= base + BLOCK_SLACK and ink > 0 and ink6 >= 0.5 * ink,
               f"type 6: its text drawn without a rectangle ({worst:.2f} uniform, open {base:.2f}; ink {ink6} "
               f"pixels, open {ink})")
     finally:
@@ -224,6 +303,10 @@ def main():
               f"uniform blocks, open {base:.2f})")
     finally:
         s.close()
+
+    if not args.skip_caution and pathlib.Path(args.card).exists():
+        os.environ.setdefault("ROOD_ARCH", "64")
+        caution_closing(out, args.card)
 
     print(f"{len(failures)} failure(s)" if failures else "text_fade_smoke: all checks passed")
     return 1 if failures else 0

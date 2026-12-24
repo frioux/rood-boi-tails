@@ -9,6 +9,8 @@
 #ifdef ROOD_PC
 #include "pc/src/classic/classic_hook.h"
 #include "pc/src/game/spriteItem.h"
+#include "pc/src/disc_text.h"
+#include "pc/src/list_paging.h"
 #endif
 
 /**
@@ -50,7 +52,7 @@ static int _itemPaging(int items, int page)
 static void _renderItemCategory(int animationStep, int highlightSelected)
 {
     int i;
-    int selectedCategory = (vs_menu_frameworkMenuMemory.unk3A.currentItemCategory - 1) & 7;
+    int selectedCategory = (vs_menu_frameworkMenuMemory.inventoryCursors.currentItemCategory - 1) & 7;
 
     if (animationStep == 4) {
         vs_mainMenu_renderTabNavigation(0);
@@ -68,7 +70,7 @@ static void _renderItemCategory(int animationStep, int highlightSelected)
                            >= vs_battle_getMenuItem(31)->x - 12
                 ? selectedCategory
                 : -1 };
-        PC_CLASSIC(PC_CLASSIC_SITE_ITEMS_CATEGORY, &pcCategory, 0, 0, {
+        PC_CLASSIC_LAYER(PC_CLASSIC_SITE_ITEMS_CATEGORY, &pcCategory, 0, 0, PC_LAYER_MENU_LEFT, {
 #endif
 
     for (i = 0; i < 8; ++i) {
@@ -88,7 +90,7 @@ static void _renderItemCategory(int animationStep, int highlightSelected)
                 (120 + i * 16) | (128 << 8) | vs_getUV0Clut(0, 0, 976, 223));
 
         } else {
-            vs_battle_spriteItem(vs_scratch.unk4, 128, x | (animationStep << 0x10), vs_getWH(16, 16),
+            vs_battle_spriteItem(vs_scratch_menu()->orderingTable, 128, x | (animationStep << 0x10), vs_getWH(16, 16),
                 VS_SPRITE_PAGE,
                 (120 + i * 16) | (128 << 8)
                     | (i == selectedCategory ? vs_getUV0Clut(0, 0, 976, 223) : vs_getUV0Clut(0, 0, 992, 223)));
@@ -140,8 +142,10 @@ static void _continueMenuTransition(int id)
 static u_short _menuText[] = {
 #include "build/assets/MENU/MENU3.PRG/menuText.vsString"
 };
+PC_DISC_TEXT(_menuText, "MENU/MENU3.PRG/menuText");
 #else
 static u_short _menuText[] = {
 #include "build/assets/MENU/MENUB.PRG/menuText.vsString"
 };
+PC_DISC_TEXT(_menuText, "MENU/MENUB.PRG/menuText");
 #endif

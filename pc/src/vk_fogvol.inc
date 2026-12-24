@@ -141,9 +141,9 @@ int pc_vk_fogvol_update(int x, int y, int w, int h, int replay, int traced)
     float r[3][3], tr[3], hh, ox, oy, inverse[3][3];
     if (!pc_ph_scene_camera_get(r, tr, &hh, &ox, &oy) || !pc_ph_scene_camera_inverse(inverse))
         return 0;
-    float hx = hh * (pc_ph()->gte_widescreen ? 0.75f : 1.0f);
+    float hx = hh * pc_view_k(pc_ph()->view_n);
     float res = pc_ph()->fog_volume_resolution < 0.125f ? 0.125f : pc_ph()->fog_volume_resolution > 1 ? 1 : pc_ph()->fog_volume_resolution;
-    int mw = (int)(w * pc_hw_scale * res + 0.5f), mh = (int)(h * pc_hw_scale * res + 0.5f);
+    int mw = (int)(w * pc_hw_scale_x * res + 0.5f), mh = (int)(h * pc_hw_scale * res + 0.5f);
     mw = mw < 1 ? 1 : mw, mh = mh < 1 ? 1 : mh;
     if (!vfv_images(mw, mh))
         return 0;
@@ -185,7 +185,7 @@ int pc_vk_fogvol_update(int x, int y, int w, int h, int replay, int traced)
     lu->info[0] = FV_GRID, lu->info[1] = count, lu->info[2] = (int)vfv.frame, lu->info[3] = reset_all;
     memcpy(lu->reset, resets, sizeof lu->reset);
     lu->params[0] = 0.35f;
-    int rt = traced && vfv.light_rt && pc_fog_volume_shadows && vrt.tlas;
+    int rt = traced && vfv.light_rt && pc_ph()->fog_volume_shadows && vrt.tlas;
     lu->params[1] = rt ? 1.0f : 0.0f;
     lu->medium = medium;
     lu->fogvol = record;

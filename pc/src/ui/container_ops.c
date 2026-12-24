@@ -12,6 +12,8 @@
 #include "../../../pc/src/game/SLUS_010.40/main.h"
 #endif
 #include "container_ops.h"
+#include "name_sort.h"
+#include "container_caps.h"
 
 /* the game's char is unsigned (-funsigned-char): a misc count of 165 is 165 */
 typedef char pc_ctr_unsigned_char[(char)-1 > 0 ? 1 : -1];
@@ -31,8 +33,6 @@ static void copy(void* dst, const void* src, int n)
         *d++ = *s++;
 }
 
-const u_short pc_ctr_caps[8] = { 32, 64, 64, 32, 64, 192, 256, 2 }; /* _containerItemCapacities 83 */
-
 u_short* pc_ctr_indices(int itemCategory, vs_menu_container* container) /* _getContainerIndicesOffset 85 */
 {
     int i;
@@ -40,7 +40,7 @@ u_short* pc_ctr_indices(int itemCategory, vs_menu_container* container) /* _getC
 
     offset = 0;
     for (i = 0; i < itemCategory; ++i) {
-        offset += pc_ctr_caps[i];
+        offset += pc_ctr_slots(i);
     }
     return (u_short*)&container->indices + offset;
 }
@@ -49,7 +49,7 @@ int pc_ctr_index_of(int itemCategory, int index, u_short* indices) /* _getContai
 {
     int i;
 
-    for (i = 0; i < pc_ctr_caps[itemCategory]; ++i) {
+    for (i = 0; i < pc_ctr_slots(itemCategory); ++i) {
         if (indices[i] == (index + 1)) {
             return i + 1;
         }
@@ -61,7 +61,7 @@ void pc_ctr_index_add(int itemCategory, int index, u_short* indices) /* _setCont
 {
     int i;
 
-    for (i = 0; i < pc_ctr_caps[itemCategory]; ++i) {
+    for (i = 0; i < pc_ctr_slots(itemCategory); ++i) {
         if (indices[i] == 0) {
             indices[i] = index + 1;
             return;
@@ -77,11 +77,15 @@ void pc_ctr_init_object(int itemCategory, int index, vs_menu_containerData* cont
     case itemCategoryWeapon: {
         vs_main_inventoryWeapon* weapon = &container->weapons[index];
 
-        pc_ctr_init_object(1, weapon->blade - 1, container);
-        pc_ctr_init_object(2, weapon->grip - 1, container);
+        if (container->weaponBlade[index] != 0) { /* (the original takes slot -1 of a weapon without) */
+            pc_ctr_init_object(1, container->weaponBlade[index] - 1, container);
+        }
+        if (container->weaponGrip[index] != 0) {
+            pc_ctr_init_object(2, container->weaponGrip[index] - 1, container);
+        }
 
         for (i = 0; i < 3; ++i) {
-            int gem = weapon->gems[i];
+            int gem = container->weaponGems[index][i];
             if (gem != 0) {
                 pc_ctr_init_object(itemCategoryGem, gem - 1, container);
             }
@@ -89,25 +93,29 @@ void pc_ctr_init_object(int itemCategory, int index, vs_menu_containerData* cont
 
         zero(weapon, sizeof *weapon);
         weapon->index = index + 1;
+        container->weaponBlade[index] = container->weaponGrip[index] = 0;
+        zero(container->weaponGems[index], sizeof container->weaponGems[index]);
         break;
     }
     case itemCategoryBlade: {
         vs_main_inventoryBlade* blade = &container->blades[index];
         zero(blade, sizeof *blade);
         blade->index = index + 1;
+        container->bladeWeapon[index] = 0;
         break;
     }
     case itemCategoryGrip: {
         vs_main_inventoryGrip* grip = &container->grips[index];
         zero(grip, sizeof *grip);
         grip->index = index + 1;
+        container->gripWeapon[index] = 0;
         break;
     }
     case itemCategoryShield: {
         vs_main_inventoryShield* shield = &container->shields[index];
 
         for (i = 0; i < 3; ++i) {
-            int gem = shield->gems[i];
+            int gem = container->shieldGems[index][i];
             if (gem != 0) {
                 pc_ctr_init_object(itemCategoryGem, gem - 1, container);
             }
@@ -115,6 +123,7 @@ void pc_ctr_init_object(int itemCategory, int index, vs_menu_containerData* cont
 
         zero(shield, sizeof *shield);
         shield->index = index + 1;
+        zero(container->shieldGems[index], sizeof container->shieldGems[index]);
         break;
     }
     case itemCategoryArmor: {
@@ -127,6 +136,7 @@ void pc_ctr_init_object(int itemCategory, int index, vs_menu_containerData* cont
         vs_main_inventoryGem* gem = &container->gems[index];
         zero(gem, sizeof *gem);
         gem->index = index + 1;
+        container->gemSet[index] = 0;
         break;
     }
     case itemCategoryMisc: {
@@ -144,7 +154,7 @@ int pc_ctr_item_id(int type, int index, vs_menu_containerData* container) /* _ge
 
     switch (type) {
     case itemCategoryWeapon:
-        ret = container->weapons[index].blade;
+        ret = container->weaponBlade[index];
         break;
     case itemCategoryBlade:
         ret = container->blades[index].id;
@@ -173,7 +183,7 @@ int pc_ctr_count(int itemCategory, vs_menu_containerData* container) /* _countCo
     int i;
     int count = 0;
 
-    for (i = 0; i < pc_ctr_caps[itemCategory]; ++i) {
+    for (i = 0; i < pc_ctr_slots(itemCategory); ++i) {
         if (pc_ctr_item_id(itemCategory, i, container) != 0) {
             ++count;
         }
@@ -185,7 +195,7 @@ int pc_ctr_empty_slot(int itemCategory, vs_menu_containerData* container) /* _ge
 {
     int i;
 
-    for (i = 0; i < pc_ctr_caps[itemCategory]; ++i) {
+    for (i = 0; i < pc_ctr_slots(itemCategory); ++i) {
         if (pc_ctr_item_id(itemCategory, i, container) == 0) {
             break;
         }
@@ -217,18 +227,18 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         vs_main_inventoryWeapon* source = &sourceContainer->weapons[sourceSlot];
         vs_main_inventoryWeapon* target = &targetContainer->weapons[targetSlot];
 
-        if (((itemCount != 32) && (pc_ctr_count(itemCategoryBlade, targetContainer) != 64))
-            && (pc_ctr_count(itemCategoryGrip, targetContainer) != 64)) {
+        if (((itemCount < pc_ctr_cap(itemCategoryWeapon)) && (pc_ctr_count(itemCategoryBlade, targetContainer) < pc_ctr_cap(itemCategoryBlade)))
+            && (pc_ctr_count(itemCategoryGrip, targetContainer) < pc_ctr_cap(itemCategoryGrip))) {
 
             subItemCount = 0;
 
             for (i = 0; i < 3; ++i) {
-                if (source->gems[i] != 0) {
+                if (sourceContainer->weaponGems[sourceSlot][i] != 0) {
                     ++subItemCount;
                 }
             }
 
-            if ((pc_ctr_count(itemCategoryGem, targetContainer) + subItemCount) > 192) {
+            if ((pc_ctr_count(itemCategoryGem, targetContainer) + subItemCount) > pc_ctr_cap(itemCategoryGem)) {
                 break;
             }
 
@@ -237,15 +247,17 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
             if (copyFlag != 0) {
                 zero(target, sizeof *target);
                 target->index = index;
-                target->blade = pc_ctr_copy_item((index << 8) | PC_CTR_COPY | itemCategoryBlade, targetContainer,
-                    source->blade - 1, sourceContainer);
-                target->grip = pc_ctr_copy_item((index << 8) | PC_CTR_COPY | itemCategoryGrip, targetContainer,
-                    source->grip - 1, sourceContainer);
-                /* 3 gem bytes: gems[3] is the QoL weapon slots' byte (weapon_slots.c), never a gem */
+                targetContainer->weaponBlade[targetSlot] = pc_ctr_copy_item((index << 8) | PC_CTR_COPY | itemCategoryBlade,
+                    targetContainer, sourceContainer->weaponBlade[sourceSlot] - 1, sourceContainer);
+                targetContainer->weaponGrip[targetSlot] = pc_ctr_copy_item((index << 8) | PC_CTR_COPY | itemCategoryGrip,
+                    targetContainer, sourceContainer->weaponGrip[sourceSlot] - 1, sourceContainer);
+                /* 3 gem references: weapons[].gems[3] is the QoL weapon slots' byte (weapon_slots.c), never a gem */
                 for (i = 0; i < 3; ++i) {
-                    if (source->gems[i] != 0) {
-                        target->gems[i] = pc_ctr_copy_item((index << 8) | PC_CTR_COPY | itemCategoryGem,
-                            targetContainer, source->gems[i] - 1, sourceContainer);
+                    targetContainer->weaponGems[targetSlot][i] = 0;
+                    if (sourceContainer->weaponGems[sourceSlot][i] != 0) {
+                        targetContainer->weaponGems[targetSlot][i] = pc_ctr_copy_item(
+                            (index << 8) | PC_CTR_COPY | itemCategoryGem, targetContainer,
+                            sourceContainer->weaponGems[sourceSlot][i] - 1, sourceContainer);
                     }
                 }
                 copy(target->name, source->name, sizeof target->name);
@@ -257,7 +269,7 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         vs_main_inventoryBlade* source = &sourceContainer->blades[sourceSlot];
         vs_main_inventoryBlade* target = &targetContainer->blades[targetSlot];
 
-        if (itemCount == 64) {
+        if (itemCount >= pc_ctr_cap(itemCategoryBlade)) {
             break;
         }
 
@@ -266,7 +278,8 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         if (copyFlag != 0) {
             copy(target, source, sizeof *target);
             target->index = index;
-            target->assembledWeaponIndex = parentIndex;
+            target->assembledWeaponIndex = 0;
+            targetContainer->bladeWeapon[targetSlot] = parentIndex;
         }
         break;
     }
@@ -274,7 +287,7 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         vs_main_inventoryGrip* source = &sourceContainer->grips[sourceSlot];
         vs_main_inventoryGrip* target = &targetContainer->grips[targetSlot];
 
-        if (itemCount == 64) {
+        if (itemCount >= pc_ctr_cap(itemCategoryGrip)) {
             break;
         }
 
@@ -283,7 +296,8 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         if (copyFlag != 0) {
             copy(target, source, sizeof *target);
             target->index = index;
-            target->assembledWeaponIndex = parentIndex;
+            target->assembledWeaponIndex = 0;
+            targetContainer->gripWeapon[targetSlot] = parentIndex;
         }
         break;
     }
@@ -291,19 +305,19 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         vs_main_inventoryShield* source = &sourceContainer->shields[sourceSlot];
         vs_main_inventoryShield* target = &targetContainer->shields[targetSlot];
 
-        if (itemCount == 32) {
+        if (itemCount >= pc_ctr_cap(itemCategoryShield)) {
             break;
         }
 
         subItemCount = 0;
 
         for (i = 0; i < 3; ++i) {
-            if (source->gems[i] != 0) {
+            if (sourceContainer->shieldGems[sourceSlot][i] != 0) {
                 ++subItemCount;
             }
         }
 
-        if ((pc_ctr_count(itemCategoryGem, targetContainer) + subItemCount) > 192) {
+        if ((pc_ctr_count(itemCategoryGem, targetContainer) + subItemCount) > pc_ctr_cap(itemCategoryGem)) {
             break;
         }
 
@@ -314,10 +328,11 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
             copy(&target->base, &source->base, sizeof target->base);
             target->index = index;
             for (i = 0; i < 3; ++i) {
-                if (source->gems[i] != 0) {
-                    target->gems[i] = pc_ctr_copy_item(((index | gemTargetShield) << 8) | PC_CTR_COPY
-                            | itemCategoryGem,
-                        targetContainer, source->gems[i] - 1, sourceContainer);
+                targetContainer->shieldGems[targetSlot][i] = 0;
+                if (sourceContainer->shieldGems[sourceSlot][i] != 0) {
+                    targetContainer->shieldGems[targetSlot][i] = pc_ctr_copy_item(
+                        ((index | VS_CTR_SET_SHIELD) << 8) | PC_CTR_COPY | itemCategoryGem, targetContainer,
+                        sourceContainer->shieldGems[sourceSlot][i] - 1, sourceContainer);
                 }
             }
         }
@@ -327,7 +342,7 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         vs_main_inventoryArmor* source = &sourceContainer->armor[sourceSlot];
         vs_main_inventoryArmor* target = &targetContainer->armor[targetSlot];
 
-        if (itemCount == 64) {
+        if (itemCount >= pc_ctr_cap(itemCategoryArmor)) {
             break;
         }
 
@@ -343,7 +358,7 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         vs_main_inventoryGem* source = &sourceContainer->gems[sourceSlot];
         vs_main_inventoryGem* target = &targetContainer->gems[targetSlot];
 
-        if (itemCount == 192) {
+        if (itemCount >= pc_ctr_cap(itemCategoryGem)) {
             break;
         }
 
@@ -352,7 +367,8 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
         if (copyFlag != 0) {
             copy(target, source, sizeof *target);
             target->index = index;
-            target->setItemIndex = parentIndex;
+            target->setItemIndex = 0;
+            targetContainer->gemSet[targetSlot] = parentIndex;
         }
         break;
     }
@@ -362,7 +378,7 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
 
         subItemCount = source->count;
 
-        for (i = 0; i < 256; ++i) {
+        for (i = 0; i < pc_ctr_slots(itemCategoryMisc); ++i) {
             if (target[i].id == source->id) {
                 if (copyFlag != 0) {
                     if ((100 - target[i].count) >= subItemCount) {
@@ -387,7 +403,7 @@ int pc_ctr_copy_item(int itemCategory, vs_menu_containerData* targetContainer, i
             index = 1;
             break;
         }
-        if (itemCount == 256) {
+        if (itemCount >= pc_ctr_cap(itemCategoryMisc)) {
             break;
         }
 
@@ -413,7 +429,7 @@ void pc_ctr_defragment(int itemCategory, vs_menu_container* container) /* _defra
     u_short* indexOffset;
 
     indexOffset = pc_ctr_indices(itemCategory, container);
-    capacity = pc_ctr_caps[itemCategory];
+    capacity = pc_ctr_slots(itemCategory);
 
     for (i = 0; i < capacity; ++i) {
         source = indexOffset[i];
@@ -459,15 +475,68 @@ void pc_ctr_defragment(int itemCategory, vs_menu_container* container) /* _defra
     }
 }
 
+/* The bag's records name each other by narrow slot numbers (weapon blade, grip, gems; a blade's or grip's weapon; a
+ * gem's weapon or, | 0x80, shield; a shield's gems): the working container keeps them wide beside the records
+ * (vs_menu_containerData), so these two conversions move the numbers between the bag's bytes and the arrays. */
+static void widen_refs(vs_menu_containerData* d, int slots)
+{
+    int i, j;
+
+    for (i = 0; i < slots; ++i) {
+        d->weaponBlade[i] = d->weapons[i].blade;
+        d->weaponGrip[i] = d->weapons[i].grip;
+        for (j = 0; j < 3; ++j) {
+            d->weaponGems[i][j] = d->weapons[i].gems[j];
+            d->weapons[i].gems[j] = 0;
+        }
+        d->weapons[i].blade = d->weapons[i].grip = 0;
+        for (j = 0; j < 3; ++j) {
+            d->shieldGems[i][j] = d->shields[i].gems[j];
+            d->shields[i].gems[j] = 0;
+        }
+        d->bladeWeapon[i] = d->blades[i].assembledWeaponIndex;
+        d->blades[i].assembledWeaponIndex = 0;
+        d->gripWeapon[i] = d->grips[i].assembledWeaponIndex;
+        d->grips[i].assembledWeaponIndex = 0;
+        d->gemSet[i] = d->gems[i].setItemIndex & gemTargetShield ? (d->gems[i].setItemIndex & 0x7F) | VS_CTR_SET_SHIELD
+                                                                  : d->gems[i].setItemIndex;
+        d->gems[i].setItemIndex = 0;
+    }
+}
+
+/* the container's references written into the bag's records (the container's own are left as they are) */
+static void narrow_refs(vs_main_inventory_t* bag, const vs_menu_containerData* d)
+{
+    int i, j;
+
+    for (i = 0; i < 8; ++i) {
+        bag->weapons[i].blade = (u_char)d->weaponBlade[i];
+        bag->weapons[i].grip = (u_char)d->weaponGrip[i];
+        for (j = 0; j < 3; ++j) {
+            bag->weapons[i].gems[j] = (u_char)d->weaponGems[i][j];
+            bag->shields[i].gems[j] = (u_char)d->shieldGems[i][j];
+        }
+    }
+    for (i = 0; i < 16; ++i) {
+        bag->blades[i].assembledWeaponIndex = (char)d->bladeWeapon[i];
+        bag->grips[i].assembledWeaponIndex = d->gripWeapon[i];
+    }
+    for (i = 0; i < 48; ++i) {
+        bag->gems[i].setItemIndex = d->gemSet[i] & VS_CTR_SET_SHIELD
+            ? (d->gemSet[i] & ~VS_CTR_SET_SHIELD) | gemTargetShield
+            : d->gemSet[i];
+    }
+}
+
 void pc_ctr_bag_to_container(const pc_ctr* c) /* _copyInventoryToContainer 555 */
 {
     int i;
 
     vs_main_inventory_t* inventory = c->bag;
-    vs_menu_container* container = &c->st->unk105B0;
+    vs_menu_container* container = &c->st->gadgetBag;
 
     zero(&container->data, sizeof container->data);
-    zero(&c->st->unk105B0.indices, sizeof c->st->unk105B0.indices);
+    zero(&c->st->gadgetBag.indices, sizeof c->st->gadgetBag.indices);
 
     for (i = 0; i < 7; ++i) {
         int j;
@@ -479,20 +548,21 @@ void pc_ctr_bag_to_container(const pc_ctr* c) /* _copyInventoryToContainer 555 *
         }
     }
 
-    copy(container->data.weapons, inventory->weapons, sizeof container->data.weapons / 4);
-    copy(container->data.blades, inventory->blades, sizeof container->data.blades / 4);
-    copy(container->data.grips, inventory->grips, sizeof container->data.grips / 4);
-    copy(container->data.shields, inventory->shields, sizeof container->data.shields / 4);
-    copy(container->data.armor, inventory->armor, sizeof container->data.armor / 4);
-    copy(container->data.gems, inventory->gems, sizeof container->data.gems / 4);
-    copy(container->data.misc, inventory->misc, sizeof container->data.misc / 4);
+    copy(container->data.weapons, inventory->weapons, sizeof inventory->weapons);
+    copy(container->data.blades, inventory->blades, sizeof inventory->blades);
+    copy(container->data.grips, inventory->grips, sizeof inventory->grips);
+    copy(container->data.shields, inventory->shields, sizeof inventory->shields);
+    copy(container->data.armor, inventory->armor, sizeof inventory->armor);
+    copy(container->data.gems, inventory->gems, sizeof inventory->gems);
+    copy(container->data.misc, inventory->misc, sizeof inventory->misc);
+    widen_refs(&container->data, 64); /* (the bag's biggest category) */
 }
 
 void pc_ctr_container_to_bag(const pc_ctr* c) /* _copyContainerToInventory 592 */
 {
     int i;
 
-    vs_menu_container* container = &c->st->unk105B0;
+    vs_menu_container* container = &c->st->gadgetBag;
     vs_main_inventory_t* inventory = c->bag;
 
     for (i = 0; i < 7; ++i) {
@@ -506,7 +576,7 @@ void pc_ctr_container_to_bag(const pc_ctr* c) /* _copyContainerToInventory 592 *
         }
 
         for (k = 0; k < c->bag_caps[i]; ++k) {
-            targetIndex[k] = sourceIndex[k];
+            targetIndex[k] = (u_char)sourceIndex[k];
         }
     }
 
@@ -517,6 +587,7 @@ void pc_ctr_container_to_bag(const pc_ctr* c) /* _copyContainerToInventory 592 *
     copy(inventory->armor, container->data.armor, sizeof inventory->armor);
     copy(inventory->gems, container->data.gems, sizeof inventory->gems);
     copy(inventory->misc, container->data.misc, sizeof inventory->misc);
+    narrow_refs(inventory, &container->data);
 }
 
 int pc_ctr_parent(int itemCategory, int index, vs_menu_containerData* container) /* _getParentItemIndex 625 */
@@ -524,14 +595,14 @@ int pc_ctr_parent(int itemCategory, int index, vs_menu_containerData* container)
     int parentIndex = 0;
 
     if (itemCategory == itemCategoryBlade) {
-        parentIndex = container->blades[index].assembledWeaponIndex;
+        parentIndex = container->bladeWeapon[index];
     }
     if (itemCategory == itemCategoryGrip) {
-        parentIndex = container->grips[index].assembledWeaponIndex;
+        parentIndex = container->gripWeapon[index];
     }
     if (itemCategory == itemCategoryGem) {
-        parentIndex = container->gems[index].setItemIndex;
-        if (parentIndex & gemTargetShield) {
+        parentIndex = container->gemSet[index];
+        if (parentIndex & VS_CTR_SET_SHIELD) {
             parentIndex = 0;
         }
     }
@@ -543,45 +614,44 @@ int pc_ctr_set_shield(int itemCategory, int index, vs_menu_containerData* contai
     int parentIndex = 0;
 
     if (itemCategory == itemCategoryGem) {
-        parentIndex = container->gems[index].setItemIndex;
-        if (!(container->gems[index].setItemIndex & gemTargetShield)) {
+        parentIndex = container->gemSet[index];
+        if (!(container->gemSet[index] & VS_CTR_SET_SHIELD)) {
             parentIndex = 0;
         }
     }
-    return parentIndex & 0x7F;
+    return parentIndex & ~VS_CTR_SET_SHIELD;
 }
 
 /* ---- staging ---- */
 
-void pc_ctr_misc_sim(const pc_ctr* c) /* func_801031A0 259 */
+void pc_ctr_misc_sim(const pc_ctr* c) /* vs_items_previewTransferredMisc 259 */
 {
     int i;
     int var_a2;
-    vs_menu_containerData* container = &c->st->unk4BB0;
+    vs_menu_containerData* container = &c->st->transferPreview;
 
     copy(&container->misc, c->dst->data.misc, sizeof container->misc);
 
     for (var_a2 = c->st->itemsToTransfer[0], i = 0; var_a2 != 0; ++i, var_a2 = c->st->itemsToTransfer[i]) {
-        if ((var_a2 >> 8) == itemCategoryMisc) {
-            pc_ctr_copy_item(PC_CTR_COPY | itemCategoryMisc, container, (var_a2 - 1) & 0xFF, &c->st->unk87B0);
+        if (PC_CTR_ENTRY_CATEGORY(var_a2) == itemCategoryMisc) {
+            pc_ctr_copy_item(PC_CTR_COPY | itemCategoryMisc, container, PC_CTR_ENTRY_SLOT(var_a2), &c->st->stagedTransfer);
         }
     }
 }
 
-int pc_ctr_misc_count(const pc_ctr* c) /* func_80103270 276 (D_80109A82) */
+int pc_ctr_misc_count(const pc_ctr* c) /* vs_items_refreshMiscTransferCount 276 (vs_menu_containerTransferredMiscCount) */
 {
     pc_ctr_misc_sim(c);
-    return (u_short)pc_ctr_count(itemCategoryMisc, &c->st->unk4BB0);
+    return (u_short)pc_ctr_count(itemCategoryMisc, &c->st->transferPreview);
 }
 
 int pc_ctr_weapon_parts(const pc_ctr* c, int arg0) /* _getWeaponsubItemCount 1963 */
 {
     int i;
-    vs_main_inventoryWeapon* temp = &c->src->data.weapons[arg0];
     int count = 0;
 
-    for (i = 0; i < c->src->data.grips[temp->grip - 1].gemSlots; ++i) {
-        count += temp->gems[i] != 0;
+    for (i = 0; i < c->src->data.grips[c->src->data.weaponGrip[arg0] - 1].gemSlots; ++i) {
+        count += c->src->data.weaponGems[arg0][i] != 0;
     }
     return count;
 }
@@ -593,23 +663,23 @@ int pc_ctr_shield_parts(const pc_ctr* c, int arg0) /* _getShieldsubItemCount 197
     int count = 0;
 
     for (i = 0; i < shield->base.gemSlots; ++i) {
-        count += shield->gems[i] != 0;
+        count += c->src->data.shieldGems[arg0][i] != 0;
     }
     return count;
 }
 
-int pc_ctr_over(const pc_ctr* c, int arg0, int arg1) /* func_801066DC 1989 */
+int pc_ctr_over(const pc_ctr* c, int arg0, int arg1) /* vs_menu_containerWouldExceedCapacity 1989 */
 {
     int temp_s0 = pc_ctr_count(arg0, &c->dst->data);
-    int temp_s1 = arg1 + (temp_s0 + pc_ctr_count(arg0, &c->st->unk87B0));
+    int temp_s1 = arg1 + (temp_s0 + pc_ctr_count(arg0, &c->st->stagedTransfer));
 
     if (c->mode != 0) {
-        return pc_ctr_caps[arg0] < temp_s1;
+        return pc_ctr_cap(arg0) < temp_s1;
     }
     return c->bag_caps[arg0] < temp_s1;
 }
 
-int pc_ctr_fits(const pc_ctr* c, int arg0, int arg1) /* func_80106784 2001 */
+int pc_ctr_fits(const pc_ctr* c, int arg0, int arg1) /* vs_menu_containerTransferCapacityError 2001 */
 {
     int i;
 
@@ -651,38 +721,38 @@ int pc_ctr_fits(const pc_ctr* c, int arg0, int arg1) /* func_80106784 2001 */
     return 0;
 }
 
-void pc_ctr_unstage(const pc_ctr* c, int arg0) /* func_801068BC 2043 */
+void pc_ctr_unstage(const pc_ctr* c, int arg0) /* vs_menu_containerUndoPendingTransfer 2043 */
 {
     int temp_s0_2;
     int temp_s2;
     int temp_s0;
 
     temp_s0 = c->st->itemsToTransfer[arg0];
-    temp_s2 = temp_s0 >> 8;
-    temp_s0_2 = (temp_s0 - 1) & 0xFF;
-    pc_ctr_copy_item(temp_s2 | 0x10, &c->src->data, temp_s0_2, &c->st->unk87B0);
-    pc_ctr_init_object(temp_s2, temp_s0_2, &c->st->unk87B0);
+    temp_s2 = PC_CTR_ENTRY_CATEGORY(temp_s0);
+    temp_s0_2 = PC_CTR_ENTRY_SLOT(temp_s0);
+    pc_ctr_copy_item(temp_s2 | 0x10, &c->src->data, temp_s0_2, &c->st->stagedTransfer);
+    pc_ctr_init_object(temp_s2, temp_s0_2, &c->st->stagedTransfer);
 }
 
-void pc_ctr_stage(const pc_ctr* c, int arg0, int arg1) /* func_80106948 2057 */
+void pc_ctr_stage(const pc_ctr* c, int arg0, int arg1) /* vs_menu_containerStageItemTransfer 2057 */
 {
-    pc_ctr_copy_item(arg0 | 0x10, &c->st->unk87B0, arg1, &c->src->data);
+    pc_ctr_copy_item(arg0 | 0x10, &c->st->stagedTransfer, arg1, &c->src->data);
     pc_ctr_init_object(arg0, arg1, &c->src->data);
 }
 
-int pc_ctr_transfer_find(const pc_ctr* c, int arg0, int arg1) /* func_801069B0 2072 */
+int pc_ctr_transfer_find(const pc_ctr* c, int arg0, int arg1) /* vs_menu_containerFindPendingTransfer 2072 */
 {
     int i;
 
     for (i = 0; i < 64; ++i) {
-        if (c->st->itemsToTransfer[i] == ((arg0 << 8) | (arg1 + 1))) {
+        if (c->st->itemsToTransfer[i] == PC_CTR_ENTRY(arg0, arg1)) {
             return i + 1;
         }
     }
     return 0;
 }
 
-void pc_ctr_transfer_add(const pc_ctr* c, int arg0, int arg1) /* func_80106A04 2083 */
+void pc_ctr_transfer_add(const pc_ctr* c, int arg0, int arg1) /* vs_menu_containerAppendPendingTransfer 2083 */
 {
     int i;
     /* (u_short*)vs_menu_inventoryStorage + 0x61D8: itemsToTransfer (offset 0xC3B0, the probe checks it) */
@@ -690,13 +760,13 @@ void pc_ctr_transfer_add(const pc_ctr* c, int arg0, int arg1) /* func_80106A04 2
 
     for (i = 0; i < 64; ++i) {
         if (var_v1[i] == 0) {
-            var_v1[i] = ((arg0 << 8) | (arg1 + 1));
+            var_v1[i] = PC_CTR_ENTRY(arg0, arg1);
             return;
         }
     }
 }
 
-void pc_ctr_transfer_clean(const pc_ctr* c) /* func_80106A50 2091 */
+void pc_ctr_transfer_clean(const pc_ctr* c) /* vs_menu_containerRebuildPendingTransfers 2091 */
 {
     int j;
     int var_a1;
@@ -706,7 +776,7 @@ void pc_ctr_transfer_clean(const pc_ctr* c) /* func_80106A50 2091 */
 
     for (i = 0; i < 64; ++i) {
         int source = temp_s2[i];
-        if ((source != 0) && (pc_ctr_item_id((source >> 8), (source - 1) & 0xFF, &c->st->unk87B0) == 0)) {
+        if ((source != 0) && (pc_ctr_item_id(PC_CTR_ENTRY_CATEGORY(source), PC_CTR_ENTRY_SLOT(source), &c->st->stagedTransfer) == 0)) {
             temp_s2[i] = 0;
         }
     }
@@ -741,8 +811,8 @@ void pc_ctr_transfer_clean(const pc_ctr* c) /* func_80106A50 2091 */
     }
 
     for (k = 0; k < 7; ++k) {
-        for (i = 0; i < pc_ctr_caps[k]; ++i) {
-            if ((pc_ctr_item_id(k, i, &c->st->unk87B0) != 0) && (pc_ctr_transfer_find(c, k, i) == 0)) {
+        for (i = 0; i < pc_ctr_slots(k); ++i) {
+            if ((pc_ctr_item_id(k, i, &c->st->stagedTransfer) != 0) && (pc_ctr_transfer_find(c, k, i) == 0)) {
                 pc_ctr_transfer_add(c, k, i);
             }
         }
@@ -760,19 +830,60 @@ int pc_ctr_transfer_count(const pc_ctr* c)
     return i;
 }
 
-void pc_ctr_commit(const pc_ctr* c) /* func_80107490 state 15, YES (3010-3026) */
+void pc_ctr_commit(const pc_ctr* c) /* vs_menu_containerUpdateItemList state 15, YES (3010-3026) */
 {
     int temp_s2;
     int temp_s3;
 
     while ((temp_s2 = c->st->itemsToTransfer[0])) {
-        pc_ctr_copy_item((temp_s2 >> 8) | 0x10, &c->dst->data, (temp_s2 - 1) & 0xFF, &c->st->unk87B0);
-        pc_ctr_init_object((temp_s2 >> 8), (temp_s2 - 1) & 0xFF, &c->st->unk87B0);
+        pc_ctr_copy_item(PC_CTR_ENTRY_CATEGORY(temp_s2) | 0x10, &c->dst->data, PC_CTR_ENTRY_SLOT(temp_s2), &c->st->stagedTransfer);
+        pc_ctr_init_object(PC_CTR_ENTRY_CATEGORY(temp_s2), PC_CTR_ENTRY_SLOT(temp_s2), &c->st->stagedTransfer);
         pc_ctr_transfer_clean(c);
     }
     for (temp_s3 = 0; temp_s3 < 7; ++temp_s3) {
         pc_ctr_defragment(temp_s3, c->dst);
     }
+}
+
+/* ---- the split view's move (pc/docs/Modern_Menus.md "Container": one action, the original's single transfer) ---- */
+
+int pc_ctr_enter(const pc_ctr* c) /* vs_menu_containerUpdateItemList(arg0 != 0) (2429) and its state 1: the data they write */
+{
+    int i;
+    zero(&c->st->stagedTransfer, sizeof c->st->stagedTransfer); /* vs_battle_rMemzero */
+    zero(c->st->itemsToTransfer, sizeof c->st->itemsToTransfer);
+    i = pc_ctr_misc_count(c); /* the right panel's slide-in: vs_items_refreshMiscTransferCount */
+    pc_ctr_rebuild(c);
+    return i;
+}
+
+void pc_ctr_rebuild(const pc_ctr* c) /* vs_menu_containerUpdateItemList state 1: the data it writes */
+{
+    int i;
+    for (i = 0; i < 7; ++i)
+        pc_ctr_defragment(i, c->src);
+    pc_ctr_transfer_clean(c);
+}
+
+int pc_ctr_move_one(const pc_ctr* c, int category, int row, pc_ctr_actions* why)
+{
+    pc_ctr_actions a;
+    u_short* list;
+    if (!why)
+        why = &a;
+    pc_ctr_enter(c); /* the direction chosen at the top menu */
+    if (category < 0 || category > 6 || row < 1 || row > pc_ctr_count(category, &c->src->data)) {
+        zero(why, sizeof *why);
+        return 0;
+    }
+    pc_ctr_build_actions(c, category, row, why); /* state 8: the row's actions (state 6 picked it twice) */
+    if (!why->enabled[0])
+        return 0; /* the transfer greyed: the original goes no further */
+    list = pc_ctr_indices(category, c->src);
+    pc_ctr_stage(c, category, list[row - 1] - 1); /* state 9: Remove / Store */
+    pc_ctr_rebuild(c);                            /* -> state 1 */
+    pc_ctr_commit(c);                             /* Cross, the commit asked (13 / 14), Yes (15) */
+    return 1;
 }
 
 void pc_ctr_merge_or_swap(const pc_ctr* c, int var_s4, int temp_s2, int temp_s3) /* state 6 (2740) */
@@ -848,10 +959,10 @@ void pc_ctr_build_actions(const pc_ctr* c, int var_s4, int row, pc_ctr_actions* 
     } else if (var_s4 == 6) {
         int staged = 0;
         for (temp_s2 = 0; temp_s2 < 7; ++temp_s2) {
-            staged += pc_ctr_count(temp_s2, &c->st->unk87B0);
+            staged += pc_ctr_count(temp_s2, &c->st->stagedTransfer);
         }
         pc_ctr_misc_sim(c);
-        var_a2 = pc_ctr_copy_item(6, &c->st->unk4BB0, temp_s3, d);
+        var_a2 = pc_ctr_copy_item(6, &c->st->transferPreview, temp_s3, d);
         if ((c->mode == 0) && (var_a2 > 0x40)) {
             var_a2 = 0;
         }
@@ -860,9 +971,9 @@ void pc_ctr_build_actions(const pc_ctr* c, int var_s4, int row, pc_ctr_actions* 
             if (staged == 0x40) {
                 int i;
                 int temp_a0 = d->misc[temp_s3].count;
-                for (i = 0; i < 256; ++i) {
-                    if (c->st->unk87B0.misc[i].id == d->misc[temp_s3].id) {
-                        temp_a0 += c->st->unk87B0.misc[i].count - 0x64;
+                for (i = 0; i < pc_ctr_slots(itemCategoryMisc); ++i) {
+                    if (c->st->stagedTransfer.misc[i].id == d->misc[temp_s3].id) {
+                        temp_a0 += c->st->stagedTransfer.misc[i].count - 0x64;
                     }
                 }
                 var_a2 = temp_a0 < 1;
@@ -946,14 +1057,14 @@ void pc_ctr_build_actions(const pc_ctr* c, int var_s4, int row, pc_ctr_actions* 
 /* ---- sorts (1279-1606) ---- */
 
 static const char sort_weapons[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-    23 };                                                             /* vs_menu_containerWeaponSortStats */
-static const char sort_grips[] = { 0, 8, 9, 10, 24, 25, 26 };          /* vs_menu_containerGripSortStats */
+    23, PC_SORT_NAME };                                                             /* vs_menu_containerWeaponSortStats */
+static const char sort_grips[] = { 0, 8, 9, 10, 24, 25, 26, PC_SORT_NAME };          /* vs_menu_containerGripSortStats */
 static const char sort_shields[] = { 1, 4, 5, 6, 7, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37,
-    38, 39 };                                                         /* vs_menu_containerShieldSortStats */
+    38, 39, PC_SORT_NAME };                                           /* vs_menu_containerShieldSortStats */
 static const char sort_armor[] = { 0, 1, 4, 5, 8, 9, 10, 40, 41, 42, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
-    39 };                                                             /* vs_menu_containerArmorSortStats */
-static const char sort_gems[] = { 8, 9, 10, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39 }; /* vs_menu_containerGemSortStats */
-static const char sort_misc[] = { 0, 56 };                            /* vs_menu_containerMiscSortStats */
+    39, PC_SORT_NAME };                                               /* vs_menu_containerArmorSortStats */
+static const char sort_gems[] = { 8, 9, 10, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, PC_SORT_NAME }; /* vs_menu_containerGemSortStats */
+static const char sort_misc[] = { 0, 56, PC_SORT_NAME };                            /* vs_menu_containerMiscSortStats */
 static const char sort_counts[] = { sizeof sort_weapons, sizeof sort_weapons, sizeof sort_grips, sizeof sort_shields,
     sizeof sort_armor, sizeof sort_gems, sizeof sort_misc };          /* vs_menu_containerSortStatCounts */
 static const char* const sort_lists[] = { sort_weapons, sort_weapons, sort_grips, sort_shields, sort_armor, sort_gems,
@@ -1066,7 +1177,7 @@ static int item_stat(int arg0, vs_main_inventoryMisc* item) /* _getItemStat 1443
 
 static void sort_items_by(const pc_ctr* c, int arg0) /* _sortItemsByStat 1451 */
 {
-    u_short sp10[0x100];
+    u_short sp10[VS_MENU_CONTAINER_SLOTS];
     int temp_v0;
     int i;
     int var_s4;
@@ -1083,7 +1194,7 @@ static void sort_items_by(const pc_ctr* c, int arg0) /* _sortItemsByStat 1451 */
     while (1) {
         var_s4 = INT_MIN;
 
-        for (i = 0; i < 256; ++i) {
+        for (i = 0; i < pc_ctr_slots(itemCategoryMisc); ++i) {
             temp_s0 = temp_s7[i];
             if (temp_s0 != 0) {
                 temp_v0 = item_stat(arg0, &item[temp_s0 - 1]);
@@ -1097,7 +1208,7 @@ static void sort_items_by(const pc_ctr* c, int arg0) /* _sortItemsByStat 1451 */
             break;
         }
 
-        for (i = 0; i < 256; ++i) {
+        for (i = 0; i < pc_ctr_slots(itemCategoryMisc); ++i) {
             temp_s0 = temp_s7[i];
             if ((temp_s0 != 0) && (item_stat(arg0, &item[temp_s0 - 1]) == var_s4)) {
                 sp10[var_s5++] = temp_s0;
@@ -1119,10 +1230,10 @@ static void sort_equipment_by(const pc_ctr* c, int arg0, int arg1) /* _copyEquip
     u_short* temp_s7;
 
     var_s6 = 0;
-    temp_s5 = pc_ctr_caps[arg0];
+    temp_s5 = pc_ctr_slots(arg0);
 
     {
-        u_short sp40[192];
+        u_short sp40[VS_MENU_CONTAINER_SLOTS];
         temp_s7 = pc_ctr_indices(arg0, c->src);
         zero(sp40, temp_s5 * 2);
 
@@ -1157,8 +1268,27 @@ static void sort_equipment_by(const pc_ctr* c, int arg0, int arg1) /* _copyEquip
     }
 }
 
+/* By name (not in the original): the list's names as the screen draws them. */
+typedef struct {
+    const pc_ctr* c;
+    int category;
+} name_user;
+
+static void name_of(void* user, int id, char* out, int cap)
+{
+    const name_user* u = user;
+    out[0] = 0;
+    if (u->c->item_name)
+        u->c->item_name(u->c->user, &u->c->src->data, u->category, id - 1, out, cap);
+}
+
 void pc_ctr_sort(const pc_ctr* c, int category, int i) /* _displaySortMenu's pick (1660) */
 {
+    if (sort_lists[category][i] == PC_SORT_NAME) {
+        name_user u = { c, category };
+        pc_name_sort_u16(pc_ctr_indices(category, c->src), (int)pc_ctr_slots(category), name_of, &u);
+        return;
+    }
     switch (category) {
     case 0:
         sort_weapons_by(c, sort_weapons[i]);
@@ -1189,7 +1319,7 @@ void pc_ctr_discard(const pc_ctr* c, int itemCategory, int selectedItem, int typ
     pc_ctr_init_object(itemCategory, selectedItem, &c->src->data);
 }
 
-/* ---- the rows (func_80106C64 2148) ---- */
+/* ---- the rows (vs_menu_containerBuildItemRows 2148) ---- */
 
 int pc_ctr_rows(const pc_ctr* c, int itemCategory, int* category, int* slot, int* flags, int max)
 {
@@ -1197,16 +1327,15 @@ int pc_ctr_rows(const pc_ctr* c, int itemCategory, int* category, int* slot, int
     int i, itemIndex, parentIndex, rowType;
 
     if (itemCategory == 7) {
-        vs_menu_containerData* container = &c->st->unk87B0;
+        vs_menu_containerData* container = &c->st->stagedTransfer;
         for (i = 0; i < 64 && itemCount < max; ++i) {
             int cat;
             itemIndex = c->st->itemsToTransfer[i];
-            cat = itemIndex >> 8;
-            itemIndex &= 0xFF;
-            if (itemIndex == 0) {
+            cat = PC_CTR_ENTRY_CATEGORY(itemIndex);
+            if ((itemIndex & 0xFFF) == 0) {
                 break;
             }
-            --itemIndex;
+            itemIndex = PC_CTR_ENTRY_SLOT(itemIndex);
             rowType = 0;
             if (cat == 5 && pc_ctr_set_shield(5, itemIndex, container) != 0) {
                 rowType = PC_CTR_ROW_ATTACHED | PC_CTR_ROW_LOCKED; /* 0xCC01 */
@@ -1224,7 +1353,7 @@ int pc_ctr_rows(const pc_ctr* c, int itemCategory, int* category, int* slot, int
     {
         u_short* indices = pc_ctr_indices(itemCategory, c->src);
         vs_menu_containerData* d = &c->src->data;
-        for (i = 0; i < pc_ctr_caps[itemCategory] && itemCount < max; ++i) {
+        for (i = 0; i < pc_ctr_slots(itemCategory) && itemCount < max; ++i) {
             itemIndex = indices[i];
             if (itemIndex == 0) {
                 break;

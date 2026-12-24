@@ -10,6 +10,7 @@
 #include "pc/src/game/menuItem.h"
 #include "pc/src/game/spriteItem.h"
 #include <libetc.h>
+#include "pc/src/disc_text.h"
 
 static signed char _MPCostTextBuffer[16];
 
@@ -88,9 +89,11 @@ void _setMPCostDirect(int costDecimal, int disabled)
 u_short _magicStrings[] = {
 #include "build/assets/MENU/MENU0.PRG/magic.vsString"
 };
+PC_DISC_TEXT(_magicStrings, "MENU/MENU0.PRG/magic");
 u_short _teleportationStrings[] = {
 #include "build/assets/MENU/MENU0.PRG/teleportation.vsString"
 };
+PC_DISC_TEXT(_teleportationStrings, "MENU/MENU0.PRG/teleportation");
 
 /**
  * Encapsulates teleport target information.
@@ -408,7 +411,7 @@ int _warlockMagicMenu(u_int initShortcutInvoked)
 
         _setMPCost(selectedRow + i);
 
-        temp_s6 = vs_scratch.unk4 - 4;
+        temp_s6 = vs_scratch_menu()->orderingTable - 4;
 
         for (level = 0; level < 4; ++level) {
             int first = pc_frame_count();

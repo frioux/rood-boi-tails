@@ -60,7 +60,7 @@
  *              func_800FAA5C makes it 0x7F) and BATTLE vs_field_dispatchBattleActionMenuResult runs the
  *              spell (unk2 7: vs_battle_beginActorActionSelection, targeting). A cancelled target
  *              reopens the shell on the same spell (pc_ui_menu_cast_cancelled).
- *   TELEPORT {slot = save point}  Accepted: vs_menu_frameworkActionSelection.unk2 = 0xA and
+ *   TELEPORT {slot = save point}  Accepted: vs_menu_frameworkActionSelection.selectionKind = 0xA and
  *              executeAbility.s32 = MENU0's packing (room = save point data &
  *              0x1FF, bits 16-20 at 9, bits 24-28 at 14, the cost at 19;
  *              _teleportMenu returns it + 1, vs_menu0_exec stores it - 1),
@@ -81,6 +81,7 @@
 #include "build/assets/MENU/MENU0.PRG/teleportation.h"
 #include "ui_shell.h"
 #include "../fast_travel.h"
+#include "pc/src/disc_text.h"
 
 /* ui_text.h (stdio in a game-header unit is avoided) */
 int pc_ui_text_decode(const unsigned char* text, int max_bytes, char* out, int out_size);
@@ -98,9 +99,11 @@ int pc_ui_equip_busy(void);           /* equip_bridge.c: a weapon / shield model
 static u_short magic_text[] = {
 #include "build/assets/MENU/MENU0.PRG/magic.vsString"
 };
+PC_DISC_TEXT(magic_text, "MENU/MENU0.PRG/magic");
 static u_short teleport_text[] = {
 #include "build/assets/MENU/MENU0.PRG/teleportation.vsString"
 };
+PC_DISC_TEXT(teleport_text, "MENU/MENU0.PRG/teleportation");
 
 #define MAGIC_MASK 0xB7      /* vs_menu_frameworkActionRestrictions bits that grey every spell and destination (MENU0) */
 #define TOP_LEVEL_MAGIC (1 | 0x40) /* currentMenu while MENU0 runs from the top level */
@@ -121,7 +124,7 @@ static const u_char levelled[7] = { vs_battle_spell_explosion, vs_battle_spell_t
     vs_battle_spell_flameSphere, vs_battle_spell_gaeaStrike, vs_battle_spell_avalanche, vs_battle_spell_radialSurge,
     vs_battle_spell_meteor };
 
-static pc_ui_magick snap;
+static pc_ui_magick snap __attribute__((section(".data.rood_host"))); /* (a host copy of what the game holds, made each frame: not the game's memory) */
 static struct {
     int kind;   /* 0 none, 1 spell, 2 teleport (handed over by pc_ui_magick_cast) */
     int id;     /* spell: action id; teleport: the packed executeAbility */
@@ -189,7 +192,7 @@ static void copy_text(char* out, int size, const char* text)
 
 static vs_battle_actor2* ashley(void)
 {
-    return vs_battle_characterState ? vs_battle_characterState->unk3C : NULL;
+    return vs_battle_characterState ? vs_battle_characterState->stats : NULL;
 }
 
 static const char* spell_table(int school)
@@ -501,7 +504,7 @@ void pc_ui_magick_cast(int go)
         /* the destinations list's memory ([22]/[23]) is not written:
          * _teleportMenu overwrites it on every open (the cursor starts on
          * the nearest circle), so nothing ever reads what a confirm leaves */
-        vs_menu_frameworkActionSelection.unk2 = 0xA;
+        vs_menu_frameworkActionSelection.selectionKind = 0xA;
         vs_menu_frameworkActionSelection.executeAbility.s32 = cast.id;
         return;
     }
@@ -514,6 +517,6 @@ void pc_ui_magick_cast(int go)
     /* <school>Menu, then executeMagic */
     vs_menu_frameworkActionSelection.executeAbility.s32 = cast.id;
     vs_battle_menuState.executeAbilityType = 6 + cast.school * 2;
-    vs_menu_frameworkActionSelection.unk2 = 7;
+    vs_menu_frameworkActionSelection.selectionKind = 7;
     vs_battle_menuState.returnState = TOP_LEVEL_MAGIC;
 }

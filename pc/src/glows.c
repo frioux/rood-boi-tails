@@ -1147,7 +1147,7 @@ int pc_glows_update(const pc_glow_fragment* fragments, int count, const float (*
          * of the radius of a disc of its area (0.8: inside a square face's
          * edges; 0 leaves it a sphere), so whoever
          * stands on it or beside it is lit by all of it, not by a point at its
-         * middle (under Ashley's feet: her legs got none of it). */
+         * middle (under Ashley's feet: his legs got none of it). */
         unsigned side = t->origin == PC_GLOW_ORIGIN_OBJECT ? PC_GLOW_SIDE(t->source) : 0;
         if (pc_glow_shapes > 0 && side >= 1 && side <= 6 && shape != PC_GLOW_SHAPE_SPHERE && t->obs_area > 0
             && (size_override > 0 || pc_glow_emissive_disc > 0)) {
@@ -1252,10 +1252,19 @@ int pc_glows_update(const pc_glow_fragment* fragments, int count, const float (*
         out++;
     }
     pc_glow_energy = energy, pc_glow_raw_energy = raw;
+    /* Effects change the counts nearly every frame: the line is a summary, at most once every few
+     * seconds, of the latest counts when they differ from the last printed (the glow list has the
+     * numbers on demand). */
     static int reported = -1, reported_tracks = -1;
     if (out != reported || track_count != reported_tracks) {
-        fprintf(stderr, "[gi] %d glows (%d traced) from %d glowing triangles\n", track_count, out, count);
-        reported = out, reported_tracks = track_count;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        static double last_print = -1e9;
+        double t = now.tv_sec + now.tv_nsec * 1e-9;
+        if (t - last_print >= 5.0) {
+            fprintf(stderr, "[gi] %d glows (%d traced) from %d glowing triangles\n", track_count, out, count);
+            reported = out, reported_tracks = track_count, last_print = t;
+        }
     }
     return out;
 }

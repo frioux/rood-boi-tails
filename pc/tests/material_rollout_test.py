@@ -222,7 +222,7 @@ def main():
     ]}
     new, added, skipped = ma.apply(review, text)
     after = json.loads(new)
-    top = max(int(e["id"][1:]) for e in before["entries"])
+    top = max(int(e["id"][1:]) for e in before["entries"] if e["id"][1:].isdigit())
     check(len(added) == 3 and skipped == 1, f"3 entries added, the shipped one skipped ({len(added)}, {skipped})")
     check([e["id"] for e in added] == [f"M{top + i:03d}" for i in range(1, 4)], f"ids follow the catalog's: "
           f"{[e['id'] for e in added]}")
@@ -249,7 +249,11 @@ def main():
             for f in (ROOT / d).iterdir():
                 if f.is_dir():
                     shutil.copytree(f, pathlib.Path(tmp) / d / f.name)
-        shutil.copy(ROOT / "pc/tools/check_material_maps.py", pathlib.Path(tmp) / "pc/tools")
+                elif f.name != "catalog.json":  # (the other data files: the paint presets, the hints: game presets are read from them)
+                    shutil.copy(f, pathlib.Path(tmp) / d / f.name)
+        # the tools the catalog test imports (check_game_presets: the paint agent, the presets, paint_channels and their data files)
+        shutil.rmtree(pathlib.Path(tmp) / "pc/tools")
+        shutil.copytree(ROOT / "pc/tools", pathlib.Path(tmp) / "pc/tools", ignore=shutil.ignore_patterns("__pycache__"))
         shutil.copy(ROOT / "pc/tests/material_catalog_test.py", pathlib.Path(tmp) / "pc/tests")
         import subprocess
         r = subprocess.run([sys.executable, str(pathlib.Path(tmp) / "pc/tests/material_catalog_test.py")],

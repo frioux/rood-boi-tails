@@ -14,9 +14,9 @@ DATA > LOAD > MEMORY CARD slot 1 (MENU7.PRG). Each slot's 64x32 image is an
 768,227: the menu stores that row, uploads the location's CLUT, draws the
 sprite and uploads the old row back (_drawFileMenuElement). Frame
 interpolation replays the newest frame's draws for the in-between images;
-redrawn after the swap, the sprite sampled the restored menu CLUT. Batches
-whose texels or CLUT were rewritten since they drew keep the frame's own
-pixels in the replay (gpu_hw.c op_rewritten).
+redrawn after the swap, the sprite sampled the restored menu CLUT. Each
+recorded batch keeps the palette version it drew with and the replay draws
+it with that (gpu_hw.c tex_rebind).
 
 Checks, on the live target and on interpolated (replay) images over
 several frames: every slot image matches one of the sheet's 56 images
@@ -73,7 +73,7 @@ def default_card():
 
 
 def data_file(name):
-    for base in (ROOT / "data", ROOT / "build/data"):
+    for base in (ROOT / "data",):
         if (base / name).exists():
             return base / name
     return None
@@ -164,8 +164,9 @@ def check_save_confirm(args, out, card, check):
         game.press("triangle", vsyncs=3, settle=60)
         top_command(game, DATA_COMMAND)
         game.press("circle", vsyncs=3, settle=60)  # DATA: SAVE is the first row
-        for _ in range(3):  # SAVE, MEMORY CARD slot 1, the first file: "Overwrite the file?"
-            game.press("circle", vsyncs=3, settle=150)
+        game.press("circle", vsyncs=3, settle=150)  # SAVE: the list of saves, the NEW row first
+        game.press("down", vsyncs=3, settle=30)
+        game.press("circle", vsyncs=3, settle=150)  # the newest save: "Overwrite the file?"
 
         def at_rest(name):
             """A presented image the same as the one before it (the rows have slid in)."""
@@ -178,18 +179,20 @@ def check_save_confirm(args, out, card, check):
                 game.run(4)
             return previous
 
-        for focus, press in (("NO", None), ("YES", "up")):
-            if press:
-                game.press(press, vsyncs=3, settle=30)
+        # The rows hold the left edge as in 4:3 (MENU7's Yes/No bars), so the rows themselves reach it; sampled inside the row.
+        # (the edge sample sits just past the pointing hand, which holds the screen's edge beside the focused row)
+        side_x, inside_x = 5 / 64, 3 / 16
+        for focus, press in (("NO", "down"), ("YES", "up")):  # (the ask opens on NO; from YES, down is NO)
+            game.press(press, vsyncs=3, settle=30)
             image = at_rest(f"confirm-{focus.lower()}")
             h, w = image.shape[:2]
             top = image[: h // 4]  # the rows sit at the top (PS1 y 18..46 of 224)
-            side, inside = bands(top[:, w // 64]), bands(top[:, w * 3 // 8])
+            side, inside = bands(top[:, int(w * side_x)]), bands(top[:, int(w * inside_x)])
             rows = [b for b in inside if b[1] - b[0] >= h // 40][:2]  # YES and NO (the file list starts below)
             matched = [any(abs(s[0] - r[0]) <= 2 and abs(s[1] - r[1]) <= 2 for s in side) for r in rows]
             check(len(rows) == 2 and all(matched),
-                  f"16:9 save confirm, {focus} focused: both rows' extensions at the rows' heights (inside "
-                  f"{rows}, beside the screen {side})")
+                  f"16:9 save confirm, {focus} focused: both rows reach the screen's edge at the rows' "
+                  f"heights (inside {rows}, beside the screen {side})")
         game.press("cross", vsyncs=3, settle=60)  # NO: nothing saved
     finally:
         game.close()
@@ -251,6 +254,7 @@ def check_game_over_load(args, out, card, check):
 
     try:
         game.call("graphics", widescreen=True, interpolate=True, present_rate=1)
+        # (this checks the frame buffers, not the edges; menu_edges_screens_smoke covers MENU7's edges)
         # Ashley's HP to 0: the game's own Game Over follows.
         game.store("vs_battle_actors[0]->stats->currentHP", 0)
         game.until(lambda: game.state()["game_over"], step=10, guard=120, what="Game Over")
@@ -258,12 +262,31 @@ def check_game_over_load(args, out, card, check):
         def lit(image, x, y):  # (4:3 PS1 pixels)
             return image[y - 2:y + 3, x - 2:x + 3].mean() > 40
 
+        def shown():
+            """The presented image (the window's): Game Over's words are drawn by the present pass (screen art), not into the frame buffer."""
+            base = work / "shown"
+            game.call("present_dump", path=str(base.resolve()), count=1)
+            path = pathlib.Path(f"{base}.0000.ppm")
+            game.until(path.exists, step=1, guard=60, what="present")
+            image = np.asarray(Image.open(path).convert("RGB"))
+            path.unlink()
+            return image
+
+        def lit_169(image, x, y):  # (4:3 PS1 pixels, the 4:3 screen compressed about the 16:9 view's centre)
+            h, w = image.shape[:2]
+            cx, cy = int(w * (0.125 + 0.75 * x / 320)), int(h * y / 224)
+            return image[cy - 4:cy + 5, cx - 4:cx + 5].mean() > 40
+
         # CONTINUE is lit once the Game Over screen has faded in (its options at 112..208, 128..192).
-        game.until(lambda: lit(cpu(), 160, 144), step=4, guard=120, what="Game Over screen")
+        game.until(lambda: lit_169(shown(), 160, 144), step=4, guard=120, what="Game Over screen")
         game.run(30)
         game.press("circle", vsyncs=3, settle=0)
-        # The LOAD menu: its title bar and both slot rows slid in (to x 180 / 194; rows at y 34..78).
-        game.until(lambda: all(lit(cpu(), x, y) for x, y in ((200, 40), (230, 56), (230, 72))), step=2,
+        # The LOAD menu: its title bar and the first save's row slid in (to x 88; row at y 72..104). The rows' words are drawn by the present
+        # pass, not into the frame buffer: the row is its dark blue plate (lit: its brightest channel).
+        def plate(image, x, y):
+            return image[y - 2:y + 3, x - 2:x + 3].max(axis=-1).mean() > 40
+
+        game.until(lambda: all(plate(cpu(), x, y) for x, y in ((250, 40), (230, 82), (230, 96))), step=2,
                    guard=120, what="the LOAD menu")
         game.run(20)
         if args.out:
@@ -271,7 +294,7 @@ def check_game_over_load(args, out, card, check):
 
         # The cursor hand (x 180, rows 26..90) changes colour every frame: left out.
         def cursor_43(x0, y0, x1, y1):
-            return x1 > 165 / 320 and x0 < 200 / 320 and y1 > 20 / 224 and y0 < 95 / 224
+            return x1 > 10 / 320 and x0 < 60 / 320 and y1 > 55 / 224 and y0 < 200 / 224
 
         frames = []
         for _ in range(4):  # both frame buffers, twice (a game frame is 2 vsyncs)
@@ -282,7 +305,7 @@ def check_game_over_load(args, out, card, check):
                           f"blocks that change: {moving[:6]})")
 
         def cursor_169(x0, y0, x1, y1):  # the 4:3 screen compressed about the 16:9 view's centre
-            return x1 > 0.125 + 0.75 * 165 / 320 and x0 < 0.125 + 0.75 * 200 / 320 and y1 > 20 / 224 and y0 < 95 / 224
+            return x1 > 0.125 + 0.75 * 10 / 320 and x0 < 0.125 + 0.75 * 60 / 320 and y1 > 55 / 224 and y0 < 200 / 224
 
         images = presents(8)
         moving = unstable_blocks(images, cursor_169)
@@ -319,8 +342,7 @@ def run(args, out, card, images):
         top_command(game, DATA_COMMAND)  # by the game's cursor (fast travel's Magic on a Circle)
         game.press("circle", vsyncs=3, settle=60)
         game.press("down", vsyncs=3, settle=10)
-        game.press("circle", vsyncs=3, settle=150)
-        game.press("circle", vsyncs=3, settle=150)
+        game.press("circle", vsyncs=3, settle=150)  # LOAD: the list of saves comes straight up
         if args.out:
             game.present_screenshot(out / "load-menu.png")
 

@@ -1,4 +1,5 @@
 #include "common.h"
+#include "pc/src/snapshot.h"
 #include "../../SLUS_010.40/main.h"
 #include "../../SLUS_010.40/sfx.h"
 #include "../MAINMENU.PRG/C48.h"
@@ -9,11 +10,14 @@
 #include "gpu.h"
 #include "lbaMacros.h"
 #include "build/src/include/lbas.h"
+#include "build/src/include/asset_ids.h"
 #include "vs_string.h"
 #include "pc/src/game/menuItem.h"
+#include "pc/src/widescreen.h"
 #include <libetc.h>
 #include <stdio.h>
 #include <libgpu.h>
+#include "pc/src/disc_text.h"
 
 typedef struct {
     int unk0;
@@ -61,8 +65,8 @@ static void _fadeMenuUpper(void);
 static void _fadeMenuLower(void);
 static void _drawControlsBg(int x, int y, int w, int h);
 
-static void func_80102C94(int arg0) __attribute__((unused));
-void func_80102C94(int arg0)
+static void vs_menu_frameworkSetMenuVisible(int arg0) __attribute__((unused));
+void vs_menu_frameworkSetMenuVisible(int arg0)
 {
     if (arg0 != 0) {
         vs_mainMenu_setMenuCommand(menuActionMenu);
@@ -116,8 +120,8 @@ static int _getSelectedRow(void)
     return row;
 }
 
-static void func_80102E48(char* text) __attribute__((unused));
-void func_80102E48(char* text)
+static void vs_menu_frameworkShowSecondaryTitle(char* text) __attribute__((unused));
+void vs_menu_frameworkShowSecondaryTitle(char* text)
 {
     vs_battle_menuItem_t* menuItem;
 
@@ -128,14 +132,15 @@ void func_80102E48(char* text)
     menuItem->fontColor = 1;
 }
 
-static void func_80102E9C(void) __attribute__((unused));
-void func_80102E9C(void) { vs_mainMenu_clearMenuExcept(8); }
+static void vs_menu_manualClearMenuExceptRow8(void) __attribute__((unused));
+void vs_menu_manualClearMenuExceptRow8(void) { vs_mainMenu_clearMenuExcept(8); }
 
 static void _menuReady(void) { vs_mainmenu_ready(); }
 
 static u_short _menuText[] = {
 #include "build/assets/MENU/MENUE.PRG/menuText.vsString"
 };
+PC_DISC_TEXT(_menuText, "MENU/MENUE.PRG/menuText");
 
 static u_short _0 __attribute__((unused)) = 0x0380;
 
@@ -215,6 +220,8 @@ static int _pageArrowAnimState;
 static int _helpPageLoadCounter;
 static int* _helpText;
 static u_long* _helpAssets;
+PC_SNAPSHOT_POINTERS(_helpText, 1);
+PC_SNAPSHOT_POINTERS(_helpAssets, 1);
 
 static int _initMenuState(void)
 {
@@ -232,7 +239,7 @@ static int _initMenuState(void)
 
 #include "../unused_vertices.h"
 
-static vs_main_CdFile const _helpFileCdFiles[] = { mkHfoPair(HELP01), mkHfoPair(HELP02),
+static vs_main_AssetFile const _helpFileCdFiles[] = { mkHfoPair(HELP01), mkHfoPair(HELP02),
     mkHfoPair(HELP03), mkHfoPair(HELP04), mkHfoPair(HELP05), mkHfoPair(HELP06),
     mkHfoPair(HELP07), mkHfoPair(HELP08), mkHfoPair(HELP09), mkHfoPair(HELP10),
     mkHfoPair(HELP11), mkHfoPair(HELP12), mkHfoPair(HELP13), mkHfoPair(HELP14) };
@@ -259,7 +266,6 @@ static int _showMenu(void)
     int lastPage;
     int selectedRow;
     int currentPage;
-    int cdState;
 
     switch (_showMenuState) {
     case init:
@@ -286,18 +292,20 @@ static int _showMenu(void)
             _showMenuState = loadSubMenu;
             if (_helpText != NULL) {
                 vs_main_freeHeapR(_helpText);
+                _helpText = NULL;
             }
             if (_helpAssets != NULL) {
                 vs_main_freeHeapR(_helpAssets);
+                _helpAssets = NULL;
             }
 
             _helpText = vs_main_allocHeapR(_helpFileCdFiles[selectedRow * 2 + 1].size);
             _helpAssets = vs_main_allocHeapR(_helpFileCdFiles[selectedRow * 2].size);
             _helpAssetsCdQueue =
-                vs_main_allocateCdQueueSlot(&_helpFileCdFiles[selectedRow * 2]);
+                vs_main_allocateAssetFileSlot(&_helpFileCdFiles[selectedRow * 2]);
             vs_main_cdEnqueue(_helpAssetsCdQueue, _helpAssets);
             _helpTextCdQueue =
-                vs_main_allocateCdQueueSlot(&_helpFileCdFiles[selectedRow * 2 + 1]);
+                vs_main_allocateAssetFileSlot(&_helpFileCdFiles[selectedRow * 2 + 1]);
             vs_main_cdEnqueue(_helpTextCdQueue, _helpText);
         }
         vs_battle_manualDisplayState.currentManual =
@@ -305,8 +313,7 @@ static int _showMenu(void)
         vs_mainMenu_dismissInformationBox();
         break;
     case loadSubMenu:
-        cdState = _helpAssetsCdQueue->state;
-        if (cdState != vs_main_CdQueueStateLoaded) {
+        if (!vs_main_cdSlotLoaded(_helpAssetsCdQueue)) {
             break;
         }
         vs_main_freeCdQueueSlot(_helpAssetsCdQueue);
@@ -319,7 +326,7 @@ static int _showMenu(void)
         _showMenuState = initSubMenu;
         break;
     case initSubMenu:
-        if (_helpTextCdQueue->state != vs_main_CdQueueStateLoaded) {
+        if (!vs_main_cdSlotLoaded(_helpTextCdQueue)) {
             break;
         }
         vs_main_freeCdQueueSlot(_helpTextCdQueue);
@@ -381,22 +388,26 @@ static int _showMenu(void)
                 vs_main_playSfxDefault(0x7E, VS_SFX_MENUCHANGE);
             }
         }
-        vs_mainmenu_renderButton(buttonIdSquare, 8, 16, (u_long*)vs_scratch.unk4 + 6);
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_LEFT, { /* (the controls hold the left edge) */
+        vs_mainmenu_renderButton(buttonIdSquare, 8, 16, (u_long*)vs_scratch_menu()->orderingTable + 6);
         vs_battle_renderTextRawColor(
-            "TURN    PAGE", 0x12001C, 0x808080, (u_long*)vs_scratch.unk4 + 6);
+            "TURN    PAGE", 0x12001C, 0x808080, (u_long*)vs_scratch_menu()->orderingTable + 6);
         _drawControlsBg(0x10, 0x12, 0x60, 0xC);
-        vs_mainmenu_renderButton(buttonIdCircle, 8, 34, (u_long*)vs_scratch.unk4 + 6);
+        vs_mainmenu_renderButton(buttonIdCircle, 8, 34, (u_long*)vs_scratch_menu()->orderingTable + 6);
         vs_battle_renderTextRawColor(
-            "MENU", 0x24001C, 0x808080, (u_long*)vs_scratch.unk4 + 6);
+            "MENU", 0x24001C, 0x808080, (u_long*)vs_scratch_menu()->orderingTable + 6);
         _drawControlsBg(0x10, 0x24, 0x40, 0xC);
+        });
+        PC_MENU_VIEW_LAYER(PC_LAYER_MENU_RIGHT, { /* (the page counter holds the right edge) */
         vs_battle_renderTextRawColor(
-            "PAGE", 0xC400D8, 0x808080, (u_long*)vs_scratch.unk4 + 7);
+            "PAGE", 0xC400D8, 0x808080, (u_long*)vs_scratch_menu()->orderingTable + 7);
         sprintf(charBuf, "#%d/", currentPage + 1);
         vs_battle_renderTextRawColor(
-            charBuf, 0xC40118, 0x808080, (u_long*)vs_scratch.unk4 + 7);
+            charBuf, 0xC40118, 0x808080, (u_long*)vs_scratch_menu()->orderingTable + 7);
         sprintf(charBuf, "#%d", lastPage + 1);
         vs_battle_renderTextRawColor(
-            charBuf, 0xC40130, 0x808080, (u_long*)vs_scratch.unk4 + 7);
+            charBuf, 0xC40130, 0x808080, (u_long*)vs_scratch_menu()->orderingTable + 7);
+        });
         vs_battle_manualDisplayState
             .scrollPositions[vs_battle_manualDisplayState.currentManual] =
             _scrollPosition;
@@ -431,18 +442,22 @@ static int _showMenu(void)
     case exitToMenu:
         if (_helpText != NULL) {
             vs_main_freeHeapR(_helpText);
+            _helpText = NULL;
         }
         if (_helpAssets != NULL) {
             vs_main_freeHeapR(_helpAssets);
+            _helpAssets = NULL;
         }
         vs_render_retireTexturePages(0x1D, 3, 5);
         return 1;
     case exitToBattle:
         if (_helpText != NULL) {
             vs_main_freeHeapR(_helpText);
+            _helpText = NULL;
         }
         if (_helpAssets != NULL) {
             vs_main_freeHeapR(_helpAssets);
+            _helpAssets = NULL;
         }
         vs_render_retireTexturePages(0x1D, 3, 5);
         return 2;
@@ -493,7 +508,7 @@ static void _copySprites(u_long const* buffer, int count)
     for (i = 0; i < count; ++i) {
         rect.x = (i % 48) * 4 + 832;
         rect.y = (i / 48) * 16 + 256;
-        LoadImage2(&rect, (u_long*)buffer);
+        pc_texture_upload(&rect, (u_long*)buffer, "help.sprites");
         buffer += 4 * 16 / 2;
     }
 }
@@ -509,7 +524,7 @@ static void _copyCluts(u_long* buffer, int count)
     for (i = 0; i < count; ++i) {
         rect.x = (i % 16) * 16 + 768;
         rect.y = i / 16 + 496;
-        LoadImage2(&rect, buffer);
+        pc_palette_upload(&rect, buffer, "help.palettes");
         buffer += 8;
     }
 }
@@ -591,9 +606,9 @@ static void _drawContent(void)
     int i;
     int spriteOffset;
     u_short* spriteData;
-    RECT* clip = &vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip;
+    RECT clip = vs_main_drawPlace(vs_main_frameBuf + 1);
 
-    vs_menu_area(0, clip->x, clip->y, clip->w, clip->h);
+    vs_menu_area(0, clip.x, clip.y, clip.w, clip.h);
 
     _drawContentLines();
 
@@ -606,11 +621,7 @@ static void _drawContent(void)
     for (i = 0; i < spriteData[0]; ++i) {
         _drawSprite(&spriteData[spriteData[i + 1]]);
     }
-    if (vs_main_drawEnv[(vs_main_frameBuf + 1) & 1].clip.x >= 320) {
-        rect.x = 333;
-    } else {
-        rect.x = 13;
-    }
+    rect.x = clip.x + 13;
     rect.w = 300;
     rect.y = 55;
     rect.h = 130;

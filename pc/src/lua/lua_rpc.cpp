@@ -15,12 +15,14 @@
 //                             a grant as the user's dialog will make it (dev mode;
 //                             elevated: the master switch), saved in settings.cfg
 //   budget {budget_ms, host_budget_ms, budget_instructions, load_budget_ms, load_budget_instructions,
-//           memory_mb, fault_limit, fault_window_s, fault_cooldown_s, fault_revivals, watch_vsyncs,
+//           memory_mb, gc_budget_ms, gc_pause, gc_full_fraction, fault_limit, fault_window_s, fault_cooldown_s, fault_revivals, watch_vsyncs,
 //           reset_stats, slow_call {name, ms, plugin} (tests: that rood function made slow on the host's side)}
 //                             the tunables (tunables()), then them and every plugin
 //   test {plugin, filter}     start a test run (rood.test); test_status {run} polls it
 //   log {since}               log lines after a sequence number
 //   audit                     the elevated calls (recent)
+//   api                       every rood function seen and its class (lua_api_table.cpp: where it may run), the
+//                             unclassified ones, table entries no state has shown, and each plugin's view (lua_view.cpp)
 //   emit {event, payload}     a core event to every plugin (pc_lua_emit_json)
 //   registry {kind}           the registry's entries (every kind without kind)
 // Also pc_lua_emit_json, the game's way to emit an event (M1's menu hooks).
@@ -153,7 +155,8 @@ std::string plugin_json(const rl::Plugin& p)
         + ",\"cap_kb\":" + num(p.mem.cap / 1024.0) + ",\"refusals\":" + std::to_string(p.mem.refusals) + "}"
         + ",\"calls\":" + std::to_string(p.stats.calls) + ",\"faults\":" + std::to_string(p.stats.faults)
         + ",\"kills\":" + std::to_string(p.stats.kills) + ",\"max_ms\":" + num(p.stats.max_ms)
-        + ",\"total_ms\":" + num(p.stats.total_ms) + ",\"handlers\":" + std::to_string(rl::handler_count(m.id))
+        + ",\"total_ms\":" + num(p.stats.total_ms) + ",\"gc_max_ms\":" + num(p.stats.gc_max_ms)
+        + ",\"gc_total_ms\":" + num(p.stats.gc_total_ms) + ",\"gc_cycles\":" + std::to_string(p.stats.gc_cycles) + rl::pipeline_json(p) + ",\"handlers\":" + std::to_string(rl::handler_count(m.id))
         + ",\"timers\":" + std::to_string(rl::timer_count(m.id)) + ",\"entries\":" + std::to_string(rl::registry_count(m.id))
         + "}";
 }
@@ -164,7 +167,9 @@ std::string plugins_reply()
         + ",\"elevated\":" + (rl::config.elevated ? "true" : "false") + ",\"plugins\":[";
     bool first = true;
     for (auto& p : rl::all()) {
+        bool newly = rl::gate_take(p.get()); /* (its numbers as its tick on the plugin thread left them) */
         s += (first ? "" : ",") + plugin_json(*p);
+        rl::gate_give(p.get(), newly);
         first = false;
     }
     return s + "]}";
@@ -220,7 +225,12 @@ extern "C" int pc_lua_rpc(const char* params_text, char* out, int size)
             rl::Plugin* p = plugin ? rl::find(*plugin) : rl::console();
             if (!p || p->state != rl::PLUGIN_LOADED)
                 return failure("lua: no loaded plugin '" + (plugin ? *plugin : std::string("@console")) + "'");
+            const bool acting = flag_param(params, "acting", false);
+            if (acting)
+                rl::effects_acting(1);
             ok = rl::eval(p, *code, &results, &error);
+            if (acting)
+                rl::effects_acting(-1);
         }
         rl::settle();
         reply = eval_reply(ok, results, error, since);
@@ -313,6 +323,8 @@ extern "C" int pc_lua_rpc(const char* params_text, char* out, int size)
             first = false;
         }
         reply += "],\"next\":" + std::to_string(rl::log_last_seq()) + "}";
+    } else if (action == "api") {
+        reply = rl::api_json();
     } else if (action == "audit") {
         std::vector<std::string> lines(rl::audit_lines().begin(), rl::audit_lines().end());
         reply = "{\"lines\":" + list(lines) + "}";
@@ -347,7 +359,7 @@ extern "C" int pc_lua_rpc(const char* params_text, char* out, int size)
         if (reply.empty())
             return failure("lua: unknown action '" + action
                 + "' (eval, console, repl, plugins, reload, rescan, enable, grant, budget, test, test_status, log, audit, "
-                  "emit, registry, windows, window)");
+                  "emit, registry, api, windows, window)");
     }
     if ((int)reply.size() >= size)
         return failure("lua: the reply is larger than " + std::to_string(size) + " bytes");

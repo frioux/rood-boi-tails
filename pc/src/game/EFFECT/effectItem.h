@@ -14,12 +14,107 @@
 #define VS_EFFECT_FT4 (PC_ITEM_TEXTURED | PC_ITEM_SEMI | PC_ITEM_BRACKET)
 #define VS_EFFECT_LINE (PC_ITEM_SEMI | PC_ITEM_BRACKET)
 
+/* The frame's packet cursor and ordering table the plugins draw into (the scratch pad's first two words). */
+static inline unsigned* vs_effect_cursor(void) { return vs_scratch.nextPrim; }
+static inline void vs_effect_set_cursor(unsigned* cursor) { vs_scratch.nextPrim = cursor; }
+static inline unsigned* vs_effect_ot(void) { return vs_scratch.depthOt; }
+
 static inline pc_item* vs_effect_item(int kind, int verts, int flags, int depth)
 {
-    unsigned* cursor = vs_scratch.unk0;
-    pc_item* item = pc_frame_poly_at(depth, kind, verts, flags, vs_scratch.unk4, &cursor);
-    vs_scratch.unk0 = cursor;
+    unsigned* cursor = vs_effect_cursor();
+    pc_item* item = pc_frame_poly_at(depth, kind, verts, flags, vs_effect_ot(), &cursor);
+    vs_effect_set_cursor(cursor);
     return item;
+}
+
+/* A patch of projected control points as one item (pc_patch, draw_items.h): the renderer makes its quads, each placed at the slot it had. `vertices`
+ * are the control points the patch was projected from, in the space `view` takes to the camera, and `owner` the effect (its state): the renderer
+ * draws the quads in the world from them, so a free camera and the display's in-between frames move them. */
+static inline int vs_effect_patch_source(const pc_patch* patch, const void* vertices, const void* view, const void* owner,
+    const void* source)
+{
+    pc_patch full = *patch;
+    full.vertices = vertices, full.view = view, full.owner = owner, full.source = source;
+    unsigned* cursor = vs_effect_cursor();
+    int made = pc_prim_patch(&full, vs_effect_ot(), &cursor);
+    vs_effect_set_cursor(cursor);
+    return made;
+}
+
+/* Each patch emission site has a lifetime-stable identity even when
+ * its projected control points are on the stack. */
+#define vs_effect_patch(patch, vertices, view, owner) \
+    __extension__ ({ static const char source; vs_effect_patch_source(patch, vertices, view, owner, &source); })
+
+/* A patch that is a ring (pc_ring): the points were built from `centre`, the rows' `radius` and `height` and the columns' `angles`, which the renderer
+ * keeps as the ring's state, so the display's in-between frames turn the ring along its arc and the radii and heights grow as the game's did. */
+static inline int vs_effect_patch_ring_source(const pc_patch* patch, const void* vertices, const void* view, const void* owner,
+    const void* source, const VECTOR* centre, const int* radius, const int* height, const int* angles, int cols, int tiled, int rows, const int* twist)
+{
+    pc_ring ring = { { 0 } };
+    pc_patch full = *patch;
+    int i;
+    ring.centre[0] = centre->vx, ring.centre[1] = centre->vy, ring.centre[2] = centre->vz;
+    for (i = 0; i < 5; ++i)
+        ring.radius[i] = i < rows ? radius[i] : 0, ring.height[i] = i < rows ? height[i] : 0, ring.twist[i] = twist ? twist[i] : 0;
+    for (i = 0; i < cols && i < 16; ++i)
+        ring.angle[i] = tiled ? angles[0] + (i & 3) * 256 + (i >> 2) * 1024 : angles[i];
+    full.ring = &ring;
+    return vs_effect_patch_source(&full, vertices, view, owner, source);
+}
+/* ... with a column angle each (the open ring: nine columns, the jitter's), or the tiled ring's sixteen from one base angle (four columns a quarter turn
+ * apart, each four a column of the same ring turned a quarter: column c + 4k is at the base + 256 c + 1024 k). */
+#define vs_effect_patch_ring(patch, vertices, view, owner, centre, radius, height, angles, cols) \
+    __extension__ ({ static const char source; vs_effect_patch_ring_source(patch, vertices, view, owner, &source, centre, radius, height, angles, cols, 0, 3, 0); })
+#define vs_effect_patch_tiled(patch, vertices, view, owner, centre, radius, height, baseAngle) \
+    __extension__ ({ static const char source; int base = (baseAngle); vs_effect_patch_ring_source(patch, vertices, view, owner, &source, centre, radius, height, &base, 16, 1, 3, 0); })
+/* ... or the rotating surface's: five rows of the tiled ring's sixteen columns, each row turned by its own `twist` (the row's base angle) and with its own radius and height. */
+#define vs_effect_patch_twisted(patch, vertices, view, owner, centre, radius, height, twist) \
+    __extension__ ({ static const char source; int base = 0; vs_effect_patch_ring_source(patch, vertices, view, owner, &source, centre, radius, height, &base, 16, 1, 5, twist); })
+
+/* A patch that is a wave grid (pc_grid, grids.h): the renderer keeps the grid's columns, rows, amplitudes and phases as its state, so the display's
+ * in-between frames move the waves along their phases instead of flattening them between two frames' points. */
+#define vs_effect_patch_grid(patch, vertices, view, owner, waves) \
+    __extension__ ({ static const char source; pc_patch full = *(patch); full.grid = (waves); vs_effect_patch_source(&full, vertices, view, owner, &source); })
+
+/* The staged geometry of a batch (draw_items.h pc_prim_stage_polygon, pc_prim_stage_ribbon): the points in the world and what the game makes of them;
+ * vs_effect_stage_end_world makes the staged cells one item, `owner` the effect (its state, the key of the batch's shape the frame before). */
+static inline void vs_effect_stage_end_world(const void* owner)
+{
+    unsigned* cursor = vs_effect_cursor();
+    pc_prim_commit_owned(owner, vs_effect_ot(), &cursor);
+    vs_effect_set_cursor(cursor);
+}
+/* A polygon of the batch from its corners' points (short vectors of the space `view` takes to the camera): the renderer makes it in the world. */
+static inline void vs_effect_polygon(const void* view, const SVECTOR* const* corner, int verts, const unsigned char (*uv)[2], const int* rgb, int flags, int mode, int clut,
+    int depth)
+{
+    pc_prim_stage_polygon(view, (const short* const*)corner, verts, uv, rgb, flags, mode, clut, depth);
+}
+/* A ribbon of the batch (pc_ribbon): its samples' points, widths, colours and texels and each segment's slot; the renderer makes its quads. */
+static inline void vs_effect_ribbon(const pc_ribbon* ribbon)
+{
+    pc_prim_stage_ribbon(ribbon);
+}
+/* A segment's slot from the mean of its two samples' depths, as the particle renderers place them: PC_RIBBON_HIDDEN outside (near clip, 0x800), else
+ * moved by the effect's depth mode (0 as is, 1 the far slot, 2 to 4 fixed near slots, 5 sixteen nearer when that is still past the near clip). */
+static inline int vs_effect_segment_depth(int depth, int mode, int nearClip)
+{
+    if (!(depth < 0x800 && nearClip < depth))
+        return PC_RIBBON_HIDDEN;
+    switch (mode) {
+    case 1:
+        return 0x7FE;
+    case 2:
+        return -15;
+    case 3:
+        return -13;
+    case 4:
+        return -11;
+    case 5:
+        return nearClip < depth - 16 ? depth - 16 : depth;
+    }
+    return depth;
 }
 
 /* A corner from the GTE's packed screen position (x in the low half, y in the high). */
@@ -44,57 +139,4 @@ static inline void vs_effect_rgb(pc_item* item, int corner, int word)
     item->rgb[corner][2] = (unsigned char)(word >> 16);
 }
 
-/* A ribbon segment's quad from a template item: its corners' positions and texels, with the texture page
- * and CLUT. The caller sets the colours. */
-static inline void vs_effect_quad(pc_item* item, const pc_item* quad, int mode, int clut)
-{
-    int i;
-    for (i = 0; i < 4; ++i) {
-        item->x[i] = quad->x[i];
-        item->y[i] = quad->y[i];
-        item->u[i] = quad->u[i];
-        item->v[i] = quad->v[i];
-    }
-    item->mode = (unsigned short)mode;
-    item->clut = (unsigned short)clut;
-}
-
-/* A corner's colour copied from another item's. */
-static inline void vs_effect_rgb_of(pc_item* item, int corner, const pc_item* from, int fromCorner)
-{
-    item->rgb[corner][0] = from->rgb[fromCorner][0];
-    item->rgb[corner][1] = from->rgb[fromCorner][1];
-    item->rgb[corner][2] = from->rgb[fromCorner][2];
-}
-
-/* A corner of a template item takes another's position and texel (a ribbon moves on by one segment). */
-static inline void vs_effect_advance(pc_item* quad, int to, int from)
-{
-    quad->x[to] = quad->x[from];
-    quad->y[to] = quad->y[from];
-    quad->u[to] = quad->u[from];
-    quad->v[to] = quad->v[from];
-}
-
-/* A line's end moves one pixel toward its start along the longer axis (the step the packet code gave every
- * segment: a line is drawn to its last pixel). */
-static inline void vs_effect_shorten_line(pc_item* line)
-{
-    int sx = -1, sy = -1, dx = line->x[1] - line->x[0], dy = line->y[1] - line->y[0];
-    if (dx == 0 && dy == 0)
-        return;
-    if (dx < 0)
-        dx = -dx, sx = 1;
-    if (dy < 0)
-        dy = -dy, sy = 1;
-    if (dy < dx) {
-        line->x[1] += sx;
-        if (dx < dy * 2)
-            line->y[1] += sy;
-    } else {
-        line->y[1] += sy;
-        if (dy < dx * 2)
-            line->x[1] += sx;
-    }
-}
 #endif

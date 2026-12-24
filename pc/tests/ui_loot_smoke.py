@@ -69,6 +69,15 @@ sessions:
     equal again
   13 a shield's disassembly (the shields bag full): its gem becomes a row,
     taken; the rest left
+The rood.storage plugin's Send to storage (the core's container.store_loot_row effect, loot_storage.h; the journey's container, RPC resident): sessions 1-13 and the real chests run with
+the game knowing no container (the menus offer none: the original's rows, as before); then a new, empty one begins:
+ 14 a drop that does not fit (the misc bag full): Organize, Send to storage (the third row): it is claimed, the bag
+    untouched, the container holds it
+ 15 Take all with a drop that does not fit (an armor and a misc item, the misc bag full): it asks (Yes first), Yes: the
+    armor into the bag, the rest into the container; the list empties
+ 16 the same question answered No: the armor taken, the misc item left (Leave, Yes)
+ 17 the same question backed out (Cross): nothing taken (Leave, Yes: untouched)
+The container's counts after every session are compared too.
 And first, before any RAM set-up, the real chest flow on the save room's own
 chest (BATTLE vs_field_beginChestInteraction, what the field's Cross at a chest calls: field
 mode 9, the lid, vs_menu_frameworkOpenLootEntryMenu on the chest's loot, vs_field_updateChestContentsSelection ticking
@@ -133,7 +142,7 @@ EVERY_DIFFICULTY = 7  # difficultyFlags: droppable at every difficulty
 
 CURE_ROOT, CURE_BULB, KEYS = 323, 324, (459, 460)
 SAVE_ROOM_CHEST_FLAG = 47 + 0x3C0  # the save room's chest (MPD section 13 unk10 47): opened flag 0x3C0 + 47
-FIELD_FREE = 1  # D_800F196C: the field's mode with Ashley free to act
+FIELD_FREE = 1  # vs_battle_execMode: the field's mode with Ashley free to act
 KEY_FLAG = 438  # MENUB _setKeyFlag: vs_battle_setStateFlag(id + 438, 1)
 
 # Shell layout (4:3, 960 x 720 layout units; ui_loot_draw.cpp): the list's first row
@@ -206,6 +215,7 @@ class Session:
     def __init__(self, name, out, card, env, shots):
         self.name, self.out, self.shots = name, out, shots
         self.g = launch_at("save_room", card=card, fast=True, log=out / f"{name}.log", extra_env=env)
+        self.g.call("lua", action="enable", plugin="rood.storage", enabled=True)  # Send to storage and the Take all question are the optional plugin (off by default)
         self.inventory, self.indices = "vs_main_inventory", "vs_main_inventoryIndices"  # (byte images: card layout)
 
     def close(self):
@@ -238,7 +248,7 @@ class Session:
         return self.g.heap_free()
 
     def field_mode(self):
-        return self.word("D_800F196C")
+        return self.word("vs_battle_execMode")
 
     def dump(self):
         """What a session may change (compared byte for byte between the processes)."""
@@ -306,12 +316,12 @@ class Session:
         self.g.run(2)
 
     def o_input(self, limit=400):
-        """MENUB's list takes input: _processLootMenu's processInput (D_8010A6B7 the row + 1), rows in place."""
+        """MENUB's list takes input: _processLootMenu's processInput (vs_menu_lootPreviewRow the row + 1), rows in place."""
         calm = 0
 
         def ready():
             nonlocal calm
-            v = self.byte("D_8010A6B7")
+            v = self.byte("vs_menu_lootPreviewRow")
             ok = 1 <= v <= 8 and self.byte("_lootLeftEdge") == 0 and self.byte("_controlsEnabled") == 1
             calm = calm + 1 if ok else 0
             return calm >= 3
@@ -562,9 +572,48 @@ def original_session(a, s):
         elif kind == "all":
             n = a.o_count()
             a.press("square")
+            a.g.run(8)
+            a.shot("take-all")  # (with rood.storage off: no question, only what fits is taken)
             a.wait(lambda: a.o_count() < n or a.menu() != LOOT_MENU, 120, "rows are taken", step=2)
             if a.menu() == LOOT_MENU and a.o_count() > 0:
                 a.o_input()
+        elif kind == "store_absent":  # rood.storage off: Organize has no third row (menu item 29), and backs out as ever
+            a.o_row(st[1])
+            a.press("circle")
+            a.wait_ready(want=31)
+            a.g.run(20)
+            assert 29 not in a.menu_items(), f"{name}: Organize shows a third row with the plugin off ({a.menu_items()})"
+            a.shot("organize-off")
+            a.press("cross")
+            a.wait_ready()
+            a.o_input()
+        elif kind == "store_row":  # Organize's third row: a plugin's Send to storage (menu item 29)
+            a.o_row(st[1])
+            n = a.o_count()
+            a.press("circle")
+            a.wait_ready(want=31)
+            a.g.run(20)
+            a.shot("organize-store")
+            a.o_pick(29, ids=(30, 31, 29))
+            a.wait(lambda: a.o_count() < n or a.menu() != LOOT_MENU, 120, "the row is stored", step=2)
+            if a.menu() == LOOT_MENU and a.o_count() > 0:
+                a.o_input()
+        elif kind in ("all_yes", "all_no"):  # Take all asks (Yes first): the PC's Send to storage of what does not fit
+            n = a.o_count()
+            a.press("square")
+            a.wait_ready(want=31)
+            a.g.run(20)
+            a.shot("overflow")
+            a.o_pick(30 if kind == "all_yes" else 31)
+            a.wait(lambda: a.o_count() < n or a.menu() != LOOT_MENU, 120, "rows are taken", step=2)
+            if a.menu() == LOOT_MENU and a.o_count() > 0:
+                a.o_input()
+        elif kind == "all_cancel":
+            a.press("square")
+            a.wait_ready(want=31)
+            a.g.run(4)
+            a.press("cross")
+            a.o_input()
         elif kind == "leave_yes":
             a.press("cross")
             a.o_pick(30)
@@ -649,6 +698,50 @@ def shell_session(b, s, check):
             n = b.lt().get("rows")
             b.press("square", settle=4)
             b.wait(lambda: b.lt().get("rows", 0) < n or b.menu() != LOOT_MENU, 60, "rows are taken", step=2)
+        elif kind == "store_row":
+            b.s_row(st[1])
+            n = b.lt().get("rows")
+            row = b.lt()["list"][st[1]]
+            check(not row["fits"] and row["ext"], f"{name}: row {st[1]} does not fit and can be stored ({row})")
+            b.press("circle", settle=4)
+            b.s_mode("organize")
+            m = b.lt()
+            check(m.get("entries", [])[-2:] == ["organize", "ext"], f"{name}: Organize: {m.get('entries')}")
+            for _ in range(3):
+                if m.get("entries")[b.lt().get("menu", 0)] == "ext":
+                    break
+                b.press("down", settle=4)
+            b.shot("organize-store")
+            b.press("circle", settle=4)
+            b.wait(lambda: b.lt().get("rows", 0) < n or b.menu() != LOOT_MENU, 60, "the row is stored", step=2)
+        elif kind == "store_absent":  # the setting off: no store flag, no overflow, Organize without Send to storage
+            b.s_row(st[1])
+            row = b.lt()["list"][st[1]]
+            check(not row["fits"] and not row["ext"] and b.lt().get("overflow", 0) == 0,
+                  f"{name}: row {st[1]} cannot be stored, Take all has no overflow ({row}, {b.lt().get('overflow')})")
+            b.press("circle", settle=4)
+            b.s_mode("organize")
+            check("ext" not in b.lt().get("entries", []), f"{name}: Organize: {b.lt().get('entries')}")
+            b.shot("organize-off")
+            b.press("cross", settle=4)
+            b.s_mode("list")
+        elif kind in ("all_yes", "all_no", "all_cancel"):
+            n = b.lt().get("rows")
+            check(b.lt().get("overflow", 0) > 0, f"{name}: Take all would leave rows behind that storage can take "
+                  f"({b.lt().get('overflow')})")
+            b.press("square", settle=4)
+            b.s_mode("confirm")
+            m = b.lt()
+            check(m.get("ask") == "overflow" and m.get("yes") and m.get("text"), f"{name}: Take all asks, on Yes: '{m.get('text')}'")
+            b.shot("overflow")
+            if kind == "all_cancel":
+                b.press("cross", settle=4)
+                b.s_mode("list")
+            else:
+                if kind == "all_no":
+                    b.press("down", settle=4)
+                b.press("circle", settle=4)
+                b.wait(lambda: b.lt().get("rows", 0) < n or b.menu() != LOOT_MENU, 60, "rows are taken", step=2)
         elif kind == "leave_yes":
             b.press("cross", settle=4)
             b.s_mode("confirm")
@@ -920,10 +1013,37 @@ def plan(inv, idx, difficulty):
          dict(taken=1, unk2=1, bulbs=[3], shell_bulbs=[6])),
         # 5 - 2; 3 moved onto 3: MENUB keeps the target's 3 only, the shell (MENU3's merge) the sum
     ]
+    def with_store(fill):
+        """A new, empty container begins (the game knew none), and the drop does not fit: `fill` (a bag category full)."""
+        def prep(s):
+            fill(s)
+            s.g.call("resident", new=True)
+        return prep
+
+    def with_store_off(fill):
+        """The same with the optional storage extras off."""
+        def prep(s):
+            with_store(fill)(s)
+            s.g.call("lua", action="enable", plugin="rood.storage", enabled=False)
+        return prep
+
     if shields:
         sessions.append(("13 a shield disassembled", [Loot().shield(inv, shields[0])], False, fill_shields,
                          [("disassemble", 0), ("take", 1), ("leave_yes",)], dict(taken=1, unk2=1,
                                                                                     more={3: 0, 5: 1})))
+    sessions += [
+        ("14 send to storage", [Loot().misc((340, 5))], False, with_store(fill_misc), [("store_row", 0)],
+         dict(taken=0, unk2=1, stored={6: 1})),
+        ("15 take all asks, Yes", [Loot().armor(inv, a).misc((340, 5))], False, with_store(fill_misc), [("all_yes",)],
+         dict(taken=1, unk2=1, more={4: 1}, stored={6: 1})),
+        ("16 take all asks, No", [Loot().armor(inv, a).misc((340, 5))], False, with_store(fill_misc),
+         [("all_no",), ("leave_yes",)], dict(taken=1, unk2=1, more={4: 1}, stored={})),
+        ("17 take all asks, backed out", [Loot().armor(inv, a).misc((340, 5))], False, with_store(fill_misc),
+         [("all_cancel",), ("leave_yes",)], dict(taken=0, unk2=0, stored={})),
+        # rood.storage off (the default): no Send to storage row, Take all asks nothing and takes only what fits
+        ("18 storage extras off", [Loot().armor(inv, a).misc((340, 5))], False, with_store_off(fill_misc),
+         [("store_absent", 1), ("all",), ("leave_yes",)], dict(taken=1, unk2=1, more={4: 1}, stored={})),
+    ]
     return sessions
 
 
@@ -962,6 +1082,7 @@ def main():
             print(f"FAIL: not in the save room after Continue: {state}")
             return 1
         a.g.store("vs_main_settings.cursorMemory", 0)
+        a.g.call("resident", invalidate=True)  # sessions 1-13: the game knows no container (the menus offer none)
         a.g.run(2)
         difficulty = a.g.value("vs_main_stateFlags.difficulty")
         chest = a.g.call("chest")
@@ -977,7 +1098,7 @@ def main():
             print(f"SKIP: the test keys' flags are already set ({a.flags().hex()})")
             return 77
         start = a.dump()
-        dumps_a, steps_a = [], []
+        dumps_a, steps_a, stored_a = [], [], []
         for s in sessions:
             name, loots, chest, prep, steps, want = s
             if prep:
@@ -992,7 +1113,10 @@ def main():
                 return 1
             d = a.dump()
             dumps_a.append(d)
+            stored_a.append(a.g.call("resident")["counts"])
             unk2 = struct.unpack_from("<h", d["vs_menu_frameworkActionSelection"], 2)[0]
+            want_stored = [want.get("stored", {}).get(c, 0) for c in range(7)]
+            check(stored_a[-1] == want_stored, f"original: {name}: the container {stored_a[-1]} ({want_stored})")
             taken = d["inventory"] != before["inventory"]
             # records per category: as many more as the session takes (`more`; blades in 7: one discarded, one
             # taken), the stack of 90 at 100 in 8
@@ -1024,6 +1148,7 @@ def main():
     try:
         b.g.call("ui_menu", modern=True)
         b.g.store("vs_main_settings.cursorMemory", 0)
+        b.g.call("resident", invalidate=True)
         b.g.run(2)
         rest = diff(start, b.dump())
         check(not rest, f"both processes start equal {rest}")
@@ -1046,6 +1171,8 @@ def main():
                       and not first.get("chest") and first.get("bag", [{}])[0].get("capacity") == 8,
                       f"{name}: the rows as the game has them ({[(r['category'], r['name'], r['fits']) for r in rows]})")
             got = b.dump()
+            counts = b.g.call("resident")["counts"]
+            check(counts == stored_a[n], f"parity: {name}: the container {counts} = the original's {stored_a[n]}")
             if "shell_bulbs" in s[5]:
                 # the deliberate difference (the module docstring): the misc records and their list
                 misc = [("inventory", MISC, MISC + 64 * 4), ("indices", IDX[6][0], IDX[6][0] + IDX[6][1])]

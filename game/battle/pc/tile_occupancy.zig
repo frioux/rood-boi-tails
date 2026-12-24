@@ -1,16 +1,18 @@
 //! Tile occupancy counts (D2: 7E05C.s; oracle pc/src/battle_movement.c).
+const RoomTiles = @import("../nav_grid.zig").RoomTiles;
 const psx = @import("common").psx;
-const v = @import("views_battle_movement");
+const words = @import("../actor_words.zig");
 
 /// orig: tile_occupancy (pc/src/battle_movement.c)
-/// Adds `delta` (in steps of 0x400) to the count of the D_800F58D0 cell under
-/// the actor's placement word (0x5C); nothing when D_800F58B8 is null (the
+/// Adds `delta` (in steps of 0x400) to the count of the vs_battle_roomNavigationFloorHeights cell under
+/// the actor's placement word (0x5C); nothing when vs_battle_aiTileFlagMap is null (the
 /// placement is read first, as in the original).
 fn tileOccupancy(actor: [*]u8, delta: c_int) void {
-    const placement: c_uint = psx.byteAt(c_uint, actor, 0x5c).*;
-    if (v.g.D_800F58B8().* == null) return;
-    const address = @intFromPtr(v.g.D_800F58D0().*.?) +% @as(usize, (placement & 0xff) *% 2 +% ((placement << 8) >> 18));
-    const cell: *align(1) u16 = @ptrFromInt(address);
+    const placement: c_uint = words.tileWord(words.body(actor));
+    if (RoomTiles.flags().* == null) return;
+    const bytes: [*]u8 = @ptrCast(RoomTiles.heights().*.?);
+    const offset = (placement & 0xff) *% 2 +% ((placement << 8) >> 18);
+    const cell: *align(1) u16 = @ptrCast(bytes + offset);
     cell.* = psx.conv(u16, @as(c_int, cell.*) +% (delta << 10));
 }
 

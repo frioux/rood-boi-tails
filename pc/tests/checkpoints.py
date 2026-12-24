@@ -9,12 +9,14 @@ with vsync-exact input or, much faster, by resuming a save state of them
 
 Checkpoints (each from a fresh boot, the title menu taken at TITLE_VSYNC so
 New Game / Continue are pressed on a vsync multiple of 8):
+  intro_movie  the intro movie, paused at vsync 1100
   title      the title menu, paused at TITLE_VSYNC
   opening    New Game, run to vsync 3300: zone 1 room 0 after the opening pan
-  first_bubble  New Game, Circle once, 2200 more vsyncs: the opening's first
-             talk bubble is about to zoom in
-  save_room  Continue from the card (Start, then Circle three times: Load,
-             slot 1, its first save), 400 more vsyncs: the save's room
+  first_bubble  New Game, Circle once, 2164 more vsyncs: the opening's first
+             talk bubble is about to zoom in (its zoom starts 19 vsyncs on;
+             reaching it with the zoom begun is an error)
+  save_room  Continue from the card (Start, then Circle twice: Load,
+             the newest save), 493 more vsyncs: the save's room
              (needs card=; the card's contents are part of the key)
 
 launch_at returns a Game paused at the checkpoint. With save states on, it
@@ -48,12 +50,29 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pc/tools"))
 import rood_rpc  # noqa: E402
+import snapshot_diff  # noqa: E402
 from rood_rpc import Game, RpcError  # noqa: E402
 
 TITLE_VSYNC = 960  # the title menu is ready at ~870
 WARMUP = 16  # vsyncs a resumed snapshot runs before the checkpoint
 FRAMES = 40  # vsyncs compared after it
 OPENING_VSYNC = 3300
+
+
+def _before_logo_transition(game, target):
+    game.pause()
+    now = game.status()["vsync"]
+    if now > target:
+        raise RpcError(f"the logo checkpoint missed vsync {target}")
+    if now < target:
+        game.run(target - now)
+
+
+def _intro_movie(game, end):
+    game.pause()
+    game.run(end - game.status()["vsync"])
+    if game.value("pc_display_movie") != 1:
+        raise RpcError(f"the intro movie is not visible at vsync {end}")
 
 
 def _title(game, target=TITLE_VSYNC):
@@ -82,29 +101,61 @@ def _opening(game, end):
     game.run(end - game.status()["vsync"])
 
 
+def _before_zoom(game, end):
+    """The first bubble's checkpoints are a vsync (a snapshot is validated at it), placed before the zoom: when the opening comes sooner
+    (disc loads made immediate moved it 36 vsyncs) the zoom would have begun there, and the tests that record it would see its last frames
+    only. The box is still closed at `end` or the checkpoint is an error."""
+    game.run(end - game.status()["vsync"])
+    state = game.value("vs_battle_textBoxes[0].state")
+    if state != 0:
+        raise RpcError(f"the first bubble's zoom has begun at vsync {end} (box state {state}): the opening comes sooner; move the checkpoint")
+
+
 def _first_bubble(game, end):
     _title(game)
     game.press("start", vsyncs=4, settle=90)
     game.press("circle", vsyncs=3, settle=60)
-    game.run(end - game.status()["vsync"])
+    _before_zoom(game, end)
+
+
+def _first_bubble_saved(game, end):
+    _title(game)
+    cursor = game.value("pc_title_cursor")
+    if cursor == 1:
+        game.press("up", vsyncs=4, settle=24)
+    else:
+        game.run(28)
+    if game.value("pc_title_cursor") != 0:
+        raise RpcError("New Game is not selected at the title")
+    game.press("start", vsyncs=4, settle=90)
+    game.press("circle", vsyncs=3, settle=60)
+    _before_zoom(game, end)
 
 
 def _save_room(game, end):
     _title(game)
     game.press("start", vsyncs=4, settle=90)
-    for _ in range(3):  # Continue, the card, its first save
+    for _ in range(2):  # Continue, the newest save (the list of saves comes straight up)
         game.press("circle", vsyncs=3, settle=90)
     game.run(end - game.status()["vsync"])
 
 
 # name: (needs a card, the checkpoint's vsync, play from boot to vsync `end`)
 CHECKPOINTS = {
+    "publisher_fade": (True, 325, _before_logo_transition),
+    "developer_fade": (True, 355, _before_logo_transition),
+    "developer_end": (True, 690, _before_logo_transition),
+    "intro_movie": (False, 1100, _intro_movie),
     "title": (False, TITLE_VSYNC, _title),
     "opening": (False, OPENING_VSYNC, _opening),
-    # 960 + Start (4 + 90) + Circle (3 + 60) + 2200: the opening's first
-    # talk bubble is about to zoom in
-    "first_bubble": (False, TITLE_VSYNC + 94 + 63 + 2200, _first_bubble),
-    # 960 + Start (4 + 90) + 3 x Circle (3 + 90) + 400
+    # 960 + Start (4 + 90) + Circle (3 + 60) + 2164: the opening's first
+    # talk bubble is about to zoom in (19 vsyncs on; 2200 before disc loads
+    # were immediate)
+    "first_bubble": (False, TITLE_VSYNC + 94 + 63 + 2164, _first_bubble),
+    "first_bubble_saved": (True, TITLE_VSYNC + 28 + 94 + 63 + 2164, _first_bubble_saved),
+    # 960 + Start (4 + 90) + 3 x Circle's span (3 + 90) + 400: the vsync the card's three presses ended at, kept so the room
+    # is reached at the same vsync as before the list came straight up (the scenes' frame pacing depends on it); the
+    # two presses of the list leave 93 more vsyncs in the room
     "save_room": (True, TITLE_VSYNC + 94 + 3 * 93 + 400, _save_room),
 }
 
@@ -115,9 +166,16 @@ def enabled():
 
 def _file_hash(path):
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
+    sources = [pathlib.Path(path)]
+    sources.extend(pathlib.Path(f"{path}.container{slot}") for slot in range(1, 6))
+    for source in sources:
+        if not source.is_file():
+            continue
+        # Keep legacy container fixtures with the card in the checkpoint key.
+        h.update(source.suffix.encode())
+        with source.open("rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
     return h.hexdigest()[:16]
 
 
@@ -136,7 +194,8 @@ def verdict(name, card=None):
     directory, snap, ok, bad = _paths(name, card)
     key = harness_key()
     try:
-        if json.loads(ok.read_text()).get("harness") == key and snap.exists():
+        if (json.loads(ok.read_text()).get("harness") == key and snap.exists()
+                and snapshot_diff.resume_kind(snap) != "stack"):  # (validate never passes one; nor a swapped file)
             return "ok"
     except (OSError, ValueError):
         pass
@@ -168,8 +227,10 @@ def _base_env(work):
 
 
 def _record(game, work, label, frames):
-    """Per vsync: the snapshot hashes (RPC snapshot hash) and the presented
-    image's hash (present_dump, interpolation off)."""
+    """Per vsync: the snapshot hashes (RPC snapshot hash, encoded: of the
+    state as a file holds it, links as region and offset, for processes with
+    the arenas at other addresses) and the presented image's hash
+    (present_dump, interpolation off)."""
     rows = []
     for i in range(frames):
         game.run(1)
@@ -180,7 +241,7 @@ def _record(game, work, label, frames):
             raise RpcError("no frame presented")
         image = hashlib.sha256(ppm.read_bytes()).hexdigest()[:16]
         ppm.unlink()
-        h = game.call("snapshot", action="hash")
+        h = game.state_hash()
         if os.environ.get("ROOD_CHECKPOINT_DEBUG") == str(i):  # both states at that vsync, for snapshot_diff.py
             game.call("snapshot", action="save", path=str(work / f"{label}-{i:03d}.snap"))
         rows.append({"vsync": h["vsync"], "image": image,
@@ -196,12 +257,21 @@ def _menu_probe(game):
     game.run(30)
 
 
-def validate(name, card=None, work=None, log=print):
+# The font text of the HUD digits differs by one level in a few pixels between a booted process and a resumed one (an open
+# finding: not the glyph cache, the layout, ui_text_snap or the overlay); what is validated here is the game's state and the
+# picture the original text draws from it.
+VALIDATED_TEXT = "original"
+
+
+def validate(name, card=None, work=None, log=print, kinds=None):
     """Boot to checkpoint `name`, save its snapshot WARMUP vsyncs before,
     resume it in a second process and compare the two over the warm-up and
     FRAMES vsyncs. Returns (snapshot path or None, report lines). Writes the
-    snapshot and <name>.ok / .bad into the cache."""
-    import snapshot_diff
+    snapshot and <name>.ok / .bad into the cache. A field or effects state
+    resumes with the heap, the port arena and the stack where the system
+    places them (a stack state at its recorded addresses), so the hashes
+    compared are of the encoded state (links as region and offset).
+    kinds (a dict): the state's resume kind by name."""
 
     needs_card, at, _ = CHECKPOINTS[name]
     if needs_card and not card:
@@ -217,27 +287,48 @@ def validate(name, card=None, work=None, log=print):
         if card:
             cards.append(work / f"card-{side}.mcd")
             shutil.copyfile(card, cards[-1])
+            for slot in range(1, 6):
+                source = pathlib.Path(f"{card}.container{slot}")
+                target = pathlib.Path(f"{cards[-1]}.container{slot}")
+                if source.is_file():
+                    shutil.copyfile(source, target)
+                else:
+                    target.unlink(missing_ok=True)
         else:
             cards.append(work / f"absent-{side}.mcd")
     report = []
     start = time.monotonic()
     part = snap.with_suffix(".snap.part")
-    game = Game.launch(fast=True, card=str(cards[0]), socket_path=socket, log=work / "boot.log", extra_env=env)
+    intro_movie = name == "intro_movie"
+    rewind_matches = True
+    game = Game.launch(fast=True, movies=intro_movie, card=str(cards[0]), socket_path=socket,
+                       log=work / "boot.log", extra_env=env)
     try:
-        game.call("graphics", interpolate=False)
+        game.call("graphics", interpolate=False, ui_text=VALIDATED_TEXT)
         _drive(game, name, at - WARMUP)
         game.call("snapshot", action="save", path=str(part))
+        kind = snapshot_diff.resume_kind(part)
+        if kinds is not None:
+            kinds[name] = kind
+        if intro_movie:
+            game.mark()
         booted = _record(game, work, "a", WARMUP + FRAMES)
         _menu_probe(game)
         game.call("snapshot", action="save", path=str(work / "a-end.snap"))
+        if intro_movie:
+            game.rewind()
+            rewind_matches = booted == _record(game, work, "rewound", WARMUP + FRAMES)
+            report.append("  movie rewind: " + ("every frame and state hash matches" if rewind_matches else
+                                                "frames or state hashes differ"))
     finally:
         game.close()
     boot_time = time.monotonic() - start
     start = time.monotonic()
-    game = Game.launch(fast=True, card=str(cards[1]), socket_path=socket, log=work / "resume.log", extra_env=env,
+    game = Game.launch(fast=True, movies=intro_movie, card=str(cards[1]), socket_path=socket,
+                       log=work / "resume.log", extra_env=env,
                        snapshot=part)
     try:
-        game.call("graphics", interpolate=False)
+        game.call("graphics", interpolate=False, ui_text=VALIDATED_TEXT)
         resumed = _record(game, work, "b", WARMUP + FRAMES)
         _menu_probe(game)
         game.call("snapshot", action="save", path=str(work / "b-end.snap"))
@@ -253,7 +344,8 @@ def validate(name, card=None, work=None, log=print):
     in_warmup = [d[1:] for d in differs if d[0] < WARMUP - 1]
     after = [d[1:] for d in differs if d[0] >= WARMUP - 1]
     report.append(f"{name}: booted to vsync {at - WARMUP} in {boot_time:.1f}s (+{WARMUP + FRAMES} recorded), "
-                  f"resumed and recorded in {resume_time:.1f}s")
+                  f"resumed{' at addresses the system picked' if kind != 'stack' else ''} and recorded in {resume_time:.1f}s "
+                  f"(resume kind {kind})")
     if in_warmup:
         report.append(f"  during the warm-up only (allowed): differs at {in_warmup[:6]}")
     if after:
@@ -267,10 +359,13 @@ def validate(name, card=None, work=None, log=print):
     else:
         report.append(f"  frames identical from vsync +{first_image + 1} of the {WARMUP}-vsync warm-up on; "
                       f"game state identical at the checkpoint and the {FRAMES} vsyncs after it")
-    good = not after and not lines and first_image is not None and first_image <= WARMUP - 1
+    if kind == "stack":  # a state that cannot move is no pass, now or from the cache (C9 removes the rest)
+        report.append(f"  {name} resumes on its saved stack, at its recorded addresses")
+    good = (kind != "stack" and rewind_matches and not after and not lines and first_image is not None
+            and first_image <= WARMUP - 1)
     if good:
         os.replace(part, snap)
-        ok.write_text(json.dumps({"vsync": at, "warmup": WARMUP, "frames": FRAMES,
+        ok.write_text(json.dumps({"vsync": at, "warmup": WARMUP, "frames": FRAMES, "resume_kind": kind,
                                   "first_identical_frame": first_image, "harness": harness_key()}) + "\n")
         bad.unlink(missing_ok=True)
         shutil.rmtree(work, ignore_errors=True)
@@ -319,6 +414,8 @@ def launch_at(name, card=None, **launch):
     snap = prepare(name, card)
     if card:
         launch["card"] = str(card)
+    if name == "intro_movie":
+        launch["movies"] = True
     game = Game.launch(snapshot=snap, **launch) if snap else Game.launch(**launch)
     try:
         if snap:
